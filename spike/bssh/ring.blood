@@ -1,0 +1,43 @@
+/// Bounded output history addressed by absolute stream offset.
+namespace bssh
+
+pub struct Ring {
+    priv data: Vec<u8>,
+    /// Offset of the oldest byte still held.
+    priv start: u64 = 0,
+    /// Offset one past the newest byte.
+    priv end: u64 = 0,
+}
+
+pub fn Ring.new(cap: u64) -> Ring requires cap > 0 {
+    let data: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _i in 0u64..cap { data.push(0) }
+    Ring { data }
+}
+pub fn Ring.start(r: Ring) -> u64 { r.start }
+pub fn Ring.end(r: Ring) -> u64 { r.end }
+pub fn Ring.cap(r: Ring) -> u64 { r.data.len() }
+
+/// Appends `src`, dropping the oldest bytes once `cap` is reached.
+pub fn Ring.push(mut r: Ring, src: [u8]) {
+    let cap = r.data.len()
+    let skip = if src.len() > cap { src.len() - cap } else { 0 }
+    r.end += skip
+    let at = skip
+    while at < src.len() {
+        let pos = r.end % cap
+        let n = std.num.min(cap - pos, src.len() - at)
+        r.data.copy_from_slice(pos, src, at, n)
+        r.end += n
+        at += n
+    }
+    if r.end - r.start > cap { r.start = r.end - cap }
+}
+
+/// Up to `max` contiguous bytes from absolute offset `from`; empty once `from` is the end.
+pub fn Ring.view(r: Ring, from: u64, max: u64) -> [u8] requires from >= r.start && from <= r.end {
+    let cap = r.data.len()
+    let pos = from % cap
+    let n = std.num.min(std.num.min(cap - pos, r.end - from), max)
+    r.data.view_of()[pos..pos + n]
+}

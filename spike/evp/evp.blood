@@ -1,0 +1,80 @@
+/// Typed wrapper over `evp.c`. Every raw op is private; callers get `Aead` and `fails { evp.Error }`.
+namespace evp
+
+pub const TAG_LEN: u64 = 16
+pub const NONCE_LEN: u64 = 12
+
+@derive(Copy, Eq, Show)
+pub enum Error { Backend, BadTag }
+
+@derive(Copy, Eq, Show)
+pub enum Alg { ChaCha20Poly1305, Aes256Gcm }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Ctx { priv raw: u64 }
+
+pub shareable extern service Sys {
+    priv fn random(mut out: [u8]) -> i32 = "bssh_random"
+    priv fn cleanse(mut b: [u8]) = "bssh_cleanse"
+    priv fn ct_eq(a: [u8], b: [u8]) -> i32 = "bssh_ct_eq"
+    priv fn sha256(d: [u8], mut out: [u8]) -> i32 = "bssh_sha256"
+    priv fn hmac(k: [u8], d: [u8], mut out: [u8]) -> i32 = "bssh_hmac_sha256"
+    priv fn hkdf(ikm: [u8], salt: [u8], info: [u8], mut out: [u8]) -> i32 = "bssh_hkdf_sha256"
+    priv fn x_public(k: [u8], mut out: [u8]) -> i32 = "bssh_x25519_public"
+    priv fn x_shared(k: [u8], peer: [u8], mut out: [u8]) -> i32 = "bssh_x25519"
+    priv fn ed_public(seed: [u8], mut out: [u8]) -> i32 = "bssh_ed25519_public"
+    priv fn ed_sign(seed: [u8], m: [u8], mut sig: [u8]) -> i32 = "bssh_ed25519_sign"
+    priv fn ed_verify(pk: [u8], m: [u8], sig: [u8]) -> i32 = "bssh_ed25519_verify"
+    priv fn aead_new(alg: u32, key: [u8], seal: i32) -> Option<Ctx> = "bssh_aead_new"
+    priv fn aead_free(c: Ctx) = "bssh_aead_free"
+    priv fn aead_seal(c: Ctx, nonce: [u8], aad: [u8], mut b: [u8]) -> i32 = "bssh_aead_seal"
+    priv fn aead_open(c: Ctx, nonce: [u8], aad: [u8], mut b: [u8]) -> i32 = "bssh_aead_open"
+}
+
+@inline
+priv fn check(rc: i32) fails { Error } {
+    if rc == -2 { fail Error.BadTag }
+    if rc != 0 { fail Error.Backend }
+}
+
+pub fn random(mut out: [u8]) needs { Sys } fails { Error } { check(Sys.random(mut out))? }
+pub fn cleanse(mut b: [u8]) needs { Sys } { Sys.cleanse(mut b) }
+pub fn ct_eq(a: [u8], b: [u8]) -> bool needs { Sys } { Sys.ct_eq(a, b) == 1 }
+pub fn sha256(d: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.sha256(d, mut out))? }
+pub fn hmac_sha256(k: [u8], d: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.hmac(k, d, mut out))? }
+pub fn hkdf_sha256(ikm: [u8], salt: [u8], info: [u8], mut out: [u8]) needs { Sys } fails { Error } {
+    check(Sys.hkdf(ikm, salt, info, mut out))?
+}
+pub fn x25519_public(k: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.x_public(k, mut out))? }
+pub fn x25519(k: [u8], peer: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.x_shared(k, peer, mut out))? }
+pub fn ed25519_public(seed: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.ed_public(seed, mut out))? }
+pub fn ed25519_sign(seed: [u8], m: [u8], mut sig: [u8]) needs { Sys } fails { Error } { check(Sys.ed_sign(seed, m, mut sig))? }
+pub fn ed25519_verify(pk: [u8], m: [u8], sig: [u8]) needs { Sys } fails { Error } { check(Sys.ed_verify(pk, m, sig))? }
+
+/// One keyed direction. `linear`, so the compiler refuses to forget `Aead.close`.
+pub linear struct Aead { priv ctx: Ctx }
+
+pub fn Aead.sealer(alg: Alg, key: [u8]) -> Aead needs { Sys } fails { Error } { open_ctx(alg, key, 1)? }
+pub fn Aead.opener(alg: Alg, key: [u8]) -> Aead needs { Sys } fails { Error } { open_ctx(alg, key, 0)? }
+
+priv fn open_ctx(alg: Alg, key: [u8], seal: i32) -> Aead needs { Sys } fails { Error } {
+    let id: u32 = match alg { .ChaCha20Poly1305 => 1, .Aes256Gcm => 2 }
+    let .Some(ctx) = Sys.aead_new(id, key, seal) else { fail Error.Backend }
+    Aead { ctx }
+}
+
+/// `b` is plaintext followed by `TAG_LEN` spare bytes; sealed in place.
+pub fn Aead.seal(a: Aead, nonce: [u8], aad: [u8], mut b: [u8]) needs { Sys } fails { Error } {
+    check(Sys.aead_seal(a.ctx, nonce, aad, mut b))?
+}
+
+/// `b` is ciphertext followed by its tag; opened in place, zeroed on `BadTag`.
+pub fn Aead.open(a: Aead, nonce: [u8], aad: [u8], mut b: [u8]) needs { Sys } fails { Error } {
+    check(Sys.aead_open(a.ctx, nonce, aad, mut b))?
+}
+
+pub fn Aead.close(move a: Aead) needs { Sys } {
+    let Aead { ctx } = move a
+    Sys.aead_free(ctx)
+}

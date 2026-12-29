@@ -1,0 +1,44 @@
+/// The spike's frame header: type u8, flags u8, length u32 big-endian, over caller-owned slices.
+namespace wire
+
+pub const HEADER_LEN: u64 = 6
+/// Largest body a peer may announce. Anything longer is refused before any of it is buffered.
+pub const MAX_BODY: u32 = 65536
+
+@derive(Copy, Eq, Show)
+pub struct Header { pub kind: u8, pub flags: u8, pub len: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The body length is over `MAX_BODY`.
+    TooLong { len: u32 },
+    /// `out` has no room for a header.
+    NoRoom,
+}
+
+/// Writes `h` to `out[0..6]`.
+pub fn Header.encode(h: Header, mut out: [u8]) fails { Error } {
+    if h.len > MAX_BODY { fail .TooLong { len: h.len } }
+    if out.len() < HEADER_LEN { fail .NoRoom }
+    out[0] = h.kind
+    out[1] = h.flags
+    out[2] = (h.len >> 24).to_u8()
+    out[3] = (h.len >> 16).to_u8()
+    out[4] = (h.len >> 8).to_u8()
+    out[5] = h.len.to_u8()
+}
+
+/// `.None` means `src` is still too short to hold a header: read more and call again.
+pub fn Header.decode(src: [u8]) -> Option<Header> fails { Error } {
+    if src.len() < HEADER_LEN { return .None }
+    let len: u32 = (src[2].to_u32() << 24) | (src[3].to_u32() << 16) | (src[4].to_u32() << 8) | src[5].to_u32()
+    if len > MAX_BODY { fail .TooLong { len } }
+    .Some(Header { kind: src[0], flags: src[1], len })
+}
+
+/// The header of a frame that is complete in `src`, or `.None` while header or body is short.
+pub fn complete(src: [u8]) -> Option<Header> fails { Error } {
+    let .Some(h) = Header.decode(src)? else { return .None }
+    if src.len() - HEADER_LEN < h.len.to_u64() { return .None }
+    .Some(h)
+}

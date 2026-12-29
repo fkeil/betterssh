@@ -1,0 +1,147 @@
+/// Each case makes a fresh key, uses it, wipes it (or not) and then counts the copies left in memory.
+namespace wipe
+
+pub extern service Probe {
+    fn new_key(seed: u64, mut out: [u8]) = "probe_new_key"
+    fn addr(b: [u8]) -> u64 = "probe_addr"
+    fn nonzero(addr: u64, n: u64) -> u64 = "probe_nonzero"
+    fn prepare() = "probe_prepare"
+    fn copies() -> u64 = "probe_copies"
+    fn where_(found: u64) -> u32 = "probe_where"
+}
+
+priv fn room() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(32)
+    for _i in 0u64..32u64 { v.push(0) }
+    v
+}
+
+/// How to wipe: 0 nothing, 1 an ordinary loop, 2 `std.mem.volatile_zero`, 3 `OPENSSL_cleanse`, 4 `Vec.zeroize`.
+@inline(never)
+priv fn heap(how: u64, seed: u64) -> (u64, u64) needs { Probe, evp.Sys } {
+    let k = room()
+    Probe.new_key(seed, mut k)
+    let at = Probe.addr(k)
+    let before = Probe.nonzero(at, 32)
+    Probe.prepare()
+    if Probe.copies() == 0 { return (0, at) }
+    if how == 1 { for i in 0u64..32u64 { k[i] = 0 } }
+    if how == 2 { std.mem.volatile_zero(mut k) }
+    if how == 3 { evp.cleanse(mut k) }
+    if how == 4 { k.zeroize() }
+    // `k` is freed here, right after its last use.
+    (before, at)
+}
+
+@inline(never)
+priv fn stack(how: u64, seed: u64) -> u64 needs { Probe, evp.Sys } {
+    let k: [u8; 32] = [0u8; 32]
+    Probe.new_key(seed, mut k)
+    let before = Probe.nonzero(Probe.addr(k), 32)
+    if Probe.copies() == 0 { return 0 }
+    if how == 1 { for i in 0u64..32u64 { k[i] = 0 } }
+    if how == 2 { std.mem.volatile_zero(mut k) }
+    if how == 3 { evp.cleanse(mut k) }
+    before
+}
+
+struct Keys { key: [u8; 32], id: u64 }
+
+@inline(never)
+priv fn make(seed: u64) -> Keys needs { Probe } {
+    let k = Keys { key: [0u8; 32], id: seed }
+    Probe.new_key(seed, mut k.key)
+    k
+}
+@inline(never)
+priv fn pass(move k: Keys) -> Keys { Keys { id: k.id + 1, ..k } }
+
+/// A key held by value in a struct, moved twice, then wiped where it ended up.
+@inline(never)
+priv fn moved(seed: u64) -> u64 needs { Probe } {
+    let a = make(seed)
+    let b = pass(move a)
+    let boxed: Vec<Keys> = Vec.new<Keys>()
+    boxed.push(pass(move b))
+    let before = Probe.nonzero(Probe.addr(boxed[0].key), 32)
+    std.mem.volatile_zero(mut boxed[0].key)
+    before
+}
+
+/// A key inside a buffer that then grows: the old block is freed with the key still in it?
+@inline(never)
+priv fn grown(seed: u64) -> u64 needs { Probe } {
+    let k = room()
+    Probe.new_key(seed, mut k)
+    let before = Probe.nonzero(Probe.addr(k), 32)
+    for _i in 0u64..5000u64 { k.push(1) }
+    std.mem.volatile_zero(mut k)
+    before
+}
+
+/// The connection's own path: a key given to libcrypto, wiped at once, used, then closed.
+@inline(never)
+priv fn aead(alg: evp.Alg, seed: u64, mut during: u64) -> u64 needs { Probe, evp.Sys } fails { evp.Error } {
+    let k: [u8; 32] = [0u8; 32]
+    Probe.new_key(seed, mut k)
+    let before = Probe.nonzero(Probe.addr(k), 32)
+    let made: Result<evp.Aead, evp.Error> = try evp.Aead.sealer(alg, k)
+    evp.cleanse(mut k)
+    match move made {
+        .Ok(a) => {
+            let n: [u8; 12] = [0u8; 12]
+            let b = room()
+            let r = try a.seal(n, "", mut b)
+            during = Probe.copies()
+            a.close()
+            r?
+        }
+        .Err(e) => fail e,
+    }
+    before
+}
+
+priv fn show(name: str, before: u64, copies: u64, want_clean: bool, mut bad: u64) needs { std.sys.Stdio, Probe } {
+    let place = match Probe.where_(copies) { 0 => "", 1 => " (stack)", 2 => " (heap)", _ => " (other mapping)" }
+    let verdict = if !want_clean { "info" } else if copies == 0 && before > 24 { "ok  " } else { bad += 1; "FAIL" }
+    if before == 0 { bad += 1; std.sys.Stdio.eprintln("FAIL $name: the probe did not see the live key") }
+    std.sys.Stdio.eprintln("$verdict $name: $copies copies left in memory$place")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Probe, evp.Sys } {
+        let bad: u64 = 0
+        let names: [str; 5] = ["not wiped", "ordinary loop", "std.mem.volatile_zero", "OPENSSL_cleanse", "Vec.zeroize"]
+        for how in 0u64..5u64 {
+            Probe.prepare()
+            let (before, _at) = heap(how, 100 + how)
+            let left = Probe.copies()
+            show("heap, ${names[how]}", before, left, how >= 2, mut bad)
+        }
+        for how in 0u64..4u64 {
+            Probe.prepare()
+            let before = stack(how, 200 + how)
+            let left = Probe.copies()
+            show("stack, ${names[how]}", before, left, how >= 2, mut bad)
+        }
+        Probe.prepare()
+        let m = moved(300)
+        let m_left = Probe.copies()
+        show("struct moved twice into a Vec, final place wiped", m, m_left, false, mut bad)
+        Probe.prepare()
+        let g = grown(301)
+        let g_left = Probe.copies()
+        show("Vec that grew, final block wiped", g, g_left, false, mut bad)
+        for alg in [evp.Alg.ChaCha20Poly1305, evp.Alg.Aes256Gcm] {
+            let during: u64 = 0
+            // Once unmeasured, so the heap has grown before its mappings are listed.
+            let _ = aead(alg, 399, mut during) ?? 0
+            Probe.prepare()
+            let before = aead(alg, 400, mut during) ?? 0
+            let left = Probe.copies()
+            show("$alg in use, our copy wiped", before, during, false, mut bad)
+            show("$alg closed", before, left, true, mut bad)
+        }
+        if bad > 0 { 1 } else { 0 }
+    }
+}

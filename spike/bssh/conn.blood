@@ -1,0 +1,180 @@
+/// One encrypted, framed, non-blocking TCP connection.
+///
+/// Each side first sends 32 random bytes in the clear; its sending key is
+/// HKDF(fixed test key, that salt, direction), so a counter nonce never repeats across reconnects.
+/// That is NOT a handshake: nobody is authenticated.
+namespace bssh
+
+pub const K_ATTACH: u8 = 1
+pub const K_DATA: u8 = 2
+pub const K_RESIZE: u8 = 3
+pub const K_ATTACHED: u8 = 4
+pub const K_ACK: u8 = 5
+pub const K_EXIT: u8 = 6
+
+priv const SALT_LEN: u64 = 32
+priv const READ_MAX: u64 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum LinkError {
+    /// Bad tag, oversize length or nonsense: the peer is dropped.
+    Protocol,
+    /// The socket is gone.
+    Lost,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side { Client, Server }
+
+@derive(Copy)
+pub struct Frame { pub kind: u8, pub from: u64, pub to: u64 }
+
+pub linear struct Conn {
+    priv fd: std.os.Fd,
+    priv side: Side,
+    priv rx: std.bytes.Bytes,
+    priv rx_at: u64,
+    priv tx: std.bytes.Bytes,
+    priv tx_at: u64,
+    priv sealer: evp.Aead,
+    priv opener: Option<evp.Aead>,
+    priv sent: u64,
+    priv received: u64,
+}
+
+priv fn derive(salt: [u8], from_server: bool, mut out: [u8]) needs { evp.Sys } fails { evp.Error } {
+    let test_key: [u8; 32] = [0x42u8; 32]
+    evp.hkdf_sha256(test_key, salt, if from_server { "bssh spike s2c" } else { "bssh spike c2s" }, mut out)?
+}
+
+priv fn nonce(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0u64..8u64 { out[11 - i] = (n >> (8 * i)).to_u8() }
+    out
+}
+
+/// Takes a connected non-blocking socket and queues our salt.
+pub fn Conn.start(move fd: std.os.Fd, side: Side) -> Conn needs { evp.Sys, std.sys.Net } fails { evp.Error } {
+    let salt: [u8; 32] = [0u8; 32]
+    let key: [u8; 32] = [0u8; 32]
+    let made: Result<evp.Aead, evp.Error> = try {
+        evp.random(mut salt)?
+        derive(salt, side == .Server, mut key)?
+        evp.Aead.sealer(.ChaCha20Poly1305, key)?
+    }
+    evp.cleanse(mut key)
+    match move made {
+        .Ok(sealer) => {
+            let tx = std.bytes.Bytes.with_capacity(READ_MAX + 64)
+            tx.push_bytes(salt)
+            Conn {
+                fd: move fd, side, rx: std.bytes.Bytes.with_capacity(2 * READ_MAX + 64), rx_at: 0, tx, tx_at: 0,
+                sealer: move sealer, opener: .None, sent: 0, received: 0,
+            }
+        }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+pub fn Conn.raw(c: Conn) -> i32 { c.fd.borrow().raw_fd() }
+/// Sealed bytes the socket has not taken yet.
+pub fn Conn.queued(c: Conn) -> u64 { c.tx.len() - c.tx_at }
+pub fn Conn.body(c: Conn, f: Frame) -> [u8] { c.rx.view_range(f.from, f.to) }
+
+pub fn Conn.close(move c: Conn) needs { evp.Sys, std.sys.Net } {
+    let Conn { fd, sealer, opener, .. } = move c
+    sealer.close()
+    if move opener is .Some(o) { o.close() }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Seals header, `head` and `tail` as one frame at the end of the send queue.
+pub fn Conn.push(mut c: Conn, kind: u8, head: [u8], tail: [u8]) needs { evp.Sys } fails { LinkError } {
+    let plain = head.len() + tail.len()
+    let hdr: [u8; 6] = [0u8; 6]
+    try { wire.Header { kind, flags: 0, len: (plain + evp.TAG_LEN).to_u32() }.encode(mut hdr)? } catch { _ => fail .Protocol }
+    c.tx.push_bytes(hdr)
+    let at = c.tx.len()
+    c.tx.push_bytes(head)
+    c.tx.push_bytes(tail)
+    let tag: [u8; 16] = [0u8; 16]
+    c.tx.push_bytes(tag)
+    let end = c.tx.len()
+    try { c.sealer.seal(nonce(c.sent), hdr, mut c.tx.slice_mut(at, end))? } catch { _ => fail .Protocol }
+    c.sent += 1
+}
+
+/// Sends queued bytes until the queue is empty or the socket is full.
+pub fn Conn.flush(mut c: Conn) needs { std.sys.Net } fails { LinkError } {
+    while c.tx_at < c.tx.len() {
+        let n = try { std.sys.Net.send_from(c.fd, c.tx, c.tx_at)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { return }
+                fail .Lost
+            }
+        }
+        c.tx_at += n
+    }
+    c.tx.clear()
+    c.tx_at = 0
+}
+
+/// Reads what the socket has, at most one buffer. `false` once nothing is waiting.
+pub fn Conn.fill(mut c: Conn) -> bool needs { std.sys.Net } fails { LinkError } {
+    if c.rx_at > 0 {
+        c.rx.consume(c.rx_at)
+        c.rx_at = 0
+    }
+    let n = try { std.sys.Net.recv_upto(c.fd, mut c.rx, READ_MAX)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return false }
+            fail .Lost
+        }
+    }
+    if n == 0 { fail .Lost }
+    true
+}
+
+/// Opens the next whole frame in place. Its range stays valid until the next `fill`.
+pub fn Conn.next(mut c: Conn) -> Option<Frame> needs { evp.Sys } fails { LinkError } {
+    if c.opener is .None {
+        if c.rx.len() - c.rx_at < SALT_LEN { return .None }
+        let key: [u8; 32] = [0u8; 32]
+        let made: Result<evp.Aead, evp.Error> = try {
+            derive(c.rx.view_range(c.rx_at, c.rx_at + SALT_LEN), c.side == .Client, mut key)?
+            evp.Aead.opener(.ChaCha20Poly1305, key)?
+        }
+        evp.cleanse(mut key)
+        match move made {
+            .Ok(o) => if std.mem.replace(mut c.opener, .Some(move o)) is .Some(old) { old.close() }
+            .Err(_) => fail .Protocol,
+        }
+        c.rx_at += SALT_LEN
+    }
+    let found = try { wire.complete(c.rx.view_range(c.rx_at, c.rx.len()))? } catch { _ => fail .Protocol }
+    let .Some(h) = found else { return .None }
+    if h.len.to_u64() < evp.TAG_LEN { fail .Protocol }
+    let hdr: [u8; 6] = [0u8; 6]
+    try { h.encode(mut hdr)? } catch { _ => fail .Protocol }
+    let from = c.rx_at + wire.HEADER_LEN
+    let end = from + h.len.to_u64()
+    let .Some(opener) = c.opener else { fail .Protocol }
+    try { opener.open(nonce(c.received), hdr, mut c.rx.slice_mut(from, end))? } catch { _ => fail .Protocol }
+    c.received += 1
+    c.rx_at = end
+    .Some(Frame { kind: h.kind, from, to: end - evp.TAG_LEN })
+}
+
+/// Test hook: queues raw bytes that were never sealed.
+pub fn Conn.push_garbage(mut c: Conn, raw: [u8]) { c.tx.push_bytes(raw) }
+
+pub fn be64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..8u64 { v = (v << 8) | b[at + i].to_u64() }
+    v
+}
+pub fn be32(b: [u8], at: u64) -> u32 { (be16(b, at).to_u32() << 16) | be16(b, at + 2).to_u32() }
+pub fn be16(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8) | b[at + 1].to_u16() }

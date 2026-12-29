@@ -1,0 +1,298 @@
+/// One session: a shell in a PTY, its output ring, and at most one attached client.
+///
+/// A single `std.sys.Poll` watches the listener, the client socket, the PTY master and a pidfd.
+namespace bssh.server
+
+pub extern service Pidfd {
+    @target(os: "linux")
+    priv fn open(pid: i32) -> i32 = "bssh_pidfd_open"
+}
+
+priv const T_LISTEN: u64 = 1
+priv const T_CONN: u64 = 2
+priv const T_PTY: u64 = 3
+priv const T_CHILD: u64 = 4
+
+/// Most output sealed into one frame, and the room kept free before the PTY is read again.
+priv const CHUNK: u64 = 16384
+/// Stop queueing for the socket past this; the ring holds the rest.
+priv const TX_HIGH: u64 = 65536
+
+pub struct Options {
+    pub ring: u64 = 262144,
+    pub life_ns: u64 = 60_000_000_000,
+    pub program: str = "/bin/sh",
+    pub args: Vec<str> = Vec.new<str>(),
+}
+
+struct Session {
+    ring: bssh.Ring,
+    /// Next output offset to seal for the attached client, and the highest one it confirmed.
+    send_at: u64 = 0,
+    acked: u64 = 0,
+    /// The client said where to start, so output may flow.
+    attached: bool = false,
+    stdin: std.bytes.Bytes = std.bytes.Bytes.new(),
+    stdin_at: u64 = 0,
+    drained: bool = false,
+    exit: Option<pty.ExitStatus> = .None,
+    exit_sent: bool = false,
+}
+
+priv fn want(mut p: std.sys.Poller, fd: i32, tag: u64, mut have: u8, read: bool, write: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let next: u8 = (if read { 1u8 } else { 0u8 }) | (if write { 2u8 } else { 0u8 })
+    if next == have { return }
+    let interest = std.sys.Interest.empty()
+    if read { interest = interest.with(.Readable) }
+    if write { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: tag }
+    if next == 0 {
+        // Level-triggered epoll always reports a hangup, so "nothing wanted" must unregister.
+        std.sys.Poll.deregister(mut p, fd)?
+    } else if have == 0 {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    } else {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    have = next
+}
+
+priv fn handle_frames(mut c: bssh.Conn, mut s: Session, sh: pty.Pty) needs { evp.Sys, pty.PtySys } fails { bssh.LinkError } {
+    while c.next()? is .Some(f) {
+        let b = c.body(f)
+        let n = b.len()
+        if f.kind == bssh.K_ATTACH && n == 12 && !s.attached {
+            let from = std.num.clamp(bssh.be64(b, 0), s.ring.start(), s.ring.end())
+            resize(sh, b, 8)
+            s.send_at = from
+            s.acked = from
+            s.attached = true
+            s.exit_sent = false
+            let out: [u8; 20] = [0u8; 20]
+            put64(mut out, 0, from)
+            put64(mut out, 8, s.ring.end())
+            put32(mut out, 16, sh.process_id().raw())
+            c.push(bssh.K_ATTACHED, out, "")?
+        } else if f.kind == bssh.K_DATA && s.attached {
+            s.stdin.push_bytes(b)
+        } else if f.kind == bssh.K_RESIZE && n == 4 && s.attached {
+            resize(sh, b, 0)
+        } else if f.kind == bssh.K_ACK && n == 8 && s.attached {
+            let at = bssh.be64(b, 0)
+            if at > s.send_at { fail bssh.LinkError.Protocol }
+            s.acked = std.num.max(s.acked, at)
+        } else {
+            fail bssh.LinkError.Protocol
+        }
+    }
+}
+
+priv fn resize(sh: pty.Pty, b: [u8], at: u64) needs { pty.PtySys } {
+    let size = pty.WinSize.new(bssh.be16(b, at), bssh.be16(b, at + 2))
+    let _ = try sh.resize(size)
+}
+
+pub fn put64(mut b: [u8], at: u64, v: u64) { for i in 0u64..8u64 { b[at + i] = (v >> (56 - 8 * i)).to_u8() } }
+pub fn put32(mut b: [u8], at: u64, v: u32) { for i in 0u64..4u64 { b[at + i] = (v >> (24 - 8 * i.to_u32())).to_u8() } }
+
+/// Seals as much unsent output as the socket queue has room for, then the exit status.
+priv fn pump(mut c: bssh.Conn, mut s: Session) needs { evp.Sys, std.sys.Net } fails { bssh.LinkError } {
+    c.flush()?
+    while s.attached && s.send_at < s.ring.end() && c.queued() < TX_HIGH {
+        let part = s.ring.view(s.send_at, CHUNK)
+        let n = part.len()
+        let off: [u8; 8] = [0u8; 8]
+        put64(mut off, 0, s.send_at)
+        c.push(bssh.K_DATA, off, part)?
+        s.send_at += n
+        c.flush()?
+    }
+    if s.attached && s.drained && !s.exit_sent && s.send_at == s.ring.end() && s.exit is .Some(st) {
+        let out: [u8; 5] = [0u8; 5]
+        let (kind, code): (u8, u32) = match st { .Exited(v) => (0, v), .Signaled(v) => (1, v), .Unknown => (2, 0) }
+        out[0] = kind
+        put32(mut out, 1, code)
+        c.push(bssh.K_EXIT, out, "")?
+        s.exit_sent = true
+        c.flush()?
+    }
+}
+
+/// Serves until the client that received the exit status hangs up, or `life_ns` passes.
+pub fn run(listener: std.os.Fd, opts: Options) -> str
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, evp.Sys, Pidfd }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let spawn = pty.SpawnOptions.new(pty.WinSize.new(24, 80))
+    spawn.env = .Overlay { set: [("TERM", "xterm-256color"), ("PS1", "$$ ")], unset: ["PROMPT_COMMAND"] }
+    let sh = pty.Pty.spawn(opts.program, opts.args, spawn)?
+    let why = try { event_loop(listener, mut sh, opts)? } catch { e => "failed: $e" }
+    let _ = sh.kill_and_close()
+    why
+}
+
+priv fn event_loop(listener: std.os.Fd, mut sh: pty.Pty, opts: Options) -> str
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, evp.Sys, Pidfd }
+    fails { std.sys.IoError }
+{
+    let pty_fd = sh.wait_handle().as_raw_fd() ?? -1
+    // No pidfd outside Linux; Windows uses the shape in relay.blood instead of this loop.
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOSYS, "pidfd_open") }
+    let child = Pidfd.open(sh.process_id().raw().to_i32())
+    if child < 0 { fail std.sys.io_of(-child, "pidfd_open") }
+    let child_fd = std.os.from_raw(child)
+    defer std.os.close_quiet(move child_fd)
+    try { std.os.fcntl_nonblocking(pty_fd, true)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "pty") }
+
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16)
+    let s = Session { ring: bssh.Ring.new(opts.ring) }
+    let scratch = std.bytes.Bytes.with_capacity(CHUNK)
+    // Zero or one connection. A `Vec`, because `if conn is .Some(c)` only lends `c` for reading.
+    let conn: Vec<bssh.Conn> = Vec.new_linear<bssh.Conn>()
+    defer drop_all(move conn)
+    let listen_have: u8 = 0
+    let child_have: u8 = 0
+    let pty_have: u8 = 0
+    let conn_have: u8 = 0
+    want(mut p, listener.borrow().raw_fd(), T_LISTEN, mut listen_have, true, false)?
+    want(mut p, child, T_CHILD, mut child_have, true, false)?
+    let deadline = std.perf.now_ns() + opts.life_ns
+
+    loop {
+        // While a client is attached, unconfirmed output is never overwritten: the PTY waits.
+        let room = !s.attached || s.ring.end() - s.acked + CHUNK <= s.ring.cap()
+        want(mut p, pty_fd, T_PTY, mut pty_have, !s.drained && room, !s.drained && s.stdin.len() > s.stdin_at)?
+        if conn.len() > 0 {
+            want(mut p, conn[0].raw(), T_CONN, mut conn_have, s.stdin.len() - s.stdin_at < TX_HIGH, conn[0].queued() > 0)?
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline { break "life limit" }
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))?
+
+        let lost = false
+        let fresh = false
+        let pty_event = false
+        for e in events {
+            if e.token.raw == T_CHILD {
+                s.exit = sh.try_wait()
+                want(mut p, child, T_CHILD, mut child_have, false, false)?
+            } else if e.token.raw == T_PTY {
+                pty_event = true
+                if e.readable || e.hangup || e.error { read_pty(mut sh, mut s, mut scratch)? }
+                if e.writable { write_pty(mut sh, mut s) }
+            } else if e.token.raw == T_CONN {
+                if conn.len() > 0 {
+                    lost = try {
+                        if e.readable || e.hangup || e.error {
+                            let _ = conn[0].fill()?
+                            handle_frames(mut conn[0], mut s, sh)?
+                        }
+                        false
+                    } catch { _ => true }
+                }
+            } else {
+                fresh = true
+            }
+        }
+        // The child is gone and the PTY has nothing more: background jobs may still hold it open.
+        if s.exit is .Some(_) && !s.drained && (pty_have & 1) == 1 && !pty_event {
+            s.drained = true
+        }
+        if !lost && conn.len() > 0 {
+            lost = try { pump(mut conn[0], mut s)?; false } catch { _ => true }
+        }
+        if lost || fresh {
+            // A new connection replaces the old one; the shell and its ring do not notice.
+            if fresh && conn.len() > 0 { lost = true }
+            if lost {
+                if s.exit_sent && !fresh { break "session over" }
+                if conn.len() > 0 { want(mut p, conn[0].raw(), T_CONN, mut conn_have, false, false)? }
+                if (try conn.pop_linear()) is .Ok(old) { old.close() }
+                s.attached = false
+            }
+            if fresh { accept(listener, mut conn) }
+        }
+    }
+}
+
+priv fn accept(listener: std.os.Fd, mut conn: Vec<bssh.Conn>) needs { std.sys.Net, evp.Sys } {
+    try {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        conn.push_linear(bssh.Conn.start(move fd, .Server)?)
+    } catch {
+        std.sys.IoError { .. } => (),
+        evp.Error.Backend | evp.Error.BadTag => (),
+    }
+}
+
+priv fn drop_all(move conn: Vec<bssh.Conn>) needs { evp.Sys, std.sys.Net } {
+    std.Vec.drain_with(move conn) { move c => c.close() }
+}
+
+priv fn read_pty(mut sh: pty.Pty, mut s: Session, mut scratch: std.bytes.Bytes) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    scratch.clear()
+    let n = try { sh.read_some(mut scratch)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .WouldBlock { return }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if n == 0 { s.drained = true } else { s.ring.push(scratch.view_of()) }
+}
+
+priv fn write_pty(mut sh: pty.Pty, mut s: Session) needs { pty.PtySys, std.os.Libc } {
+    while s.stdin_at < s.stdin.len() {
+        let n = try { sh.write_some(s.stdin.view_range(s.stdin_at, s.stdin.len()))? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { s.stdin_at = s.stdin.len() }
+                break
+            }
+        }
+        s.stdin_at += n
+    }
+    if s.stdin_at == s.stdin.len() {
+        s.stdin.clear()
+        s.stdin_at = 0
+    }
+}
+
+priv fn num(s: Option<str>, or: u64) -> u64 { if s is .Some(t) { std.text.parse_u64(t) ?? or } else { or } }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out)?
+}
+
+/// `bssh-server RING_BYTES LIFE_SECONDS PROGRAM [ARGS..]`; prints the port it bound on 127.0.0.1.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let args: Vec<str> = Vec.new<str>()
+    let i: u64 = 3
+    while std.sys.Env.arg(i) is .Some(a) {
+        args.push(a)
+        i += 1
+    }
+    let opts = Options {
+        ring: num(std.sys.Env.arg(0), 262144),
+        life_ns: num(std.sys.Env.arg(1), 60) * 1_000_000_000,
+        program: std.sys.Env.arg(2) ?? "/bin/sh",
+        args,
+    }
+    provide { std.os.Libc, pty.PtySys, evp.Sys, Pidfd } {
+        try {
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            std.sys.Net.set_nonblocking(l, true)?
+            say("${std.sys.Net.local_port(l)?}")?
+            let why = run(l, opts)?
+            say(why)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bssh-server: $path: $kind"); 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("bssh-server: errno $code"); 1 }
+        }
+    }
+}

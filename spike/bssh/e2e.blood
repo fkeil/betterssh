@@ -1,0 +1,425 @@
+/// End-to-end proof against the built server binary: real processes, real TCP, a real shell.
+namespace bssh.e2e
+
+@derive(Copy, Eq, Show)
+pub enum Stop { TimedOut { step: u32 }, Lost, Wrong { step: u32 } }
+
+pub linear struct Client {
+    conn: bssh.Conn,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    /// Everything received on this connection, and the stream offset one past its last byte.
+    seen: std.bytes.Bytes,
+    next: u64,
+    /// Where the server said this connection's output starts, where it ended then, and the shell.
+    start: u64,
+    end: u64,
+    shell: u32,
+    exit: Option<(u8, u32)>,
+}
+
+priv fn ms(n: u64) -> u64 { n * 1_000_000 }
+
+priv fn size4(rows: u16, cols: u16) -> [u8; 4] {
+    [(rows >> 8).to_u8(), rows.to_u8(), (cols >> 8).to_u8(), cols.to_u8()]
+}
+
+fn dial(port: u16) -> bssh.Conn needs { std.sys.Net, evp.Sys } fails { std.sys.IoError, evp.Error } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let on = try std.sys.Net.set_nonblocking(fd, true)
+    if on is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, "nonblocking")
+    }
+    bssh.Conn.start(move fd, .Client)?
+}
+
+/// Connects, asks for output from `from`, and waits for the server's answer.
+fn attach(port: u16, from: u64) -> Client needs { std.sys.Net, std.sys.Poll, evp.Sys } fails { std.sys.IoError, evp.Error } {
+    let poller = std.sys.Poll.open()?
+    let conn = dial(port)?
+    let c = Client { conn: move conn, poller: move poller, events: Vec.new<std.sys.PollEvent>(), seen: std.bytes.Bytes.new(), next: from, start: 0, end: 0, shell: 0, exit: .None }
+    let ask: [u8; 12] = [0u8; 12]
+    bssh.server.put64(mut ask, 0, from)
+    ask[9] = 24
+    ask[11] = 80
+    let _ = try c.conn.push(bssh.K_ATTACH, ask, "")
+    let _ = try std.sys.Poll.register(mut c.poller, c.conn.raw(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    c
+}
+
+fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, evp.Sys } {
+    let Client { conn, poller, .. } = move c
+    let _ = try std.sys.Poll.close(mut poller)
+    conn.close()
+}
+
+fn Client.kind(mut c: Client, kind: u8, body: [u8]) needs { std.sys.Net, evp.Sys } fails { Stop } {
+    try { c.conn.push(kind, body, "")?; c.conn.flush()? } catch { _ => fail .Lost }
+}
+fn Client.type_(mut c: Client, line: str) needs { std.sys.Net, evp.Sys } fails { Stop } { c.kind(bssh.K_DATA, line)? }
+
+/// Handles everything that arrives within `wait_ns`.
+fn Client.turn(mut c: Client, wait_ns: u64) needs { std.sys.Net, std.sys.Poll, evp.Sys } fails { Stop } {
+    try {
+        c.conn.flush()?
+        let _ = std.sys.Poll.wait(mut c.poller, mut c.events, .Some(wait_ns))?
+        if c.events.len() == 0 || !c.conn.fill()? { return }
+        let got = false
+        while c.conn.next()? is .Some(f) {
+            let b = c.conn.body(f)
+            if f.kind == bssh.K_ATTACHED {
+                c.start = bssh.be64(b, 0)
+                c.end = bssh.be64(b, 8)
+                c.shell = bssh.be32(b, 16)
+                c.next = c.start
+            } else if f.kind == bssh.K_DATA {
+                // Offsets must continue exactly: no gap, no repeat.
+                if bssh.be64(b, 0) != c.next { fail bssh.LinkError.Protocol }
+                c.seen.push_bytes(b[8..b.len()])
+                c.next += b.len() - 8
+                got = true
+            } else if f.kind == bssh.K_EXIT {
+                c.exit = .Some((b[0], bssh.be32(b, 1)))
+            }
+        }
+        if got {
+            let at: [u8; 8] = [0u8; 8]
+            bssh.server.put64(mut at, 0, c.next)
+            c.conn.push(bssh.K_ACK, at, "")?
+            c.conn.flush()?
+        }
+    } catch { _ => fail .Lost }
+}
+
+/// Waits until this connection's output holds `needle`.
+fn Client.until(mut c: Client, needle: str, step: u32) needs { std.sys.Net, std.sys.Poll, evp.Sys, std.sys.Stdio } fails { Stop } {
+    let end = std.perf.now_ns() + ms(5000)
+    while true {
+        let have = c.seen.view_of()
+        if have.find(0, have.len(), needle) < have.len() { return }
+        if std.perf.now_ns() > end {
+            let tail = if have.len() > 300 { have.len() - 300 } else { 0 }
+            say("     last output: ${std.text.from_utf8_lossy(have[tail..have.len()])}")
+            fail .TimedOut { step }
+        }
+        c.turn(ms(100))?
+    }
+}
+
+fn Client.until_exit(mut c: Client, step: u32) -> (u8, u32) needs { std.sys.Net, std.sys.Poll, evp.Sys } fails { Stop } {
+    let end = std.perf.now_ns() + ms(5000)
+    while c.exit is .None {
+        if std.perf.now_ns() > end { fail .TimedOut { step } }
+        c.turn(ms(100))?
+    }
+    c.exit ?? (9, 9)
+}
+
+/// Whether the server hangs up on us within two seconds.
+fn dropped(mut c: bssh.Conn) -> bool needs { std.sys.Net, evp.Sys, std.sys.Clock } {
+    let end = std.perf.now_ns() + ms(2000)
+    while std.perf.now_ns() < end {
+        let gone = try { c.flush()?; let _ = c.fill()?; false } catch { _ => true }
+        if gone { return true }
+        nap(5)
+    }
+    false
+}
+
+fn nap(n: u64) needs { std.sys.Clock } { std.time.sleep(std.time.nanos(ms(n))) }
+fn expect(ok: bool, step: u32) fails { Stop } { if !ok { fail .Wrong { step } } }
+
+/// A server process and the port it printed. Killed on `stop`, so no run leaves one behind.
+pub linear struct Server { child: std.sys.IoChild, port: u16 }
+
+fn launch(program: str, ring: str, shell_args: [str]) -> Server needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in [ring.clone(), "45", "/bin/bash"] { cmd.args.push(a.clone()) }
+    for a in shell_args { cmd.args.push(a.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let line = std.bytes.Bytes.new()
+    let _ = try child.read_stdout_within(mut line, ms(5000))
+    let port = std.text.parse_u64(std.text.trim_view(line.into_str_lossy())) ?? 0
+    Server { child: move child, port: port.to_u16() }
+}
+
+fn Server.stop(move s: Server) needs { std.sys.Process } {
+    let Server { child, .. } = move s
+    child.abort()
+}
+
+/// `VmRSS` and private memory in KiB, from /proc.
+fn memory(pid: u32) -> (u64, u64) needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/$pid/smaps_rollup") ?? ""
+    (field(status, "Rss:"), field(status, "Private_Dirty:"))
+}
+fn field(text: str, name: str) -> u64 {
+    for line in std.text.split_views(text, "\n") {
+        if line.starts_with(name) {
+            let n: u64 = 0
+            for b in std.bytes.of_str(line) { if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_u64() } }
+            return n
+        }
+    }
+    0
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+bundle Host = { std.sys.Net, std.sys.Poll, evp.Sys, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+
+fn commands(mut c: Client, pid: u32) needs { Host } fails { Stop } {
+    c.until("$$ ", 10)?
+    c.type_("echo hello-$$((40+2)); tty\n")?
+    c.until("hello-42", 11)?
+    c.until("/dev/pts/", 12)?
+    say("ok   command runs in a real PTY")
+    let (rss, dirty) = memory(pid)
+    say("num  server memory, one attached client: rss $rss KiB, private $dirty KiB")
+    // A child script catches the signal: at its prompt, interactive bash hands SIGWINCH to readline.
+    c.type_("stty size; bash -c 'trap \"echo winch-2; stty size; exit\" WINCH; echo armed-$$((2+2)); while :; do sleep 0.02; done'\n")?
+    c.until("24 80", 13)?
+    c.until("armed-4", 13)?
+    c.seen.clear()
+    c.kind(bssh.K_RESIZE, size4(50, 132))?
+    c.until("winch-2", 14)?
+    c.until("50 132", 15)?
+    say("ok   resize reaches the shell (SIGWINCH, 50x132)")
+}
+
+/// 100,000 lines through a 64 KiB ring: back pressure must hold the shell, not lose bytes.
+fn bulk(mut c: Client) needs { Host } fails { Stop } {
+    c.type_("clear; echo begin-$$((3+4)); seq 1 100000; echo end-$$((5+6))\n")?
+    c.until("end-11", 20)?
+    let want = std.bytes.Bytes.with_capacity(700000)
+    want.push_str("begin-7\r\n")
+    for i in 1u64..100001u64 {
+        want.push_u64(i)
+        want.push_str("\r\n")
+    }
+    want.push_str("end-11")
+    let have = c.seen.view_of()
+    expect(have.find(0, have.len(), want.view_of()) < have.len(), 21)?
+    say("ok   100,000 lines arrive byte for byte through a 64 KiB ring")
+}
+
+/// Numbers only; the test script runs this one alone.
+fn speed(mut c: Client, pid: u32) needs { Host } fails { Stop } {
+    c.until("$$ ", 25)?
+    let goal = c.next + 64_000_000
+    let began = std.perf.now_ns()
+    c.type_("head -c 64000000 /dev/zero | tr '\\0' a\n")?
+    while c.next < goal {
+        if std.perf.now_ns() - began > ms(20000) { fail .TimedOut { step: 22 } }
+        c.turn(ms(100))?
+        c.seen.clear()
+    }
+    let took = (std.perf.now_ns() - began) / 1_000_000
+    say("num  64 MB of shell output in $took ms")
+    let (rss, dirty) = memory(pid)
+    say("num  server memory after 64 MB: rss $rss KiB, private $dirty KiB")
+    nap(100)
+    c.turn(ms(50))?
+    latency(mut c)?
+}
+
+/// One key at a time, timed until its echo is back.
+fn latency(mut c: Client) needs { Host } fails { Stop } {
+    c.type_("cat > /dev/null\n")?
+    nap(200)
+    c.turn(ms(50))?
+    let times: Vec<u64> = Vec.new<u64>()
+    for _i in 0u64..500u64 {
+        c.seen.clear()
+        let t = std.perf.now_ns()
+        c.type_("k")?
+        while c.seen.len() == 0 {
+            if std.perf.now_ns() - t > ms(2000) { fail .TimedOut { step: 30 } }
+            c.turn(ms(100))?
+        }
+        times.push((std.perf.now_ns() - t) / 1000)
+    }
+    times.sort()
+    say("num  key to echo on loopback: median ${times[250]} us, p99 ${times[495]} us")
+    c.type_("\n")?
+    c.kind(bssh.K_DATA, [4u8])?
+}
+
+fn number_after(text: [u8], tag: str) -> u64 {
+    let at = text.find(0, text.len(), tag) + tag.len()
+    let n: u64 = 0
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        n = n * 10 + (text[at] - '0').to_u64()
+        at += 1
+    }
+    n
+}
+
+/// Scenarios that need one connection.
+fn with_shell(s: Server, name: str) needs { Host } fails { Stop, std.sys.IoError, evp.Error } {
+    let c = attach(s.port, 0)?
+    let pid = s.child.pid()
+    let r = try { if name == "shell" { commands(mut c, pid)? } else if name == "bulk" { bulk(mut c)? } else { speed(mut c, pid)? } }
+    c.close()
+    r?
+}
+
+fn reconnect(s: Server) needs { Host } fails { Stop, std.sys.IoError, evp.Error } {
+    let pid = s.child.pid()
+    let c = attach(s.port, 0)?
+    let first = try {
+        c.until("$$ ", 39)?
+        // A job that keeps printing while nobody is connected.
+        c.seen.clear()
+        c.type_("(for i in $$(seq 1 20); do echo tick-$$i.; sleep 0.04; done); echo me-$$$$.\n")?
+        c.until("tick-3.", 40)? }
+    let (at, shell) = (c.next, c.shell)
+    let before = c.seen.view_of().to_vec()
+    // Gone without a word: the socket is closed mid-stream.
+    c.close()
+    if first is .Err(e) { fail e }
+    nap(1500)
+    let d = attach(s.port, at)?
+    let second = try {
+        d.until("me-", 41)?
+        nap(20)
+        d.turn(ms(20))?
+        expect(d.start == at && d.shell == shell, 42)?
+        let all = std.bytes.Bytes.from_vec(move before)
+        all.push_bytes(d.seen.view_of())
+        let from: u64 = 0
+        for i in 1u64..21u64 {
+            let line = "tick-$i.\r"
+            let hit = all.view_of().find(from, all.len(), line)
+            expect(hit < all.len(), 43)?
+            from = hit + 1
+        }
+        let ticks: u64 = 0
+        let bytes = all.view_of()
+        for i in 5u64..bytes.len() {
+            if bytes[i] >= '0' && bytes[i] <= '9' && bytes[i - 1] == '-' && bytes[i - 2] == 'k' { ticks += 1 }
+        }
+        expect(ticks == 20, 45)?
+        expect(number_after(d.seen.view_of(), "me-") == shell.to_u64(), 44)?
+        say("ok   dropped TCP: the same shell (pid $shell) lived on, all 20 ticks arrived once, in order")
+        // Now more output than the ring holds, with nobody attached.
+        d.seen.clear()
+        d.type_("sleep 0.3; seq 1 60000; echo tail-$$((6*7))\n")?
+        nap(50)
+        d.turn(ms(50))?
+    }
+    let from = d.next
+    d.close()
+    if second is .Err(e) { fail e }
+    nap(1500)
+    let g = attach(s.port, from)?
+    let third = try {
+        g.until("tail-42", 50)?
+        expect(g.start > from && g.end - g.start == 65536, 51)?
+        let have = g.seen.view_of()
+        expect(have.find(0, have.len(), "59999\r\n60000\r\ntail-42") < have.len(), 52)?
+        say("ok   output past the ring: ${g.start - from} oldest bytes dropped and reported, newest 65536 kept")
+        let (rss, dirty) = memory(pid)
+        say("num  server memory after a detached flood: rss $rss KiB, private $dirty KiB")
+    }
+    g.close()
+    if third is .Err(e) { fail e }
+}
+
+fn hostile_then_exit(s: Server) needs { Host } fails { Stop, std.sys.IoError, evp.Error } {
+    // Peers that break the framing or the tag are dropped; the shell does not care.
+    for bad in [oversize(), tampered()] {
+        let x = dial(s.port)?
+        x.push_garbage(bad)
+        let gone = dropped(mut x)
+        x.close()
+        expect(gone, 60)?
+    }
+    say("ok   oversize length and forged tag: both connections dropped")
+    let h = attach(s.port, 0)?
+    let fourth = try {
+        h.type_("exit 7\n")?
+        let (kind, code) = h.until_exit(70)?
+        expect(kind == 0 && code == 7, 71)?
+        say("ok   exit status 7 read back")
+    }
+    h.close()
+    if fourth is .Err(e) { fail e }
+}
+
+fn oversize() -> Vec<u8> { [2u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8].to_vec() }
+fn tampered() -> Vec<u8> {
+    let v: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0u8, 28u8].to_vec()
+    for _i in 0u64..28u64 { v.push(0x5A) }
+    v
+}
+
+/// Runs `bash -c line` on its own server and returns its exit status and how long that took.
+fn one_shot(program: str, line: str) -> (u8, u32, u64) needs { Host } fails { Stop, std.sys.IoError, evp.Error } {
+    let s = launch(program, "65536", ["-c", line.clone()])?
+    let began = std.perf.now_ns()
+    let r: Result<(u8, u32), Stop> = try {
+        let made: Option<Client> = try { .Some(attach(s.port, 0)?) } catch { _ => .None }
+        let .Some(c) = move made else { fail .Lost }
+        let got = try c.until_exit(80)
+        c.close()
+        got?
+    }
+    s.stop()
+    let (kind, code) = r?
+    (kind, code, (std.perf.now_ns() - began) / 1_000_000)
+}
+
+fn exits(program: str) needs { Host } fails { Stop, std.sys.IoError, evp.Error } {
+    let (kind, code, _t) = one_shot(program, "kill -9 $$$$")?
+    expect(kind == 1 && code == 9, 81)?
+    let (kind2, code2, took) = one_shot(program, "trap '' HUP; sleep 3 & exit 5")?
+    expect(kind2 == 0 && code2 == 5 && took < 1500, 82)?
+    say("ok   death by signal 9 reported; exit 5 seen in $took ms while a background job holds the PTY")
+}
+
+/// Runs one scenario on its own server; answers what went wrong, or nothing.
+fn scenario(program: str, name: str) -> Option<str> needs { Host } {
+    try {
+        let s = launch(program, "65536", ["--norc", "--noprofile", "-i"])?
+        let bad: Option<Stop> = try {
+            if name == "reconnect" { reconnect(s)? } else if name == "exit" { hostile_then_exit(s)? } else { with_shell(s, name)? }
+            .None
+        } catch {
+            Stop.TimedOut { step } => .Some(Stop.TimedOut { step }),
+            Stop.Wrong { step } => .Some(Stop.Wrong { step }),
+            Stop.Lost => .Some(Stop.Lost),
+            std.sys.IoError { .. } => .Some(Stop.Lost),
+            evp.Error.Backend | evp.Error.BadTag => .Some(Stop.Lost),
+        }
+        let quit: Option<std.sys.Exit> = if name == "exit" && bad is .None {
+            try { s.child.wait_within(ms(3000))? } catch { std.sys.IoError { .. } => .None }
+        } else { .None }
+        s.stop()
+        if bad is .Some(e) { return .Some("$e") }
+        if name == "exit" {
+            if quit is .None { return .Some("the server was still running after the exit status was read") }
+            say("ok   server left by itself after the exit status was read")
+        }
+        .None
+    } catch { std.sys.IoError { kind, path } => .Some("$path: $kind") }
+}
+
+/// `bssh-e2e SERVER shell|bulk|reconnect|exit|signals|speed`
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let program = std.sys.Env.arg(0) ?? "./bssh-server"
+    let name = std.sys.Env.arg(1) ?? "shell"
+    provide { evp.Sys } {
+        let bad: Option<str> = if name != "signals" { scenario(program, name) } else {
+            try { exits(program)?; .None } catch {
+                Stop.TimedOut { step } => .Some("step $step timed out"),
+                Stop.Wrong { step } => .Some("step $step: wrong result"),
+                Stop.Lost => .Some("connection lost"),
+                std.sys.IoError { kind, path } => .Some("$path: $kind"),
+                evp.Error.Backend | evp.Error.BadTag => .Some("crypto"),
+            }
+        }
+        if bad is .Some(text) { say("FAIL $name: $text"); 1 } else { 0 }
+    }
+}

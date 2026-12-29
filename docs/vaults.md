@@ -1,0 +1,1402 @@
+# Vault providers for bssh
+
+Research date: 2026-12-30. Vendor facts come from the linked documentation or vendor/server source as
+fetched on that day. Blood facts come from a read-only clone of `blood-src` (v0.0.26). Nothing was
+executed against a real or local vault. Anything not confirmed is marked **unconfirmed**.
+
+Sections 0 to 6 cover reading; 7 registration, saving, import and scanning; 8 saved targets; 9 the host
+list; 10 password login and switching to a key.
+
+## 0. Common ground
+
+### 0.1 The trait and what it cannot express
+
+`VaultProvider` has `load_private_key(resource_id)`, `load_secret(resource_id)` and `zeroize(slice)`.
+Two consequences:
+
+- **Passphrase-protected keys.** `load_private_key` should return the key bytes as stored. The SSH key
+  parser decrypts them, and asks for the passphrase by prompt or through a second `load_secret` call.
+- **SSH agents.** Bitwarden desktop, Keeper desktop, 1Password and KeePassXC can all serve keys through
+  the ssh-agent protocol, so the private key never enters bssh. An agent signs, it does not return
+  bytes, so it cannot be a `VaultProvider`. **Recommendation:** add a separate `Signer` abstraction
+  (local key or agent). Agent support covers several vaults at once and is the safest route. Blood has
+  `std.os.unix_connect` (`std/os/unix.blood`). The Windows named pipe `\\.\pipe\openssh-ssh-agent`
+  needs a shim or Win32 bindings (no public client API found).
+
+### 0.2 Blood crypto inventory
+
+Checked in `std/crypto/`, `pkg/tls/`, `pkg/crypto/`, `std/compress/`, `std/enc/`. All of it is
+declared early pre-alpha and unaudited (`std/crypto/README.md`).
+
+| Need | Blood | OpenSSL 3 libcrypto |
+| --- | --- | --- |
+| SHA-1/256/512, HMAC | yes: `sha1`, `sha256`, `sha512`, `hmac_sha*` | yes |
+| HKDF | yes: `hkdf_sha256_expand_into` (`hkdf.blood`) | yes |
+| PBKDF2-SHA256/512 | yes: `pbkdf2_hmac_sha256_into` (`pbkdf2.blood`) | yes |
+| Argon2d / Argon2id | yes: `argon2_into`, `argon2id_into`, `Argon2Variant.Argon2d` (`argon2.blood`) | only 3.2+ |
+| scrypt | yes: `scrypt_into` | yes |
+| AES-GCM | yes: `aes_gcm_open` (`aes_gcm.blood`) | yes |
+| AES-CBC, AES-CTR, AES-ECB, CMAC | **no** (`aes.blood` is a package-internal encrypt-only core) | yes |
+| ChaCha20, ChaCha20-Poly1305 | yes: `chacha20_xor`, `chacha20_poly1305_open` | yes |
+| HChaCha20 / XChaCha20 | **no** public function found | **no** |
+| Salsa20 stream | **no** public function (only inside scrypt) | **no** |
+| bcrypt_pbkdf (OpenSSH keys) | **no** | **no** |
+| Twofish | **no** | **no** |
+| RSA-OAEP decrypt | **no** (`pkg/tls/rsa.blood` has modpow and verify, no OAEP) | yes |
+| ECDH / ECDSA P-256 | `pkg/tls/p256.blood`, `ecdsa.blood` (TLS internals) | yes |
+| gzip, base64, XML, CBOR, JSON | `std/compress/gzip`, `std/enc/base64.blood`, `pkg/xml`, `pkg/cbor`, `std/json` | n/a |
+
+**Recommendation:** do all vault crypto through the OpenSSL shim, except Argon2 (use
+`std.crypto.argon2_into`, or OpenSSL when 3.2+ is present). Argon2 speed and memory behaviour in Blood at
+KeePass or Bitwarden settings is **unconfirmed**, so benchmark it early. The existing shim in
+`pkg/crypto/openssl` is **Linux only** and has no CBC, CTR, RSA or EC, so bssh needs its own shim with
+macOS and Windows link entries.
+
+### 0.3 Memory hygiene (all providers)
+
+- Blood has wipe helpers (`std.Vec.zeroize`, `std.bytes.Bytes.zeroize`, `std.crypto.Secret<T>`), but
+  `Secret<T>` does not lock pages (`std/crypto/secret.blood`), runtime traps skip `defer`, and register or
+  spill copies can remain.
+- No `mlock`, `MADV_DONTDUMP` or `VirtualLock` was found in `std`/`pkg`. Add them to the shim: locked
+  buffers, `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE=0` on Linux, equivalents on macOS and Windows.
+  This reduces swap and core-dump exposure but does not cover hibernation or an attacker running as you.
+- JSON and XML decoding can copy secrets into intermediate strings. Decode into owned buffers that are
+  wiped, and check what the HTTP and TLS layers retain (`pkg/http` has wipe tests; their coverage of
+  response bodies is **unconfirmed**).
+- Verify TLS always. Self-hosted servers with a private CA can use `TrustStore.from_pem`
+  (`pkg/tls/trust.blood`). Never offer a "skip verify" switch.
+
+### 0.4 Supplying the login credential
+
+Order of sources for a vault's own login:
+
+1. **OS keychain** (default when one is available; section 7.2).
+2. **Main vault** (optional; section 7.3).
+3. **Typed** on the controlling terminal with echo off.
+4. For scripts and service managers: an inherited file descriptor / handle (`--credential-fd N`), or a
+   user-configured helper command whose stdout is a pipe read by bssh. The argv holds only a reference.
+
+Do not accept credentials in argv or environment variables. The keychain is the one permitted place where
+a login is stored on disk (encrypted by the OS). The profile config file holds only non-secret data.
+
+---
+
+## 1. Vaultwarden (Bitwarden protocol)
+
+### 1.1 Routes
+
+| Route | Support status |
+| --- | --- |
+| Client API (`/identity`, `/api`) + local decryption | What Bitwarden clients use. Not a documented third-party contract; follow client and Vaultwarden source |
+| `bw` CLI (`bw get item`) | Official Bitwarden CLI ([docs](https://bitwarden.com/help/cli/)) |
+| `bw serve` (local REST) | Official, part of the CLI |
+| Bitwarden desktop SSH agent | Official ([docs](https://bitwarden.com/help/ssh-agent/)) |
+
+Vaultwarden is a community reimplementation, not a Bitwarden product
+([repo](https://github.com/dani-garcia/vaultwarden)). The
+[Bitwarden public API](https://bitwarden.com/help/public-api/) is for organization management, not
+reading vault items (not re-fetched today: **unconfirmed**).
+
+### 1.2 Login and setup
+
+The user creates a **personal API key** (web vault, Settings, Security, Keys;
+[docs](https://bitwarden.com/help/personal-api-key/)). It gives `client_id = user.<uuid>` and a
+`client_secret`. The **master password is still required** to decrypt. The API key avoids the interactive
+2FA step; password-grant login has to handle 2FA challenges.
+
+From Vaultwarden source
+([identity.rs](https://github.com/dani-garcia/vaultwarden/blob/main/src/api/identity.rs)):
+
+```
+POST {base}/identity/connect/token            (application/x-www-form-urlencoded)
+Bitwarden-Client-Version: 2026.10.1           (required on every login)
+grant_type=client_credentials&scope=api&client_id=user.<uuid>&client_secret=<secret>
+&device_identifier=<stable uuid>&device_type=<int>&device_name=bssh
+```
+
+The response has `access_token`, `Key` (protected user key), `PrivateKey`, `Kdf` (0 PBKDF2, 1 Argon2id),
+`KdfIterations`, `KdfMemory`, `KdfParallelism`, `AccountKeys`. The `Key` field was seen used by clients but
+its exact presence in the `client_credentials` response should be verified on a test server
+(**unconfirmed**). Password login first calls `POST /identity/accounts/prelogin` (or
+`/prelogin/password`) with `{"email": ...}` to get the KDF settings.
+
+**Detecting the account version**, at every login (never cached, because another client can upgrade the
+account at any time):
+
+| Signal in the token response | V1 | V2 |
+| --- | --- | --- |
+| `Key` (protected user key), EncString type prefix | `2.` | `7.` |
+| `PrivateKey` prefix (also `AccountKeys...wrappedPrivateKey`) | `2.` | `7.` |
+| `AccountKeys.securityState.securityVersion` | null | `2` |
+
+Vaultwarden itself treats an account as V2 when `securityVersion == 2` and the private key is type 7
+([user.rs, 1.38.0](https://github.com/dani-garcia/vaultwarden/blob/1.38.0/src/db/models/user.rs)). bssh
+proceeds only if every signal says V1; a type 7 value anywhere, or an unknown prefix, fails closed.
+
+**On meeting V2 before V2 is supported:** return `UnsupportedEncryption` for reads *and* writes, write
+nothing, wipe the derived keys, and print:
+`This account now uses Bitwarden V2 encryption, which bssh cannot read yet. Use the Bitwarden desktop SSH agent, or update bssh.`
+An item-level type 7 string or a sealed `data` blob gets the same error.
+
+**Server versions.** 1.37.5 has no V2 support and does not require the client-version header
+([1.37.5 source](https://github.com/dani-garcia/vaultwarden/tree/1.37.5/src/api)); 1.38.0 requires the
+header on every login and refuses a V2 account from clients older than 2026.10.1. Sending `2026.10.1`
+works on both and lets bssh log in far enough to detect V2 and explain it. 1.38.0 also carries security
+fixes, so the planned update is worthwhile.
+
+The master password and `client_secret` are both supplied as in 0.4. `device_type` value choice is free but
+affects the V2 minimum version (desktop types need 2026.10.2). Store the device UUID in the profile.
+
+### 1.3 Fetching one SSH key
+
+```
+GET {base}/api/ciphers/<item-uuid>            Authorization: Bearer <access_token>
+GET {base}/api/accounts/profile               (only for organization items: wrapped org keys)
+```
+
+An SSH key item is **cipher `type: 5`** with
+`"sshKey": {"privateKey", "publicKey", "keyFingerprint"}`, each an EncString
+([client model](https://github.com/bitwarden/clients/blob/main/libs/common/src/vault/models/data/ssh-key.data.ts),
+[server model](https://github.com/dani-garcia/vaultwarden/blob/main/src/db/models/cipher.rs)).
+`GET /api/sync` drops SSH keys unless the `Bitwarden-Client-Version` header is at least 2024.12.0
+([ciphers.rs](https://github.com/dani-garcia/vaultwarden/blob/main/src/api/core/ciphers.rs)). Secure
+notes, custom fields and login passwords serve `load_secret`.
+
+CLI equivalent (not recommended): `bw get item <id>` returns JSON with `.sshKey.privateKey` in clear.
+
+### 1.4 Client-side cryptography
+
+**V1 accounts** (the classic scheme;
+[white paper](https://bitwarden.com/help/bitwarden-security-white-paper/),
+[KDFs](https://bitwarden.com/help/kdf-algorithms/),
+[sdk-internal](https://github.com/bitwarden/sdk-internal/tree/main/crates/bitwarden-crypto/src/keys)):
+
+1. Master key (32 B): PBKDF2-HMAC-SHA256(password, salt = trimmed lowercased email, iterations), or
+   Argon2id v1.3 with salt = SHA-256(email), memory = `KdfMemory` MiB.
+2. Password hash (password login only): PBKDF2-SHA256(master key, password, 1 iteration).
+3. Stretch: HKDF-Expand(master key, "enc") and HKDF-Expand(master key, "mac").
+4. EncString type 2 `2.iv|ct|mac` = AES-256-CBC + HMAC-SHA256 over iv‖ct. Verify the MAC first.
+5. Decrypt `Key` to get the 64-byte user key. Organization items: decrypt `PrivateKey` with the user key,
+   then RSA-2048-OAEP (types 3 to 6) to get the organization key.
+6. If the cipher has its own `key`, unwrap it first; then decrypt the fields.
+
+Bound `iterations`, `memory` and `parallelism` from the server to sane maxima, and refuse values below the
+client minimums, since a malicious server can otherwise weaken the password hash or exhaust memory.
+
+**V2 accounts are a moving target and the main risk.** Vaultwarden 1.38.0 (released 2026-12-20,
+[release notes](https://github.com/dani-garcia/vaultwarden/releases/tag/1.38.0)) makes new accounts V2 by
+default and says clients will upgrade existing accounts later. V2 uses EncString type 7 (`CoseEncrypt0`,
+CBOR/COSE) with XAES-256-GCM or XChaCha20-Poly1305
+([enum](https://github.com/bitwarden/clients/blob/main/libs/legacy-crypto/src/enums/encryption-type.enum.ts),
+[COSE ids](https://github.com/bitwarden/sdk-internal/blob/main/crates/bitwarden-crypto/src/cose/mod.rs)).
+The current SDK also has a "sealed blob" cipher format where all sensitive item data is in one `data`
+field ([cipher.rs](https://github.com/bitwarden/sdk-internal/blob/main/crates/bitwarden-vault/src/cipher/cipher.rs)).
+[XAES-256-GCM](https://c2sp.org/XAES-256-GCM) can be built from OpenSSL AES-256 + AES-256-GCM.
+XChaCha20-Poly1305 needs HChaCha20, which neither side provides. Which algorithms and item formats a live
+V2 account actually contains is **unconfirmed**.
+
+### 1.5 Exposure risks
+
+- API route: the access token and keys live in bssh memory only. The token grants the whole vault, and so
+  does the decrypted user key: fetch one item, then wipe.
+- `bw` CLI: keeps an encrypted vault copy and tokens in its `data.json` on disk; the session key is meant
+  to live in `BW_SESSION` (env) or `--session` (argv), both forbidden here; `--passwordenv` and
+  `--passwordfile` are also forbidden. Output is plaintext over a pipe.
+- `bw serve`: once unlocked, a local HTTP port that serves the whole vault without authentication of
+  its own (authentication absence **unconfirmed** from today's fetch). Never start it from bssh.
+
+### 1.6 Local testing
+
+Run `docker run -p 127.0.0.1:8000:80 vaultwarden/server:<pinned tag>`, register a throwaway account in the
+web vault on `http://localhost`, create an SSH key item and an API key. Test **both** 1.37.5 and 1.38.0:
+a V1 account (created on 1.37.5, then reuse the data volume on 1.38.0) and a V2 account (new on 1.38.0).
+Old images have security advisories, so localhost only. Record the JSON responses as fixtures for offline unit tests.
+
+### 1.7 v1 recommendation
+
+Native HTTP API, API-key login, V1 decryption, single-item fetch and create (7.4). Detect V2 as in 1.2 and
+fail closed. Because clients will upgrade existing accounts, treat V2 as the first item after v1. Do not depend on `bw`.
+Users with the desktop app should prefer its SSH agent.
+
+---
+
+## 2. Keeper
+
+### 2.1 Routes
+
+| Route | Support status |
+| --- | --- |
+| Keeper Secrets Manager (KSM) SDKs | Official, open source ([repo](https://github.com/Keeper-Security/secrets-manager), [docs](https://docs.keeper.io/en/keeperpam/secrets-manager/about)) |
+| KSM CLI `ksm` | Official ([docs](https://docs.keeper.io/en/keeperpam/secrets-manager/secrets-manager-command-line-interface)) |
+| KSM REST endpoint spoken directly | **Not a published specification**; taken from the SDK source |
+| Keeper Commander | Official admin CLI with full-vault access; too broad for this use (not researched) |
+| Keeper Desktop SSH agent | Official ([docs](https://docs.keeper.io/en/keeperpam/privileged-access-manager/ssh-agent)) |
+
+### 2.2 Login and setup
+
+KSM needs a Keeper Business account
+([quick start](https://docs.keeper.io/en/keeperpam/secrets-manager/quick-start-guide)) with the Secrets
+Manager add-on ([subscriptions](https://docs.keeper.io/en/enterprise-guide/subscriptions)).
+
+Setup: create a Secrets Manager application, share the SSH key records or a folder with it (read-only),
+and generate a **One-Time Access Token** (`US:...`;
+[docs](https://docs.keeper.io/en/keeperpam/secrets-manager/about/one-time-token)). IP lock is on by default.
+
+The token is consumed once. Binding produces a long-lived configuration: `hostname`, `clientId`,
+`privateKey` (P-256), `appKey`, `serverPublicKeyId`
+([configuration](https://docs.keeper.io/en/keeperpam/secrets-manager/about/secrets-manager-configuration)).
+**This configuration is itself a secret** that the SDK normally writes to a file. bssh keeps it in the OS
+keychain (7.2) and never in a file. Without a keychain or main vault, the user must paste the base64
+configuration each time: the one-time token cannot be reused.
+
+### 2.3 Fetching one SSH key
+
+From [core.py](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/python/core/keeper_secrets_manager_core/core.py):
+
+```
+POST https://<host>/api/rest/sm/v1/get_secret
+Content-Type: application/octet-stream
+PublicKeyId: <id>
+TransmissionKey: base64(ECIES(32 random bytes, Keeper server public key))
+Authorization: Signature base64(ECDSA-P256-SHA256(encryptedTransmissionKey || body))
+body = AES-256-GCM(transmissionKey, {"clientVersion":..., "clientId":..., "requestedRecords":["<uid>"]})
+```
+
+The response is AES-GCM under the transmission key. It holds `records[]` and `folders[]`; each record's
+`recordKey` and `data` are AES-GCM encrypted (record key under the app key, or under a folder key for
+folder shares).
+
+#### The `clientVersion` identifier
+
+What the official SDKs send (read on 2026-12-30):
+
+| SDK | Value | Source |
+| --- | --- | --- |
+| Python | `mp<package version>` | [keeper_globals.py](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/python/core/keeper_secrets_manager_core/keeper_globals.py) |
+| Java/Kotlin | `mj18.0.0` | [SecretsManager.kt](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/java/core/src/main/kotlin/com/keepersecurity/secretsManager/core/SecretsManager.kt) |
+| JavaScript | `ms<package version>` | [keeper.ts](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/javascript/packages/core/src/keeper.ts) |
+| Ruby | `mb<version>` | [keeper_globals.rb](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/ruby/lib/keeper_secrets_manager/keeper_globals.rb) |
+| Rust | `mr<version>` | [keeper_globals.rs](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/rust/src/keeper_globals.rs) |
+| Go | `mg17.0.0` | [keeper_globals.go](https://github.com/Keeper-Security/secrets-manager-go/blob/master/core/keeper_globals.go) |
+
+So the value is a two-letter SDK family plus a version, assigned by Keeper, and the server rejects others
+with `invalid_client_version`. No public process for a third party to register one was found. Whether the
+server accepts an unknown prefix, and whether Keeper's terms allow reusing an SDK's prefix, are both
+**unconfirmed**. The SDKs being MIT-licensed covers the code, not permission to identify as them.
+
+Plan:
+
+1. Ask Keeper (the SDK headers list `sm@keepersecurity.com`) for a bssh identifier.
+2. **Accepted until they answer:** a small helper, `bssh-ksm`, built on the **official Rust
+   SDK** (MIT). It sends its own `mr...` identifier because it *is* that SDK. bssh talks to it over
+   pipes, passing the configuration on stdin; the SDK has `InMemoryKeyValueStorage`, so nothing need be
+   written (verify that no cache file is enabled). Cost: a Rust toolchain at build time and a second
+   process that sees secrets.
+3. Last resort, read-only: a user-initialized `ksm` CLI.
+
+Keep the native implementation behind the same interface so it can replace the helper. Do not ship a
+borrowed identifier.
+
+The built-in record type `sshKeys` has a `keyPair` field (`value[0].publicKey`, `value[0].privateKey`), a
+`password` field used as passphrase, plus `login` and `host`
+([field types](https://docs.keeper.io/en/keeperpam/secrets-manager/about/field-record-types)). Keys may
+also be file attachments.
+
+CLI equivalent: `ksm secret get <uid> --json`, or
+[Keeper notation](https://docs.keeper.io/en/keeperpam/secrets-manager/about/keeper-notation)
+`keeper://<uid>/field/keyPair` with `ksm secret notation`.
+
+### 2.4 Cryptography
+
+ECIES = ephemeral P-256 ECDH, key = SHA-256(shared X), AES-256-GCM, output = ephemeral point ‖ iv ‖ ct ‖
+tag. Binding: `clientId` = base64(HMAC-SHA512(token key, "KEEPER_SECRETS_MANAGER_CLIENT_ID")), and the
+app key is AES-GCM-decrypted with the token key
+([crypto.py](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/python/core/keeper_secrets_manager_core/crypto.py)).
+No password KDF. AES-GCM, SHA and HMAC are in `std.crypto`; P-256 ECDH and ECDSA signing should come from
+OpenSSL. The SDK embeds server public keys per region (`keeper_globals.py`), which bssh must copy.
+
+### 2.5 Exposure risks
+
+- Native: the app key decrypts everything shared with the application. Share only what is needed.
+- `ksm`: stores its profile in the OS keyring or in `keeper.ini` (0600); accepts `KSM_CONFIG` in the
+  environment (forbidden here); `ksm profile init <token>` puts the token in argv. Its cache options can
+  write data to disk (details **unconfirmed**). If the user has already initialized a profile, running
+  `ksm secret get <uid> --json` and reading stdout passes no secret in argv or env.
+
+### 2.6 Local testing
+
+No self-hosted Keeper server exists. Write a mock that implements `get_secret` with its own P-256 key; the
+SDK supports a custom server public key, so the real Python SDK can validate the mock and produce test
+vectors. One manual test against a real tenant or trial is still required.
+
+### 2.7 v1 recommendation
+
+In v1. Write the native KSM protocol if Keeper grants a client identifier; otherwise ship the `bssh-ksm`
+helper (2.3). Where Keeper Desktop is running, its SSH agent needs no Keeper code in bssh.
+
+---
+
+## 3. Infisical
+
+### 3.1 Routes
+
+| Route | Support status |
+| --- | --- |
+| REST API | Official and documented ([API reference](https://infisical.com/docs/api-reference/endpoints/secrets/read)) |
+| `infisical` CLI | Official ([docs](https://infisical.com/docs/cli/commands/secrets)) |
+| SDKs, Infisical Agent | Official; not needed |
+
+### 3.2 Login and setup
+
+The user creates a **machine identity** with
+[Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth), attaches it
+to the project with a read-only role, and notes client ID, client secret and project ID. Restrict trusted
+IPs and secret lifetime where possible.
+[Token Auth](https://infisical.com/docs/documentation/platform/identities/token-auth) (a ready access
+token) also works with the same request.
+
+The client ID is config; the client secret is supplied per 0.4 and is never stored. The access token stays
+in memory.
+
+### 3.3 Fetching one SSH key
+
+[Login](https://infisical.com/docs/api-reference/endpoints/universal-auth/login), then
+[read](https://infisical.com/docs/api-reference/endpoints/secrets/read):
+
+```
+POST {base}/api/v1/auth/universal-auth/login      {"clientId":"...","clientSecret":"..."}
+  -> {"accessToken":"...","expiresIn":...}
+
+GET  {base}/api/v4/secrets/<NAME>?projectId=<id>&environment=<slug>&secretPath=/ssh
+Authorization: Bearer <accessToken>
+  -> {"secret":{"secretKey":"<NAME>","secretValue":"...", ...}}
+```
+
+**Self-hosted.** The profile needs `url` (base URL, `https` only, a path prefix is
+allowed) and optionally `ca_file` (PEM of a private CA, public data), loaded with `TrustStore.from_pem` for
+that profile only; hostname verification stays on. There is no default to the SaaS hosts. Plain `http` is
+accepted only for loopback in tests. Older releases may only have `/api/v3/secrets/raw/<NAME>`
+(**unconfirmed**): `vault test` probes the v4 route and reports an unsupported server instead of guessing.
+Assume no paid features. [Approval workflows](https://infisical.com/docs/documentation/platform/pr-workflows)
+need an enterprise licence when self-hosted.
+
+There is no SSH-key secret type for this: the key is a **multiline string secret** by convention. (Infisical's
+separate SSH product deals in certificates and was not researched.) Whether the web UI preserves line endings
+and the trailing newline exactly is **unconfirmed**; the key parser should tolerate CRLF and a missing final
+newline. An optional passphrase is a second secret.
+
+CLI equivalent (not recommended): `infisical secrets get <NAME> --plain --env=<slug> --path=/ssh`
+(flag set for `secrets get` **unconfirmed**).
+
+### 3.4 Cryptography
+
+None on the client for machine identities: the server decrypts and returns plaintext over TLS.
+
+### 3.5 Exposure risks
+
+- The server (and whoever runs it) can read the keys. TLS is the only protection in transit.
+- `secretValue` passes through HTTP, TLS and JSON buffers.
+- CLI: the docs say it saves fetched secrets for offline use on disk; tokens come from `--token` (argv) or
+  `INFISICAL_TOKEN` (env). Both conflict with the rules.
+
+### 3.6 Local testing
+
+[Docker Compose](https://infisical.com/docs/self-hosting/deployment-options/docker-compose) with PostgreSQL
+and Redis on localhost; set fresh `ENCRYPTION_KEY`, `AUTH_SECRET` and database password. A small HTTP mock
+of the two endpoints covers unit tests.
+
+### 3.7 v1 recommendation
+
+**Do it first of the remote vaults.** Documented API, two requests, no client crypto. Skip the CLI.
+
+---
+
+## 4. KeePass (.kdbx)
+
+### 4.1 Routes
+
+| Route | Support status |
+| --- | --- |
+| Parse the file | [KDBX 4.1 specification](https://keepass.info/help/kb/kdbx.html), [KDBX 4 changes](https://keepass.info/help/kb/kdbx_4.html) published by KeePass |
+| `keepassxc-cli` | Official for KeePassXC ([man page](https://github.com/keepassxreboot/keepassxc/blob/develop/docs/man/keepassxc-cli.1.adoc)) |
+| KeePassXC SSH agent | Official KeePassXC feature; pushes keys into a running agent |
+
+### 4.2 Login and setup
+
+The user uses a **password only**, so v1 needs no key file or challenge-response support; reject such
+databases with `UnsupportedFormat`. The user sets nothing up beyond the database path. The password is
+supplied per 0.4.
+
+### 4.3 Reading one SSH key
+
+No network. Open read-only, decrypt, find the entry by UUID or group path. SSH keys have **no native item
+type**. The convention (KeeAgent, also read by KeePassXC) is:
+
+- the private key is an **entry attachment**;
+- an attachment named `KeeAgent.settings` (XML) has `AllowUseOfSshKey` and a location with
+  `SelectedType` (`attachment` or `file`), `AttachmentName`, `FileName`
+  ([KeeAgentSettings.cpp](https://github.com/keepassxreboot/keepassxc/blob/develop/src/sshagent/KeeAgentSettings.cpp));
+- the entry's Password field is the key passphrase.
+
+The settings XML may be UTF-16; honour the byte order mark (**unconfirmed**). Accept an explicit attachment
+name too, and fall back to a single key-like attachment. Treat `SelectedType=file` as a local file
+reference subject to the checks in section 5.
+
+CLI equivalent: `keepassxc-cli attachment-export --stdout <db> <entry> <attachment>`; the password is read
+from stdin.
+
+### 4.4 Cryptography and format
+
+| Layer | Algorithm | Source |
+| --- | --- | --- |
+| Composite key | SHA-256 over SHA-256(password) ‖ key-file key | Blood |
+| KDF | Argon2d, Argon2id, or AES-KDF | `argon2_into`; AES-KDF needs AES-ECB from the shim |
+| Keys | SHA-256(seed‖T); HMAC key from SHA-512(seed‖T‖0x01) | Blood |
+| Integrity | SHA-256 and HMAC-SHA256 of header; HMAC-SHA256 per block | Blood |
+| Outer cipher | AES-256-CBC (shim) or ChaCha20 (Blood). Twofish is a KeePassXC option | |
+| Compression | gzip | `std/compress/gzip` |
+| Protected values | ChaCha20 (Blood); Salsa20 in older files | |
+| Attachments | in the KDBX 4 inner header; in XML `Meta/Binaries` for KDBX 3.1 | |
+
+Key files: XML v1/v2, 32 raw bytes, 64 hex characters, otherwise SHA-256 of the file
+([FileKey.cpp](https://github.com/keepassxreboot/keepassxc/blob/develop/src/keys/FileKey.cpp)).
+
+### 4.5 Exposure risks
+
+- The whole database is decrypted in memory. Extract the one value, wipe the rest. Gzip and XML make
+  several copies: use wipeable buffers.
+- A hostile file can request enormous KDF memory or a decompression bomb: cap both, and bound every length.
+- Do not follow external references or XML entities.
+- `keepassxc-cli`: the password over stdin and plaintext over stdout are acceptable pipes, but it adds a
+  dependency and another process holding the whole database.
+
+### 4.6 Local testing
+
+Commit small fixture databases with a public test password, made with KeePassXC or
+`keepassxc-cli db-create`: Argon2d, Argon2id, AES-KDF; AES and ChaCha20; with and without key file; one
+KDBX 3.1; a key-file database that must be rejected; truncated and tampered files. Use throwaway SSH keys
+only.
+
+### 4.7 v1 recommendation
+
+**Native read-only parser, KDBX 4.x**, AES-256-CBC and ChaCha20. Return `UnsupportedFormat` for KDBX 3.1
+and Twofish at first. Fully offline and specified. Fuzz the parser.
+
+---
+
+## 5. Local key files
+
+### 5.1 Formats
+
+| Format | Recognise by | Encryption and source |
+| --- | --- | --- |
+| OpenSSH `openssh-key-v1` | `BEGIN OPENSSH PRIVATE KEY` | bcrypt_pbkdf + aes256-ctr by default ([PROTOCOL.key](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.key), [sshkey.c](https://github.com/openssh/openssh-portable/blob/master/sshkey.c)) |
+| PKCS#8 | `BEGIN (ENCRYPTED) PRIVATE KEY` | PBES2 ([RFC 5958](https://www.rfc-editor.org/rfc/rfc5958), [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018)); OpenSSL can decode it |
+| Legacy PEM (PKCS#1, SEC1) | `BEGIN RSA/EC PRIVATE KEY` | `DEK-Info` header with an MD5-based KDF; OpenSSL can decode it |
+
+No integration or login is involved; the passphrase is supplied per 0.4. **bcrypt_pbkdf is in neither
+Blood nor libcrypto** and is needed for every encrypted OpenSSH key: compile OpenBSD's `bcrypt_pbkdf.c`
+and `blowfish.c` (BSD-licensed) into the shim. Also handle `aes256-gcm@openssh.com` and
+`chacha20-poly1305@openssh.com` if the protocol layer does (the latter is OpenSSH's own construction, not
+RFC 8439).
+
+### 5.2 Permission checks
+
+**Unix** (as [authfile.c](https://github.com/openssh/openssh-portable/blob/master/authfile.c)): open once,
+`fstat` the open descriptor, require a regular file, reject if owned by the current user and
+`mode & 077 != 0`. Stricter option for bssh: also require owner to be the current user or root. Cap size
+(for example 64 KiB). macOS extended ACLs are not covered by the mode check.
+
+**Windows** (as
+[w32-sshfileperm.c](https://github.com/PowerShell/openssh-portable/blob/latestw_all/contrib/win32/win32compat/w32-sshfileperm.c)):
+the owner must be the current user, Administrators, SYSTEM (or TrustedInstaller), and no allow ACE may
+grant access to any other SID; for private keys even read access by others fails. Also reject a null DACL.
+Use `GetSecurityInfo` on the open handle. No ACL API was found in Blood `std`, so this goes in the shim.
+Guidance for users:
+[Microsoft key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement).
+
+### 5.3 Exposure, testing, recommendation
+
+Risks: swap and dumps; TOCTOU if checking by path instead of handle. Test with `ssh-keygen` and `openssl`
+generated fixtures of each type, plus `chmod`/`icacls` variations (permissions must be set by the test,
+since Git does not preserve them). **v1: required, first.**
+
+---
+
+## 6. 1Password (low priority)
+
+Official routes are the [`op` CLI](https://developer.1password.com/docs/cli/ssh-keys/)
+(`op read "op://<vault>/<item>/private key?ssh-format=openssh"`, pipe only, desktop-app unlock keeps
+credentials out of argv and env), the SDKs, and the
+[SSH agent](https://developer.1password.com/docs/ssh/agent/), where keys never leave the app. Recommendation:
+support it through ssh-agent only; add an `op read` provider later if someone needs the key bytes. Service
+account tokens are normally passed in an environment variable, so do not use that mode. Test with a mock
+`op` script.
+
+---
+
+## 7. Vault registration and the saving helper
+
+Commands:
+
+```
+bssh vault add | list | test <name> | remove <name>
+bssh vault save key <file> | password <label> | api <label>
+bssh vault keygen <label>
+bssh vault scan [<dir>]
+bssh vault test-key <host>           # after installing a public key by hand (10.4)
+```
+
+`save` and `keygen` take `--to <profile>` and `--target <uri>` (repeatable); without them bssh asks. Every
+save needs at least one target (section 8). No command takes a secret as an argument. KeePass profiles are
+never offered as a destination.
+
+### 7.1 Config file
+
+`$XDG_CONFIG_HOME/bssh/vaults.toml` (Linux), `~/Library/Application Support/bssh/vaults.toml` (macOS),
+`%APPDATA%\bssh\vaults.toml` (Windows). Created `0600` / owner-only, written by atomic replace. Blood has
+`pkg/toml`.
+
+```toml
+version = 1
+default_save = "lab"               # must be writable, so never kdbx
+# main_vault = "home"              # optional, 7.3
+
+[vault.personal]
+type  = "kdbx"
+path  = "/home/u/passwords.kdbx"
+login = "keychain"                 # keychain | main | prompt
+
+[vault.home]
+type      = "vaultwarden"
+url       = "https://vw.example.lan"
+client_id = "user.<uuid>"
+device_id = "<uuid>"
+login     = "keychain"
+
+[vault.lab]
+type       = "infisical"
+url        = "https://infisical.example.lan"
+ca_file    = "/etc/bssh/lab-ca.pem"
+client_id  = "<id>"
+project_id = "<id>"
+env        = "prod"
+path       = "/ssh"
+login      = "keychain"
+
+[vault.work]
+type   = "keeper"
+folder = "<shared-folder-uid>"     # where new records go
+login  = "keychain"
+```
+
+Never in this file: passwords, client secrets, one-time tokens, KSM configuration, access tokens, keys.
+The parser rejects unknown keys, so a pasted secret is not silently kept. URLs with user-info are rejected.
+The file is security relevant (a changed `url` would send credentials elsewhere), so apply the same
+ownership and permission checks as for key files.
+
+### 7.2 Where each vault's login lives
+
+| Provider | Secret(s) stored |
+| --- | --- |
+| Vaultwarden | master password, API `client_secret` |
+| Keeper | the bound KSM configuration (the one-time token is discarded after binding) |
+| Infisical | machine identity client secret |
+| KeePass | database password |
+
+| OS | Store | Notes |
+| --- | --- | --- |
+| macOS | Keychain ([Keychain Services](https://developer.apple.com/documentation/security/keychain-services)) | Access is tied to the calling binary; behaviour for unsigned or rebuilt binaries **unconfirmed** |
+| Windows | Credential Manager, `CredWriteW` | At most 2560 bytes per blob ([CREDENTIALW](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)); a KSM configuration should fit (estimate). DPAPI files only if it ever does not |
+| Linux | [Secret Service](https://specifications.freedesktop.org/secret-service-spec/latest/) via libsecret, loaded at run time | Needs a D-Bus session and an unlockable collection |
+
+Keychain entries use service `bssh` and account `<profile>/<secret-name>`. All three need shim code; no
+keychain API was found in Blood.
+
+**Headless Linux without Secret Service** (servers, containers, plain SSH sessions): bssh says
+`No OS keychain available. You will be asked for this login each time.` and records `login = "prompt"`.
+It never falls back to a file, encrypted or not. For unattended use, `--credential-fd` or a helper (0.4).
+A kernel-keyring cache is possible later; it is not in v1. A locked keychain that cannot be unlocked
+falls back to the prompt for that run without changing the config.
+
+**Consequence to show at `vault add`:** storing a master password in the keychain means that software
+running as you, with the keychain unlocked, may be able to read it and so open the whole vault. `prompt`
+avoids that.
+
+### 7.3 Main vault (optional)
+
+One vault's login unlocks the others: their logins are entries inside it, under a `bssh-logins` group or
+prefix, and their profiles say `login = "main"`.
+
+**Verdict: include in v1, off by default.** It helps headless machines (one typed password) and keeps
+logins portable between machines. It adds a single point of failure, and on a desktop with a keychain it
+gains little. A KeePass main vault works offline with one password, but bssh cannot write to it, so the user
+creates the login entries by hand; otherwise use Vaultwarden.
+
+Rules:
+
+- One main vault per config. Its own login is `keychain` or `prompt`, never `main`. Depth is exactly one,
+  so loops cannot exist; a config that violates this fails with `CredentialCycle` before any network call.
+- A read-only main vault (KeePass) is allowed; bssh then shows what entry to create instead of saving.
+- Unlock it lazily, once per process; read only the entry needed; lock and wipe after login.
+
+| Failure | Behaviour |
+| --- | --- |
+| Main vault unreachable or locked | Offer to type the target vault's login once; never change the config |
+| Wrong main password (3 tries) | Stop; do not fall through to other sources silently |
+| Entry missing | Ask for the login, then offer to save it in the main vault (KeePass: show the entry to create) |
+| Entry stale (target rejects it) | Ask for the new one; update only after it works and after confirmation |
+| `vault remove` of the main vault while others use it | Refuse (`VaultInUse`) and list them |
+| Main vault moved to V2 encryption | Same `UnsupportedEncryption`; dependents fall back to typing |
+
+A copy of the main vault's password exposes every vault behind it. Say so when it is enabled.
+
+### 7.4 Writing: support per provider
+
+| Provider | Officially supported write | Item types used | Permission needed |
+| --- | --- | --- | --- |
+| Vaultwarden | No third-party contract (client API); `bw create` is official but rejected (1.5) | SSH key (5), Login (1), Secure note (2) | full account (the API key cannot be narrowed) |
+| Keeper | Yes through the SDKs; the raw wire format is not published | `sshKeys`, `login`, `databaseCredentials` or `encryptedNotes` | app has **Can Edit** on a shared folder |
+| Infisical | Yes, documented API | secret (string) | identity can create (and edit, to replace) secrets; create folders |
+| KeePass | **no: read-only in v1** | entries the user writes (8.1) | read access and the password |
+| 1Password | `op item create` | none in v1 | |
+| Local files | not a vault: read-only provider | | |
+
+#### Vaultwarden
+
+```
+POST {base}/api/ciphers                  (create)
+PUT  {base}/api/ciphers/<id>             (replace)
+{"type":5,"name":"<enc>","notes":null,"favorite":false,"reprompt":0,
+ "organizationId":null,"folderId":null,"encryptedFor":"<own user id>",
+ "sshKey":{"privateKey":"<enc>","publicKey":"<enc>","keyFingerprint":"<enc>"}}
+```
+
+Password or API key: `"type":1,"login":{"username":"<enc>","password":"<enc>","uris":[...]}`, or a secure
+note `"type":2,"secureNote":{"type":0}` with a hidden custom field.
+([ciphers.rs](https://github.com/dani-garcia/vaultwarden/blob/1.38.0/src/api/core/ciphers.rs))
+
+- Every `<enc>` is an EncString type 2 under the user key with a fresh random IV. Omit the per-item `key`.
+- `encryptedFor` is **required by 1.37.5** and optional in 1.38.0: always send it. The user id comes from
+  `GET /api/accounts/profile`.
+- `PUT` replaces the whole item. Send `lastKnownRevisionDate`, and preserve every field bssh does not
+  understand. If that cannot be done (attachments, passkeys, unknown types), refuse to replace and offer a
+  new item instead.
+- All three `sshKey` fields are mandatory. Bitwarden stores no passphrase, so an imported encrypted key is
+  stored decrypted inside the encrypted item: say so. Store OpenSSH format. ECDSA support in Bitwarden
+  clients is behind a feature flag (`ssh-ecdsa` in Vaultwarden's `.env.template`).
+- Names are not unique: check for an existing name with `GET /api/sync` first.
+- Never write to a V2 account. Organization items: not in v1.
+
+#### Keeper
+
+`create_secret` and `update_secret` on the same endpoint as 2.3
+([core.py](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/python/core/keeper_secrets_manager_core/core.py)).
+Create payload for a legacy shared folder:
+
+```
+{clientVersion, clientId, recordUid: <random>, folderUid, subFolderUid,
+ recordKey: ECIES(recordKey, appOwnerPublicKey), folderKey: AES-GCM(recordKey, folderKey),
+ data: AES-GCM(recordJson, recordKey)}
+```
+
+- The newer "Keeper Drive" (NSF) folders use a different payload (record key wrapped by the folder key
+  only, padded data). The `bssh-ksm` helper gets this from the SDK; a native writer must implement both.
+- Records can only be created inside a folder shared to the application. `appOwnerPublicKey` comes from
+  binding; applications made with old clients lack it.
+- `sshKeys` record: `keyPair` = `[{"publicKey","privateKey"}]`, `password` = passphrase. API keys:
+  `encryptedNotes`, or `login` with the key in the password field.
+- Do **not** write through the `ksm` CLI: `ksm secret add field` takes values in argv and `add file` reads
+  a plaintext template from disk ([docs](https://docs.keeper.io/en/keeperpam/secrets-manager/secrets-manager-command-line-interface/secret-command)).
+
+#### Infisical
+
+```
+POST  {base}/api/v4/secrets/<NAME>    {"projectId","environment","secretPath","secretValue"}
+PATCH {base}/api/v4/secrets/<NAME>    same body, to replace
+POST  {base}/api/v2/folders           {"projectId","environment","name":"ssh","path":"/"}
+```
+
+([create](https://infisical.com/docs/api-reference/endpoints/secrets/create),
+[update](https://infisical.com/docs/api-reference/endpoints/secrets/update),
+[folder](https://infisical.com/docs/api-reference/endpoints/folders/create))
+
+- **The server trims values.** Current source applies
+  `val.at(-1) === "\n" ? val.trim() + "\n" : val.trim()`
+  ([secret-router.ts](https://github.com/Infisical/infisical/blob/main/backend/src/server/routes/v4/secret-router.ts);
+  since which version is **unconfirmed**). PEM keys survive. A password with leading or trailing whitespace
+  would be altered: refuse to save it there.
+- The effect of `skipMultilineEncoding` is **unconfirmed**; omit it and let the read-back decide.
+- A response containing `approval` instead of `secret` means nothing was saved yet: `PendingApproval`.
+- Check with `GET` before `POST`. SSH key: secret `<NAME>`, passphrase as `<NAME>_PASSPHRASE`.
+
+#### Generating a key into a vault
+
+`keygen` creates Ed25519 (default) in locked memory (`std.crypto.ed25519_keygen` or OpenSSL), serializes it
+as unencrypted OpenSSH in that buffer (the vault encrypts it), saves, reads back, wipes, and prints only
+the public key. The private key never touches disk. KeePass is not a destination (7.6). Optionally write the
+`.pub` file.
+
+### 7.5 Safe import
+
+1. Read the source once through an open handle; parse it; if encrypted, ask for the passphrase and prove
+   it decrypts. Derive public key and fingerprint.
+2. Look for an existing item. If one exists, default to a new name; replacing needs typing the item name.
+3. Write.
+4. **Fetch again from the server or reopen the file** (no cache). Compare private key bytes, public key and
+   passphrase in constant time. Allow no normalization beyond a documented final newline. Then sign a
+   random challenge with the returned key and verify it with the original public key.
+5. Only now print "Saved". On mismatch: `VerifyFailed`, keep the original, name the item left behind, and
+   offer to delete it only if bssh created it in this run.
+6. Then offer removal of the original. Default **No**; never automatic; never in non-interactive mode. Also
+   refuse if the file changed since step 1 (compare identity, size and hash).
+
+Show this text with the offer:
+
+```
+Deleting removes the file name. It does not guarantee the data is gone: SSDs, copy-on-write
+filesystems (btrfs, ZFS, APFS), snapshots, cloud sync and backups may keep copies.
+This key was stored unencrypted. If others could have read it, replace it: run
+'bssh vault keygen', install the new public key on your servers, then remove the old one.
+```
+
+Do not overwrite the file with random data and call it secure. Before deleting, check for `IdentityFile`
+references in `~/.ssh/config` and warn that other tools may stop working; keep the `.pub` file.
+
+### 7.6 KeePass is read-only
+
+v1 writes no `.kdbx` file, by native code or through `keepassxc-cli`: the user does not have KeePassXC, and a
+faulty writer could destroy the whole password database. The KeePass provider implements only the read
+interface, so no save, keygen or import screen lists it. Users add entries in KeePass with the fields of 8.1.
+Writing can be reconsidered after the native reader has been fuzzed and round-trips a large corpus without
+loss.
+
+### 7.7 Scan
+
+`bssh vault scan [dir]`, default `~/.ssh`, run only when typed. Not recursive, no symlink following,
+regular files up to 64 KiB.
+
+Reports private keys that are unencrypted: OpenSSH with cipher `none`, `BEGIN PRIVATE KEY`, PEM
+`RSA/EC PRIVATE KEY` without `Proc-Type: 4,ENCRYPTED`. It lists PuTTY `.ppk` files with
+`Encryption: none` as "found, import not supported". It prints path, type, fingerprint and mode, never key
+material. Encrypted keys are counted, not offered.
+
+**`.env` files and similar: not in v1.** Finding them needs broad directory walks and guessing which values
+are secrets, with many false positives. A later `--env <file>` would take an explicit file, show variable
+**names** only, let the user pick, and never print values. Until then, `vault save api` covers single
+values.
+
+### 7.8 Interfaces and errors
+
+`VaultProvider` stays the read interface and is unchanged. Writing is a second trait that only writers
+implement, so a read-only provider has no write method to call:
+
+```
+trait VaultProvider {                      // read
+    load_private_key(resource_id) -> bytes | VaultError
+    load_secret(resource_id)      -> bytes | VaultError
+    zeroize(slice)
+}
+trait VaultWriter: VaultProvider {         // write
+    check_write()                        -> () | VaultError   // permission, version, tooling
+    find(label)                          -> list of resource_id | VaultError
+    create(label, NewItem)               -> resource_id | VaultError
+    replace(resource_id, NewItem, seen)  -> () | VaultError   // seen = revision from find
+    set_targets(resource_id, list, seen) -> () | VaultError
+    delete(resource_id, seen)            -> () | VaultError   // only after confirmation (10.5, 10.6)
+}
+NewItem = SshKey { private, public, fingerprint, passphrase?, targets }
+        | Password { password, targets }
+        | ApiKey { value, targets }
+targets = non-empty list of Target { user or account, host or service, port? }
+```
+
+`NewItem` borrows locked buffers and is not copyable or printable. The registry returns a writer only for
+providers that implement it (`Option`), and the CLI checks that before prompting for any secret. Readers also
+return an item's targets, which the password rule (10.1) needs. Read-back is done by shared code using the reader, so no provider can skip it.
+
+Added `VaultError` variants: `ReadOnlyProvider`, `WriteUnsupported` (this platform or item kind),
+`AlreadyExists`, `Conflict` (changed since read), `VaultBusy` (open or locked elsewhere),
+`PendingApproval`, `VerifyFailed`, `PartialWrite`, `KeychainUnavailable`, `CredentialCycle`, `VaultInUse`,
+`ValueNotStorable` (for example whitespace Infisical would trim).
+
+### 7.9 Screens
+
+`(hidden)` means terminal echo off. Defaults are in capitals; Enter takes the default. Ctrl-C cancels with
+nothing written.
+
+**Add**
+
+```
+$ bssh vault add
+Vault type [1] KeePass (read only)  [2] Vaultwarden  [3] Keeper  [4] Infisical: 4
+Name for this vault: lab
+Server URL: https://infisical.example.lan
+Private CA file (empty for system trust):
+Client ID:
+Client secret (hidden):
+Project ID:
+Environment [prod]:
+Folder [/ssh]:
+Keep this login in the OS keychain? [Y/n]
+Testing... signed in, project readable.
+Test saving too? This creates nothing. [Y/n]
+Saved vault "lab".
+```
+
+Other types ask: KeePass `Database path:`, `Database password (hidden):`. Vaultwarden `Server URL:`,
+`API client_id:`, `API client_secret (hidden):`, `Email:` (needed for the key derivation),
+`Master password (hidden):`. Keeper `One-time access token (hidden):`, `Shared folder for new records:`.
+The config is written only after a successful test; a failed `add` removes any keychain entry it created.
+For Keeper, bssh stores the bound configuration **before** anything else can fail, since the token is spent.
+For an app IP-locked to another machine, binding fails: say so.
+
+**List, test, remove**
+
+```
+$ bssh vault list
+NAME      TYPE         LOGIN     WRITE
+lab       infisical    keychain  yes
+personal  kdbx         prompt    no (read only)
+
+$ bssh vault test lab
+TLS ok | login ok | read ok | write: allowed by role (not exercised)
+
+$ bssh vault remove lab
+Remove "lab" from bssh and delete its keychain login? Nothing in the vault is deleted. [y/N]
+```
+
+Write permission often cannot be proven without writing: report `not exercised` instead of claiming it.
+For Keeper, removing also discards the binding: a new one-time token will be needed.
+
+**Import a key file**
+
+```
+$ bssh vault save key ~/.ssh/id_ed25519 --to lab
+Key: ed25519 SHA256:abc...  (unencrypted)
+Used for which logins? user@host[:port], empty line to finish:
+> deploy@web1
+>
+Name in vault [SSH_KEY_DEPLOY_WEB1_22_1A2B3C4D]:
+Save for deploy@web1:22 in "lab"? [Y/n]
+Saving... reading back... identical.
+<warning from 7.5>
+Delete ~/.ssh/id_ed25519 now? [y/N]
+```
+
+At least one login is required; hosts whose `IdentityFile` in `~/.ssh/config` is this file are suggested.
+If it exists: `An item "<name>" exists (deploy@web1:22). [N]ew name, [R]eplace, [C]ancel:` then, for replace,
+`Type the item name to replace it:`.
+
+**Generate**
+
+```
+$ bssh vault keygen deploy --to home
+Used for which logins? user@host[:port], empty line to finish:
+> deploy@web1
+>
+Type [ed25519]:
+Create a new key and save it in "home" as "deploy"? [Y/n]
+Saving... reading back... identical.
+Public key (add this to your servers):
+ssh-ed25519 AAAA... deploy
+Saved as vaultwarden://home/<uuid>
+Write deploy.pub here? [y/N]
+```
+
+**Save a password or API key**
+
+```
+$ bssh vault save api github-token --to home
+Service address: https://api.github.com
+Account name: ci-bot
+Value (hidden):
+Again (hidden):
+Saving... reading back... identical. Saved as vaultwarden://home/<uuid>
+
+$ bssh vault save password db-admin --to work
+Login (user@host[:port]): admin@db1
+Password (hidden):
+Again (hidden):
+```
+
+With `--stdin`, the value is read from a pipe (refused if stdin is a terminal), no confirmation is asked,
+one trailing newline is removed, and `--target` is required. `--stdin` never replaces an existing item. Login prompts then use the
+controlling terminal or the sources in 0.4.
+
+**Scan**
+
+```
+$ bssh vault scan
+Unencrypted private keys in ~/.ssh:
+ 1) id_rsa       rsa-2048  SHA256:...  mode 0644 (readable by others)
+ 2) deploy_key   ed25519   SHA256:...  mode 0600
+2 more keys are encrypted and were skipped.
+Import which? (numbers, "all", Enter for none):
+Save to which vault? [personal]:
+```
+
+Each selected key then follows the import screen, one confirmation per key.
+
+---
+
+## 8. Saved targets
+
+Every credential bssh saves carries **who and where**: a non-empty list of targets, written both into the
+vault item and into bssh's host list (section 9). There is no way to save one without it.
+
+A target is a URI:
+
+```
+ssh://<user>@<host>:<port>          user percent-encoded, port always written, IPv6 in brackets
+<service-url>  +  <account>         for API keys, for example https://api.example.com and ci-bot
+```
+
+Canonical form before storing or comparing: host name in ASCII lowercase without a trailing dot
+(international names must be given in punycode in v1), IPv6 in
+[RFC 5952](https://www.rfc-editor.org/rfc/rfc5952) form, user name byte for byte. A name and an IP address
+are **different targets**, even when they reach the same machine.
+
+### 8.1 Fields per vault
+
+**Vaultwarden.** All names and values below are encrypted on the client (EncString type 2).
+
+| Saved thing | Item | Fields |
+| --- | --- | --- |
+| SSH password | Login (1) | name `ssh user@host:port`; `login.username`, `login.password`; one `login.uris[]` entry per target with `uri` and `uriChecksum` (base64 SHA-256 of the URI) |
+| SSH key | SSH key (5) | **no URI field exists**: one custom text field `bssh.target` per target, repeated; value is the target URI |
+| API key | Login (1) | name `api <label>`; `login.username` = account, `login.password` = key, `login.uris[]` = service address |
+
+Bitwarden clients drop URIs whose checksum does not match on items that have their own item key
+([login.rs](https://github.com/bitwarden/sdk-internal/blob/main/crates/bitwarden-vault/src/cipher/login.rs),
+[cipher.rs](https://github.com/bitwarden/sdk-internal/blob/main/crates/bitwarden-vault/src/cipher/cipher.rs)),
+so always write it. Whether the custom fields of an SSH key item and `ssh://` URIs survive editing in every
+official client is **unconfirmed**: test it.
+
+**Keeper** ([field types](https://docs.keeper.io/en/keeperpam/secrets-manager/about/field-record-types)).
+`host` is `{"hostName","port"}`.
+
+| Saved thing | Record type | Standard fields | Custom fields |
+| --- | --- | --- | --- |
+| SSH password | `serverCredentials` | `host`, `login`, `password`; title `ssh user@host:port` | `text` labelled `bssh.target`, one per target |
+| SSH key | `sshKeys` | `login`, `keyPair`, `password` (passphrase), `host` | same |
+| API key | `login` | `login` = account, `password` = key, `url` = service | none |
+
+The standard `host` and `login` hold the first target for people reading the record; `bssh.target` is the
+full list, so one key can serve different users on different hosts.
+
+**Infisical.** A secret is only a name and a value, so the target goes into `secretMetadata`, a list of
+`{key (1 to 255), value (up to 1020), isEncrypted}` accepted by create and update and returned by read
+([create](https://infisical.com/docs/api-reference/endpoints/secrets/create),
+[read](https://infisical.com/docs/api-reference/endpoints/secrets/read)):
+
+```
+secretMetadata: [ {"key":"bssh.target.1","value":"ssh://root@web1:22","isEncrypted":true},
+                  {"key":"bssh.target.2","value":"ssh://root@10.0.0.5:22","isEncrypted":true} ]
+```
+
+- Tags need separately created tag IDs and are not used. `secretComment` (up to 10000) is the fallback if
+  read-back shows the self-hosted server does not keep metadata: one `bssh.target=<uri>` line per target.
+  What `isEncrypted` protects is **unconfirmed**.
+- `PATCH` sends the whole list, so read, change and write, keeping entries that are not `bssh.*`.
+- Names are unique per folder. Readable part plus a hash of the exact text, so that `web-1` and `web_1`
+  cannot collide:
+
+```
+SSH_PW_<USER>_<HOST>_<PORT>_<h8>       password
+SSH_KEY_<USER>_<HOST>_<PORT>_<h8>      key for one host   (+ _PASSPHRASE)
+SSH_KEY_<LABEL>_<h8>                   shared key, named by label
+API_<SERVICE>_<ACCOUNT>_<h8>
+h8 = first 8 hex digits of SHA-256(canonical first target, or the label), other characters become _
+```
+
+The name is fixed at creation and is not renamed when targets change. If it already exists, never
+overwrite: read its targets and follow the "item exists" screen (7.9).
+
+**KeePass (read only).** bssh reads entries the user wrote:
+
+| Field | Use |
+| --- | --- |
+| `URL` | `ssh://[user@]host[:port]`; port defaults to 22 |
+| extra attributes `KP2A_URL`, `KP2A_URL_1`, ... | more targets (KeePassXC "additional URLs", [source](https://github.com/keepassxreboot/keepassxc/blob/develop/src/core/EntryAttributes.cpp)) |
+| `UserName` | user when the URL has none; if both exist and differ, the entry is rejected |
+| `Password` | login password, or key passphrase on a key entry |
+| attachment + `KeeAgent.settings` | private key (4.3) |
+
+A password entry without a user and a matching URL is never sent. For API keys, `URL` is the service and
+`UserName` the account.
+
+### 8.2 Lists and updates
+
+One item, many targets (at most 100). A target is added only after a successful, host-key-verified login
+there and after the user confirms. The update is read, modify, write with the revision seen at read, then
+read-back; a concurrent change gives `Conflict`. Removing a host removes that target; removing the last
+target asks whether to delete the item. For KeePass, bssh tells the user what to edit.
+
+### 8.3 What this reveals
+
+- **Someone who can read the vault** gets a map: host names, ports, user names and which credential opens
+  each. A shared key item lists everything it opens.
+- **Infisical** is the weakest here: the server decrypts, so its operator, project members and backups see
+  names, targets and values; secret names (which contain user and host) may appear in audit logs.
+- **Vaultwarden, Keeper and KeePass** encrypt these fields on the client side.
+- **Someone who can read hosts.toml** gets the inventory, the authentication type per host and vault item
+  identifiers, but no secret. This also defeats `HashKnownHosts`, which hides host names in `known_hosts`.
+
+## 9. Host list: hosts.toml
+
+Next to `vaults.toml`, same ownership and permission checks, atomic replace, unknown keys rejected.
+**Never a secret.**
+
+```toml
+version = 1
+
+[host.web1]
+address    = "web1.example.lan"
+port       = 22
+user       = "deploy"
+protocol   = "auto"              # auto | bssh | ssh2
+auth       = "key"               # key | password | agent
+credential = "infisical://lab/<project>/prod/ssh/SSH_KEY_DEPLOY_WEB1_EXAMPLE_LAN_22_1A2B3C4D"
+aliases    = ["web"]
+# passphrase = "<resource_id>"   # optional, for an encrypted key
+# password_fallback = "<resource_id>"   # kept password after switching to a key (10.6)
+# suggest_key = false            # "don't ask again for this host"
+```
+
+`credential` is a `resource_id` (section 12), a `file://` path, `agent:SHA256:...`, or `"prompt"` (type the
+password each time). Passwords need `protocol` `auto` or `ssh2` and a non-bssh server.
+
+**Relation to `~/.ssh/config`: read, never rewritten.**
+
+1. A name or alias in hosts.toml wins, and its stated fields override ssh_config.
+2. Otherwise ssh_config resolves the typed name to `HostName`, `Port` and `User`; hosts.toml is then searched
+   for that exact target to find the credential.
+3. Command-line options override both.
+
+v1 reads `Host`, `Include`, `HostName`, `Port`, `User`, `IdentityFile`, `IdentitiesOnly`,
+`UserKnownHostsFile`. Other options that change routing or security (`ProxyJump`, `ProxyCommand`, `Match`)
+make bssh stop with an explanation for that host instead of connecting differently than `ssh` would.
+(The exact supported list is a proposal to agree with the protocol work.) Other SSH clients do not know
+about vault keys: bssh can print a suggested ssh_config block, but does not write it.
+
+## 10. Password login and switching to a key
+
+Protocol rules are in [protocol.md](protocol.md) section 13, "Password login, client side only": SSH-2
+only, opt-in, host key verified first, `keyboard-interactive` answered only for a single hidden prompt.
+
+### 10.1 Which password is sent where
+
+A stored password is sent only if **all** hold: the resolved user, host and port equal a target in the vault
+item; they equal the hosts.toml entry that references it; and `known_hosts` already has a matching key for
+that host (stricter than the protocol, which also allows first-use acceptance for typed passwords).
+Otherwise `TargetMismatch`: nothing is sent and the user is told which values differ.
+
+| Situation | Behaviour |
+| --- | --- |
+| Address, port or user changed (hosts.toml, ssh_config or command line) | Stored password not used. Prompt. After success, offer to add the new target |
+| Same machine by name and by IP | Two targets. Using the second asks once. Add it only after confirmation, and say whether its host key equals the first one |
+| Same host key on another address | A hint only (cloned machines share keys): never adds a target automatically |
+| DNS now points elsewhere | Target unchanged; the host key check stops a wrong machine |
+| Host key changed | Connection stops (protocol.md 4.9); nothing is sent |
+| Stored password rejected | No automatic retry. Prompt; after success offer to update the item |
+
+Keys are different: a signature is bound to the session and reveals no secret, so a key may be offered to a
+target that is not on its list. After success, offer to add the target.
+
+### 10.2 Saving after success
+
+Offer to save only after the server accepted the password. Show user, host, port and destination vault.
+KeePass is never offered. If no writable vault is registered, record the host with
+`credential = "prompt"`.
+
+### 10.3 Switching to a key
+
+After a successful password login, recommend a key: `[S]witch now / [n]ot now / [d]on't ask again for this
+host`. `d` sets `suggest_key = false`. Never offered in non-interactive runs. Nothing runs on the server
+before the user chooses `S`.
+
+**Which key.** Default: **a new Ed25519 key for this host**, generated into a writable vault (7.4), or a
+local file with a passphrase if there is none. Or use an existing vault key, local file or agent key.
+
+| | One key per host (default) | One shared key |
+| --- | --- | --- |
+| Leaked key | opens one host | opens every host on its list |
+| Rotation | one host | every host, and you must remember them all |
+| Vault | more items, and each host needs one | one item |
+| Reveals | one target per item | the whole list in one item |
+
+**Order of steps.** Save the key and read it back (7.5) **before** installing it, so a key can never be on a
+server and nowhere else.
+
+### 10.4 Installing the public key
+
+Over the authenticated connection. Only the public key is sent, on standard input. First probe the system
+with a harmless command (`uname -s`, then a PowerShell query). If neither answers as expected, **do not
+guess**: print the public key and manual instructions.
+
+**POSIX.** Modeled on [ssh-copy-id](https://github.com/openssh/openssh-portable/blob/master/contrib/ssh-copy-id),
+run as `exec sh -c '...'` so that csh or fish login shells do not matter:
+
+- `umask 077`; create `~/.ssh` and `authorized_keys` only if missing.
+- Look for the same key type and base64 blob on any line, whatever its options or comment. Present and
+  unrestricted: skip. Present with options (`command=`, `from=`, `restrict`): stop and show the line, do not
+  add a second one.
+- Back up to `authorized_keys.bssh-backup-<UTC>`.
+- If the file is non-empty and lacks a final newline, add one; then **append** one line with comment
+  `bssh:<user>@<client>:<random>`. Never rewrite or rename the file, which preserves symlinks, owner, mode
+  and security labels.
+- Run `restorecon -F` on the directory and file if the command exists (SELinux).
+- Read the file back and check the exact line. A full disk or quota shows up here.
+- Do not change permissions of existing files silently. `StrictModes` rejects a home, `.ssh` or file
+  writable by others ([sshd(8)](https://man.openbsd.org/sshd.8)); for a symlinked home the resolved
+  directory is what matters. Report it and offer `chmod go-w` on exactly those paths.
+
+**Windows OpenSSH** ([key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement),
+[configuration](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-server-configuration)).
+Run PowerShell with `-NoProfile -NonInteractive -EncodedCommand` (the default shell may be `cmd`).
+
+- Ordinary user: `%USERPROFILE%\.ssh\authorized_keys`.
+- Member of Administrators (SID `S-1-5-32-544`): the default configuration reads
+  `%ProgramData%\ssh\administrators_authorized_keys` instead. **That file is shared by all administrator
+  accounts**, so the key may then log in as any of them: say so and ask. Its ACL must allow only
+  Administrators and SYSTEM
+  (`icacls <file> /inheritance:r /grant *S-1-5-32-544:F /grant SYSTEM:F`).
+- Append UTF-8 **without BOM**. If an existing file is UTF-16, stop and report; do not mix encodings.
+- Same duplicate, backup, final-newline and read-back rules. Whether the group test is reliable in every
+  session type is **unconfirmed**; the key login test decides.
+
+**Not installable.** Network devices, appliances, restricted shells, forced commands, SFTP-only accounts:
+bssh prints the public key, leaves the host on password login and offers `bssh vault test-key <host>` for
+after manual installation. Some systems use another file (OpenWrt root:
+`/etc/dropbear/authorized_keys`, handled by ssh-copy-id); v1 reports rather than special-cases.
+
+### 10.5 Verify, then change the host entry
+
+1. Open a **new** TCP connection. No multiplexing, no resume of the old session, no agent, no password or
+   `keyboard-interactive` method.
+2. Load the private key again from the vault and offer only that key. The host key must be the same.
+3. Require full authentication success and run a trivial command (or open a shell).
+4. Only now set `auth = "key"` and `credential` in hosts.toml, and add the target to the key item.
+
+The password connection stays open until step 3 passes.
+
+| Failure | Likely cause | Result |
+| --- | --- | --- |
+| Public key rejected | `PubkeyAuthentication no`, other `AuthorizedKeysFile` or `AuthorizedKeysCommand`, permissions, algorithm not allowed, `Match` rule | Host stays on password |
+| Partial success (password still required) | `AuthenticationMethods publickey,password` or MFA | Host stays on password; explain |
+| Vault read fails | vault locked or unreachable | Host stays on password |
+
+**Rollback.** On failure, offer to remove the line just added: only the line with that exact
+`bssh:<random>` comment, writing through the existing file (not renaming over it) after a fresh backup, then
+compare. If removal fails, show the backup path. The new vault item is kept unless the user chooses to
+delete it. If the connection drops mid-way, the next run finds the key already present and continues.
+
+### 10.6 After the switch
+
+Ask what to do with the stored password. Default **Keep**, as a way back in: it stays in the vault and
+hosts.toml records `password_fallback`, used only when the user asks (`bssh --password <host>`). **Remove**
+deletes the password item (or just this target if the item lists several), after confirmation: Vaultwarden
+`PUT /api/ciphers/<id>/delete` (moves to trash), Infisical
+[`DELETE /api/v4/secrets/<NAME>`](https://infisical.com/docs/api-reference/endpoints/secrets/delete), Keeper
+`delete_secret`. KeePass: the user removes it.
+
+**bssh never changes the server's login settings.** It shows this and runs nothing:
+
+```
+Password login is still enabled on the server. To disable it:
+  1. Keep this session open until you have tested a new one.
+  2. Check that every person and tool that logs in here has a key, and that you have console access.
+  3. In sshd_config (or a file in sshd_config.d read before others: the first value wins):
+       PasswordAuthentication no
+       KbdInteractiveAuthentication no
+  4. sudo sshd -t      then reload the SSH service.
+  5. From a second terminal, log in with the key.
+Windows: edit %ProgramData%\ssh\sshd_config and restart the sshd service.
+```
+
+See [sshd_config(5)](https://man.openbsd.org/sshd_config.5).
+
+### 10.7 Screens
+
+**Password login**
+
+```
+$ bssh deploy@web1
+Host key verified (SHA256:...).
+No key for deploy@web1:22. Log in with a password? [Y/n]
+deploy@web1:22 password (hidden):
+Logged in.
+Save this password for deploy@web1:22 in "lab"? [Y/n]
+Saving... reading back... identical.
+```
+
+Stored but not matching:
+
+```
+Saved password is for deploy@web1.example.lan:22, you are connecting to deploy@10.0.0.5:22.
+It was not sent.
+deploy@10.0.0.5:22 password (hidden):
+Logged in. Same host key as web1.example.lan.
+Also use the saved password for deploy@10.0.0.5:22? [y/N]
+```
+
+**Recommendation**
+
+```
+A key is safer than a password here.
+[S]witch to a key now, [n]ot now, [d]on't ask again for this host: s
+Key: [N]ew key for this host, [E]xisting key:
+Save new key in [lab]:
+Create ed25519 key, save it in "lab", add its public part to deploy@web1:22? [Y/n]
+Saving key... reading back... identical.
+Installing public key... added to ~/.ssh/authorized_keys (backup made).
+Testing key login on a new connection... OK
+web1 now uses the key.
+Keep the stored password as a fallback? [K]eep / [r]emove:
+<server settings text from 10.6>
+```
+
+**Failure**
+
+```
+Testing key login on a new connection... the server refused the key.
+web1 still uses your password. Nothing on this computer changed for this host.
+Remove the public key that bssh just added to the server? [Y/n]
+The new key is still saved in "lab". Delete it? [y/N]
+```
+
+**Server that cannot be installed to**
+
+```
+This server does not offer a shell bssh can use. Add this key yourself:
+ssh-ed25519 AAAA... bssh:deploy@laptop
+When done, run: bssh vault test-key web1
+```
+
+---
+
+## 11. Comparison
+
+| Provider | v1 read route | v1 write route | Vendor supported? | User setup | Missing in Blood | Local test | Effort | Main risk |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Local files | read file | none | n/a | none | bcrypt_pbkdf, CBC, CTR, ACLs | fixtures | S to M | Windows ACLs |
+| Infisical | REST | REST | yes | self-hosted URL, CA, identity | keychain | Docker, mock | S to M | value trimming |
+| KeePass | native parser | **none (read-only)** | spec published | path, password, entries written by hand | CBC, keychain | fixtures | M | hostile-file parsing |
+| Vaultwarden | client API | client API | protocol not a contract | API key, master password | CBC, OAEP, keychain (V2: COSE, XAES) | Docker | L | V2 upgrade |
+| Keeper | KSM: native or `bssh-ksm` | same | SDK yes, wire format no | app, shared folder, token | ECDH/ECDSA (shim), keychain | mock | M to L | client identifier |
+| 1Password | ssh-agent | none | yes | desktop app | Windows pipe | mock agent | S | app must run |
+
+Where each saved field lives:
+
+| Provider | Target stored in | Several hosts per item | Protected from the server | Delete |
+| --- | --- | --- | --- | --- |
+| Vaultwarden | `login.uris`; custom `bssh.target` on key items | yes | yes | to trash |
+| Keeper | `host`, `login`, custom `bssh.target` | yes | yes | `delete_secret` |
+| Infisical | `secretMetadata` (fallback: comment) | yes | **no** | API |
+| KeePass | `URL`, `KP2A_URL*`, `UserName` | yes | local file | by the user |
+
+## 12. resource_id URI scheme
+
+```
+<scheme>://<profile>/<locator>[?<selector>]
+```
+
+| Provider | Form |
+| --- | --- |
+| Local file | `file:///home/u/.ssh/id_ed25519`, `file:///C:/Users/u/.ssh/id_ed25519` |
+| Vaultwarden | `vaultwarden://home/<item-uuid>`, `vaultwarden://home/<item-uuid>?field=<custom-name>` |
+| Keeper | `ksm://work/<record-uid>`, `ksm://work/<record-uid>?field=password` |
+| Infisical | `infisical://lab/<project-id>/<env>/<folder...>/<NAME>` |
+| KeePass | `kdbx://personal/uuid/<32 hex>`, `kdbx://personal/path/<group>/<title>?attachment=id_ed25519` |
+| 1Password | `op://<vault>/<item>/<field>` (vendor syntax, no profile) |
+| SSH agent (Signer, not VaultProvider) | `agent:SHA256:<fingerprint>` |
+
+`resource_id` says **where a secret is stored**. The `ssh://user@host:port` target (section 8) says **where
+it may be used**; the two are never interchangeable. hosts.toml also accepts the literal `prompt`.
+KeePass, being read-only, appears only in values the user chose or bssh read.
+
+Rules:
+
+- `<profile>` names a `[vault.<name>]` entry (7.1). No secrets in URIs or config, and no user-info
+  component (`user:pass@`).
+- Path segments are percent-encoded UTF-8; reject `.`/`..` segments, control characters and unknown
+  query keys.
+- `ksm://` is used because `keeper://` is Keeper's own notation with a different shape.
+- Without a selector, `load_private_key` returns the natural key field and `load_secret` the natural
+  secret field (password or value). A wrong item type is an error, never a guess.
+- Prefer IDs over names; an ambiguous name is an error.
+- A plain path without a scheme means a local file (mind Windows drive letters).
+
+## 13. VaultError
+
+No variant carries secret bytes, response bodies or tokens. Write-related variants are listed in 7.8.
+
+| Variant | Meaning |
+| --- | --- |
+| `InvalidResourceId` | URI does not parse or breaks the rules above |
+| `UnknownProfile` | no such profile |
+| `UnsupportedProvider` | scheme not built in |
+| `ConfigInvalid` | profile incomplete or inconsistent |
+| `CredentialUnavailable` | no source could supply the login credential |
+| `AuthenticationFailed` | server rejected the credential |
+| `SecondFactorRequired` | interactive 2FA needed |
+| `UnlockFailed` | wrong master password, key file or passphrase |
+| `IntegrityFailed` | MAC or tag mismatch, or corrupt data after unlock |
+| `AccessDenied` | authenticated, but not allowed |
+| `NotFound` | item, field or file missing |
+| `Ambiguous` | more than one match |
+| `WrongItemType` | item is not what was asked for |
+| `UnsupportedEncryption` | for example Bitwarden V2, Twofish |
+| `UnsupportedFormat` | for example KDBX 3.1, unknown key format |
+| `LimitExceeded` | KDF cost, size or decompression cap |
+| `InsecurePermissions` | file mode or ACL check failed |
+| `Tls` | certificate or handshake failure |
+| `Network` | DNS, connect, reset |
+| `Timeout` | |
+| `RateLimited` | with optional retry delay |
+| `ServerError` | unexpected status code |
+| `Protocol` | response does not match the expected shape |
+| `HelperFailed` | external program missing or exited non-zero |
+| `Io` | other local I/O error |
+| `Cancelled` | user aborted the prompt |
+
+Target, host list and key switching errors:
+
+| Variant | Meaning |
+| --- | --- |
+| `TargetMissing` | credential has no target, or a save was asked without one |
+| `TargetMismatch` | stored password does not belong to this user, host and port; nothing sent |
+| `HostKeyRequired` | stored password, but `known_hosts` has no key for the host |
+| `HostEntryInvalid` | hosts.toml entry is inconsistent, or ssh_config uses an unsupported option |
+
+These belong to the switching flow rather than the vault (`SwitchError`): `InstallUnsupported`,
+`InstallFailed`, `KeyRestricted` (same key already present with options), `KeyLoginRefused`,
+`MoreAuthRequired`, `RollbackFailed`. None of them changes the host entry. A password expiry request from
+the server ends the attempt (protocol.md section 13).
+
+Wrong password and tampering are often indistinguishable (same MAC failure): report `UnlockFailed` at the
+first unwrap and `IntegrityFailed` afterwards. A write that times out has an unknown outcome: look the item
+up before retrying, so it is not created twice.
+
+## 14. Implementation order
+
+The user emails Keeper about a client identifier now (2.3).
+
+1. Traits (read, and write with targets), URI and target parser, errors, secret buffers, hidden prompts.
+2. `vaults.toml` and `hosts.toml`, ssh_config reading.
+3. Local key files: formats, bcrypt_pbkdf and ciphers in the shim, permission checks.
+4. SSH agent client as a `Signer`.
+5. Password login with a typed password (needs the SSH-2 client of protocol.md section 13).
+6. Switch to a key using local files: install, verify on a new connection, rollback, server settings text.
+7. Registration (`add/list/test/remove`) and the OS keychain shim.
+8. Infisical read and write with targets, read-back, `save`, `keygen`; stored passwords; switching into a vault.
+9. KeePass KDBX 4 reader, read-only (benchmark Argon2 first).
+10. `scan` and import with the removal offer.
+11. Vaultwarden V1 read, then create and target updates; replace last.
+12. Keeper read and write: `bssh-ksm` helper, or native if an identifier has arrived.
+13. Main vault.
+14. Vaultwarden V2 (move up if the account is upgraded sooner).
+
+v1 is steps 1 to 13. Test the installer against OpenSSH on Linux with and without SELinux, on Windows
+Server with an ordinary and an administrator account, and against a server without a POSIX shell.

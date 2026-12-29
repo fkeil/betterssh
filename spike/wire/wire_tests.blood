@@ -1,0 +1,76 @@
+namespace wire
+
+priv fn too_long(src: [u8]) -> Option<u32> {
+    try { let _ = Header.decode(src)?; .None } catch { Error.TooLong { len } => .Some(len), Error.NoRoom => .None }
+}
+
+test "exact bytes, big-endian" {
+    let b: [u8; 6] = [0xFFu8; 6]
+    Header { kind: 2, flags: 0x81, len: 0x0000_1234 }.encode(mut b)?
+    assert b[0] == 2 && b[1] == 0x81 && b[2] == 0 && b[3] == 0 && b[4] == 0x12 && b[5] == 0x34
+}
+
+test "round trip at the length boundaries" {
+    for len in [0u32, 1u32, 255u32, 256u32, 65535u32, MAX_BODY] {
+        let h = Header { kind: 7, flags: 3, len }
+        let b: [u8; 6] = [0u8; 6]
+        h.encode(mut b)?
+        assert Header.decode(b)? == .Some(h)
+    }
+}
+
+test "oversize refused both ways" {
+    let b: [u8; 6] = [0u8; 6]
+    let refused = try { Header { kind: 1, flags: 0, len: MAX_BODY + 1 }.encode(mut b)?; false } catch { Error.TooLong { .. } => true, Error.NoRoom => false }
+    assert refused
+    assert b[0] == 0
+    assert too_long([1, 0, 0x00, 0x01, 0x00, 0x01]) == .Some(65537u32)
+    assert too_long([1, 0, 0xFF, 0xFF, 0xFF, 0xFF]) == .Some(4294967295u32)
+    assert too_long([1, 0, 0x00, 0x01, 0x00, 0x00]) == .None
+}
+
+test "every truncation asks for more" {
+    let f: [u8; 9] = [2, 0, 0, 0, 0, 3, 0xAA, 0xBB, 0xCC]
+    for n in 0u64..6u64 { assert Header.decode(f[0..n])? == .None }
+    for n in 0u64..9u64 { assert complete(f[0..n])? == .None }
+    assert complete(f)? == .Some(Header { kind: 2, flags: 0, len: 3 })
+}
+
+test "short output refused" {
+    let b: [u8; 5] = [0u8; 5]
+    let room = try { Header { kind: 1, flags: 0, len: 0 }.encode(mut b)?; true } catch { Error.NoRoom => false, Error.TooLong { .. } => true }
+    assert !room
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot(mut b: [u8], rounds: u32) -> u64 fails { Error } {
+    let sum: u64 = 0
+    for i: u32 in 0..rounds {
+        Header { kind: 2, flags: 0, len: i % 60000 }.encode(mut b)?
+        if Header.decode(b)? is .Some(h) { sum += h.len.to_u64() }
+    }
+    sum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn control() -> u64 { Vec.with_capacity<u8>(4096).cap().black_box() }
+
+test "a million headers, no heap allocation" {
+    let b: [u8; 6] = [0u8; 6]
+    assert hot(mut b, 1_000_000)? > 0
+}
+
+test "random headers round trip" (seed: u64) {
+    let x: u64 = seed * 0x9E37_79B9 + 1
+    for i in 0u64..2000u64 {
+        x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let h = Header { kind: (x >> 56).to_u8(), flags: (x >> 48).to_u8(), len: ((x >> 16) % 65537).to_u32() }
+        let b: [u8; 6] = [0u8; 6]
+        h.encode(mut b)?
+        assert Header.decode(b)? == .Some(h)
+    }
+}
+
+/// Must trap: run on its own by test.sh, which expects `heap_budget_exceeded`.
+@tag("must_trap")
+test "the heap budget really trips" { assert control() > 0 }

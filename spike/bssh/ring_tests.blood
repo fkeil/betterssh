@@ -1,0 +1,33 @@
+namespace bssh
+
+priv fn text(r: Ring, from: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = from
+    while at < r.end() {
+        let v = r.view(at, 3)
+        out.push_bytes(v)
+        at += v.len()
+    }
+    out.into_str_lossy()
+}
+
+test "ring keeps the newest bytes and their offsets" {
+    let r = Ring.new(8)
+    r.push("abcde")
+    assert r.start() == 0 && r.end() == 5 && text(r, 0) == "abcde"
+    r.push("fghij")
+    assert r.start() == 2 && r.end() == 10 && text(r, 2) == "cdefghij" && text(r, 7) == "hij"
+    r.push("0123456789ABCDEFGHIJ")
+    assert r.start() == 22 && r.end() == 30 && text(r, 22) == "CDEFGHIJ"
+    r.push("xy")
+    assert r.cap() == 8 && text(r, r.start()) == "EFGHIJxy" && text(r, r.end()) == ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot(mut r: Ring, part: [u8]) { for _i in 0u64..10000u64 { r.push(part) } }
+
+test "ring push allocates nothing" {
+    let r = Ring.new(4096)
+    hot(mut r, "some shell output, again and again")
+    assert r.end() == 340000 && r.start() == 335904
+}

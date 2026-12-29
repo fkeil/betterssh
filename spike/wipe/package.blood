@@ -1,0 +1,9 @@
+/// Does wiping survive the optimiser? Scans this process's own memory for the key.
+Package {
+    name: "wipe"
+    deps: [Dep { name: "evp", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["probe_*"]
+        linux: Link { c_sources: ["probe.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+}

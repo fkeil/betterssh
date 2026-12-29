@@ -1,0 +1,152 @@
+/// The loop shape Windows needs, in portable code: `std.sys.Poll` there watches sockets only, so a
+/// dedicated thread owns the PTY and wakes the socket loop through `std.sys.Waker`.
+/// Plain bytes, no frames, one connection: this proves the wake-up path, nothing else.
+namespace bssh.relay
+
+priv const T_CONN: u64 = 1
+priv const T_WAKE: u64 = 2
+
+/// What the PTY thread owns. Output goes to `out`, input arrives on `input`.
+linear struct Job {
+    program: str,
+    args: Vec<str>,
+    out: std.sync.Sink<std.bytes.Bytes>,
+    input: std.sync.Shared<std.sync.Channel<std.bytes.Bytes>>,
+    waker: std.sys.Waker,
+}
+
+priv fn pump(move j: Job) -> u32 needs { pty.PtySys, std.os.Libc } {
+    let Job { program, args, out, input, waker } = move j
+    let code: u32 = try {
+        let p = pty.Pty.spawn(program, args, pty.SpawnOptions.new(pty.WinSize.new(24, 80)))?
+        let r = try {
+            while !p.is_eof() {
+                let buf = std.bytes.Bytes.with_capacity(4096)
+                // On Windows this is PeekNamedPipe every 2 ms inside pkg/pty; on Linux it is poll(2).
+                let n = try { p.read_within(mut buf, std.time.millis(10))? } catch {
+                    std.sys.IoError { kind, path } => if kind == .TimedOut { 0 } else { fail std.sys.IoError { kind, path } }
+                }
+                if n > 0 {
+                    let _ = out.send(move buf)
+                    waker.wake()
+                }
+                while true {
+                    let got: Option<std.bytes.Bytes> = input.with { ch => match ch.try_recv() { .Ok(b) => .Some(b), .Err(_) => .None } }
+                    let .Some(b) = got else { break }
+                    p.write_all(b)?
+                }
+            }
+        }
+        let st = p.close()
+        r?
+        st.code() ?? 255
+    } catch { std.sys.IoError { .. } => 254 }
+    out.release()
+    waker.wake()
+    waker.release()
+    std.sync.Shared.release_with(move input) { move ch => std.sync.Channel.release(move ch) }
+    code
+}
+
+priv fn client(port: u16) -> bool needs { std.sys.Net } {
+    let win = std.os.target() is .Windows
+    let line = if win { "echo relay-%OS%\r\nexit 4\r\n" } else { "echo relay-$$((20+3)); exit 4\n" }
+    let want = if win { "relay-Windows_NT" } else { "relay-23" }
+    let seen = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, line)?
+        while std.sys.Net.recv(fd, mut seen)? > 0 {}
+    } catch { std.sys.IoError { .. } => () }
+    let b = seen.view_of()
+    b.find(0, b.len(), want) < b.len()
+}
+
+struct Tally { wakes: u64 = 0, turns: u64 = 0, sent: u64 = 0 }
+
+/// One `Poll` over a socket and the PTY thread's waker.
+priv fn serve(
+    fd: std.os.Fd,
+    mut p: std.sys.Poller,
+    out: std.sync.Channel<std.bytes.Bytes>,
+    input: std.sync.Shared<std.sync.Channel<std.bytes.Bytes>>,
+    mut t: Tally,
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: T_CONN }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let end = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < end {
+        t.turns += 1
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(1_000_000_000))?
+        for e in events {
+            if e.token.raw == T_WAKE { t.wakes += 1 }
+            if e.token.raw == T_CONN && (e.readable || e.hangup) {
+                let b = std.bytes.Bytes.new()
+                if std.sys.Net.recv(fd, mut b)? == 0 { return }
+                input.with { ch => { let _ = ch.try_send(b.clone()) } }
+            }
+        }
+        while true {
+            match out.try_recv() {
+                .Ok(b) => {
+                    std.sys.Net.send(fd, b.view_of())?
+                    t.sent += b.len()
+                }
+                .Err(.Empty) => break,
+                .Err(.Closed) => return,
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Threads } {
+    provide { std.os.Libc, pty.PtySys } {
+        try {
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            let port = std.sys.Net.local_port(l)?
+            let p = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut p) }
+            let waker = p.waker(std.sys.Token { raw: T_WAKE })?
+            defer waker.release()
+            let peer = std.sys.Thread.spawn(port) { move n => client(n) }
+            let fd = match move (try std.sys.Net.accept(l)) {
+                .Ok(got) => got,
+                .Err(e) => {
+                    if move peer is .Ok(h) { let _ = h.join() }
+                    fail e
+                }
+            }
+            let out = std.sync.Channel.new<std.bytes.Bytes>(64)
+            defer std.sync.Channel.release(move out)
+            let input = std.sync.Shared.new(std.sync.Channel.new<std.bytes.Bytes>(64))
+            let job = Job {
+                program: if std.os.target() is .Windows { "cmd.exe" } else { "/bin/sh" },
+                args: Vec.new<str>(), out: out.sink(), input: input.share(), waker: waker.share(),
+            }
+            let shell = std.sys.Thread.spawn(move job) { move j => pump(move j) }
+            let t = Tally {}
+            let r = try serve(fd, mut p, out, input, mut t)
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release_with(move input) { move ch => std.sync.Channel.release(move ch) }
+            let code = match move shell {
+                .Ok(h) => h.join(),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    let Job { out: sink, input: shared, waker: w, .. } = move arg
+                    sink.release()
+                    w.release()
+                    std.sync.Shared.release_with(move shared) { move ch => std.sync.Channel.release(move ch) }
+                    253
+                }
+            }
+            let seen = if move peer is .Ok(h) { h.join() } else { false }
+            r?
+            let good = seen && code == 4
+            let word = if good { "ok  " } else { "FAIL" }
+            std.sys.Stdio.eprintln("$word a thread owns the PTY and wakes the socket loop: exit $code, ${t.sent} bytes, ${t.wakes} wakes, ${t.turns} turns")
+            if good { 0 } else { 1 }
+        } catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("FAIL relay: $path: $kind"); 1 } }
+    }
+}

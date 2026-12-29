@@ -1,0 +1,18 @@
+/// Throwaway OpenSSL libcrypto shim for the bssh spike.
+Package {
+    name: "evp"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bssh_*"]
+        linux: Link {
+            c_sources: ["evp.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]
+            libs: ["crypto"]
+        }
+        windows: Link {
+            c_sources: ["evp.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["libcrypto"]
+        }
+    }
+}

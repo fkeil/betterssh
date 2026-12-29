@@ -1,0 +1,184 @@
+/// The shim against published vectors. RFC rows live in vectors_tests.blood (generated from the RFC
+/// text); SHA-256 rows are FIPS 180-4 examples; AES-256-GCM rows are GCM spec test cases 14 to 16.
+namespace evp
+
+priv fn hx(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+priv fn zeros(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n { v.push(0) }
+    v
+}
+
+priv fn check_x25519(k: str, u: str, want: str) needs { Sys } fails { Error, std.Malformed } {
+    let out: [u8; 32] = [0u8; 32]
+    x25519(hx(k)?, hx(u)?, mut out)?
+    assert hex(out) == want
+}
+
+priv fn check_dh(a: str, a_pub: str, b: str, b_pub: str, k: str) needs { Sys } fails { Error, std.Malformed } {
+    let out: [u8; 32] = [0u8; 32]
+    x25519_public(hx(a)?, mut out)?
+    assert hex(out) == a_pub
+    x25519_public(hx(b)?, mut out)?
+    assert hex(out) == b_pub
+    x25519(hx(a)?, hx(b_pub)?, mut out)?
+    assert hex(out) == k
+    x25519(hx(b)?, hx(a_pub)?, mut out)?
+    assert hex(out) == k
+}
+
+priv fn verdict(pk: [u8], m: [u8], sig: [u8]) -> Option<Error> needs { Sys } {
+    try { ed25519_verify(pk, m, sig)?; .None } catch { e => .Some(e) }
+}
+
+priv fn check_ed25519(seed: str, public: str, msg: str, sig: str) needs { Sys } fails { Error, std.Malformed } {
+    let pk: [u8; 32] = [0u8; 32]
+    ed25519_public(hx(seed)?, mut pk)?
+    assert hex(pk) == public
+    let m = hx(msg)?
+    let s: [u8; 64] = [0u8; 64]
+    ed25519_sign(hx(seed)?, m, mut s)?
+    assert hex(s) == sig
+    assert verdict(pk, m, s) == .None
+    s[0] = s[0] ^ 1
+    assert verdict(pk, m, s) == .Some(.BadTag)
+    s[0] = s[0] ^ 1
+    m.push(0)
+    assert verdict(pk, m, s) == .Some(.BadTag)
+}
+
+priv fn open_error(a: Aead, nonce: [u8], aad: [u8], mut b: [u8]) -> Option<Error> needs { Sys } {
+    try { a.open(nonce, aad, mut b)?; .None } catch { e => .Some(e) }
+}
+
+priv fn check_aead(alg: Alg, nonce: str, key: str, aad: str, plain: str, ct: str, tag: str) needs { Sys } fails { Error, std.Malformed } {
+    let n = hx(nonce)?
+    let ad = hx(aad)?
+    let sealer = Aead.sealer(alg, hx(key)?)?
+    defer sealer.close()
+    let opener = Aead.opener(alg, hx(key)?)?
+    defer opener.close()
+    // The same context twice: the key schedule must survive a nonce change.
+    for _round in 0u64..2u64 {
+        let b = hx("$plain$tag")?
+        let len = b.len()
+        for i in len - 16..len { b[i] = 0 }
+        sealer.seal(n, ad, mut b)?
+        assert hex(b) == "$ct$tag"
+        opener.open(n, ad, mut b)?
+        assert hex(b.view_of()[0..len - 16]) == plain
+    }
+    // One flipped bit anywhere (tag, body, additional data, nonce) is refused, and nothing leaks.
+    let good = hx("$ct$tag")?
+    let flips: [u64; 3] = [good.len() - 1, good.len() - 16, 0]
+    for at in flips {
+        let bad = good.clone()
+        bad[at] = bad[at] ^ 0x80
+        assert open_error(opener, n, ad, mut bad) == .Some(.BadTag)
+        assert hex(bad) == hex(zeros(bad.len()))
+    }
+    let other = n.clone()
+    other[11] = other[11] ^ 1
+    let b = good.clone()
+    assert open_error(opener, other, ad, mut b) == .Some(.BadTag)
+    let ad2 = ad.clone()
+    ad2.push(0)
+    let c = good.clone()
+    assert open_error(opener, n, ad2, mut c) == .Some(.BadTag)
+    // A failed open leaves the context usable.
+    let d = good.clone()
+    assert open_error(opener, n, ad, mut d) == .None
+}
+
+priv fn check_chacha(nonce: str, key: str, aad: str, plain: str, ct: str, tag: str) needs { Sys } fails { Error, std.Malformed } {
+    check_aead(.ChaCha20Poly1305, nonce, key, aad, plain, ct, tag)?
+}
+
+priv fn check_hkdf(ikm: str, salt: str, info: str, okm: str) needs { Sys } fails { Error, std.Malformed } {
+    let out = zeros(okm.len() / 2)
+    hkdf_sha256(hx(ikm)?, hx(salt)?, hx(info)?, mut out)?
+    assert hex(out) == okm
+}
+
+priv fn check_hmac(k: str, d: str, want: str) needs { Sys } fails { Error, std.Malformed } {
+    let out: [u8; 32] = [0u8; 32]
+    hmac_sha256(hx(k)?, hx(d)?, mut out)?
+    assert hex(out) == want
+}
+
+test "x25519 rfc7748" { provide { Sys } { x25519_rows()?; x25519_dh_rows()? } }
+
+test "x25519 refuses an all-zero shared secret" {
+    provide { Sys } {
+        let k: [u8; 32] = [7u8; 32]
+        let zero: [u8; 32] = [0u8; 32]
+        let out: [u8; 32] = [0u8; 32]
+        let refused = try { x25519(k, zero, mut out)?; false } catch { e => e == Error.Backend }
+        assert refused
+    }
+}
+
+test "ed25519 rfc8032 with tampering" { provide { Sys } { ed25519_rows()? } }
+
+test "chacha20-poly1305 rfc8439 in place with tampering" { provide { Sys } { chacha_rows()? } }
+
+test "aes-256-gcm in place with tampering" {
+    provide { Sys } {
+        let k = "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"
+        let p = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+        let c = "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+        let z = "0000000000000000000000000000000000000000000000000000000000000000"
+        check_aead(.Aes256Gcm, "000000000000000000000000", z, "", "00000000000000000000000000000000", "cea7403d4d606b6e074ec5d3baf39d18", "d0d1c8a799996bf0265b98b5d48ab919")?
+        check_aead(.Aes256Gcm, "cafebabefacedbaddecaf888", k, "", "${p}1aafd255", "${c}898015ad", "b094dac5d93471bdec1a502270e3cc6c")?
+        check_aead(.Aes256Gcm, "cafebabefacedbaddecaf888", k, "feedfacedeadbeeffeedfacedeadbeefabaddad2", p, c, "76fc6ece0f4e1768cddf8853bb2d551b")?
+    }
+}
+
+test "hkdf-sha256 rfc5869" { provide { Sys } { hkdf_rows()? } }
+test "hmac-sha256 rfc4231" { provide { Sys } { hmac_rows()? } }
+
+test "sha256 fips 180-4" {
+    provide { Sys } {
+        let out: [u8; 32] = [0u8; 32]
+        sha256("abc", mut out)?
+        assert hex(out) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        sha256("", mut out)?
+        assert hex(out) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+}
+
+test "random and constant-time compare" {
+    provide { Sys } {
+        let a: [u8; 32] = [0u8; 32]
+        let b: [u8; 32] = [0u8; 32]
+        random(mut a)?
+        random(mut b)?
+        assert hex(a) != hex(b)
+        assert ct_eq(a, a) && !ct_eq(a, b) && !ct_eq(a, a[0..31])
+        cleanse(mut a)
+        assert hex(a) == hex([0u8; 32])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot(s: Aead, o: Aead, mut b: [u8], rounds: u64) needs { Sys } fails { Error } {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0u64..rounds {
+        n[11] = i.to_u8()
+        s.seal(n, "header", mut b)?
+        o.open(n, "header", mut b)?
+    }
+}
+
+test "sealing and opening allocate nothing in Blood" {
+    provide { Sys } {
+        let k: [u8; 32] = [9u8; 32]
+        let s = Aead.sealer(.ChaCha20Poly1305, k)?
+        defer s.close()
+        let o = Aead.opener(.ChaCha20Poly1305, k)?
+        defer o.close()
+        let b = zeros(16400)
+        hot(s, o, mut b, 1000)?
+    }
+}
