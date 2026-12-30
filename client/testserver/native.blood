@@ -70,8 +70,9 @@ fn run_native(listener: i32, move setup: Setup, move host: keys.PrivateKey) need
     let v = Srv { setup, config, host: move host, peers: Vec.new_linear<Peer>(), lives: Vec.new_linear<Life>(), ids: 0 }
     defer v.close()
     while true {
-        v.turn()
-        v.wait(listener)
+        // What went out made room for more of what the sessions have queued.
+        let more = v.turn()
+        v.wait(listener, more)
     }
 }
 fn Srv.close(move v: Srv) needs { crypto.Sys } {
@@ -85,8 +86,8 @@ fn Srv.life(v: Srv, id: u64) -> Option<u64> {
     .None
 }
 
-/// Everything that can be done without waiting.
-fn Srv.turn(mut v: Srv) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+/// What can be done without waiting. True if something was sent.
+fn Srv.turn(mut v: Srv) -> bool needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
     let now = bssh.os.Os.now()
     for i in 0..v.peers.len_linear() {
         v.read(i, now)
@@ -103,12 +104,13 @@ fn Srv.turn(mut v: Srv) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
         // Nobody can come back to a session without channels, or after too long.
         if v.lives[k].lost_at is .Some(t) { if v.lives[k].tasks.len() == 0 || now >= t + v.setup.resume * 1000 || v.setup.bad == "forget" { v.lives[k].over = true } }
     }
-    for i in 0..v.peers.len_linear() { v.write(i, now) }
+    let moved = false
+    for i in 0..v.peers.len_linear() { if v.write(i, now) { moved = true } }
     let i = v.peers.len_linear()
     while i > 0 {
         i -= 1
         if v.peers[i].holder != .Leaving || (v.peers[i].tail.len() > 0 && now < v.peers[i].until) { continue }
-        let Peer { fd, conn, .. } = v.peers.swap_remove(i) catch { std.NotFound { .. } => { return } }
+        let Peer { fd, conn, .. } = v.peers.swap_remove(i) catch { std.NotFound { .. } => { return false } }
         bssh.os.Os.close(fd)
         conn.close()
     }
@@ -116,11 +118,12 @@ fn Srv.turn(mut v: Srv) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
     while k > 0 {
         k -= 1
         if !v.lives[k].over { continue }
-        let Life { s, tasks, id, .. } = v.lives.swap_remove(k) catch { std.NotFound { .. } => { return } }
+        let Life { s, tasks, id, .. } = v.lives.swap_remove(k) catch { std.NotFound { .. } => { return false } }
         for t in tasks { if t.pid > 0 { ssh2drive.os.Os.kill(t.pid, 1) }; for fd in t.fds { bssh.os.Os.close(fd) } }
         s.close()
         for i in 0..v.peers.len_linear() { if v.peers[i].holder == .Session(id) { v.leave(i, "") } }
     }
+    moved
 }
 /// The connection gets these last bytes and is closed.
 fn Srv.leave(mut v: Srv, i: u64, last: [u8]) needs { bssh.os.Os } {
@@ -149,23 +152,27 @@ fn Srv.read(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
         }
     }
 }
-fn Srv.write(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
+/// True if something was sent.
+fn Srv.write(mut v: Srv, i: u64, now: u64) -> bool needs { bssh.os.Os, crypto.Sys } {
     let fd = v.peers[i].fd
     let k: u64 = 0
-    if v.peers[i].holder is .Session(id) { let .Some(x) = v.life(id) else { return }; k = x }
+    if v.peers[i].holder is .Session(id) { let .Some(x) = v.life(id) else { return false }; k = x }
+    let moved = false
     while true {
         let n = match v.peers[i].holder {
-            .Conn => if v.peers[i].conn.output().len() == 0 { return } else { bssh.os.Os.write(fd, v.peers[i].conn.output()) },
-            .Session(_) => if v.lives[k].s.output().len() == 0 { return } else { bssh.os.Os.write(fd, v.lives[k].s.output()) },
-            .Leaving => if v.peers[i].tail.len() == 0 { return } else { bssh.os.Os.write(fd, v.peers[i].tail.view_range(0, v.peers[i].tail.len())) },
+            .Conn => if v.peers[i].conn.output().len() == 0 { return moved } else { bssh.os.Os.write(fd, v.peers[i].conn.output()) },
+            .Session(_) => if v.lives[k].s.output().len() == 0 { return moved } else { bssh.os.Os.write(fd, v.lives[k].s.output()) },
+            .Leaving => if v.peers[i].tail.len() == 0 { return moved } else { bssh.os.Os.write(fd, v.peers[i].tail.view_range(0, v.peers[i].tail.len())) },
         }
-        if n == bssh.os.AGAIN { return }
+        if n == bssh.os.AGAIN { return moved }
         match v.peers[i].holder {
-            .Conn => if n < 0 { v.peers[i].conn.lost(now); return } else { v.peers[i].conn.wrote(n.to_u64()) },
-            .Session(_) => if n < 0 { v.lives[k].s.lost(now); return } else { v.lives[k].s.wrote(n.to_u64()) },
+            .Conn => if n < 0 { v.peers[i].conn.lost(now); return moved } else { v.peers[i].conn.wrote(n.to_u64()) },
+            .Session(_) => if n < 0 { v.lives[k].s.lost(now); return moved } else { v.lives[k].s.wrote(n.to_u64()) },
             .Leaving => if n < 0 { v.peers[i].tail.clear() } else { v.peers[i].tail.consume(n.to_u64()) },
         }
+        moved = moved || n > 0
     }
+    moved
 }
 
 // One connection until its login.
@@ -435,7 +442,8 @@ priv fn work(mut s: native.session.ServerSession, mut t: Task) needs { bssh.os.O
     if t.said_eof { t.said_close = s.send(t.ch, .Close) }
 }
 
-fn Srv.wait(mut v: Srv, listener: i32) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+/// `more`: only looks, because there is something to do anyway.
+fn Srv.wait(mut v: Srv, listener: i32, more: bool) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
     let now = bssh.os.Os.now()
     let fds: Vec<i32> = [listener]
     let events: Vec<i32> = [bssh.os.READ]
@@ -461,7 +469,7 @@ fn Srv.wait(mut v: Srv, listener: i32) needs { bssh.os.Os, ssh2drive.os.Os, cryp
             if t.pid > 0 && t.fds[1] < 0 && t.fds[2] < 0 { end = std.num.min(end, now + 5) }
         }
     }
-    bssh.os.Os.poll(fds, mut events, (end - std.num.min(end, now)).to_i32() + 1)
+    bssh.os.Os.poll(fds, mut events, if more { 0 } else { (end - std.num.min(end, now)).to_i32() + 1 })
     let time = bssh.os.Os.now()
     if events[0] != 0 {
         let fd = ssh2drive.os.Os.accept(listener)

@@ -598,15 +598,25 @@ def damaged_bytes():
 def speed():
     """Against ordinary SSH with the same client. Not a measurement, but it would show a mistake."""
 
-    def bulk(home, port):
+    size = 200000000
+    (dir / "bulk").write_bytes(bytes(size))
+
+    def down(port):
         begun = time.time()
-        equal(len(run(home, "-p", port, "127.0.0.1", "head -c 200000000 /dev/zero", text=False, timeout=60)[0]), 200000000)
+        equal(len(run(home, "-p", port, "127.0.0.1", f"head -c {size} /dev/zero", text=False, timeout=60)[0]), size)
+        return time.time() - begun
+
+    def up(port):
+        begun = time.time()
+        equal(finish(begin(home, "-p", port, "127.0.0.1", "wc -c", input=dir / "bulk"))[0].strip(), b"%d" % size)
         return time.time() - begun
 
     # Its own server, because the other cases keep the common one busy.
     alone = server()
     home = home_for(alone, plain)
-    ordinary, own = min(bulk(home, plain) for _ in range(2)), min(bulk(home, alone) for _ in range(2))
+    # In turns, so that the rest of the machine disturbs both alike.
+    both = [[(way(plain), way(alone)) for _ in range(3)] for way in (down, up)]
+    best = [[min(t[i] for t in runs) for i in (0, 1)] for runs in both]
     took = {}
     for name, port in (("ordinary", plain), ("native", alone)):
         t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty raw -echo; echo go; exec cat").expect("go")
@@ -617,8 +627,11 @@ def speed():
             all_.append(time.time() - begun)
         t.send("\r~.").end(255)
         took[name] = sorted(all_)[100] * 1000
-    print(f"     200 MB: ordinary {200 / ordinary:.0f} MB/s, native {200 / own:.0f} MB/s; a key and back: {took['ordinary']:.2f} and {took['native']:.2f} ms")
-    equal((own < 3 * ordinary + 1, took["native"] < 3 * took["ordinary"] + 1), (True, True), f"{ordinary} {own} {took}")
+    for way, (ordinary, own) in zip(("down", "up"), best):
+        print(f"     200 MB {way}: ordinary {200 / ordinary:.0f} MB/s, native {200 / own:.0f} MB/s")
+    print(f"     a key and back: {took['ordinary']:.2f} and {took['native']:.2f} ms")
+    # At least 70 %, and some room for the noise of a busy machine.
+    equal([own * 0.7 < ordinary + 0.3 for ordinary, own in best] + [took["native"] < 3 * took["ordinary"] + 1], [True] * 3, f"{both} {took}")
 
 
 def setup():
