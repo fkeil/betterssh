@@ -122,8 +122,8 @@ def alive():
         d.wait("data 1 .*")
         d.do("offline", "cut")
         time.sleep(1)
-        rss = [int(re.search(r"VmHWM:\s+(\d+)", open("/proc/%d/status" % p).read())[1]) for p in s.role("=session")]
-        check("much output while nobody is there takes little memory", max(rss) < 60000, rss)
+        rss = [most_memory(p) for p in s.role("=session")]
+        check("much output while nobody is there takes little memory", 0 < max(rss) < 60000, rss)
         d.do("online")
         check("much output: all of it comes", d.wait("exit 1 0 ", 30) and len(d.data(1)) == 60000000, (len(d.data(1)), d.said[-3:]))
         d.quit()
@@ -353,6 +353,15 @@ def reserve():
         s.clear()
 
 
+def most_memory(pid):
+    """In kB; 0 for a process that has just ended."""
+    try:
+        found = re.search(r"VmHWM:\s+(\d+)", open("/proc/%d/status" % pid).read())
+        return int(found[1]) if found else 0
+    except OSError:
+        return 0
+
+
 def is_open(c):
     c.setblocking(False)
     try:
@@ -528,6 +537,8 @@ def kills():
                 way.cut()
                 d.do("wake")
                 eventually(lambda: len(way.pairs) > n)
+                eventually(lambda: s.role("=net"))
+                # So far that the bytes are through.
                 time.sleep(0.3)
                 hit = s.role("=net")
                 for p in hit:
@@ -561,8 +572,12 @@ def rules():
 
     def session():
         d = Drive(s)
+        d.wait("ready 0")
         d.do("methods")
-        d.login()
+        # The client asks nothing else before it has the answer.
+        d.wait("methods .*")
+        d.do("key")
+        d.wait("success .*")
         d.run("cat")
         d.wait("open 1")
         return d
@@ -570,7 +585,7 @@ def rules():
     def requests():
         d = session()
         d.do("list", "register", "mfa")
-        check("rules: the lists are empty, and keys are not taken", d.wait("register 3") and d.wait("mfa 0") and d.wait("list 0"), d.said)
+        check("rules: the lists are empty, and keys are not taken", eventually(lambda: {"register 3", "mfa 0", "list 0"} <= set(d.said)), d.said)
         d.do("rekey")
         d.type(1, "new keys")
         check("rules: goes on with new keys", d.has(1, b"new keys"), d.said)
