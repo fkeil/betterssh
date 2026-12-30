@@ -77,8 +77,8 @@ priv fn show(mut s: State) -> i32
 
 /// After an error the client's message must stay readable, so the list does not cover it before Enter is pressed. The terminal stays as it
 /// is: a line is read as any program reads one, and Ctrl-C ends bssh.
-priv fn wait_for_enter() -> bool needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bssh: press Enter for the host list.")
+priv fn wait_for_enter(place: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bssh: press Enter for $place.")
     let line = std.bytes.Bytes.new()
     (std.sys.Stdio.read_in(mut line) ?? 0) > 0
 }
@@ -111,7 +111,7 @@ pub fn run(me: bssh.plan.Local) -> u8
                 .Connect { arguments, name, session } => {
                     let status = start(arguments)
                     // Without an answer nobody is there any more.
-                    if status == 255 && !wait_for_enter() { return 255 }
+                    if status == 255 && !wait_for_enter("the host list") { return 255 }
                     let note = match told(s.paths.note) {
                         .Left { keeps, session: left } => {
                             note_left(s.paths.left, name, left, keeps)
@@ -136,11 +136,19 @@ pub fn run(me: bssh.plan.Local) -> u8
                             s.show_sessions(name, all)
                         }
                         _ => {
-                            if status == 255 && !wait_for_enter() { return 255 }
+                            if status == 255 && !wait_for_enter("the host list") { return 255 }
                             s.load()
                             s.note = Note { text: "$name: bssh could not ask for the sessions.${if status == 255 { " Its message is above the list: quit to read it again." } else { "" }}", tone: .Bad }
                         }
                     }
+                }
+                .Vault { arguments, act, name } => {
+                    // The command is said, so that it is known the next time.
+                    std.sys.Stdio.eprintln("bssh: bssh ${std.text.join(arguments, " ")}")
+                    let status = start(arguments)
+                    // What it said has to be read before the list covers it. Only a favourite that was changed says nothing more than the list.
+                    if !(act == .Favourite && status == 0) && !wait_for_enter("the vaults") { return 255 }
+                    s.after_vault(act, name, status)
                 }
                 _ => {}
             }

@@ -123,12 +123,45 @@ pub fn load_book(path: str) -> Book needs { Shelf } fails { Flaw } {
     }
 }
 
-/// How many vaults are registered. `.None`: the file cannot be used, and `bssh vault list` says why.
-pub fn count_vaults(path: str) -> Option<u64> needs { Shelf } {
+/// A vault as vaults.toml describes it, in the words that are shown. Its server and the keychain are not asked for any of it.
+pub struct Registered {
+    pub name: str
+    /// Its kind, as people call it.
+    pub kind: str = ""
+    /// The address as it was typed, or the file.
+    pub place: str = ""
+    /// The environment and the folder, where a vault has them.
+    pub folder: str = ""
+    /// Only this certificate authority counts for its server.
+    pub authority: str = ""
+    /// bssh has put its login into the keychain of this computer. Otherwise it is typed each time.
+    pub kept: bool = false
+    pub favourite: bool = false
+}
+
+/// The vaults that are registered, and why the file cannot be used if it cannot: `bssh vault list` says the same. Only what every kind of
+/// vault has is taken from it, so a new kind needs nothing here.
+pub fn read_vaults(path: str) -> (Vec<Registered>, str) needs { Shelf } {
     match move Shelf.read(path) {
-        .Bytes(text) => match try vault.base.Vaults.read(text) { .Ok(v) => .Some(v.all.len()), .Err(_) => .None },
-        .Missing => .Some(0),
-        _ => .None,
+        .Bytes(text) => match try vault.base.Vaults.read(text) {
+            .Ok(v) => {
+                let all: Vec<Registered> = []
+                for p in v.all {
+                    // A vault that is a file has no address, and its path is the file.
+                    let served = p.shown.len() > 0
+                    all.push(Registered {
+                        name: p.name.clone(), kind: p.kind.name(), place: if served { p.shown.clone() } else { p.path.clone() },
+                        folder: if served && p.path.len() > 0 { std.text.trim("${p.env} ${p.path}") } else { "" }, authority: match p.ca_file { .Some(f) => f.clone(), .None => "" },
+                        kept: p.login == .Keychain, favourite: v.favourite == .Some(p.name.clone()),
+                    })
+                }
+                (all, "")
+            }
+            .Err(e) => ([], e.text.clone()),
+        }
+        .Missing => ([], ""),
+        .Insecure => ([], "${vault.base.VAULTS_FILE} must be a plain file of yours, in a directory of yours, that nobody else can write to"),
+        .Unreadable => ([], "${vault.base.VAULTS_FILE} cannot be read, or is larger than 1 MiB"),
     }
 }
 

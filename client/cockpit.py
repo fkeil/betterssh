@@ -7,6 +7,9 @@ from rig import *
 
 sys.path.insert(0, str(root / "client" / "cockpit"))
 from window import *
+import vault as vaults
+
+cases.clear()  # Those of vault.py have their own run.
 
 
 def home_with(config="", known=None, book=None, **more):
@@ -452,16 +455,102 @@ def a_host_whose_key_is_in_a_vault():
     w.quit()
 
 
+def in_vaults(w):
+    """The page of the vaults is there, on the other screen."""
+    return w.until(lambda: 1049 in w.screen.modes and "Esc Hosts" in w.screen.line(w.screen.rows - 1), "the vaults")
+
+
+def back_to_vaults(w, *said):
+    """`bssh vault ...` has ended on the user's own screen, and what it said stays there until Enter."""
+    for text in said:
+        w.see(text)
+    w.see("bssh: press Enter for the vaults.").in_session()
+    in_vaults(w.key("\r"))
+    # A question of the next program is not one of this one.
+    w.at = len(w.out)
+    return w
+
+
+@case
+def the_vaults_and_what_bssh_vault_does_from_there():
+    """cli.md section 13: Tab shows the vaults as vaults.toml and hosts.toml describe them, and asks no server for it. A test, a new
+    vault, the favourite and a removal are `bssh vault ...` on the user's own screen, and the page says afterwards what the files say."""
+    vaults.vs.certificates(dir / "certs")
+    lab, more = vaults.infisical(), vaults.vaultwarden()
+    home = home_with(book=f'version = 1\n[host.web]\naddress = "127.0.0.1"\nport = {closed}\nuser = "anna"\nauth = "key"\ncredential = "infisical://lab/{lab.project}/prod/ssh/KEY_2"\n')
+    vaults.register(home, lab=lab)
+    toml = home / ".config" / "bssh" / "vaults.toml"
+    w = Window(home).in_list().see("Tab Vaults: 1")
+    in_vaults(w.key(TAB)).see("bssh  Vaults", "Tab Hosts", "╭─ Vaults ─", "╭─ lab ─", "Kind       Infisical", lab.url, "Folder     prod /ssh", "Trusts     only the authority in", "Login      typed each time",
+                               "Favourite  no", "Tested     not since the list was started", "Has the key of 1 host of the list", "+ Add vault").whole().shot("vaults")
+    equal((w.chosen(), lab.asked), ("lab", []), "the page asked the vault")
+    # A test: the command is named, the login is typed on the user's own screen, and the page keeps what it found.
+    w.key("\r").in_session().see("bssh: bssh vault test lab")
+    back_to_vaults(vaults.unlock(w, lab, "lab"), "lab: the certificate, the login and reading are fine")
+    w.see("lab: the certificate, the login and reading are fine.", "Tested     fine, just now").whole().shot("vaults-tested")
+    w.key("\x14").in_session()
+    # Ctrl-C at its question ends that program, not the list, and says nothing about the vault.
+    back_to_vaults(vaults.unlock(w, lab, "lab", secret="not the right one").expect("does not take the client").key("\x03"))
+    w.see("bssh vault: bssh was ended by Ctrl-C." if WINDOWS else "bssh vault: bssh was ended by signal 2.", "Tested     fine, just now")
+    w.key("\r").in_session()
+    back_to_vaults(vaults.unlock(w, lab, "lab", secret="not the right one").expect("does not take the client").expect(": ").key("\r"))
+    w.see("lab: the test did not pass. What bssh said is above the list: quit to read it again.", "Tested     failed, just now")
+    # A second vault is registered from here, and is the chosen one afterwards.
+    w.key("\x01").in_session().see("bssh: bssh vault add")
+    back_to_vaults(vaults.unlock(vaults.add_in(w, more, "home"), more, "home"), 'The vault "home" is registered.')
+    w.see("The vault home is registered.", "╭─ home ─", "Kind       Vaultwarden", more.url, "No host of the list has its key here.")
+    equal((w.chosen(), w.screen.text().count("Vaultwarden")), ("home", 2))
+    # The favourite says nothing that the page does not say, so nobody has to press Enter for it. The same key takes it back.
+    in_vaults(w.key("f").see("bssh: bssh vault favourite home")).see("The vault home is offered first for a new key from now on.", "Favourite  yes: offered first for a new key", "Vaultwarden  favourite")
+    has(text_of(toml), 'favourite = "home"')
+    # With 16 colours and with none the chosen vault is inverted, and its whole row is.
+    for env, name in (({"COLORTERM": "", "TERM": "xterm", **OTHER}, "vaults-16"), ({"NO_COLOR": "1"}, "vaults-no-colour")):
+        v = in_vaults(Window(home, env=env).in_list().key(TAB)).see("Vaultwarden  favourite")
+        equal(turned(v, f"{'►' if WINDOWS and 'TERM' in env else '▸'} home"), True, name)
+        v.shot(name).quit()
+    w.resize(20, 60).see("╭─ home ─", "Login typed each time, the favourite", "Tested not since the list was started").whole().shot("vaults")
+    w.resize(36, 120).see("Favourite  yes").whole()
+    in_vaults(w.key("f").see("bssh: bssh vault favourite --none")).see("No vault is the favourite any more.", "Favourite  no")
+    equal("favourite" in text_of(toml), False)
+    # The mouse chooses, and letters do nothing: what is pasted here by mistake starts no program.
+    w.click("lab  ").until(lambda: w.chosen() == "lab", "the click").key("atxr\x1b[200~f\r\x1b[201~").more(0.3)
+    equal((w.chosen(), "Esc Hosts" in w.screen.line(35), 1049 in w.screen.modes), ("lab", True, True), "a letter did something")
+    # A removal asks on the user's own screen, as `bssh vault remove` does.
+    w.key(DOWN).until(lambda: w.chosen() == "home", "the choice of home").click("Remove").in_session().see("bssh: bssh vault remove home").asked("(yes/no):").key("no\r")
+    back_to_vaults(w, "Everything is as it was").see("The vault home is still registered.")
+    w.key("\x12").in_session().asked("(yes/no):").key("yes\r")
+    back_to_vaults(w, 'The vault "home" is not registered any more.').see("The vault home is not registered any more. What is in it stays there.", "╭─ lab ─")
+    equal("[vault.home]" in text_of(toml), False)
+    # The help is for both pages, and closes to the one it was opened from; Tab and Esc lead back to the hosts.
+    in_vaults(w.key("?").see("╭─ Keys ─", "With the vaults, where the same keys are for a vault:").whole().key(" "))
+    w.key(TAB).in_list().see("Tab Vaults: 1").click("Vaults: 1")
+    in_vaults(w).click("Esc Hosts").in_list()
+    # The form of a host names its key and the vault, and has no field for it.
+    w.pick("web").key("\x05").see("Change a host in hosts.toml", "Key        in the vault lab", "Shown only.").whole().shot("form-key").key(ESC).gone("Change a host")
+    w.key("\x15").quit()
+
+    # Without a vault: what they are good for, and how one is added.
+    w = Window(home_with(book="version = 1\n")).in_list().see("Tab Vaults: none")
+    in_vaults(w.key(TAB)).see("No vaults yet.", "A vault keeps keys and passwords", "Ctrl+A  register one", "No vault chosen").whole().shot("vaults-none")
+    w.key("\r").see("No vault is registered yet. Ctrl+A adds one.")
+    w.resize(20, 60).see("No vault chosen").whole().shot("vaults-none")
+    for rows, cols in ((24, 80), (12, 40), (5, 20), (2, 10), (50, 200)):
+        w.resize(rows, cols).until(lambda: rows < 6 or "Hosts" in w.screen.line(rows - 1), f"the vaults at {cols}x{rows}")
+        if rows >= 6:
+            w.whole().shot("vaults-none")
+    w.quit()
+
+
 # --- sessions that go on without a client ---
 
 
 @case
 def the_keys_of_the_list_stop_no_shell():
     """A key of the list that is pressed a moment late, or by habit, lands in the shell of a session. After each of them the next command
-    still runs and is seen: Ctrl+G, Q, R, T, W, U, E, A, O and L. (Ctrl+S, which the list had for the sessions, stopped the output.)"""
+    still runs and is seen: Ctrl+G, Q, R, T, W, U, E, A, O and L, and Tab. (Ctrl+S, which the list had for the sessions, stopped the output.)"""
     port, _ = real_server()
     w = Window(home_with(f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n", [port]), "box").prompt()
-    for n, key in enumerate("\x07\x11\x12\x14\x17\x15\x05\x01\x0f\x0c"):
+    for n, key in enumerate("\x07\x11\x12\x14\x17\x15\x05\x01\x0f\x0c\t"):
         # Ctrl+R begins a search in what was typed before, and Ctrl+G leaves it.
         w.key(key + ("\x07" if key == "\x12" else "") + f"echo st''ill {n}\r").see(f"still {n}")
     w.key("exit\r").end(0)

@@ -4,6 +4,8 @@ namespace vault.base
 @derive(Copy, Eq, Show)
 pub enum Kind { Infisical, Vaultwarden, Keeper, Kdbx }
 pub fn Kind.scheme(k: Kind) -> str { match k { .Infisical => "infisical", .Vaultwarden => "vaultwarden", .Keeper => "ksm", .Kdbx => "kdbx" } }
+/// What people call it.
+pub fn Kind.name(k: Kind) -> str { match k { .Infisical => "Infisical", .Vaultwarden => "Vaultwarden", .Keeper => "Keeper", .Kdbx => "KeePass" } }
 
 @derive(Eq, Show)
 pub struct ResourceId {

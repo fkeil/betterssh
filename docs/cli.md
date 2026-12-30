@@ -490,8 +490,9 @@ directory that only the user can write to. On the right of a host: `session left
 **What it shows.** For the chosen host: user, address, port, the way through jump hosts, the key files that are there, whether an agent is
 asked, whether the server spoke bssh's protocol the last time, and the fingerprints in known_hosts. All of it is worked out by the code that
 `bssh host` runs, with the same files, and nothing connects anywhere. If `bssh host` would stop with an error, the list says that error.
-The first line says how many vaults are registered, and for a host whose key is in one (section 14) the list names that vault. No vault is asked
-for that. From 90 columns there are three panes, from 64 two, below that the list and a frame with
+The first line says how many vaults are registered, and Tab shows them (see **Vaults** below). For a host whose key is in one (section 14)
+the list names that vault, and so does the form that changes the host: there it is only shown, with the key files, in the order in which bssh
+tries them. No vault is asked for that. From 90 columns there are three panes, from 64 two, below that the list and a frame with
 a few lines about the chosen host, down to a few rows. What is opened (the keys, the form for a host, a question, the sessions) takes the place
 of the panes beside the list; the first line names it and the last line has its keys.
 
@@ -523,6 +524,7 @@ the panes.
 | Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
 | Ctrl+G | ask the chosen server for the sessions it keeps (section 10), and go into one |
 | Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
+| Tab | the vaults, and back to the hosts |
 | Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
 | Ctrl+L | read the files again |
 | Ctrl+U, Ctrl+W | empty the search, take its last word away |
@@ -551,6 +553,29 @@ The key is Ctrl+G because a key of the list is sometimes pressed a moment late, 
 does nothing else. Until 2026-12-30 it was Ctrl+S, which makes a terminal on Linux hold all output until Ctrl+Q, so the session looked dead.
 The list still takes Ctrl+S, and names it nowhere. (If a shell stands still after Ctrl+S: Ctrl+Q.)
 
+**Vaults.** Tab, or a click on `Vaults: N` in the first line, shows the vaults that are registered: name and kind, and for the chosen one
+the address, the folder, the certificate authority if only one counts, whether its login is in the keychain or typed each time, whether it is
+the favourite, and which hosts of the list have their key there. All of it is what `vaults.toml` and `hosts.toml` say. Opening the page asks
+no vault and no keychain, so it says nothing about what is stored in a vault or whether its server answers. Without a vault the page says
+what vaults are good for and how one is added. A `vaults.toml` that cannot be used is named with the reason, as `bssh vault list` gives it.
+
+| Key on that page | What it does |
+| --- | --- |
+| Up, Down, the wheel, a click | choose a vault |
+| Enter, Ctrl+T | `bssh vault test VAULT`: certificate, login and reading |
+| Ctrl+A | `bssh vault add` |
+| Ctrl+R | `bssh vault remove VAULT`, which asks before it does |
+| f | `bssh vault favourite VAULT`, or `--none` if it is the favourite already |
+| ? | the keys |
+| Tab, Esc | back to the hosts |
+
+Each of these leaves the list as a session does and runs that command as a program of its own, on the usual screen, after a line that names
+it (`bssh: bssh vault test lab`): it may ask for the login of the vault, and its questions and answers are its own. Then
+`bssh: press Enter for the vaults.` waits, so that what it said can be read; only a favourite that was changed comes back at once. The page
+reads the files again and says what they say now. What a test found is in no file, so the page keeps it until the list is left:
+`Tested  fine, 2 min ago`, or `failed`. Ctrl-C at a question ends that program and not the list. Add, test and remove have the keys that
+they have for a host. No other letter does anything there, so text that is pasted by mistake starts no program.
+
 The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
 reads it.
 
@@ -575,12 +600,14 @@ keys stops a shell there, and a test presses each of them in bash and sees the n
 | Ctrl+E, Ctrl+A | move to the end or the start of the line | vim scrolls a line; Ctrl+A adds one to the number under the cursor |
 | Ctrl+O | runs the line that is typed, like Enter | nano asks for a name to write to. On macOS and the BSDs a program that reads lines loses its output until Ctrl+O again; Linux has no such key |
 | Ctrl+L | clears the screen; the lines of before stay in the terminal | they paint again |
+| Tab | completes the word, or does nothing in an empty line; twice, it offers to list every command, and `n` declines | an editor writes a tab; vim jumps forward in its list of places |
 | Up, Down, Enter | the line of before, and Enter runs it | |
 
 Enter is the one that no choice of key can make harmless: in the list it connects, in a shell it runs what is typed, or with Up the command
 of before. The window's title says where one is (section 15).
 
-**Not there yet.** A view of the vaults: until then `bssh vault` does all of it (section 14).
+**Not there yet.** From the page of the vaults: saving a secret, a new key and bringing key files in, which are `bssh vault save` and
+`bssh vault keygen` (section 14). What only a vault's server knows is not on the page: how much is stored there, and whether the login may save.
 
 ## 14. Vaults
 
@@ -599,6 +626,8 @@ talks to them, what it checks and what each of them can see is in [vaults.md](va
 
 `--to VAULT` chooses the vault, and `--target user@host[:port]` says what it is for: what is saved carries the user and the host. A secret is never
 an argument. Everything that is saved is read back and compared before bssh says that it is there.
+
+In the list of hosts, Tab shows the registered vaults, and test, add, favourite and remove can be started from there (section 13).
 
 **The login of a vault** is kept in the system's keychain if there is one and the user wants that, otherwise it is typed each time.
 

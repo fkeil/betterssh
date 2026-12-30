@@ -175,8 +175,8 @@ class Window(Terminal):
         if rows < 10 or cols < 30:
             return None
         ends = [r for r in range(rows) if text[r][:1] in ("╰", "└")]
-        # Below the list the chosen host has a frame of its own where there is no room beside it.
-        want = 2 if cols < 64 and rows >= 16 and "Enter Connect" in text[rows - 1] else 1
+        # Below the list the chosen host has a frame of its own where there is no room beside it, and so has the chosen vault.
+        want = 2 if cols < 64 and rows >= 16 and ("Enter Connect" in text[rows - 1] or "Esc Hosts" in text[rows - 1]) else 1
         if text[1][:1] not in ("╭", "┌") or len(ends) != want:
             return f"{len(ends)} frames end at the left edge, not {want}"
         # The right edge of the first frame stands in one column, whatever the names are made of.

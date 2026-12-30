@@ -98,6 +98,7 @@ priv fn screen_name(s: State) -> str {
         .Type => "Connect to",
         .Remove => "Remove a host",
         .Sessions => "Sessions",
+        .Vaults => "Vaults",
     }
 }
 
@@ -125,6 +126,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>, now: u64) {
         if top { header(s, mut v, k, w) }
         v.row(width: .Fill, height: .fixed(high), gap: 1) { mut v =>
             if s.mode == .Help { help(s, mut v, k, w, high); return }
+            if s.mode == .Vaults { vaults(s, mut v, k, now, w, high, h >= 16); return }
             // Something that is open takes the place of the panes, and of the list too where both have no room.
             if s.mode != .List && w < MIDDLE { dialog(s, mut v, k, w, high); return }
             list(s, mut v, k, framed, now, first, high)
@@ -181,6 +183,14 @@ priv fn keys(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
             if w >= 40 { hint(mut v, k, "Up Down", "Choose", .Sessions) }
             hint(mut v, k, "Esc", "Close", .Close)
         }
+        .Vaults => {
+            hint(mut v, k, "Enter", "Test", .Vault(.Test))
+            hint(mut v, k, "${c}A", "Add", .Vault(.Add))
+            if w >= 46 { hint(mut v, k, "f", "Favourite", .Vault(.Favourite)) }
+            if w >= 58 { hint(mut v, k, "${c}R", "Remove", .Vault(.Remove)) }
+            if w >= 66 { hint(mut v, k, "?", "Help", .Help) }
+            hint(mut v, k, "Esc", "Hosts", .Close)
+        }
     }
 }
 
@@ -195,8 +205,11 @@ priv fn header(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
                 field_text(mut v, k, s.filter, "type a name", s.filter.len() > 0)
             }
         } else { v.spacer(.Fill, .fixed(1)) }
-        // There is no view of them yet, so nothing can be pressed.
-        if w >= 70 { v.text(match s.vaults { .Some(0) => "Vaults: none", .Some(n) => "Vaults: $n", .None => "Vaults: error" }, foreground: k.dim, dim: k.faint, background: k.bar) }
+        // How many vaults there are, and from the list the key that leads to them.
+        let count = match s.vaults { .Some(0) => "Vaults: none", .Some(n) => "Vaults: $n", .None => "Vaults: error" }
+        if s.mode == .Vaults { hint(mut v, k, "Tab", "Hosts", .Vaults) }
+            else if s.mode == .List && w >= 56 { hint(mut v, k, "Tab", count, .Vaults) }
+            else if w >= 70 { v.text(count, foreground: k.dim, dim: k.faint, background: k.bar) }
     }
 }
 
@@ -454,12 +467,13 @@ priv fn summary(s: State, mut v: tui.View<Msg>, k: Look, w: u16, high: u16, now:
 }
 
 /// The help: a key and what it does. Without a key the text is a sentence of its own; without text the line is free.
-priv const KEYS: [(str, str); 26] = [
+priv const KEYS: [(str, str); 30] = [
     ("letters", "search by name, address, user, group or tag"),
     ("Up Down PgUp PgDn", "choose a host; the wheel scrolls"),
     ("Enter", "connect, like `bssh host`; so does a double click"),
     ("Ctrl+O", "connect to a typed user@host"),
     ("Ctrl+G", "the sessions that the chosen server keeps for you"),
+    ("Tab", "the vaults that are registered, and back to the hosts"),
     ("Ctrl+A", "add a host to bssh's hosts.toml"),
     ("Ctrl+E", "change the chosen host there"),
     ("Ctrl+R", "remove it from there"),
@@ -470,6 +484,9 @@ priv const KEYS: [(str, str); 26] = [
     ("Shift+drag", "select text with the terminal, to copy it"),
     ("", "~/.ssh/config and known_hosts are read, never changed."),
     ("", ""),
+    ("", "With the vaults, where the same keys are for a vault:"),
+    ("Enter, Ctrl+A, Ctrl+R", "test the chosen vault, add one, remove it: bssh vault test, add, remove"),
+    ("f", "make it the favourite, which is offered first for a new key, or no longer"),
     ("", "In a session on a bssh server, not here:"),
     ("Ctrl+] d", "leave it running, and bssh says how to come back. Also Enter ~ d."),
     ("Ctrl+] s", "what the session is, and how to come back to it"),
@@ -565,7 +582,20 @@ priv fn form(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
             }
         }
         v.spacer(.Fill, .fixed(1))
-        v.text_untrusted(s.form.error, foreground: k.bad, wrap: true, width: .Fill)
+        if s.form.error.len() > 0 {
+            v.text_untrusted(s.form.error, foreground: k.bad, wrap: true, width: .Fill)
+            v.spacer(.Fill, .fixed(1))
+        }
+        // Which key bssh uses for the host as it is now, and from which vault. No field: a login or `bssh vault` puts a key into a vault.
+        if s.form.old.len() > 0 && s.detail.problem.len() == 0 {
+            let d: view Detail = s.detail
+            v.row(width: .Fill, gap: 1) { mut v =>
+                v.text(" ")
+                v.text("Key", width: .fixed(10), foreground: k.dim, dim: k.faint)
+                v.text_untrusted(if d.keys.len() == 0 { "no key file" } else { std.text.join(d.keys, ", then ") }, width: .Fill, wrap: true)
+            }
+            v.text("Shown only. bssh vault save key and bssh vault keygen put a key into a vault.", foreground: k.dim, dim: k.faint, wrap: true, width: .Fill)
+        }
     }
 }
 

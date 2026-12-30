@@ -22,6 +22,12 @@ pub enum Msg {
     PickSession(u64),
     /// Away with what is open on top of the list.
     Close,
+    /// To the vaults, or back to the hosts.
+    Vaults,
+    /// A click on this row of the vaults.
+    PickVault(u64),
+    /// `bssh vault ...` for the chosen vault.
+    Vault(VaultAct),
 }
 
 @derive(Copy, Eq, Show)
@@ -36,6 +42,8 @@ pub enum Mode {
     Remove,
     /// The sessions that a server keeps, to go into one.
     Sessions,
+    /// The vaults that are registered (`vaults.blood`).
+    Vaults,
 }
 
 /// Why the list is left.
@@ -46,6 +54,8 @@ pub enum Leave {
     Connect { arguments: Vec<str>, name: str, session: str },
     /// `bssh sessions` for this host.
     Sessions { arguments: Vec<str>, name: str },
+    /// `bssh vault ...`, and the vault that it is about, if it is about one.
+    Vault { arguments: Vec<str>, act: VaultAct, name: str },
 }
 
 /// How a line at the bottom is meant. It always says so in words as well.
@@ -97,8 +107,16 @@ pub struct State {
     pub book: Book = Book {}
     /// hosts.toml cannot be used. Then it is not written either.
     pub flaw: Option<Flaw> = .None
-    /// See [[count_vaults]].
+    /// How many vaults are registered. `.None`: vaults.toml cannot be used, and `vaults_flaw` says why.
     pub vaults: Option<u64> = .Some(0)
+    pub vaults_flaw: str = ""
+    pub registered: Vec<Registered> = []
+    /// The chosen vault.
+    pub vault_at: u64 = 0
+    /// What the tests of vaults found since the list was started.
+    pub tested: Vec<Tested> = []
+    /// What the help was opened from.
+    pub back: Mode = .List
     pub hosts: Vec<Host> = []
     /// The hosts that fit the filter, as places in `hosts`.
     pub shown: Vec<u64> = []
@@ -147,7 +165,7 @@ pub fn State.load(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let chosen = match s.chosen() { .Some(h) => h.name.clone(), .None => "" }
     s.flaw = .None
     s.book = load_book(s.paths.book) catch { e => { s.flaw = .Some(e); Book {} } }
-    s.vaults = count_vaults(s.paths.vaults)
+    s.load_vaults()
     s.hosts = gather(s.book.hosts, read_recent(s.paths.recent), read_left(s.paths.left, Shelf.now()), s.me)
     s.refilter(chosen)
 }
@@ -437,13 +455,23 @@ pub fn on_msg(mut s: State, msg: Msg) -> tui.Action needs { bssh.plan.Place, She
         .Remove => { if s.mode == .Remove { s.remove() } else { s.ask_remove() } }
         .Probe => s.probe(),
         .Type => { s.typed = if s.chosen() is .None { s.filter.clone() } else { "" }; s.mode = .Type }
-        .Help => { s.mode = if s.mode == .Help { .List } else { .Help }; s.help_top = 0 }
+        .Help => { s.open_help() }
+        .Vaults => { s.mode = if s.mode == .Vaults { .List } else { .Vaults } }
+        .PickVault(i) => { if s.mode == .Vaults && i < s.registered.len() { s.vault_at = i } }
+        .Vault(act) => { return s.vault_act(act) }
         .Quit => { s.leave = .Quit; return .Quit }
         .Field(i) => { if i < FIELDS.len() { s.form.at = i } }
         .Save => s.save_form(),
-        .Close => { s.mode = .List }
+        .Close => { s.mode = if s.mode == .Help { s.back } else { .List } }
     }
     .Redraw
+}
+/// The help, or away with it: back to what it was opened from.
+pub fn State.open_help(mut s: State) {
+    if s.mode == .Help { s.mode = s.back; return }
+    s.back = if s.mode == .Vaults { .Vaults } else { .List }
+    s.mode = .Help
+    s.help_top = 0
 }
 
 /// The text that a key types, if it types one.
@@ -497,9 +525,10 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
                     if code == terminal.KEY_DOWN || code == terminal.KEY_UP || code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP {
                         let page = s.help_room.to_i64()
                         s.help_scroll(if code == terminal.KEY_DOWN { 1 } else if code == terminal.KEY_UP { -1 } else if code == terminal.KEY_PAGE_DOWN { page } else { -page })
-                    } else { s.mode = .List }
+                    } else { s.mode = s.back }
                     .Redraw
                 }
+                .Vaults => s.key_in_vaults(code, mods),
                 .Form => s.key_in_form(code, mods),
                 .Type => {
                     if code == terminal.KEY_ESCAPE { s.mode = .List } else if code == terminal.KEY_ENTER { return on_msg(mut s, .Connect) } else { let _ = edit(mut s.typed, code, mods) }
@@ -521,7 +550,7 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
         .Mouse { kind, .. } => {
             if !(kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) { return .None }
             let by: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else { 3 }
-            match s.mode { .List => s.wheel(by), .Help => s.help_scroll(by), _ => { return .None } }
+            match s.mode { .List => s.wheel(by), .Help => s.help_scroll(by), .Vaults => s.move_vault(if by < 0 { -1 } else { 1 }), _ => { return .None } }
             .Redraw
         }
         .Paste { span } => {
@@ -572,7 +601,9 @@ priv fn State.key_in_list(mut s: State, code: u32, mods: u8) -> tui.Action needs
         else if is_ctrl(code, mods, 'g') || is_ctrl(code, mods, 's') { return on_msg(mut s, .Sessions) }
         else if is_ctrl(code, mods, 'l') { s.load(); say(mut s, "Read the files again.", .Plain) }
         // No host has a question mark in its name.
-        else if code == '?' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.mode = .Help; s.help_top = 0 }
+        else if code == '?' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.open_help() }
+        // No letter, so the search keeps all of them. In a shell it completes a word, or does nothing.
+        else if code == terminal.KEY_TAB { s.mode = .Vaults }
         else if code == '/' && s.filter.len() == 0 {}
         else if edit(mut s.filter, code, mods) { s.refilter(match s.chosen() { .Some(h) => h.name.clone(), .None => "" }) }
         else { return .None }

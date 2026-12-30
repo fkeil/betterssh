@@ -331,3 +331,116 @@ test "a key in a vault: the list names it, and never writes over what another bs
         assert s.vaults == .None
     }
 }
+
+priv const VAULTS_TEXT: str = "version = 1\nfavourite = \"home\"\n\n[vault.lab]\ntype = \"infisical\"\nurl = \"https://infisical.example.lan\"\nca_file = \"/home/me/ca.pem\"\nclient_id = \"c\"\nproject_id = \"p-1\"\nenv = \"prod\"\npath = \"/ssh\"\nlogin = \"keychain\"\n\n[vault.home]\ntype = \"vaultwarden\"\nurl = \"https://vw.example\"\nclient_id = \"user.1\"\ndevice_id = \"2\"\nlogin = \"prompt\"\n"
+priv const ONE_MORE: str = "\n[vault.work]\ntype = \"vaultwarden\"\nurl = \"https://work.example\"\nclient_id = \"user.2\"\ndevice_id = \"3\"\nlogin = \"prompt\"\n"
+
+/// What the list was left for, if that is `bssh vault ...`.
+priv fn vault_call(mut s: State) -> Vec<str> { match std.mem.replace(mut s.leave, .Stay) { .Vault { arguments, .. } => arguments, _ => [] } }
+priv fn picture(mut s: State, w: u16, h: u16) -> tui.TestApp<Msg> {
+    let app: tui.TestApp<Msg> = tui.TestApp.new_mono<Msg>(w, h)
+    let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+    app
+}
+
+test "the vaults: what the two files say about them, and bssh vault for everything else" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    let id = vault.base.ResourceId.parse("infisical://lab/p-1/prod/ssh/KEY_2")?
+    let book = vault.base.with_key(BOOK_TEXT, "deploy", "web1.example.lan", 2222, id)?
+    let files = ssh_files()
+    files.insert("/own/hosts.toml", book.clone())
+    provide { Files(files), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(bssh.plan.Local { own: "/own", ..me() }, Paths { vaults: "/own/vaults.toml", ..places() })
+        assert Shelf.write("/own/hosts.toml", book) && Shelf.write("/own/vaults.toml", VAULTS_TEXT)
+        s.load()
+        assert s.vaults == .Some(2) && picture(mut s, 120, 36).contains("Tab Vaults: 2")
+        // Tab leads there and back, and the favourite is the chosen one.
+        assert key(mut s, terminal.KEY_TAB, 0) == .Redraw && s.mode == .Vaults
+        let app = picture(mut s, 120, 36)
+        assert missing(app, ["bssh  Vaults", "Tab Hosts", "Vaultwarden", "https://vw.example", "typed each time", "yes: offered first for a new key", "No host of the list has its key here.", "not since the list was started", "Enter Test", "Ctrl+A Add", "f Favourite", "Ctrl+R Remove", "Esc Hosts"]) == ""
+        let _ = key(mut s, terminal.KEY_UP, 0)
+        app = picture(mut s, 120, 36)
+        assert missing(app, ["Infisical", "https://infisical.example.lan", "prod /ssh", "only the authority in /home/me/ca.pem", "in the keychain of this computer", "Has the key of 1 host of the list", "web1", "Favourite  no"]) == ""
+        // Below the others where there is no room beside them.
+        app = picture(mut s, 60, 20)
+        assert missing(app, ["Infisical  https://infisical.example.lan", "Login in the keychain of this computer", "Has the key of 1 host of the list", "Tested not since the list was started"]) == ""
+        // Letters do nothing there, so nothing that is pasted leads anywhere. Only the favourite has one.
+        typed(mut s, "atxr")
+        assert s.mode == .Vaults && vault_call(mut s).len() == 0
+        assert key(mut s, terminal.KEY_ENTER, 0) == .Quit && vault_call(mut s) == ["vault", "test", "lab"]
+        // What a test found is remembered, because no file says it.
+        s.after_vault(.Test, "lab", 0)
+        assert s.mode == .Vaults && s.note.text == "lab: the certificate, the login and reading are fine." && picture(mut s, 120, 36).contains("Tested     fine, just now")
+        assert key(mut s, 't', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "test", "lab"]
+        s.after_vault(.Test, "lab", 1)
+        assert s.note.tone == .Bad && s.note.text.starts_with("lab: the test did not pass.") && picture(mut s, 120, 36).contains("Tested     failed, just now") && s.tested.len() == 1
+        // The favourite: the same key gives it and takes it back, and the list says what the file says afterwards.
+        assert key(mut s, 'f', 0) == .Quit && vault_call(mut s) == ["vault", "favourite", "lab"]
+        s.after_vault(.Favourite, "lab", 1)
+        assert s.note.text.starts_with("The favourite is as it was.")
+        assert Shelf.write("/own/vaults.toml", std.text.replace(VAULTS_TEXT, "\"home\"", "\"lab\""))
+        s.after_vault(.Favourite, "lab", 0)
+        assert s.note.text == "The vault lab is offered first for a new key from now on." && chosen_vault(s) == "lab"
+        assert key(mut s, 'f', 0) == .Quit && vault_call(mut s) == ["vault", "favourite", "--none"]
+        assert Shelf.write("/own/vaults.toml", std.text.replace(VAULTS_TEXT, "favourite = \"home\"\n", ""))
+        s.after_vault(.Favourite, "lab", 0)
+        assert s.note.text == "No vault is the favourite any more."
+        // A new one is the chosen one afterwards.
+        assert key(mut s, 'a', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "add"]
+        s.after_vault(.Add, "", 1)
+        assert s.note.text == "No vault was added." && chosen_vault(s) == "lab"
+        assert Shelf.write("/own/vaults.toml", "$VAULTS_TEXT$ONE_MORE")
+        s.after_vault(.Add, "", 0)
+        assert s.note.text == "The vault work is registered." && chosen_vault(s) == "work" && s.vaults == .Some(3)
+        assert key(mut s, 'r', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "remove", "work"]
+        s.after_vault(.Remove, "work", 1)
+        assert s.note.text == "The vault work is still registered."
+        assert Shelf.write("/own/vaults.toml", VAULTS_TEXT)
+        s.after_vault(.Remove, "work", 0)
+        assert s.note.text == "The vault work is not registered any more. What is in it stays there." && s.vaults == .Some(2)
+        // Ended before its time: nothing is said about the vault.
+        s.after_vault(.Test, "home", 258)
+        assert s.note.tone == .Bad && s.note.text.starts_with("bssh vault: bssh was ended") && s.tested.len() == 1
+        // The help comes back to where it was opened, and the mouse chooses.
+        let _ = key(mut s, '?', 0)
+        assert s.mode == .Help && picture(mut s, 120, 36).contains("test the chosen vault, add one, remove it")
+        let _ = key(mut s, 'x', 0)
+        assert s.mode == .Vaults
+        assert on_msg(mut s, .PickVault(1)) == .Redraw && chosen_vault(s) == "home" && on_msg(mut s, .PickVault(7)) == .Redraw && chosen_vault(s) == "home"
+        assert on_msg(mut s, .Vault(.Test)) == .Quit && vault_call(mut s) == ["vault", "test", "home"]
+        let _ = key(mut s, terminal.KEY_ESCAPE, 0)
+        assert s.mode == .List && s.leave is .Stay
+
+        // The form of a host says which key it uses, and has no field for it.
+        typed(mut s, "web1")
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        app = picture(mut s, 120, 36)
+        assert s.mode == .Form && app.contains("Key        in the vault lab") && app.contains("Shown only.")
+        let _ = key(mut s, terminal.KEY_ESCAPE, 0)
+        let _ = key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.mode == .Form && !picture(mut s, 120, 36).contains("Shown only.")
+        let _ = key(mut s, terminal.KEY_ESCAPE, 0)
+
+        // No vault yet: what they are good for, and how one is added.
+        assert Shelf.write("/own/vaults.toml", "")
+        let _ = key(mut s, 'l', terminal.MOD_CTRL)
+        let _ = key(mut s, terminal.KEY_TAB, 0)
+        app = picture(mut s, 120, 36)
+        assert missing(app, ["No vaults yet.", "A vault keeps keys and passwords", "Ctrl+A  register one", "No vault chosen"]) == ""
+        assert key(mut s, terminal.KEY_ENTER, 0) == .Redraw && s.note.text == "No vault is registered yet. Ctrl+A adds one." && s.leave is .Stay
+        assert key(mut s, 'a', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "add"]
+        // A file that cannot be used: why, in the words of `bssh vault list`.
+        assert Shelf.write("/own/vaults.toml", "version = 1\n[vault.x]\ntype = \"infisical\"\nsecret = \"pasted\"\n")
+        let _ = key(mut s, 'l', terminal.MOD_CTRL)
+        app = picture(mut s, 120, 36)
+        assert s.vaults == .None && s.vaults_flaw == "vaults.toml line 4: bssh does not know \"secret\""
+        assert missing(app, ["vaults.toml is not used.", "vaults.toml line 4: bssh does not", " error "]) == "" && !app.contains("pasted")
+    }
+}
+/// The first of the texts that the picture does not have.
+priv fn missing(app: tui.TestApp<Msg>, texts: Vec<str>) -> str {
+    for t in texts { if !app.contains(t) { return t.clone() } }
+    ""
+}
+priv fn chosen_vault(s: State) -> str { match s.vault() { .Some(r) => r.name.clone(), .None => "" } }

@@ -322,7 +322,7 @@ priv fn accept(mut w: Way, question: str) -> bool needs { bssh.os.Os, crypto.Sys
     }
     false
 }
-priv fn type_name(k: vault.base.Kind) -> str { match k { .Infisical => "Infisical", .Vaultwarden => "Vaultwarden", .Keeper => "Keeper", .Kdbx => "KeePass" } }
+priv fn type_name(k: vault.base.Kind) -> str { k.name() }
 
 enum Goal { File, Vault(vault.base.Profile) }
 /// Where something new is to be kept. `file`: a file in ~/.ssh can be the place as well. Only one vault, or the favourite, is what Enter means.
