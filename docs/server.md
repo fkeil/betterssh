@@ -18,7 +18,9 @@ bssh-server -f ~/.config/bssh-server.conf
 
 ## 2. Install it next to a running sshd
 
-The server uses a port of its own, so `sshd` stays as it is and remains the way back in. Do all of this as root.
+The server uses a port of its own, so `sshd` stays as it is and remains the way back in. `./release.sh` makes
+`out/bssh-linux-x86_64.tar.gz`; `sudo sh install.sh` in it does all of the following with port 2222, and `sudo sh install.sh remove`
+takes it away again. By hand, as root:
 
 1. The program and an account that owns nothing. The processes that talk to strangers and that hold the host keys run as it.
 
