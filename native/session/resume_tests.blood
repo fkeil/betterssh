@@ -236,8 +236,8 @@ test "a net process that lies: forged frames, a second try, a foreign ticket, a 
             w.up(n1)?
             assert w.peers[n1].waits
             let t = w.peers[n1].ticket ?? Ticket { serial: 0 }
-            let state = w.peers[n1].conn.state_frame().to_vec()
-            let finished = w.peers[n1].conn.finished_frame().to_vec()
+            let state = w.peers[n1].conn.last().state.to_vec()
+            let finished = w.peers[n1].conn.last().finished.to_vec()
             match lie {
                 // The value itself, the client's recv_next, the header, another type of message.
                 0 => finished[20] = finished[20] ^ 1,
@@ -249,14 +249,14 @@ test "a net process that lies: forged frames, a second try, a foreign ticket, a 
             }
             if lie == 5 {
                 // The truth, but asked for the wrong handshake, and without waiting for the answer.
-                assert !w.sessions[0].resumption.finish(Ticket { serial: t.serial + 1 }, state, finished)?
-                assert !w.takes_over(t)?
+                assert w.sessions[0].resumption.finish(Ticket { serial: t.serial + 1 }, state, finished)? is .None
+                assert !w.takes_over(t)
                 // That spoilt it, so the truth no longer helps.
             }
-            assert !w.sessions[0].resumption.finish(t, state, finished)?
+            assert w.sessions[0].resumption.finish(t, state, finished)? is .None
             // One chance only.
-            assert !w.sessions[0].resumption.finish(t, w.peers[n1].conn.state_frame(), w.peers[n1].conn.finished_frame())?
-            assert !w.takes_over(t)?
+            assert w.sessions[0].resumption.finish(t, w.peers[n1].conn.last().state, w.peers[n1].conn.last().finished)? is .None
+            assert !w.takes_over(t)
             assert w.id() == id
         }
         // Nor can it raise the attempt that the client signed for: the numbers come from the bytes under the binder.

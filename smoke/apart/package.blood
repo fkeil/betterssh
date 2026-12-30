@@ -1,0 +1,8 @@
+/// For checks only: a client, a helper, a session process and three net processes, all of them real processes
+/// that reach each other over socketpairs. Linux only.
+Package {
+    name: "smoke.apart"
+    caps: [.Stdio]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "native", allow_ffi: true },
+        Dep { name: "native.session", allow_ffi: true }, Dep { name: "smoke.net", allow_ffi: true }]
+}

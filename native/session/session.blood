@@ -38,12 +38,18 @@ pub linear struct ServerSession {
     priv stream: native.Stream,
     priv pulse: native.Pulse,
     priv idle_timeout: u64,
+    priv grant: native.AuthSuccess,
+    /// Of the login.
+    priv round_trip: u64,
+    priv session_id: [u8; 40],
     priv stage: Stage,
     priv since: u64,
     /// 16 bytes, once the session exists.
     priv handle: Vec<u8>,
     priv seen: Option<native.Frame>,
     priv seen_from: u64,
+    /// The SessionAttach that waits, still in the link's buffer: nothing is read there until it has its answer.
+    priv attach: Option<native.Frame>,
     /// The CH_OPEN behind a `Created`.
     priv again: Option<native.Frame>,
     priv events: std.VecDeque<SessionEvent>,
@@ -51,14 +57,14 @@ pub linear struct ServerSession {
 
 /// A connection has logged in. `replay` is the size of the replay buffer in bytes.
 pub fn ServerSession.new(move a: native.Admitted, replay: u64, now: u64) -> ServerSession {
-    let (grant, round_trip) = (a.grant, a.round_trip)
+    let (grant, round_trip, session_id) = (a.grant, a.round_trip, a.session_id)
     let (link, pair) = a.into_parts()
     let idle_timeout = grant.idle_timeout.to_u64() * 1000
     let s = ServerSession {
         resumption: Resumption.new(move pair), link: move link, stream: native.Stream.new(.Server, replay),
-        pulse: native.Pulse.new(.Server, now, idle_timeout, 0), idle_timeout,
+        pulse: native.Pulse.new(.Server, now, idle_timeout, 0), idle_timeout, grant, round_trip, session_id,
         stage: if grant.flags & native.LOGIN_ENROL_ONLY != 0 { .EnrolOnly } else { .Select }, since: now, handle: Vec.new<u8>(), seen: .None,
-        seen_from: 0, again: .None, events: std.VecDeque.new<SessionEvent>(),
+        seen_from: 0, attach: .None, again: .None, events: std.VecDeque.new<SessionEvent>(),
     }
     s.pulse.sample(round_trip)
     move s
@@ -72,6 +78,8 @@ pub fn ServerSession.close(move s: ServerSession) needs { crypto.Sys } {
 
 /// The session's name, empty before it exists.
 pub fn ServerSession.handle(s: ServerSession) -> [u8] from { s } { s.handle }
+/// Of the connection that made this session (section 4.7): a key registration signs it (auth.md section A6.3).
+pub fn ServerSession.session_id(s: ServerSession) -> [u8; 40] { s.session_id }
 pub fn ServerSession.recv_next(s: ServerSession) -> u64 { s.stream.recv_next() }
 pub fn ServerSession.body(s: ServerSession) -> [u8] from { s } {
     if s.seen is .Some(f) { return s.link.body(f)[s.seen_from..] }
@@ -116,9 +124,9 @@ pub fn ServerSession.end(mut s: ServerSession, now: u64, code: native.Code) need
 /// said to its last checks (section 8.3 item 4); if not, the session ends with ACCESS_REVOKED on the new
 /// connection. Answers the old connection, with its Close still to be written, or `.None` if the handshake was
 /// dead and nothing changed.
-pub fn ServerSession.take_over(mut s: ServerSession, t: Ticket, now: u64, round_trip: u64, allowed: bool) -> Option<native.Link> needs { crypto.Sys } fails { crypto.Error } {
+pub fn ServerSession.take_over(mut s: ServerSession, t: Ticket, now: u64, round_trip: u64, allowed: bool) -> Option<native.Link> needs { crypto.Sys } {
     if !(s.stage is .Open | .Detached) { return .None }
-    let got = s.resumption.take_over(t)?
+    let got = s.resumption.take_over(t)
     let .Some(sw) = move got else { return .None }
     let Switch { reader, writer, peer_next } = move sw
     if s.stage == .Open { s.link.put_close(now, .Superseded, "") }
@@ -181,7 +189,7 @@ priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> 
             match (s.stage, m) {
                 (.EnrolOnly, _) => if !m.is_mfa() { fail .Protocol },
                 (.Select, .Detach) | (.Open, .Attach { .. }) => fail .Protocol,
-                (.Select, .Attach { .. }) => s.stage = .Attaching,
+                (.Select, .Attach { .. }) => { s.stage = .Attaching; s.attach = .Some(f) }
                 _ => (),
             }
             .Some(.Session)

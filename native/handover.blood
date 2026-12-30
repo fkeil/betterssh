@@ -1,0 +1,395 @@
+/// What the server's processes tell each other about a connection (section 8.2): one parcel per step, each with
+/// a layout of its own. Integers are big-endian.
+///
+///     u8 version (1) | u8 kind | u32 length of the content | content
+///
+///                    from        to          content                                              bytes, header included
+///     Login      1   net         session     what [[Admitted.pack_login]] says                    217 + unread + unsent
+///     Attach     2   session     session     the same and the SessionAttach                       247 + unread + unsent
+///     Ask        3   net         helper,     u16 suite, u16 group, u8 n, u8 count, banner,         14 + banner + hello
+///                                session     u16 count, ClientHello frame, client's key share         + 32 or 1216
+///     Verdict    4   session     helper      u8 status, u8 index                                    8
+///     Decision   5   helper      session     u8 decision                                            7
+///     Answer     6   session,    net         u8 status, u8 index, the server's key share            8, accepted 40 or 1128
+///                    helper                  if it accepted
+///     Hello      7   net         session     ServerHello frame                                     89 or 1177
+///     Keys       8   session     net         key and iv of c_hs, of s_hs, ResumeState, Finished   136
+///     Last       9   net         session     both frames opened, u32 round trip in ms              64
+///     NewId     10   session     helper      the next resume_id                                    22
+///     Recheck   11   helper      session     u8 whether section 8.3 item 4 allows it                7
+///     Result    12   session     net         u8 whether the session has the connection now          7
+///
+/// The source address, which section 8.2 lists for the ClientHello, is not in Ask: the helper has to take it from
+/// the socket or the listener, because `from=` depends on it and a net process could lie.
+///
+/// In this order a resume needs 3 to 12. A receiver always knows which kind comes next and takes no other, so a
+/// process cannot say what is not its part. Whoever gets something else, or a version it does not know, treats
+/// the sender as broken: no resume, no login. A session process can outlive an update of the server, so a
+/// layout never changes under its version.
+///
+/// Attach goes straight from one session process to the other, never through the helper, which must not see
+/// `resume_psk`. The code that opens Login and Attach is in `native.session`: a net process has none.
+namespace native
+
+priv const PARCEL_VERSION: u8 = 1
+priv const PARCEL_HEADER: u64 = 6
+
+@derive(Copy, Eq, Show)
+pub enum Parcel { Login, Attach, Ask, Verdict, Decision, Answer, Hello, Keys, Last, NewId, Recheck, Result }
+
+priv fn number(p: Parcel) -> u8 {
+    match p {
+        .Login => 1, .Attach => 2, .Ask => 3, .Verdict => 4, .Decision => 5, .Answer => 6, .Hello => 7, .Keys => 8, .Last => 9, .NewId => 10,
+        .Recheck => 11, .Result => 12,
+    }
+}
+/// The shortest and the longest content.
+priv fn sizes(p: Parcel) -> (u64, u64) {
+    match p {
+        .Login => (ADMITTED_LEN + LINK_LEN, ADMITTED_LEN + LINK_LEN + MAX_LOGIN_FRAME + SMALL_OUT),
+        .Attach => (ADMITTED_LEN + ATTACH_LEN + LINK_LEN, ADMITTED_LEN + ATTACH_LEN + LINK_LEN + FULL_IN + FULL_OUT),
+        .Ask => (8, 8 + 255 + MAX_HELLO + crypto.Group.X25519MlKem768.client_share_len()),
+        .Verdict => (2, 2),
+        .Answer => (2, 2 + crypto.Group.X25519MlKem768.server_share_len()),
+        .Hello => (hello_len(.X25519), hello_len(.X25519MlKem768)),
+        .Keys => (KEYS_LEN, KEYS_LEN),
+        .Last => (LAST_LEN, LAST_LEN),
+        .NewId => (16, 16),
+        .Decision | .Recheck | .Result => (1, 1),
+    }
+}
+
+/// A ClientHello frame.
+priv const MAX_HELLO: u64 = 2054
+priv const KEYS_LEN: u64 = 130
+priv const LAST_LEN: u64 = 58
+/// Header, `key || iv` and tag aside: a ResumeState and a Finished frame as the transcript has them.
+priv const STATE_FRAME: u64 = 15
+priv const FINISHED_FRAME: u64 = 39
+/// A ServerHello frame.
+priv fn hello_len(g: crypto.Group) -> u64 { HEADER_LEN + 45 + g.server_share_len() }
+
+/// Takes one parcel from a channel, however it is cut up, and never a byte behind it. A length is believed only
+/// after it was compared with the limits of the kind.
+pub linear struct Inbox {
+    priv kind: Parcel,
+    /// The header, then the content.
+    priv b: Secret,
+    priv have: u64,
+    priv in_content: bool,
+    priv bad: bool,
+}
+pub fn Inbox.new(kind: Parcel) -> Inbox { Inbox { kind, b: Secret.zeros(PARCEL_HEADER), have: 0, in_content: false, bad: false } }
+/// Where the channel's next bytes go; tell [[Inbox.filled]] how many came. Empty: nothing more to read.
+pub fn Inbox.room(mut i: Inbox) -> [u8] {
+    let end = i.b.bytes().len()
+    i.b.b.slice_mut(if i.bad { end } else { i.have }, end)
+}
+/// False if this is not such a parcel: close the channel.
+pub fn Inbox.filled(mut i: Inbox, n: u64) -> bool needs { crypto.Sys } {
+    i.have = std.num.min(i.have + n, i.b.bytes().len())
+    if i.bad || i.in_content || i.have < PARCEL_HEADER { return !i.bad }
+    let h = i.b.bytes()
+    let len = std.bytes.load_u32_be(h, 2).to_u64()
+    let (min, max) = sizes(i.kind)
+    if h[0] != PARCEL_VERSION || h[1] != number(i.kind) || len < min || len > max { i.bad = true; return false }
+    let old = std.mem.replace(mut i.b, Secret.zeros(len))
+    old.close()
+    i.have = 0
+    i.in_content = true
+    true
+}
+/// The content, once all of it is there.
+pub fn Inbox.content(i: Inbox) -> Option<[u8]> from { i } {
+    if i.in_content && i.have == i.b.bytes().len() { .Some(i.b.bytes()) } else { .None }
+}
+pub fn Inbox.close(move i: Inbox) needs { crypto.Sys } {
+    let Inbox { b, .. } = move i
+    b.close()
+}
+
+/// Writes a parcel into memory of exactly its size, so that nothing in it is copied by a buffer that grows.
+priv linear struct Pen { priv out: Secret, priv at: u64, priv good: bool }
+priv fn Pen.new(kind: Parcel, len: u64) -> Pen {
+    let (min, max) = sizes(kind)
+    let good = len >= min && len <= max
+    let p = Pen { out: Secret.zeros(PARCEL_HEADER + (if good { len } else { 0 })), at: 0, good }
+    p.put([PARCEL_VERSION, number(kind)])
+    p.u32(len)
+    move p
+}
+priv fn Pen.put(mut p: Pen, b: [u8]) {
+    let room = p.out.room()
+    if !p.good || b.len() > room.len() - p.at { p.good = false; return }
+    let _ = std.slice.copy_bytes(mut room[p.at..p.at + b.len()], b)
+    p.at += b.len()
+}
+priv fn Pen.u16(mut p: Pen, x: u16) { p.put([(x >> 8).to_u8(), x.to_u8()]) }
+priv fn Pen.u32(mut p: Pen, x: u64) { p.put([(x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8()]) }
+priv fn Pen.u64(mut p: Pen, x: u64) { p.u32(x >> 32); p.u32(x & 0xFFFF_FFFF) }
+/// `.None` if something did not fit or is missing.
+priv fn Pen.done(move p: Pen) -> Option<Secret> needs { crypto.Sys } {
+    let Pen { out, at, good } = move p
+    if !good || at != out.bytes().len() { out.close(); return .None }
+    .Some(move out)
+}
+
+// Login and Attach.
+
+/// Grant, round trip, `session_id`, `resume_id`, `resume_psk`.
+pub const ADMITTED_LEN: u64 = 108
+/// Of a SessionAttach.
+pub const ATTACH_LEN: u64 = 30
+/// What [[Link.write]] writes besides the bytes on their way.
+priv const LINK_LEN: u64 = 103
+/// The hard limits of section 10 for a sending key.
+priv const HARD_FRAMES: u64 = 0x100_0000
+priv const HARD_BYTES: u64 = 0x4000_0000
+
+priv fn Traffic.write(traffic: Option<Traffic>, mut p: Pen) {
+    if traffic is .Some(t) { if t.secret is .Some(s) { p.put(s.bytes()); return } }
+    p.good = false
+}
+/// Suite, both traffic secrets, counters, the age of the sending key in ms, whether a Rekey is owed, bytes read
+/// and not used, bytes to send and not written. The age, because a point in time could mean something else to
+/// the other process.
+priv fn Link.write(l: Link, mut p: Pen, now: u64) {
+    if l.shut || l.phase != .Open || l.role != .Server { p.good = false; return }
+    if l.reader is .Some(t) { p.u16(suite_id(t.alg)) }
+    Traffic.write(l.reader, mut p)
+    Traffic.write(l.writer, mut p)
+    p.u64(l.frames_in)
+    p.u64(l.frames_out)
+    p.u64(l.bytes_out)
+    p.u32(std.num.min(now.saturating_sub(l.key_since), 0xFFFF_FFFF))
+    p.put([bit(l.owes_rekey)])
+    for b in [l.unread(), l.output()] { p.u32(b.len()); p.put(b) }
+}
+/// The connection that [[Link.write]] wrote, in the process that goes on with it.
+pub fn Link.restore(b: [u8], now: u64) -> Option<Link> needs { crypto.Sys } {
+    let at: u64 = 0
+    let alg = suite_of(u16_at(b, mut at)?)?
+    let (from_client, from_server) = (take(b, mut at, HASH_LEN)?, take(b, mut at, HASH_LEN)?)
+    let (frames_in, frames_out, bytes_out) = (u64_at(b, mut at)?, u64_at(b, mut at)?, u64_at(b, mut at)?)
+    if frames_in > MAX_FRAMES_IN || frames_out > HARD_FRAMES || bytes_out > HARD_BYTES { return .None }
+    let age = u32_at(b, mut at)?.to_u64()
+    let owes_rekey = flag_at(b, mut at)?
+    let unread_len = u32_at(b, mut at)?.to_u64()
+    let unread = take(b, mut at, unread_len)?
+    let unsent_len = u32_at(b, mut at)?.to_u64()
+    let unsent = take(b, mut at, unsent_len)?
+    if at != b.len() || unread_len > FULL_IN || unsent_len > FULL_OUT { return .None }
+
+    let reader: Option<Traffic> = try Traffic.from_secret(alg, from_client, false)
+    let .Some(reader) = move reader else { return .None }
+    let writer: Option<Traffic> = try Traffic.from_secret(alg, from_server, true)
+    let .Some(writer) = move writer else { reader.close(); return .None }
+    let l = Link.new(.Server)
+    l.open_up()
+    l.read_with(.Open, move reader)
+    l.write_with(now.saturating_sub(age), move writer)
+    l.frames_in = frames_in
+    l.frames_out = frames_out
+    l.bytes_out = bytes_out
+    l.owes_rekey = owes_rekey
+    l.rx.copy_from_slice(0, unread, 0, unread_len)
+    l.end = unread_len
+    l.tx.push_bytes(unsent)
+    .Some(move l)
+}
+
+/// The Login parcel. Uses the connection up: a second process that sealed with these keys would use a nonce
+/// twice. `.None` if this is no connection right after its login.
+pub fn Admitted.pack_login(move a: Admitted, now: u64) -> Option<Secret> needs { crypto.Sys } { pack_admitted(move a, now, .Login, "") }
+/// The Attach parcel. `request`: the body of the SessionAttach frame.
+pub fn Admitted.pack_attach(move a: Admitted, now: u64, request: [u8]) -> Option<Secret> needs { crypto.Sys } {
+    let good = request.len() == ATTACH_LEN && SessionMsg.decode(request) is .Some(.Attach { .. })
+    if !good { a.close(); return .None }
+    pack_admitted(move a, now, .Attach, request)
+}
+priv fn pack_admitted(move a: Admitted, now: u64, kind: Parcel, request: [u8]) -> Option<Secret> needs { crypto.Sys } {
+    let p = Pen.new(kind, ADMITTED_LEN + request.len() + LINK_LEN + a.link.unread().len() + a.link.output().len())
+    let grant: Vec<u8> = Vec.new<u8>()
+    let said = AuthMsg.Success { grant: a.grant }
+    if !said.encode(mut grant) { p.good = false }
+    p.put(grant)
+    p.u32(std.num.min(a.round_trip, FINISHED_LIMIT))
+    p.put(a.session_id)
+    p.put(a.pair.id)
+    p.put(a.pair.psk())
+    p.put(request)
+    a.link.write(mut p, now)
+    a.close()
+    p.done()
+}
+
+// The steps of a resume. Every `unpack` gets the content.
+
+pub fn ResumeAsk.pack(a: ResumeAsk) -> Option<Secret> needs { crypto.Sys } {
+    if !a.is_sound() || a.banner.len() > 0xFF || a.hello.len() > MAX_HELLO { return .None }
+    let p = Pen.new(.Ask, 8 + a.banner.len() + a.hello.len() + a.share.len())
+    p.u16(suite_id(a.alg))
+    p.u16(group_id(a.group))
+    p.put([a.n, a.banner.len().to_u8()])
+    p.put(a.banner)
+    p.u16(a.hello.len().to_u16())
+    p.put(a.hello)
+    p.put(a.share)
+    p.done()
+}
+pub fn ResumeAsk.unpack(b: [u8]) -> Option<ResumeAsk> {
+    let at: u64 = 0
+    let alg = suite_of(u16_at(b, mut at)?)?
+    let group = group_of(u16_at(b, mut at)?)?
+    let n = u8_at(b, mut at)?
+    let banner = read8(b, mut at)?
+    let hello = read16(b, mut at)?
+    if hello.len() > MAX_HELLO { return .None }
+    let a = ResumeAsk { banner, hello, n, group, share: b[at..], alg }
+    if a.is_sound() { .Some(a) } else { .None }
+}
+
+/// What the session process says to a ClientHello.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// Not our identity, or a wrong binder: a full handshake follows and nothing changed here.
+    Unknown,
+    /// Our identity and a good binder, but not a higher attempt: `Close(BUSY)`, and nothing changed here.
+    Repeated,
+    Good { index: u8 },
+}
+pub fn Verdict.pack(v: Verdict) -> Option<Secret> needs { crypto.Sys } {
+    let p = Pen.new(.Verdict, 2)
+    p.put(match v { .Unknown => [0u8, 0], .Repeated => [1u8, 0], .Good { index } => [2u8, index] })
+    p.done()
+}
+pub fn Verdict.unpack(b: [u8]) -> Option<Verdict> {
+    if b.len() != 2 { return .None }
+    match (b[0], b[1]) { (0, 0) => .Some(.Unknown), (1, 0) => .Some(.Repeated), (2, 0) | (2, 1) => .Some(.Good { index: b[1] }), _ => .None }
+}
+
+/// What the helper makes of a good verdict: section 8.3, "Checks that decline".
+@derive(Copy, Eq, Show)
+pub enum Decision { GoOn, OptionsChanged, TooOld }
+pub fn Decision.pack(d: Decision) -> Option<Secret> needs { crypto.Sys } {
+    pack_byte(.Decision, match d { .GoOn => 0, .OptionsChanged => 1, .TooOld => 2 })
+}
+pub fn Decision.unpack(b: [u8]) -> Option<Decision> {
+    if b.len() != 1 { return .None }
+    match b[0] { 0 => .Some(.GoOn), 1 => .Some(.OptionsChanged), 2 => .Some(.TooOld), _ => .None }
+}
+
+/// What becomes of a [[ResumeAsk]]: call [[ServerConn.resume_declined]] and so on.
+@derive(Copy)
+pub enum ResumeAnswer {
+    Declined,
+    Busy,
+    Accepted { index: u8, share: [u8] },
+}
+pub fn ResumeAnswer.pack(a: ResumeAnswer) -> Option<Secret> needs { crypto.Sys } {
+    let head: [u8; 2] = [0, 0]
+    let share: [u8] = ""
+    match a { .Declined => (), .Busy => head[0] = 1, .Accepted { index, share: s } => { head = [2, index]; share = s } }
+    let p = Pen.new(.Answer, 2 + share.len())
+    p.put(head)
+    p.put(share)
+    p.done()
+}
+/// `group`: that of the ask.
+pub fn ResumeAnswer.unpack(b: [u8], group: crypto.Group) -> Option<ResumeAnswer> {
+    if b.len() < 2 { return .None }
+    let share = b[2..]
+    match (b[0], b[1]) {
+        (0, 0) => if share.len() == 0 { .Some(.Declined) } else { .None },
+        (1, 0) => if share.len() == 0 { .Some(.Busy) } else { .None },
+        (2, 0) | (2, 1) => if share.len() == group.server_share_len() { .Some(.Accepted { index: b[1], share }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `frame`: what [[ServerConn.resume_accepted]] answered.
+pub fn pack_hello(frame: [u8]) -> Option<Secret> needs { crypto.Sys } {
+    let p = Pen.new(.Hello, frame.len())
+    p.put(frame)
+    p.done()
+}
+/// The frame, unread: it is only hashed. `group`: that of the ask.
+pub fn unpack_hello(b: [u8], group: crypto.Group) -> Option<[u8]> {
+    let n = hello_len(group)
+    if b.len() == n && std.bytes.eq(b[0..HEADER_LEN], handshake_header(false, n - HEADER_LEN)) { .Some(b) } else { .None }
+}
+
+/// For [[ServerConn.resume_keys]].
+@derive(Copy)
+pub struct ResumeKeys {
+    /// `key || iv` of the client's handshake frames, then of the server's.
+    pub keys: [u8],
+    pub flight: Flight,
+}
+pub fn ResumeKeys.pack(k: ResumeKeys) -> Option<Secret> needs { crypto.Sys } {
+    if k.keys.len() != 2 * KEY_IV_LEN { return .None }
+    let p = Pen.new(.Keys, KEYS_LEN)
+    p.put(k.keys)
+    p.put(k.flight.state)
+    p.put(k.flight.finished)
+    p.done()
+}
+pub fn ResumeKeys.unpack(b: [u8]) -> Option<ResumeKeys> {
+    if b.len() != KEYS_LEN { return .None }
+    let (state, finished) = (b[88..97], b[97..130])
+    let mac: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut mac[0..], decode_finished(MSG_SERVER_FINISHED, finished)?)
+    .Some(ResumeKeys { keys: b[0..88], flight: Flight { state: encode_state(decode_state(state)?), finished: encode_finished(MSG_SERVER_FINISHED, mac) } })
+}
+
+/// The client's last two frames, opened, and how long they took. For `Resumption.finish`.
+@derive(Copy)
+pub struct LastFrames { pub state: [u8], pub finished: [u8], pub round_trip: u64 }
+/// `.None` if the client sent anything else than these two: close its connection.
+pub fn LastFrames.pack(l: LastFrames) -> Option<Secret> needs { crypto.Sys } {
+    if !l.is_sound() { return .None }
+    let p = Pen.new(.Last, LAST_LEN)
+    p.put(l.state)
+    p.put(l.finished)
+    p.u32(std.num.min(l.round_trip, FINISHED_LIMIT))
+    p.done()
+}
+pub fn LastFrames.unpack(b: [u8]) -> Option<LastFrames> {
+    if b.len() != LAST_LEN { return .None }
+    let l = LastFrames { state: b[0..STATE_FRAME], finished: b[STATE_FRAME..54], round_trip: std.bytes.load_u32_be(b, 54).to_u64() }
+    if l.is_sound() && l.round_trip <= FINISHED_LIMIT { .Some(l) } else { .None }
+}
+priv fn LastFrames.is_sound(l: LastFrames) -> bool {
+    l.state.len() == STATE_FRAME && std.bytes.eq(l.state[0..HEADER_LEN], handshake_header(true, STATE_LEN))
+        && decode_state(l.state[HEADER_LEN..]) is .Some(_)
+        && l.finished.len() == FINISHED_FRAME && std.bytes.eq(l.finished[0..HEADER_LEN], handshake_header(true, FINISHED_LEN))
+        && decode_finished(MSG_CLIENT_FINISHED, l.finished[HEADER_LEN..]) is .Some(_)
+}
+
+/// The id that the session will have after this resume. The helper has to refuse one that is in its table.
+pub fn pack_id(id: [u8; 16]) -> Option<Secret> needs { crypto.Sys } {
+    let p = Pen.new(.NewId, 16)
+    p.put(id)
+    p.done()
+}
+pub fn unpack_id(b: [u8]) -> Option<[u8; 16]> {
+    let id: [u8; 16] = [0u8; 16]
+    if b.len() != 16 { return .None }
+    let _ = std.slice.copy_bytes(mut id[0..], b)
+    .Some(id)
+}
+
+/// A `Recheck` or a `Result`.
+pub fn pack_flag(kind: Parcel, yes: bool) -> Option<Secret> needs { crypto.Sys } {
+    if kind is .Recheck | .Result { pack_byte(kind, bit(yes)) } else { .None }
+}
+pub fn unpack_flag(b: [u8]) -> Option<bool> {
+    let at: u64 = 0
+    let yes = flag_at(b, mut at)?
+    whole(b, at, yes)
+}
+priv fn pack_byte(kind: Parcel, x: u8) -> Option<Secret> needs { crypto.Sys } {
+    let p = Pen.new(kind, 1)
+    p.put([x])
+    p.done()
+}

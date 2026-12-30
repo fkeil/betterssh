@@ -78,7 +78,7 @@ pub enum ServerEvent {
     Resume,
     /// Have [[ServerConn.session_id]] signed with the host key of this id, then call [[ServerConn.signed]].
     Sign { alg: u8 },
-    /// Take [[ServerConn.state_frame]] and [[ServerConn.finished_frame]] to the session process, which decides.
+    /// Take [[ServerConn.last]] to the session process, which decides.
     /// This connection's part ends here.
     ResumeFinish,
     /// The handshake is complete and the login may start.
@@ -105,9 +105,8 @@ priv enum Stage {
     Ready,
     /// The caller works on an Auth message. What the client sent behind it stays unread until the answer.
     Deciding { on: AuthKind },
+    /// A prompt went out. The client answers every one, also one without questions (auth.md section A3.1).
     Dialog { n: u8 },
-    /// A prompt without questions went out; the next message is ours again.
-    Informed,
     Over,
 }
 @derive(Copy, Eq, Show)
@@ -115,7 +114,8 @@ priv enum AuthKind { Query, Methods, Login }
 
 priv const FIRST_BYTE_LIMIT: u64 = 10_000
 priv const HELLO_LIMIT: u64 = 10_000
-priv const FINISHED_LIMIT: u64 = 20_000
+/// No round trip can be longer.
+pub const FINISHED_LIMIT: u64 = 20_000
 priv const LOGIN_LIMIT: u64 = 120_000
 
 pub linear struct ServerConn {
@@ -199,14 +199,13 @@ pub fn ServerConn.ask(c: ServerConn, config: ServerConfig) -> Option<ResumeAsk> 
     let share = (if c.group == .X25519 { h.x25519 } else { h.hybrid })?
     .Some(ResumeAsk { banner: config.banner, hello: c.hello, n: r.n, group: c.group, share, alg: c.alg })
 }
-pub fn ServerConn.state_frame(c: ServerConn) -> [u8] from { c } { c.state_frame }
-pub fn ServerConn.finished_frame(c: ServerConn) -> [u8] from { c } { c.finished_frame }
-/// ServerFinished to ClientFinished, the first sample of section 7.3.
-pub fn ServerConn.round_trip(c: ServerConn) -> u64 { c.round_trip }
+/// The client's last two frames of a resume, and the round trip from ServerFinished to there: the first sample of
+/// section 7.3.
+pub fn ServerConn.last(c: ServerConn) -> LastFrames { LastFrames { state: c.state_frame, finished: c.finished_frame, round_trip: c.round_trip } }
 
 // The end.
 
-priv fn ServerConn.is_login(c: ServerConn) -> bool { c.stage is .Ready | .Deciding { .. } | .Dialog { .. } | .Informed }
+priv fn ServerConn.is_login(c: ServerConn) -> bool { c.stage is .Ready | .Deciding { .. } | .Dialog { .. } }
 
 priv fn ServerConn.finish_with(mut c: ServerConn, why: ServerEnd) needs { crypto.Sys } {
     if c.stage == .Over { return }
@@ -258,7 +257,7 @@ pub fn ServerConn.next(mut c: ServerConn, now: u64, config: ServerConfig) -> Opt
                     .Err(_) => c.drop_it(),
                 }
             }
-            .Ready | .Dialog { .. } | .Informed => {
+            .Ready | .Dialog { .. } => {
                 match try c.link.next() {
                     .Ok(.None) => return .None,
                     .Ok(.Some(f)) => match try c.login_frame(f) {
@@ -310,11 +309,13 @@ pub fn ServerConn.resume_repeated(mut c: ServerConn, now: u64) needs { crypto.Sy
     if c.stage == .Asking { c.over(now, .Busy) }
 }
 /// The session process took offer `index`; this is its key share. Answers the ServerHello frame, which it needs
-/// next.
+/// next. That process belongs to an account, so what it says is checked.
 pub fn ServerConn.resume_accepted(mut c: ServerConn, now: u64, index: u8, share: [u8]) -> Option<[u8]> from { c } needs { crypto.Sys } {
     if c.stage != .Asking { return .None }
-    let done: Option<()> = try c.put_server_hello(now, 0, index, share)
+    let offered = if ClientHello.decode(c.hello.view_of()[HEADER_LEN..]) is .Some(h) { if h.resume is .Some(r) { r.n } else { 0 } } else { 0 }
     c.stage = .Accepted
+    if index >= offered || share.len() != c.group.server_share_len() { c.drop_it(); return .None }
+    let done: Option<()> = try c.put_server_hello(now, 0, index, share)
     if done is .None { c.drop_it(); return .None }
     .Some(c.server_hello)
 }
@@ -481,8 +482,7 @@ pub fn ServerConn.reply(mut c: ServerConn, now: u64, m: AuthMsg) -> bool needs {
     let next: Stage = match (m, c.stage) {
         (.KeyOk { .. }, .Deciding { on: .Query }) | (.MethodsReply { .. }, .Deciding { on: .Methods }) => .Ready,
         (.Failure { .. }, .Deciding { on }) => if on == .Methods { return false } else { .Ready },
-        (.Failure { .. }, .Informed) => .Ready,
-        (.Prompt { n, .. }, .Deciding { on: .Login }) | (.Prompt { n, .. }, .Informed) => if n == 0 { .Informed } else { .Dialog { n } },
+        (.Prompt { n, .. }, .Deciding { on: .Login }) => .Dialog { n },
         _ => return false,
     }
     match try c.link.put_auth(now, m) {
@@ -497,9 +497,11 @@ pub linear struct Admitted {
     pub pair: Pair,
     pub grant: AuthSuccess,
     pub round_trip: u64,
+    /// Section 4.7. A key registration signs it (auth.md section A6.3).
+    pub session_id: [u8; 40],
 }
-pub fn Admitted.new(move link: Link, move pair: Pair, grant: AuthSuccess, round_trip: u64) -> Admitted {
-    Admitted { link: move link, pair: move pair, grant, round_trip }
+pub fn Admitted.new(move link: Link, move pair: Pair, grant: AuthSuccess, round_trip: u64, session_id: [u8; 40]) -> Admitted {
+    Admitted { link: move link, pair: move pair, grant, round_trip, session_id }
 }
 pub fn Admitted.close(move a: Admitted) needs { crypto.Sys } {
     let Admitted { link, pair, .. } = move a
@@ -515,13 +517,12 @@ pub fn Admitted.into_parts(move a: Admitted) -> (Link, Pair) {
 /// The login succeeded: queues AuthSuccess and gives the connection away. `.None` if there was no login to
 /// answer; the connection is closed then.
 pub fn ServerConn.admit(move c: ServerConn, now: u64, grant: AuthSuccess) -> Option<Admitted> needs { crypto.Sys } {
-    let fits = c.stage is .Deciding { on: .Login } | .Informed
-    if !fits || (try c.link.put_auth(now, .Success { grant })) != .Ok(true) { c.close(); return .None }
-    let ServerConn { link, secrets, pair, round_trip, .. } = move c
+    if !(c.stage is .Deciding { on: .Login }) || (try c.link.put_auth(now, .Success { grant })) != .Ok(true) { c.close(); return .None }
+    let ServerConn { link, secrets, pair, round_trip, session_id, .. } = move c
     if move secrets is .Some(s) { s.close() }
     let .Some(p) = move pair else { link.close(); return .None }
     link.open_up()
-    .Some(Admitted { link: move link, pair: move p, grant, round_trip })
+    .Some(Admitted { link: move link, pair: move p, grant, round_trip, session_id })
 }
 
 // Time (section 11.2).
@@ -531,7 +532,7 @@ pub fn ServerConn.deadline(c: ServerConn) -> Option<u64> {
         .FirstByte => .Some(c.accepted_at + FIRST_BYTE_LIMIT),
         .Hello => .Some(c.spoke_at + HELLO_LIMIT),
         .Asking | .Accepted | .Signing | .WaitFinished | .WaitState | .WaitResumeFinished | .Handed => .Some(c.accepted_at + FINISHED_LIMIT),
-        .Ready | .Deciding { .. } | .Dialog { .. } | .Informed => .Some(c.accepted_at + LOGIN_LIMIT),
+        .Ready | .Deciding { .. } | .Dialog { .. } => .Some(c.accepted_at + LOGIN_LIMIT),
         .Over => .None,
     }
 }

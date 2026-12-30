@@ -92,15 +92,20 @@ priv fn Both.server_side(mut b: Both, on_login: [u8] -> ()) needs { crypto.Sys }
                 let grant = native.AuthSuccess { max_channels: 10, resume_timeout: 60, replay_buffer: 0, idle_timeout: 90, flags: native.LOGIN_PASSWORD, failed_logins: 0 }
                 if conn.admit(b.now, grant) is .Some(a) {
                     on_login(a.pair.psk())
-                    b.sessions.push_linear(native.session.ServerSession.new(move a, 0, b.now))
-                    b.on_session = true
+                    let box = passed(.Login, a.pack_login(b.now))
+                    defer box.close()
+                    if native.session.open_login(box.content() ?? "", grant, b.now) is .Some(a) {
+                        b.sessions.push_linear(native.session.ServerSession.new(move a, 0, b.now))
+                        b.on_session = true
+                    }
                 }
             }
             .Resume => b.resume()?,
             .ResumeFinish => {
                 let .Some(t) = b.ticket else { return }
-                if b.sessions[0].resumption.finish(t, b.conn.state_frame(), b.conn.finished_frame())? {
-                    if b.sessions[0].take_over(t, b.now, b.conn.round_trip(), true)? is .Some(old) { old.close(); b.on_session = true }
+                let last = b.conn.last()
+                if b.sessions[0].resumption.finish(t, last.state, last.finished)? is .Some(_) {
+                    if b.sessions[0].take_over(t, b.now, last.round_trip, true) is .Some(old) { old.close(); b.on_session = true }
                 }
             }
             _ => (),
@@ -122,8 +127,28 @@ priv fn Both.resume(mut b: Both) needs { crypto.Sys } fails { crypto.Error } {
         let k = native.Secret.zeros(2 * native.KEY_IV_LEN)
         defer k.close()
         let next = b.sessions[0].recv_next()
-        if b.sessions[0].resumption.proceed(got.ticket, hello, next, mut k.room())? is .Some(flight) { b.conn.resume_keys(b.now, k.bytes(), flight) }
+        if b.sessions[0].resumption.proceed(got.ticket, hello, next, mut k.room())? is .Some(flight) {
+            let box = passed(.Keys, native.ResumeKeys { keys: k.bytes(), flight }.pack())
+            defer box.close()
+            if native.ResumeKeys.unpack(box.content() ?? "") is .Some(r) { b.conn.resume_keys(b.now, r.keys, r.flight) }
+        }
     } else { b.conn.resume_declined(b.now, b.config) }
+}
+
+/// A parcel as the process at the other end of a channel has it. Empty if there was none.
+pub fn passed(kind: native.Parcel, move parcel: Option<native.Secret>) -> native.Inbox needs { crypto.Sys } {
+    let box = native.Inbox.new(kind)
+    if move parcel is .Some(p) {
+        let at: u64 = 0
+        loop {
+            let room = box.room()
+            let n = pour(mut room, p.bytes()[at..])
+            if n == 0 || !box.filled(n) { break }
+            at += n
+        }
+        p.close()
+    }
+    move box
 }
 
 priv fn pour(mut room: [u8], b: [u8]) -> u64 {

@@ -182,38 +182,88 @@ pub fn World.admit(mut w: World, i: u64) needs { crypto.Sys } {
     if conn.admit(w.now, w.grant()) is .Some(a) {
         if w.sessions.len_linear() > 0 { let old = w.sessions.pop_linear() ?? { a.close(); return }; old.close() }
         for k in 0..w.peers.len_linear() { if w.peers[k].place == .Session { w.peers[k].place = .Gone; w.peers[k].down_ended = true } }
-        w.sessions.push_linear(ServerSession.new(move a, native.MIN_REPLAY, w.now))
-        w.peers[i].place = .Session
+        let box = carried(.Login, a.pack_login(w.now))
+        defer box.close()
+        if box.content() is .Some(b) {
+            if open_login(b, w.grant(), w.now) is .Some(a) {
+                w.sessions.push_linear(ServerSession.new(move a, native.MIN_REPLAY, w.now))
+                w.peers[i].place = .Session
+            }
+        }
     }
 }
+/// A parcel in the receiver's hands, after a way that cut it up. Empty if there was none.
+pub fn carried(kind: native.Parcel, move parcel: Option<native.Secret>) -> native.Inbox needs { crypto.Sys } {
+    let box = native.Inbox.new(kind)
+    if move parcel is .Some(p) {
+        let b = p.bytes()
+        let at: u64 = 0
+        while at < b.len() {
+            let room = box.room()
+            let n = pour(mut room, b[at..std.num.min(b.len(), at * 4 + 1)])
+            if n == 0 || !box.filled(n) { break }
+            at += n
+        }
+        p.close()
+    }
+    move box
+}
 
-/// Plays helper and session process for a ClientHello with a resume.
+/// Plays helper and session process for a ClientHello with a resume. Every step goes through its parcel.
 pub fn World.on_resume(mut w: World, i: u64) needs { crypto.Sys } fails { crypto.Error } {
     let now = w.now
     if w.sessions.len_linear() == 0 { w.peers[i].conn.resume_declined(now, w.config); return }
-    let .Some(ask) = w.peers[i].conn.ask(w.config) else { w.peers[i].conn.resume_declined(now, w.config); return }
-    let index = match w.sessions[0].resumption.check(ask)? {
-        .Unknown => { w.peers[i].conn.resume_declined(now, w.config); return }
-        .Repeated => { w.peers[i].conn.resume_repeated(now); return }
-        .Good { index } => index,
+    let packed: Option<native.Secret> = if w.peers[i].conn.ask(w.config) is .Some(a) { a.pack() } else { .None }
+    let asked = carried(.Ask, move packed)
+    defer asked.close()
+    let .Some(ask) = native.ResumeAsk.unpack(asked.content() ?? "") else { w.peers[i].conn.resume_declined(now, w.config); return }
+
+    let said = carried(.Verdict, w.sessions[0].resumption.check(ask)?.pack())
+    defer said.close()
+    let index: Option<u8> = match native.Verdict.unpack(said.content() ?? "") {
+        .Some(.Good { index }) => .Some(index),
+        .Some(.Repeated) => { w.refuse_resume(i, .Busy, ask.group); return }
+        _ => .None,
     }
-    if w.policy is .TooOld | .OptionsChanged {
-        let gone = w.sessions[0].resumption.decline(w.policy == .TooOld)
+    let .Some(index) = index else { w.refuse_resume(i, .Declined, ask.group); return }
+    let decision: native.Decision = match w.policy { .TooOld => .TooOld, .OptionsChanged => .OptionsChanged, _ => .GoOn }
+    let decided = carried(.Decision, decision.pack())
+    defer decided.close()
+    if native.Decision.unpack(decided.content() ?? "") != .Some(.GoOn) {
+        let gone = w.sessions[0].resumption.decline(decision == .TooOld)
         w.abort(gone)
-        w.peers[i].conn.resume_declined(now, w.config)
+        w.refuse_resume(i, .Declined, ask.group)
         return
     }
+
     let share = Vec.filled<u8>(ask.group.server_share_len(), 0)
     let got = w.sessions[0].resumption.accept(ask, mut share)?
     w.abort(got.aborted)
     w.peers[i].ticket = .Some(got.ticket)
-    let .Some(hello) = w.peers[i].conn.resume_accepted(now, index, share) else { return }
-    let hello = hello.to_vec()
+    let hello = carried(.Hello, w.answer_resume(i, .Accepted { index, share }, ask.group))
+    defer hello.close()
+    let .Some(frame) = native.unpack_hello(hello.content() ?? "", ask.group) else { return }
     let k = native.Secret.zeros(2 * native.KEY_IV_LEN)
     defer k.close()
     let next = w.sessions[0].recv_next()
-    if w.sessions[0].resumption.proceed(got.ticket, hello, next, mut k.room())? is .Some(flight) {
-        w.peers[i].conn.resume_keys(now, k.bytes(), flight)
+    if w.sessions[0].resumption.proceed(got.ticket, frame, next, mut k.room())? is .Some(flight) {
+        let keys = carried(.Keys, native.ResumeKeys { keys: k.bytes(), flight }.pack())
+        defer keys.close()
+        if native.ResumeKeys.unpack(keys.content() ?? "") is .Some(r) { w.peers[i].conn.resume_keys(now, r.keys, r.flight) }
+    }
+}
+pub fn World.refuse_resume(mut w: World, i: u64, a: native.ResumeAnswer, group: crypto.Group) needs { crypto.Sys } {
+    let hello = w.answer_resume(i, a, group)
+    if move hello is .Some(h) { h.close() }
+}
+/// The net process of connection `i` gets the answer to its ask. A Hello parcel comes back if it was accepted.
+pub fn World.answer_resume(mut w: World, i: u64, a: native.ResumeAnswer, group: crypto.Group) -> Option<native.Secret> needs { crypto.Sys } {
+    let box = carried(.Answer, a.pack())
+    defer box.close()
+    match native.ResumeAnswer.unpack(box.content() ?? "", group)? {
+        .Declined => { w.peers[i].conn.resume_declined(w.now, w.config); .None }
+        .Busy => { w.peers[i].conn.resume_repeated(w.now); .None }
+        .Accepted { index, share } => native.pack_hello(w.peers[i].conn.resume_accepted(w.now, index, share)?),
     }
 }
 /// Closes the connection of a handshake that had to make way.
@@ -225,14 +275,22 @@ pub fn World.abort(mut w: World, t: Option<Ticket>) {
 }
 pub fn World.on_finish(mut w: World, i: u64) needs { crypto.Sys } fails { crypto.Error } {
     let .Some(t) = w.peers[i].ticket else { return }
-    let state = w.peers[i].conn.state_frame().to_vec()
-    let finished = w.peers[i].conn.finished_frame().to_vec()
-    let good = w.sessions[0].resumption.finish(t, state, finished)?
-    if !good { w.peers[i].place = .Gone; w.peers[i].down_ended = true; return }
+    let last = carried(.Last, w.peers[i].conn.last().pack())
+    defer last.close()
+    let (next, round_trip): (Option<[u8; 16]>, u64) = if native.LastFrames.unpack(last.content() ?? "") is .Some(l) {
+        (w.sessions[0].resumption.finish(t, l.state, l.finished)?, l.round_trip)
+    } else { (.None, 0) }
+    let .Some(next) = next else { w.peers[i].place = .Gone; w.peers[i].down_ended = true; return }
+    let told = carried(.NewId, native.pack_id(next))
+    defer told.close()
+    let checked = carried(.Recheck, native.pack_flag(.Recheck, w.policy != .Revoked))
+    defer checked.close()
     w.server_output(i)
     let before = w.current()
-    let got = w.sessions[0].take_over(t, w.now, w.peers[i].conn.round_trip(), w.policy != .Revoked)?
+    let got = w.sessions[0].take_over(t, w.now, round_trip, native.unpack_flag(checked.content() ?? "") ?? false)
     if move got is .Some(old) {
+        // The helper's table was right, unless the session is over.
+        assert w.policy == .Revoked || w.sessions[0].resumption.id() is .None || w.sessions[0].resumption.id() == native.unpack_id(told.content() ?? "")
         if before != 0xFFFF {
             w.peers[before].down.push_bytes(old.output())
             w.peers[before].down_ended = true
@@ -447,8 +505,8 @@ pub fn World.intrude(mut w: World, b: [u8]) -> u64 needs { crypto.Sys } fails { 
     i
 }
 /// Whether the session lets this handshake have it.
-pub fn World.takes_over(mut w: World, t: Ticket) -> bool needs { crypto.Sys } fails { crypto.Error } {
-    let got = w.sessions[0].take_over(t, w.now, 0, true)?
+pub fn World.takes_over(mut w: World, t: Ticket) -> bool needs { crypto.Sys } {
+    let got = w.sessions[0].take_over(t, w.now, 0, true)
     if move got is .Some(old) { old.close(); return true }
     false
 }

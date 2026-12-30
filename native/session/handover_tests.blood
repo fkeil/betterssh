@@ -1,0 +1,262 @@
+/// The parcels that move a whole connection.
+namespace native.session
+
+priv const NOW: u64 = 10_000_000_000
+
+/// The content of a parcel, out of its box.
+priv fn unboxed(kind: native.Parcel, move p: Option<native.Secret>) -> Vec<u8> needs { crypto.Sys } {
+    let box = carried(kind, move p)
+    defer box.close()
+    (box.content() ?? "").to_vec()
+}
+/// A login whose connection is busy in every way: a frame read in part, frames not written, counters that moved,
+/// new keys in both directions.
+priv fn busy_login(alg: crypto.Alg) -> (Vec<u8>, native.Link) needs { crypto.Sys } fails { crypto.Error, native.Fault } {
+    let (a, l) = login(alg, 0)?
+    errdefer l.close()
+    errdefer a.close()
+    for i in 0..3u8 { l.put(0, .Session, 0, [i])? }
+    l.rekey(0, true)?
+    l.put(0, .Session, 0, "a frame that arrives in two parts")?
+    let out = l.output()
+    let room = a.link.room()
+    let n = out.len() - 7
+    let _ = std.slice.copy_bytes(mut room[0..n], out[0..n])
+    a.link.filled(n)
+    l.wrote(n)
+    for _ in 0..3u32 { a.link.next()? }
+    let rekey = a.link.next()?
+    if rekey is .Some(f) { a.link.rekeyed(f)? }
+    a.link.put(NOW - 5000, .Session, 0, "not written yet")?
+    (unboxed(.Login, a.pack_login(NOW)), move l)
+}
+
+test "login: the connection goes on in the other process where it stopped" {
+    provide { crypto.Sys } {
+        for alg in [crypto.Alg.ChaCha20Poly1305, .Aes256Gcm] {
+            let (b, l) = busy_login(alg)?
+            defer l.close()
+            assert b.len() == 211 + (6 + 33 + 16 - 7) + (7 + 16 + 6 + 15 + 16)
+            let a = open_login(b, grant_with(0), NOW)
+            let .Some(a) = move a else { assert false; return }
+            defer a.close()
+            assert a.round_trip == 50 && a.grant == grant_with(0) && a.session_id == native.session_id([0u8; 32])
+            // The rest of the client's frame.
+            let room = a.link.room()
+            let n = std.slice.copy_bytes(mut room[0..7], l.output())
+            a.link.filled(n)
+            l.wrote(n)
+            let f = a.link.next()?
+            assert f is .Some(f) && std.bytes.eq(a.link.body(f), "a frame that arrives in two parts")
+            // The unwritten frames, then one of the new process.
+            a.link.put(NOW, .Session, 0, "new")?
+            let room = l.room()
+            let out = a.link.output()
+            let _ = std.slice.copy_bytes(mut room[0..out.len()], out)
+            l.filled(out.len())
+            let f = l.next()?
+            assert f is .Some(f) && f.kind == .Rekey
+            if f is .Some(f) { l.rekeyed(f)? }
+            let f = l.next()?
+            assert f is .Some(f) && std.bytes.eq(l.body(f), "not written yet")
+            let f = l.next()?
+            assert f is .Some(f) && std.bytes.eq(l.body(f), "new")
+        }
+    }
+}
+
+/// Offsets into the content.
+priv const AT_LINK: u64 = 108
+
+test "login: nothing is taken from a net process that lies" {
+    provide { crypto.Sys } {
+        let (b, l) = busy_login(.ChaCha20Poly1305)?
+        l.close()
+        // The grant is the helper's: neither a better login nor one without its enrolment.
+        for granted in [grant_with(8), grant_with(2)] { assert !opens(b, granted) }
+        // Where, what, whether it still opens.
+        for (at, x, good) in [
+            // Not a grant; flags; the round trip in ms; the session id's prefix and the rest of it.
+            (0u64, 3u8, false), (13, 1, false), (18, 0x4D, true), (18, 0x4F, false), (17, 1, false), (20, 0x63, false), (27, 1, false), (59, 9, true),
+            // Ids and secrets are what they are.
+            (60, 9, true), (76, 9, true),
+            // Suite; frames read, sent and bytes sent beyond the limits; the age may be anything; the flag may not.
+            (AT_LINK + 1, 2, true), (AT_LINK + 1, 0, false), (AT_LINK + 1, 3, false), (AT_LINK, 1, false),
+            (AT_LINK + 66, 1, false), (AT_LINK + 70, 3, false), (AT_LINK + 70, 1, true),
+            (AT_LINK + 74, 1, false), (AT_LINK + 78, 1, false), (AT_LINK + 79, 0xFF, true),
+            (AT_LINK + 82, 1, false), (AT_LINK + 86, 0x3F, true), (AT_LINK + 86, 0x41, false),
+            (AT_LINK + 90, 0xFF, true), (AT_LINK + 94, 1, true), (AT_LINK + 94, 2, false),
+            // Lengths that do not fit what follows.
+            (AT_LINK + 95, 1, false), (AT_LINK + 98, 0, false),
+        ] {
+            let c = b.clone()
+            c[at] = x
+            assert (at, opens(c, grant_with(0))) == (at, good)
+        }
+        for n in 0..b.len() { assert !opens(b.view_of()[0..n], grant_with(0)) }
+        b.push(0)
+        assert !opens(b, grant_with(0))
+        // Counters of 2^64 - 1 and lengths of 2^32 - 1.
+        let c = Vec.filled<u8>(b.len(), 0xFF)
+        c.copy_from_slice(0, b, 0, AT_LINK + 66)
+        assert !opens(c, grant_with(0))
+    }
+}
+priv fn opens(b: [u8], granted: native.AuthSuccess) -> bool needs { crypto.Sys } {
+    let a = open_login(b, granted, NOW)
+    if move a is .Some(a) { a.close(); return true }
+    false
+}
+
+test "login: only a connection that has logged in, and is not over, is handed on" {
+    provide { crypto.Sys } {
+        for how in 0..3u32 {
+            let (a, l) = login(.Aes256Gcm, 0)?
+            l.close()
+            errdefer a.close()
+            match how {
+                0 => a.link.shut(),
+                // The handshake's keys come without their secrets.
+                1 => a.link.write_with(0, native.Traffic.from_key(.Aes256Gcm, Vec.filled<u8>(native.KEY_IV_LEN, 1), true)?),
+                _ => (),
+            }
+            let p = a.pack_login(NOW)
+            assert (p is .Some(_)) == (how == 2)
+            if move p is .Some(p) { p.close() }
+        }
+    }
+}
+
+priv fn attach_bytes() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    let m = native.SessionMsg.Attach { handle: "0123456789abcdef", force: true, window: 9, cols: 80, rows: 24, xpixel: 0, ypixel: 0 }
+    assert m.encode(mut b)
+    move b
+}
+
+/// From a session that was asked for another one, and its `resume_id`. Behind the request there is a List that
+/// waits for the answer.
+priv fn attach_parcel() -> (Vec<u8>, Option<[u8; 16]>) needs { crypto.Sys } fails { crypto.Error, native.Fault } {
+    let h = hand(0)?
+    let Hand { s, l } = move h
+    defer l.close()
+    errdefer s.close()
+    let id = s.resumption.id()
+    l.put(0, .Session, 0, attach_bytes())?
+    l.put(0, .Session, 0, "\x01")?
+    let room = s.room()
+    let n = std.slice.copy_bytes(mut room[0..l.output().len()], l.output())
+    s.filled(n)
+    assert s.next(5) == .Some(.Session)
+    assert s.next(5) is .None
+    (unboxed(.Attach, s.hand_over(5)), id)
+}
+
+test "attach: the connection, its credentials and the request reach the other session's process" {
+    provide { crypto.Sys } {
+        let (b, id) = attach_parcel()?
+        assert b.len() == 241 + 23
+        assert attach_request(b) is .Some(.Attach { handle, force: true, window: 9, .. }) && std.bytes.eq(handle, "0123456789abcdef")
+        let a = open_attach(b, grant_with(0), 7)
+        let .Some(a) = move a else { assert false; return }
+        defer a.close()
+        assert id == .Some(a.pair.id) && a.round_trip == 50
+        let f = a.link.next()?
+        assert f is .Some(f) && f.kind == .Session && std.bytes.eq(a.link.body(f), "\x01")
+
+        // Not a login, not for a connection that has to enrol first, not another request, and nothing cut off.
+        assert !opens(b, grant_with(0))
+        let none = open_attach(b, grant_with(8), 7)
+        if move none is .Some(a) { a.close(); assert false }
+        for (at, x) in [(108u64, 1u8), (108, 6), (125, 2)] {
+            let c = b.clone()
+            c[at] = x
+            let none = open_attach(c, grant_with(0), 7)
+            if move none is .Some(a) { a.close(); assert false }
+        }
+        let c = b.clone()
+        c[13] = 8
+        let none = open_attach(c, grant_with(8), 7)
+        if move none is .Some(a) { a.close(); assert false }
+        // An MfaEnrolStart is as long as a SessionAttach if its ticket has 28 bytes.
+        let c = b.clone()
+        c[108] = 0x0E
+        c[109] = 28
+        let none = open_attach(c, grant_with(0), 7)
+        if move none is .Some(a) { a.close(); assert false }
+        for n in 0..b.len() {
+            let none = open_attach(b.view_of()[0..n], grant_with(0), 7)
+            if move none is .Some(a) { a.close(); assert false }
+        }
+    }
+}
+
+test "attach: a session that was not asked for one hands nothing over" {
+    provide { crypto.Sys } {
+        let h = hand(0)?
+        let Hand { s, l } = move h
+        l.close()
+        let p = s.hand_over(5)
+        assert p is .None
+        if move p is .Some(p) { p.close() }
+        for request in ["", "\x01", "\x06"] {
+            let (a, l) = login(.Aes256Gcm, 0)?
+            l.close()
+            let p = a.pack_attach(5, std.bytes.of_str(request))
+            assert p is .None
+            if move p is .Some(p) { p.close() }
+        }
+    }
+}
+
+test "attach: as many bytes on their way as the buffers hold, and not one more" {
+    provide { crypto.Sys } {
+        let (b, _) = attach_parcel()?
+        for (unread, unsent, good) in [(65676u32, 131072u32, true), (65677, 0, false), (65677, 131071, false), (0, 131073, false), (196748, 0, false)] {
+            let c = b.view_of()[0..native.ADMITTED_LEN + native.ATTACH_LEN + 95].to_vec()
+            for n in [unread, unsent] {
+                c.push_u32_be(n)
+                c.push_bytes(Vec.filled<u8>(n.to_u64(), 5))
+            }
+            let a = open_attach(c, grant_with(0), 7)
+            assert (a is .Some(_)) == good
+            if move a is .Some(a) {
+                assert a.link.unread().len() == unread.to_u64() && a.link.output().len() == unsent.to_u64()
+                // Noise, so the connection is over at once, but nothing traps.
+                assert (try a.link.next()) is .Err(.BadFrame)
+                a.close()
+            }
+        }
+    }
+}
+
+@tag("fuzz")
+test "a damaged login never traps, and what is accepted is what is packed again" (seed: u64) {
+    provide { crypto.Sys } {
+        let rng = std.rand.seeded(seed)
+        let (good, l) = busy_login(if seed % 2 == 0 { .Aes256Gcm } else { .ChaCha20Poly1305 })?
+        l.close()
+        let taken: u64 = 0
+        for _ in 0..300u32 {
+            let b = good.clone()
+            for _ in 0..1 + rng.below(3) {
+                let i = if rng.below(4) > 0 { AT_LINK + rng.below(103) } else { rng.below(b.len()) }
+                match rng.below(5) {
+                    0 => b[i] = rng.next().to_u8(),
+                    1 => b[i] = b[i] ^ (1u8 << rng.below(8).to_u8()),
+                    2 => if rng.below(8) == 0 { b.truncate(AT_LINK + 103 + rng.below(b.len() - AT_LINK - 102)) },
+                    3 => b.push(rng.next().to_u8()),
+                    _ => b[i] = [0u8, 1, 0x7F, 0xFF][rng.below(4)],
+                }
+            }
+            let a = open_login(b, grant_with(0), NOW)
+            let .Some(a) = move a else { continue }
+            taken += 1
+            // Whatever the counters are, reading and writing must not trap.
+            let read = try a.link.next()
+            if read is .Err(_) || read is .Ok(.Some(_)) { a.close(); continue }
+            assert std.bytes.eq(unboxed(.Login, a.pack_login(NOW)), b)
+        }
+        assert taken > 20
+    }
+}

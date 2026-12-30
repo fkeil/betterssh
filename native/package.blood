@@ -1,6 +1,20 @@
 /// The native protocol of docs/protocol.md without any I/O: bytes, events and the time go in; bytes, events
 /// and deadlines come out. The part of a resume that holds the session's secret is the package
 /// `native.session`, which this one does not depend on: code here cannot even name it (section 8.2).
+///
+/// What every process that uses this package has to do itself, before it has or receives a secret:
+///
+/// 1. Start as a program of its own (fork and exec, only the channels it needs open), not as a copy of a process
+///    that already has secrets. The build of the net process does not depend on `native.session`.
+/// 2. Change to its user and group first, then call `crypto.harden()`: no core dumps, no other process of that
+///    user reads its memory, libcrypto's private numbers in locked memory. Linux takes this back at exec and at
+///    a change of user, so it is once per program and after both. A Linux process whose `undumpable` is false
+///    must not go on: the session process runs as the account, next to everything else that account runs.
+/// 3. Keep its memory out of the swap where it can (`mlockall`, `MemorySwapMax=0`): `harden` does not lock what
+///    Blood allocates, and [[Secret]] and the buffers of [[Link]] are such memory. On Windows `harden` covers
+///    only libcrypto's part; crash dumps are for the installer to switch off.
+/// 4. Receive a parcel only through [[Inbox]], and close every `Secret`, `Link` and `ServerConn` on every way out.
+///    A net process ends right after its Login parcel or its Result, a session process after its Attach parcel.
 Package {
     name: "native"
     caps: []

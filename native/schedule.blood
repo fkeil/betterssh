@@ -167,6 +167,8 @@ pub fn AppSecrets.close(move s: AppSecrets) needs { crypto.Sys } {
 /// `resume_id`, a public name, and `resume_psk`, the secret behind it (section 8.1).
 pub linear struct Pair { pub id: [u8; 16], priv psk: Secret }
 
+/// From the bytes of a handover.
+pub fn Pair.restore(id: [u8; 16], psk: [u8]) -> Pair { Pair { id, psk: Secret.copy_of(psk) } }
 pub fn Pair.psk(p: Pair) -> [u8] from { p } { p.psk.bytes() }
 pub fn Pair.close(move p: Pair) needs { crypto.Sys } {
     let Pair { psk, .. } = move p

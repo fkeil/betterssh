@@ -1,0 +1,112 @@
+/// The net process of one connection, from its first byte to the login or the resume.
+namespace smoke.net
+
+pub extern service Os {
+    fn pair() -> u64 = "apart_pair"
+    fn fork() -> i32 = "apart_fork"
+    fn begin(mine: [i32]) = "apart_begin"
+    fn end(code: i32) = "apart_end"
+    fn wait(pid: i32) -> i32 = "apart_wait"
+    fn ready(fds: [i32], ms: u32) -> i32 = "apart_ready"
+    fn read(fd: i32, mut out: [u8]) -> u64 = "apart_read"
+    fn write(fd: i32, b: [u8]) = "apart_write"
+    fn shut(fd: i32) = "apart_shut"
+    fn now() -> u64 = "apart_now"
+}
+
+/// A parcel into a channel. False if there is none.
+pub fn send(fd: i32, move parcel: Option<native.Secret>) -> bool needs { Os, crypto.Sys } {
+    let .Some(p) = move parcel else { return false }
+    Os.write(fd, p.bytes())
+    p.close()
+    true
+}
+/// Waits for one of this kind. Without content if something else came, or the end.
+pub fn receive(fd: i32, kind: native.Parcel) -> native.Inbox needs { Os, crypto.Sys } {
+    let box = native.Inbox.new(kind)
+    loop {
+        let room = box.room()
+        if room.len() == 0 { break }
+        let n = Os.read(fd, mut room)
+        if n == 0 || !box.filled(n) { break }
+    }
+    move box
+}
+
+/// The channels of a net process: the client's socket, the helper, the session process.
+@derive(Copy)
+pub struct Ports { pub client: i32, pub helper: i32, pub session: i32 }
+
+/// How it ended.
+pub const HANDED_ON: i32 = 10
+pub const CLIENT_LEFT: i32 = 11
+pub const WRONG: i32 = 12
+
+/// `host`: in a server the signer has this key, and the helper decides about the login.
+pub fn serve(p: Ports, config: native.ServerConfig, host: keys.PrivateKey, grant: native.AuthSuccess) -> i32 needs { Os, crypto.Sys } {
+    let conn = native.ServerConn.new(config, Os.now())
+    let gone: Option<native.ServerEnd> = .None
+    while gone is .None {
+        match conn.next(Os.now(), config) {
+            .None => {
+                flush(mut conn, p.client)
+                let room = conn.room()
+                let n = Os.read(p.client, mut room)
+                if n == 0 { conn.lost(Os.now()) } else { conn.filled(n) }
+            }
+            .Some(.Ready) => (),
+            .Some(.Sign { .. }) => {
+                let signature: Option<Vec<u8>> = try host.sign(.Ed25519, conn.session_id())
+                conn.signed(Os.now(), signature ?? Vec.new<u8>())
+            }
+            .Some(.Auth) => {
+                // AuthSuccess is not written here: the session process gets it with everything else.
+                let admitted = conn.admit(Os.now(), grant)
+                let .Some(a) = move admitted else { return WRONG }
+                return if send(p.session, a.pack_login(Os.now())) { HANDED_ON } else { WRONG }
+            }
+            .Some(.Resume) => if !resume(mut conn, p, config) { conn.close(); return WRONG },
+            .Some(.ResumeFinish) => {
+                let sent = send(p.session, conn.last().pack())
+                conn.close()
+                let result = receive(p.session, .Result)
+                defer result.close()
+                return if sent && native.unpack_flag(result.content() ?? "") == .Some(true) { HANDED_ON } else { WRONG }
+            }
+            .Some(.Ssh2) => { conn.close(); return WRONG }
+            .Some(.Ended { why }) => { flush(mut conn, p.client); gone = .Some(why) }
+        }
+    }
+    conn.close()
+    CLIENT_LEFT
+}
+priv fn flush(mut c: native.ServerConn, fd: i32) needs { Os } {
+    let n = c.output().len()
+    Os.write(fd, c.output())
+    c.wrote(n)
+}
+
+/// From the ask to the server's flight.
+priv fn resume(mut c: native.ServerConn, p: Ports, config: native.ServerConfig) -> bool needs { Os, crypto.Sys } {
+    let .Some(ask) = c.ask(config) else { return false }
+    let group = ask.group
+    if !send(p.helper, ask.pack()) { return false }
+    // The helper declines, or the session process answers.
+    let from = if Os.ready([p.helper, p.session], 5000) == 0 { p.helper } else { p.session }
+    let box = receive(from, .Answer)
+    defer box.close()
+    match native.ResumeAnswer.unpack(box.content() ?? "", group) {
+        .None => false,
+        .Some(.Declined) => { c.resume_declined(Os.now(), config); true }
+        .Some(.Busy) => { c.resume_repeated(Os.now()); true }
+        .Some(.Accepted { index, share }) => {
+            let hello: Option<native.Secret> = if c.resume_accepted(Os.now(), index, share) is .Some(h) { native.pack_hello(h) } else { .None }
+            if !send(p.session, move hello) { return false }
+            let keys = receive(p.session, .Keys)
+            defer keys.close()
+            let .Some(k) = native.ResumeKeys.unpack(keys.content() ?? "") else { return false }
+            c.resume_keys(Os.now(), k.keys, k.flight)
+            true
+        }
+    }
+}

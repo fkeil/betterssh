@@ -3,7 +3,11 @@ namespace native.session
 
 priv linear struct Hand { priv s: ServerSession, priv l: native.Link }
 
-priv fn hand(flags: u8) -> Hand needs { crypto.Sys } fails { crypto.Error } {
+priv fn grant_with(flags: u8) -> native.AuthSuccess {
+    native.AuthSuccess { max_channels: 10, resume_timeout: 3600, replay_buffer: 0, idle_timeout: 90, flags, failed_logins: 0 }
+}
+/// A connection after its login, and the client's end of it.
+priv fn login(alg: crypto.Alg, flags: u8) -> (native.Admitted, native.Link) needs { crypto.Sys } fails { crypto.Error } {
     let zero: [u8; 32] = [0u8; 32]
     let hs = native.HandshakeSecrets.derive(native.NO_PSK, zero, zero)?
     defer hs.close()
@@ -12,16 +16,19 @@ priv fn hand(flags: u8) -> Hand needs { crypto.Sys } fails { crypto.Error } {
     let l = native.Link.new(.Client)
     errdefer l.close()
     l.open_up()
-    l.write_with(0, app.traffic(.ChaCha20Poly1305, .Client, true)?)
-    l.read_with(.Open, app.traffic(.ChaCha20Poly1305, .Server, false)?)
+    l.write_with(0, app.traffic(alg, .Client, true)?)
+    l.read_with(.Open, app.traffic(alg, .Server, false)?)
     let link = native.Link.new(.Server)
     errdefer link.close()
     link.open_up()
-    link.read_with(.Open, app.traffic(.ChaCha20Poly1305, .Client, false)?)
-    link.write_with(0, app.traffic(.ChaCha20Poly1305, .Server, true)?)
-    let grant = native.AuthSuccess { max_channels: 10, resume_timeout: 3600, replay_buffer: 0, idle_timeout: 90, flags, failed_logins: 0 }
+    link.read_with(.Open, app.traffic(alg, .Client, false)?)
+    link.write_with(0, app.traffic(alg, .Server, true)?)
     let pair = app.pair(zero)?
-    Hand { s: ServerSession.new(native.Admitted.new(move link, move pair, grant, 50), native.MIN_REPLAY, 0), l: move l }
+    (native.Admitted.new(move link, move pair, grant_with(flags), 50, native.session_id(zero)), move l)
+}
+priv fn hand(flags: u8) -> Hand needs { crypto.Sys } fails { crypto.Error } {
+    let (a, l) = login(.ChaCha20Poly1305, flags)?
+    Hand { s: ServerSession.new(move a, native.MIN_REPLAY, 0), l: move l }
 }
 priv fn Hand.close(move h: Hand) needs { crypto.Sys } {
     let Hand { s, l } = move h
