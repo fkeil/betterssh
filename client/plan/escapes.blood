@@ -1,8 +1,12 @@
-/// The keys after `~` at the start of a line, while a terminal is connected.
+/// The keys after `~` at the start of a line, while a terminal is connected, and those after Ctrl+] anywhere (docs/cli.md section 15).
 namespace bssh.plan
 
 @derive(Copy, Eq, Show)
-pub enum Press { Disconnect, Suspend, Help, Detach, Missing(u8) }
+pub enum Press {
+    Disconnect, Suspend, Help, Detach, Missing(u8),
+    /// After Ctrl+]: leave the session running, show what is known about it, show the keys.
+    Leave, About, Keys,
+}
 
 @derive(Copy)
 pub struct Escapes {
@@ -12,14 +16,80 @@ pub struct Escapes {
     priv waits: bool = false
     /// There is a session that can go on without bssh. Otherwise the key is no escape, as in OpenSSH.
     pub detaches: bool = false
+    /// Ctrl+] is a key for bssh as well, wherever it is typed.
+    pub menu: bool = false
+    /// It was pressed and nothing after it yet: what the terminal sent for it, which goes to the server if the next key is none of bssh's.
+    priv held: [u8; 16] = [0; 16]
+    priv holds: u64 = 0
+    /// What comes is pasted, as the terminal says, and no key at all.
+    priv pasted: bool = false
 }
 /// `.None`: every key goes to the server.
 pub fn Escapes.new(key: Option<u8>) -> Escapes { Escapes { key } }
+
+/// Ctrl+] was pressed, and bssh waits for the key after it.
+pub fn Escapes.in_menu(e: Escapes) -> bool { e.holds > 0 }
+/// The key after it was given in another way, or never came.
+pub fn Escapes.leave_menu(mut e: Escapes) { e.holds = 0 }
+
+/// What a terminal sends for Ctrl+]. Programs can ask for more than the one byte: `CSI 93 ; 5 u` (the keyboard protocol of kitty) and
+/// `CSI 27 ; 5 ; 93 ~` (xterm's modifyOtherKeys). Ctrl+5 is the same key since the VT220, for keyboards where `]` needs AltGr: terminals
+/// send the one byte for it, and 53 in place of 93 where a program asked for more.
+priv const MENU_KEY: u8 = 0x1d
+/// How many bytes at `at` are that key, and whether it went down there (1), is held (2) or came up (3). 0 bytes: it is something else.
+priv fn menu_key(typed: [u8], at: u64) -> (u64, u8) {
+    if typed[at] == MENU_KEY { return (1, 1) }
+    let rest = typed[at..typed.len()]
+    if std.bytes.starts_with(rest, "\x1b[27;5;93~") || std.bytes.starts_with(rest, "\x1b[27;5;53~") { return (10, 1) }
+    if !std.bytes.starts_with(rest, "\x1b[93") && !std.bytes.starts_with(rest, "\x1b[53") { return (0, 0) }
+    // `CSI 93 [: other keys] ; modifiers [: event] [; text] u`. Caps Lock (64) and Num Lock (128) are modifiers there, and change nothing.
+    let i = at + 4
+    let end = std.num.min(typed.len(), at + 16)
+    while i < end && typed[i] != ';' { if !(typed[i] == ':' || is_digit(typed[i])) { return (0, 0) }; i += 1 }
+    i += 1
+    let modifiers: u64 = 0
+    while i < end && is_digit(typed[i]) { modifiers = modifiers * 10 + (typed[i] - '0').to_u64(); i += 1 }
+    let event: u8 = 1
+    if i + 1 < end && typed[i] == ':' && is_digit(typed[i + 1]) { event = typed[i + 1] - '0'; i += 2 }
+    if i >= end || typed[i] != 'u' || modifiers == 0 || (modifiers - 1) & 63 != 4 || event > 3 { return (0, 0) }
+    (i + 1 - at, event)
+}
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 /// Reads what was typed from `at` on, puts what is for the server into `out`, and stops after a key that is for bssh.
 pub fn Escapes.read(mut e: Escapes, typed: [u8], mut at: u64, mut out: std.bytes.Bytes) -> Option<Press> {
     let .Some(key) = e.key else { out.push_bytes(typed[at..typed.len()]); at = typed.len(); return .None }
     while at < typed.len() {
+        if e.menu {
+            let rest = typed[at..typed.len()]
+            // A terminal that was asked to marks what is pasted, and a file may have any byte in it.
+            if std.bytes.starts_with(rest, "\x1b[200~") { e.pasted = true } else if std.bytes.starts_with(rest, "\x1b[201~") { e.pasted = false }
+            let (n, event) = if e.pasted { (0u64, 0u8) } else { menu_key(typed, at) }
+            if e.holds > 0 {
+                // Twice is once for the server. That the key is still held, or comes up, says nothing.
+                if n > 0 && event != 1 { at += n; continue }
+                let held = e.holds
+                e.holds = 0
+                if n == 0 {
+                    match typed[at] {
+                        'd' => { at += 1; return .Some(.Leave) }
+                        's' => { at += 1; return .Some(.About) }
+                        '?' => { at += 1; return .Some(.Keys) }
+                        _ => {}
+                    }
+                }
+                // Any other key shows that it was meant for the program there, which gets both.
+                out.push_bytes(e.held[0..held])
+                e.at_start = false
+                if n > 0 { at += n; continue }
+            } else if n > 0 && event == 1 {
+                if e.waits { e.waits = false; e.at_start = false; out.push_byte(key) }
+                for i in 0..n { e.held[i] = typed[at + i] }
+                e.holds = n
+                at += n
+                continue
+            }
+        }
         let c = typed[at]
         at += 1
         if e.waits {
@@ -62,7 +132,25 @@ pub fn detach_warning(host: str, key: u8, seconds: u32, forwards: u64) -> str {
 /// The program may never read what was typed.
 pub fn detach_waits(key: u8) -> str { "[detaches as soon as the program has read what you typed. To leave without that, press ${shown_key(key)}d again.]" }
 /// One line before the shell of a session that the list of hosts started. Short: the first `~d` says the rest.
-pub fn leaving_reminder(key: u8) -> str { "To leave this session running: Enter ${shown_key(key)} d" }
+pub fn leaving_reminder(key: u8, menu: bool) -> str {
+    if menu { "To leave this session running: Ctrl+] d. To see how to come back: Ctrl+] s" } else { "To leave this session running: Enter ${shown_key(key)} d" }
+}
+/// The answer to Ctrl+] d where no session outlives its connection.
+pub fn cannot_leave(host: str, native: bool, key: Option<u8>) -> str {
+    let end = match key { .Some(k) => "exit, or Enter ${shown_key(k)} .", .None => "exit" }
+    let why = if native { "$host keeps no session that nobody is in" } else { "$host speaks ordinary SSH, where a session ends with its connection" }
+    "[This session cannot be left running: $why. To end it: $end]"
+}
+/// Before Ctrl+] d ends connections that are forwarded: once, as for the other key.
+pub fn leave_warning(host: str, seconds: u32, forwards: u64) -> str {
+    let more = if forwards == 1 { "The forwarded connection ends." } else { "The $forwards forwarded connections end." }
+    "[Ctrl+] d leaves the session on $host running without bssh, for up to ${duration(seconds)}. $more bssh attach brings you back to it. To do it, press Ctrl+] d again.]"
+}
+/// The server answers again after so many seconds.
+pub fn back_line(host: str, seconds: u64, width: u64) -> str {
+    let all = "bssh: $host answers again, after ${if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }}."
+    std.text.from_utf8_lossy(std.bytes.of_str(all)[0..std.num.min(all.len(), width)])
+}
 /// `back`: the command that leads to the session again.
 pub fn detached_line(host: str, seconds: u32, back: str) -> str { "Detached. The session on $host goes on without bssh, for up to ${duration(seconds)}. To come back to it:\n$back" }
 priv fn duration(seconds: u32) -> str {

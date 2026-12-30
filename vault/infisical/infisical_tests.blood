@@ -78,7 +78,7 @@ test "a secret is not read" {
 
 test "a login that does not work" {
     provide { crypto.Sys } {
-        for (status, body, end) in [(401u32, "{\"message\":\"Invalid credentials\"}", "It says: Invalid credentials"), (401u32, "{\"message\":\"bad: hunter2\"}", "of \"lab\""), (404u32, "<html>nginx</html>", "does not look like Infisical"), (200u32, "{}", "there is no token in its answer")] {
+        for (status, body, end) in [(401u32, "{\"message\":\"Invalid credentials\"}", "It says: Invalid credentials"), (401u32, "{\"message\":\"bad: hunter2\"}", "of \"lab\""), (403u32, "<html>Just a moment...</html>", "through to the API"), (401u32, "", "through to the API"), (404u32, "<html>nginx</html>", "through to the API"), (200u32, "{}", "there is no token in its answer")] {
             let s = Script { answers: [(status, body.clone())] }
             let said = run(mut s, .Probe)
             assert said.ends_with(end) && !said.contains("hunter2")

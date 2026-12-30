@@ -1,0 +1,192 @@
+namespace bssh.plan
+
+/// What the server gets of what was typed, with the keys for bssh between `<` and `>`.
+priv fn passed(typed: Vec<[u8]>, from: Escapes) -> str {
+    let e = from
+    fed(typed, mut e)
+}
+priv fn fed(typed: Vec<[u8]>, mut e: Escapes) -> str {
+    let out = std.bytes.Bytes.new()
+    for t in typed {
+        let at: u64 = 0
+        while at < t.len() {
+            match e.read(t, mut at, mut out) {
+                .Some(p) => out.push_bytes("<$p>"),
+                .None => {}
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+priv fn menu() -> Escapes {
+    let e = Escapes.new(.Some('~'))
+    e.menu = true
+    e.detaches = true
+    e
+}
+
+test "Ctrl+] and the key after it" {
+    assert passed(["ls\r", "\x1dd"], menu()) == "ls\r<Press.Leave>"
+    assert passed(["a\x1ds", "b\x1d", "?c"], menu()) == "a<Press.About>b<Press.Keys>c"
+    // Twice is once, and any other key goes on with it: it was meant for the program there.
+    assert passed(["\x1d\x1d", "x\x1dj\x1d\x1b[A"], menu()) == "\x1dx\x1dj\x1d\x1b[A"
+    assert passed(["\x1d\x1d\x1d\x1dd"], menu()) == "\x1d\x1dd"
+    // So a bssh inside this one gets its own: twice here is once there, and the key after it is its.
+    assert passed(["\x1d\x1dd"], menu()) == "\x1dd" && passed(["\x1dd"], menu()) == "<Press.Leave>"
+    // The keys after `~` are as they were, and the two do not mix.
+    assert passed(["\r~?\r~d\r~\x1dd~."], menu()) == "\r<Press.Help>\r<Press.Detach>\r~<Press.Leave>~."
+    assert passed(["\r\x1d~."], menu()) == "\r\x1d~."
+    // Without it the byte is a byte, and `-e none` takes both away.
+    let plain = Escapes.new(.Some('~'))
+    assert passed(["\x1dd\r~."], plain) == "\x1dd\r<Press.Disconnect>"
+    let none = Escapes.new(.None)
+    none.menu = true
+    assert passed(["\x1dd\r~."], none) == "\x1dd\r~."
+}
+
+test "Ctrl+] as terminals send it to programs that asked for more" {
+    assert passed(["\x1b[93;5ud"], menu()) == "<Press.Leave>"
+    // With Caps Lock and Num Lock, with the kind of event, and with other keys of the same place.
+    assert passed(["\x1b[93;69us", "\x1b[93;133u?", "\x1b[93;197ud", "\x1b[93;5:1us", "\x1b[93:125;5u?"], menu()) == "<Press.About><Press.Keys><Press.Leave><Press.About><Press.Keys>"
+    assert passed(["\x1b[27;5;93~s"], menu()) == "<Press.About>"
+    // Ctrl+5 is the same key, also where the terminal says more than one byte for it. Shift+5 and Page Up are not.
+    assert passed(["\x1b[53;5ud", "\x1b[27;5;53~s", "\x1b[53;5:1u?"], menu()) == "<Press.Leave><Press.About><Press.Keys>"
+    for other in ["\x1b[53;2ud", "\x1b[5~d", "\x1b[5;5~d", "\x1b[53~d"] { assert passed([other], menu()) == other }
+    // Held and let go say nothing; once more down is the key itself, as the terminal sent it.
+    assert passed(["\x1b[93;5u", "\x1b[93;5:2u\x1b[93;5:3u", "d"], menu()) == "<Press.Leave>"
+    assert passed(["\x1b[93;5u\x1b[93;5:3u\x1b[93;5u\x1b[93;5:3u"], menu()) == "\x1b[93;5u\x1b[93;5:3u"
+    // Other keys, other modifiers and half of it are not the key.
+    for other in ["\x1b[93;6ud", "\x1b[93;2ud", "\x1b[92;5ud", "\x1b[93;5~d", "\x1b[93;5", "\x1b[93u", "\x1b[27;5;94~d", "\x1b[93;5:4ud"] { assert passed([other], menu()) == other }
+    let e = menu()
+    assert fed(["\x1b[93;5u"], mut e) == "" && e.in_menu()
+    e.leave_menu()
+    assert !e.in_menu() && fed(["d"], mut e) == "d"
+}
+
+test "what is pasted is no key" {
+    assert passed(["\x1b[200~a\x1dd\x1ds\x1b[201~\x1dd"], menu()) == "\x1b[200~a\x1dd\x1ds\x1b[201~<Press.Leave>"
+    assert passed(["\x1b[200~\x1d", "d", "\x1b[201~", "\x1ds"], menu()) == "\x1b[200~\x1dd\x1b[201~<Press.About>"
+    // Ctrl+] before it was a key, and what is pasted after it is not the one that follows.
+    assert passed(["\x1d\x1b[200~d\x1b[201~"], menu()) == "\x1d\x1b[200~d\x1b[201~"
+}
+
+/// The page as a terminal would show it: the lines from the second on, without colours.
+priv fn rows_of(page: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = page
+    let line = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 0x1b { line.push_byte(b[i]); i += 1; continue }
+        let end = i + 2
+        while end < b.len() && b[end] < '@' { end += 1 }
+        // A new row begins where the cursor is put.
+        if b[end] == 'H' && line.len() > 0 { out.push(std.text.from_utf8_lossy(line)); line.clear() }
+        i = end + 1
+    }
+    if line.len() > 0 { out.push(std.text.from_utf8_lossy(line)) }
+    out
+}
+priv fn about() -> About {
+    About {
+        host: "box", account: "me@box.example port 22", native: true, keeps: 86400, here: 862, shown: 142800, typed: 38, name: "3fa9c2", back: "bssh attach box", list: "bssh sessions box",
+        escape: .Some('~'), factor: .Some(Factor { policy: 1, set_up: true, recovery_left: 8, fresh: false }), sessions: .Some(3),
+    }
+}
+priv const ROUND: Ink = Ink { colours: 3, signs: 2 }
+
+test "the page about the session says what is known" {
+    let page = rows_of(about_page(about(), 120, 36, ROUND))
+    assert page[0] == " ● bssh  box${std.text.repeat(" ", 78)}Connected"
+    assert page[1] == "╭─ Session ────────────────────────────────────────────────────────────╮ ╭─ Link ──────────────────╮"
+    assert page[2] == "│ Leave it running  Ctrl+] d, or Enter ~ d                             │ │ ● Connected             │"
+    assert page[3] == "│ Come back         bssh attach box 3fa9c2                             │ │                         │"
+    assert page[4] == "│ See what runs     bssh sessions box                                  │ │ Protocol   bssh         │"
+    assert page[5] == "│ Kept for          24 hours without bssh, also if the connection is   │ │ Here for   14 min 22 s  │"
+    assert page[6] == "│                   lost: bssh connects again by itself.               │ │ Shown      142 kB       │"
+    assert page[7] == "│                                                                      │ │ Typed      38 bytes     │"
+    assert page[8] == "│ Host              me@box.example port 22                             │ │                         │"
+    assert page[9] == "│ Second factor     set up, 8 recovery codes left                      │ │ If the link drops       │"
+    assert page[10] == "│ Sessions there    this one and 2 more                                │ │ shell kept for 24 hours │"
+    assert page[11] == "╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯"
+    assert page[12] == " d Leave it running   ? Keys   Esc Back  " && page.len() == 13
+    // What the server has not said, or what was not asked, is not there; neither is what nobody measures.
+    let a = about()
+    a.factor = .None
+    a.sessions = .None
+    a.silent = .Some(75)
+    a.through = ["gate", "inner"]
+    let text = std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n")
+    assert !text.contains("Second factor") && !text.contains("Sessions there") && !text.contains("Latency") && !text.contains("Connected")
+    assert text.contains("No answer for 1 min 15 s") && text.contains("│ Through           gate, inner")
+    // A key out of a vault: which one. The name is the user's own, and still only text.
+    assert !text.contains("Key ")
+    a.key = "work\x1b[2J"
+    assert std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("│ Key               from the vault work")
+}
+
+test "a server that keeps no session" {
+    let a = about()
+    a.native = false
+    a.keeps = 0
+    a.name = ""
+    let text = std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n")
+    assert text.contains("Leave it running  not here: box speaks ordinary SSH, where a session") && text.contains("Protocol   SSH") && text.contains("the session ends")
+    assert !text.contains("bssh attach") && !text.contains("d Leave") && text.contains(" ? Keys   Esc Back")
+    let keys = std.text.join(rows_of(keys_page(a, 120, 36, ROUND)), "\n")
+    assert keys.contains("  ~ .             end the connection") && !keys.contains("leave the session running") && keys.contains(" s Session   Esc Back")
+    a.native = true
+    assert std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("not here: box keeps no session that nobody is in.")
+}
+
+test "every size has a whole picture" {
+    for k in [ROUND, Ink { colours: 0, signs: 1 }, Ink { colours: 1, signs: 0, light: true }, Ink { colours: 2, signs: 2 }] {
+        for cols in [24u64, 25, 30, 40, 59, 60, 61, 80, 89, 90, 91, 100, 120, 300] {
+            for lines in [7u64, 8, 12, 13, 14, 20, 24, 36, 100] {
+                for keys in [false, true] {
+                    let page = rows_of(if keys { keys_page(about(), cols, lines, k) } else { about_page(about(), cols, lines, k) })
+                    // The first line stays free, so there is one less; the frames are closed, and nothing reaches over the edge.
+                    assert page.len() < lines && page.len() >= 4
+                    let wide = cells(page[1])
+                    assert wide <= cols && wide <= 100
+                    for i in 1..page.len() - 1 { assert cells(page[i]) == wide }
+                    let ends: Vec<str> = if k.signs == 2 { ["╭", "╮", "╰", "╯"] } else if k.signs == 1 { ["┌", "┐", "└", "┘"] } else { ["+", "+", "+", "+"] }
+                    assert page[1].starts_with(ends[0]) && page[1].ends_with(ends[1]) && page[page.len() - 2].starts_with(ends[2]) && page[page.len() - 2].ends_with(ends[3])
+                    assert cells(page[page.len() - 1]) <= cols && page[page.len() - 1].contains("Esc Back")
+                    // How to leave is there in every size, and the way back wherever two more lines fit.
+                    assert std.text.join(page, " ").contains("Ctrl+] d")
+                    if lines >= 12 { assert std.text.join(page, " ").contains("bssh attach") && std.text.join(page, " ").contains("3fa9c2") }
+                }
+            }
+        }
+    }
+    // Smaller than that: the name, and the key that leads out.
+    let small = rows_of(about_page(about(), 20, 5, ROUND))
+    assert small.len() == 3 && small[0] == " bssh  box" && small[2] == " Esc Back"
+    assert rows_of(keys_page(about(), 10, 2, ROUND))[0] == " bssh  bo"
+}
+
+test "the colours are those of the list of hosts" {
+    assert tone(ROUND, .Accent) == "\x1b[38;2;255;123;134m" && tone(Ink { colours: 3, light: true }, .Accent) == "\x1b[38;2;184;35;58m"
+    // With 256 the nearest one, and a grey for a grey.
+    assert tone(Ink { colours: 2 }, .Good) == "\x1b[38;5;150m" && tone(Ink { colours: 2 }, .Edge) == "\x1b[38;5;240m"
+    assert of_256(0, 0, 0) == 16 && of_256(255, 255, 255) == 231 && of_256(128, 128, 128) == 244 && of_256(255, 0, 0) == 196
+    // With 16 those of the terminal's scheme; without any, only what the terminal does with its own two.
+    assert tone(Ink { colours: 1 }, .Accent) == "\x1b[95m" && tone(Ink { colours: 1, light: true }, .Amber) == "\x1b[33m" && tone(Ink { colours: 1 }, .Dim) == "\x1b[2m"
+    assert tone(Ink {}, .Good) == "" && tone(Ink {}, .Accent) == "\x1b[1m" && tone(Ink {}, .Edge) == "\x1b[2m"
+    let plain = about_page(about(), 80, 24, Ink {})
+    for colour in ["[38;", "[32m", "[33m", "[35m", "[92m", "[93m", "[95m"] { assert !plain.contains(colour) }
+}
+
+test "the title of the window" {
+    assert window_title("box", .WithKeys) == "\x1b]2;box - bssh (Ctrl+] ? for keys)\x1b\\"
+    assert window_title("box", .Plain) == "\x1b]2;box - bssh\x1b\\" && window_title("box", .Silent) == "\x1b]2;box: no answer - bssh\x1b\\"
+    // A name is text, whatever it is made of.
+    assert window_title("a\x1b\\\x07b\nc", .Plain) == "\x1b]2;a\\033\\\\007b c - bssh\x1b\\"
+}
+
+test "text in lines" {
+    assert wrapped("one two three", 7) == ["one two", "three"] && wrapped("", 5) == [""] && wrapped("abcdefgh ij", 3) == ["abc", "def", "gh", "ij"]
+    assert wrapped("größer als", 6) == ["größer", "als"] && cells("größer") == 6 && cut("größer", 3) == "grö"
+    assert clock(5) == "5 s" && clock(65) == "1 min 05 s" && clock(3725) == "1 h 02 min"
+}

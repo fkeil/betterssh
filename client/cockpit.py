@@ -6,222 +6,7 @@ Windows VM: client/windows/run.py cockpit.py [PATTERN]. A few cases at a time ar
 from rig import *
 
 sys.path.insert(0, str(root / "client" / "cockpit"))
-import vt
-
-# As rig.py does for ^C: a script's background job ignores this signal too, and so would every list that a test wants to end with it.
-signal.signal(signal.SIGQUIT, signal.SIG_DFL)
-
-UP, DOWN, PAGE_DOWN, PAGE_UP, HOME, END, ESC, TAB = "\x1b[A", "\x1b[B", "\x1b[6~", "\x1b[5~", "\x1b[H", "\x1b[F", "\x1b", "\t"
-# What the list switches on, and so has to switch off: the mouse, the other screen, pasting in brackets and what the library asks for.
-ITS_MODES = {1000, 1002, 1003, 1004, 1006, 1049, 2004, 2027, 2031, 2048}
-pictures = os.environ.get("PICTURES")
-# The same list as bssh.exe in a console of Windows: client/windows/run.py cockpit.py.
-WINDOWS = "FAR_PORT" in os.environ
-# Windows Terminal says who it is, and so do these tests; OTHER is a terminal there that does not.
-WT, OTHER = ({"WT_SESSION": "of-the-tests"}, {"WT_SESSION": ""}) if WINDOWS else ({}, {})
-if WINDOWS:
-    # The console wants to hear about the focus itself, and keeps that on for as long as it lives.
-    ITS_MODES -= {1004}
-
-
-vm_lock = threading.Lock()
-
-
-def case_if(here):
-    """A case for one kind of computer."""
-    return case if here else (lambda f: f)
-
-
-def vm(command):
-    """PowerShell in the VM, started by far.py like bssh.exe: over the connection that this run has already. The ssh server of the VM
-    takes only so many who log in, and at times none for a minute."""
-    home = dir / "for-the-vm"
-    home.mkdir(exist_ok=True)
-    text = f"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}"
-    with vm_lock:
-        out, err, code = run(home, env={"FAR_LINE": f"pwsh -NoProfile -NonInteractive -EncodedCommand {base64.b64encode(text.encode('utf-16-le')).decode()}"}, timeout=90)
-    return out.replace("\r\n", "\n") + err.replace("\r\n", "\n")
-
-
-def there(path):
-    """Where far.py puts a file of a home in the VM."""
-    rel = str(path.relative_to(dir)).replace(".config/bssh/", "AppData/Roaming/bssh/").replace(".cache/bssh/", "AppData/Local/bssh/")
-    return f"{os.environ['FAR_THERE']}/{dir.name}/{rel}"
-
-
-def text_of(path):
-    """What is in a file now. From the VM the files come back only when the program has ended."""
-    if not WINDOWS:
-        return path.read_text()
-    said = vm(f"[Convert]::ToBase64String([IO.File]::ReadAllBytes('{there(path)}'))").strip()
-    if not re.fullmatch("[A-Za-z0-9+/=]*", said):
-        raise Wrong(f"{path.name} in the VM: {said}")
-    return base64.b64decode(said).decode()
-
-
-def write(path, text):
-    """While the program runs."""
-    path.write_text(text)
-    if WINDOWS:
-        vm(f"[IO.File]::WriteAllBytes('{there(path)}', [Convert]::FromBase64String('{base64.b64encode(text.encode()).decode()}'))")
-
-
-def unlink(path):
-    path.unlink(missing_ok=True)
-    if WINDOWS:
-        vm(f"Remove-Item '{there(path)}'")
-
-
-def for_the_user_alone(path):
-    """Nobody else can read or write the file. On Windows: the user, the system and the administrators, as for the other files of bssh."""
-    if not WINDOWS:
-        return stat.S_IMODE(path.stat().st_mode) == 0o600
-    rule = vm(f"$a = Get-Acl '{there(path)}'; $a.Sddl; '='; $a.GetOwner([Security.Principal.SecurityIdentifier]).Value; '='; [Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
-    sddl, owner, user = (x.strip() for x in rule.split("=\n"))
-    who = re.findall(r"\((A[^)]*);([^;)]+)\)", sddl.split("D:", 1)[1])
-    # What an administrator makes belongs to the administrators.
-    return owner in (user, "S-1-5-32-544") and bool(who) and all(kind.startswith("A;") and sid in ("SY", "BA", user) for kind, sid in who)
-
-
-class Window(Terminal):
-    """The program at a terminal that keeps a screen."""
-
-    def __init__(self, home, *args, size=(36, 120), env={}, light=False, silent=False, shell=None):
-        super().__init__(home, *args, env={"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", **WT, **env}, size=size, shell=shell)
-        self.screen = vt.Screen(*size, light=light)
-        self.screen.silent = silent
-
-    def more(self, seconds):
-        before = len(self.out)
-        got = super().more(seconds)
-        if got:
-            self.screen.feed(self.out[before:])
-            if self.screen.answers:
-                os.write(self.fd, self.screen.answers)
-                self.screen.answers = b""
-        return got
-
-    def until(self, f, what, seconds=10):
-        """Reads until `f` holds for the screen."""
-        end = time.time() + seconds
-        while not f():
-            if time.time() > end or (not self.more(0.1) and self.p.poll() is not None and not self.more(0)):
-                raise Wrong(f"{what} did not come ({'ended' if self.p.poll() is not None else 'running'}, modes {sorted(self.screen.modes)}):\n{self.screen.text()}")
-        return self
-
-    def see(self, *texts, seconds=10):
-        return self.until(lambda: all(t in self.screen.text() for t in texts), f"{texts!r}", seconds)
-
-    def prompt(self):
-        """The shell of the far side waits."""
-        return self.until(lambda: self.screen.line(self.screen.r).endswith("$") and self.screen.c > 1, "the prompt of the shell")
-
-    def asked(self, text):
-        """The line with the cursor ends like this: a question that waits now, not one from before that is still on the screen."""
-        return self.until(lambda: self.screen.line(self.screen.r).rstrip().endswith(text), f"the question {text!r}")
-
-    def gone(self, text):
-        return self.until(lambda: text not in self.screen.text(), f"the end of {text!r}")
-
-    def key(self, text):
-        os.write(self.fd, text.encode())
-        return self
-
-    def chosen(self):
-        """The name in the row with the mark."""
-        for line in self.screen.text().split("\n"):
-            if m := re.match(r"(?:│ )?[▸►>] (\S+)", line):
-                return m[1]
-
-    def choose(self, key, name):
-        return self.key(key).until(lambda: self.chosen() == name, f"the choice of {name!r} (now {self.chosen()!r})")
-
-    def pick(self, text, name=None):
-        """Types into the search until the host is the chosen one."""
-        name = name or text
-        return self.key(text).until(lambda: self.chosen() == name, f"the choice of {name!r} (now {self.chosen()!r})")
-
-    def where(self, text):
-        """Where the text is, as the mouse counts: from 1. A picture may come in pieces."""
-        self.until(lambda: self.screen.find(text), f"{text!r} to click on", 3)
-        found = self.screen.find(text)
-        return found[0] + 1, found[1] + 1
-
-    def click(self, text, times=1):
-        row, col = self.where(text)
-        for _ in range(times):
-            self.key(f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m")
-        return self
-
-    def wheel(self, text, down=True):
-        row, col = self.where(text)
-        return self.key(f"\x1b[<{65 if down else 64};{col};{row}M")
-
-    def resize(self, rows, cols):
-        self.screen.resize(rows, cols)
-        super().resize(rows, cols)
-        return self
-
-    def in_list(self):
-        """The list is there: on the other screen, with the mouse."""
-        return self.until(lambda: {1049, 1006} <= self.screen.modes and "Enter Connect" in self.screen.text(), "the list")
-
-    def in_session(self):
-        """The terminal is the user's again: the usual screen, and nothing of the list switched on."""
-        return self.until(lambda: not (self.screen.modes & ITS_MODES) and self.screen.other is None, "the terminal as it was")
-
-    def flaw(self):
-        """What is broken in the picture, if something is: every row of it is there, and no frame is cut, whatever is open."""
-        rows, cols = self.screen.rows, self.screen.cols
-        text = self.screen.text().split("\n")
-        if rows >= 8 and "bssh" not in text[0]:
-            return "no first line"
-        if rows < 10 or cols < 30:
-            return None
-        ends = [r for r in range(rows) if text[r][:1] in ("╰", "└")]
-        # Below the list the chosen host has a frame of its own where there is no room beside it.
-        want = 2 if cols < 64 and rows >= 16 and "Enter Connect" in text[rows - 1] else 1
-        if text[1][:1] not in ("╭", "┌") or len(ends) != want:
-            return f"{len(ends)} frames end at the left edge, not {want}"
-        # The right edge of the first frame stands in one column, whatever the names are made of.
-        edge = [i for i, c in enumerate(self.screen.grid[1]) if c.ch in ("╮", "┐")]
-        if not edge or self.screen.grid[ends[0]][edge[0]].ch not in ("╯", "┘") or any(self.screen.grid[r][edge[0]].ch != "│" for r in range(2, ends[0])):
-            return "the right edge of the first frame is not in one column"
-        # Between the first and the last line every row begins and ends with a piece of a frame.
-        for r in range(1, ends[-1] + 1):
-            if self.screen.grid[r][0].ch not in tuple("╭┌│╰└") or self.screen.grid[r][cols - 1].ch not in tuple("╮┐│╯┘"):
-                return f"row {r} does not begin and end with a frame"
-        # Nothing but the line of a message between the frames and the keys.
-        if rows - 1 - ends[-1] not in (1, 2):
-            return "rows are free below the frames"
-        return None
-
-    def whole(self):
-        """Nothing is broken, once the picture is all there."""
-        try:
-            return self.until(lambda: self.flaw() is None, "a whole picture", 3)
-        except Wrong:
-            raise Wrong(f"{self.flaw()} in\n{self.screen.text()}") from None
-
-    def in_keys(self, *keys):
-        """The last line has these keys, and not those of the list."""
-        return self.until(lambda: all(k in self.screen.line(self.screen.rows - 1) for k in keys) and ("Enter Connect" in keys or "Enter Connect" not in self.screen.line(self.screen.rows - 1)), f"the keys {keys!r}")
-
-    def shot(self, name):
-        if pictures:
-            rows, cols = self.screen.rows, self.screen.cols
-            file = pathlib.Path(pictures) / f"{name}-{cols}x{rows}{'-light' if self.screen.light else ''}.html"
-            file.write_text(self.screen.html(f"bssh: {name} at {cols}x{rows}"))
-            with contextlib.suppress(ImportError):
-                self.screen.png(file.with_suffix(".png"))
-        return self
-
-    def quit(self, code=0, key="\x11"):
-        """Leaves, and the terminal is as before the list."""
-        self.key(key)
-        text = self.end(code)
-        equal((self.screen.modes & ITS_MODES, self.screen.other is None, self.screen.keyboard), (set(), True, 0), "what the list left switched on")
-        return text
+from window import *
 
 
 def home_with(config="", known=None, book=None, **more):
@@ -401,6 +186,14 @@ def cell(w, text, at=0):
     return w.screen.grid[row - 1][col - 1 + at]
 
 
+def turned(w, text):
+    """The row that begins with the text is inverted from there to the frame, not only where letters are."""
+    row, col = w.where(text)
+    cells = w.screen.grid[row - 1]
+    edge = next(i for i in range(col, w.screen.cols) if cells[i].ch in ("│", "|"))
+    return all("reverse" in cells[i].attrs for i in range(col - 1, edge - 1)) and edge - col > 20
+
+
 @case
 def colours():
     home = sample()
@@ -450,7 +243,7 @@ def colours():
     w.shot("list-256").quit()
     # 16 colours: the chosen line is inverted, and nothing depends on a grey that a scheme may not have.
     w = Window(home, env={"COLORTERM": "", "TERM": "xterm", **OTHER}).in_list().see("─ Network ─")
-    equal((all(isinstance(x, int) and x < 16 for x in inks(w)), "reverse" in cell(w, "► closed" if WINDOWS else "▸ closed", 2).attrs, 8 in inks(w)), (True, True, False), f"16 colours: {inks(w)}")
+    equal((all(isinstance(x, int) and x < 16 for x in inks(w)), turned(w, "► closed" if WINDOWS else "▸ closed"), 8 in inks(w)), (True, True, False), f"16 colours: {inks(w)}")
     if WINDOWS:
         # Not Windows Terminal: its font may have no round corners, and no small triangle.
         w.see("┌─ Network ─", "► closed", "● bssh").whole()
@@ -459,7 +252,7 @@ def colours():
     w = Window(home, env={"NO_COLOR": "1"}).in_list().see("╭─ Network ─")
     w.pick("closed", "closed").key("\x14").see("Reachable  no", "refused").shot("no-colour")
     painted = [s for s in re.findall(rb"\x1b\[([0-9;]*)m", w.out) if any(p and (30 <= int(p) <= 49 or 90 <= int(p) <= 107) for p in s.split(b";"))]
-    equal((painted, "reverse" in cell(w, "▸ closed", 2).attrs), ([], True), "colours with NO_COLOR")
+    equal((painted, turned(w, "▸ closed")), ([], True), "colours with NO_COLOR")
     w.quit()
     if not WINDOWS:
         # A terminal that is not known to show more than ASCII gets frames of + - |.
@@ -489,7 +282,7 @@ def keys_help_and_the_mouse():
     w.resize(20, 60).see("native").key("?").see("╭─ Keys ─", "more below").whole().shot("help").key(" ").gone("╭─ Keys ─")
     # Where the help is longer than the terminal, it scrolls, by key and by wheel.
     w.resize(12, 40).see("native").key("?").see("╭─ Keys ─", "letters", "more below").whole().shot("help")
-    w.key(DOWN).gone("letters").key(PAGE_DOWN * 9).see("all keys of this kind", "the end").wheel("the end", down=False).see("more below")
+    w.key(DOWN).gone("letters").key(PAGE_DOWN * 9).see("Back here in the list:", "the end").wheel("the end", down=False).see("more below")
     w.key(PAGE_UP * 9).see("letters").key("x").gone("╭─ Keys ─").whole()
     w.quit()
 
@@ -663,6 +456,18 @@ def a_host_whose_key_is_in_a_vault():
 
 
 @case
+def the_keys_of_the_list_stop_no_shell():
+    """A key of the list that is pressed a moment late, or by habit, lands in the shell of a session. After each of them the next command
+    still runs and is seen: Ctrl+G, Q, R, T, W, U, E, A, O and L. (Ctrl+S, which the list had for the sessions, stopped the output.)"""
+    port, _ = real_server()
+    w = Window(home_with(f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n", [port]), "box").prompt()
+    for n, key in enumerate("\x07\x11\x12\x14\x17\x15\x05\x01\x0f\x0c"):
+        # Ctrl+R begins a search in what was typed before, and Ctrl+G leaves it.
+        w.key(key + ("\x07" if key == "\x12" else "") + f"echo st''ill {n}\r").see(f"still {n}")
+    w.key("exit\r").end(0)
+
+
+@case
 def a_session_is_left_running_and_found_again():
     port, _ = real_server()
     home = home_with(f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\nHost old\n  HostName 127.0.0.1\n  Port {plain}\n  HostKeyAlias [127.0.0.1]:{plain}\n", [port, plain])
@@ -672,25 +477,36 @@ def a_session_is_left_running_and_found_again():
     t.send("exit\r")
     equal("To leave this session running" in t.end(0), False, "the reminder without the list")
     # From the list: one line before the shell says how to leave it running.
-    w = Window(home).in_list().pick("box").see("Protocol  bssh", "Sessions on this server", "Enter  ~  d   leave it running", "Enter  ~  .   end a frozen connection",
-                                                "Ctrl+D        log out, ends the session", "Ctrl+S        your sessions here", "If ~ does not appear: Space after it.").shot("reminder")
+    w = Window(home).in_list().pick("box").see("Protocol  bssh", "In a session there", "Ctrl+]  d     leave it running", "Ctrl+]  s     how to come back", "Enter  ~  .   end a frozen connection",
+                                                "Ctrl+D        log out, ends the session", "If ~ does not appear: Space after it.", "Here in the list", "Ctrl+G        your sessions there", "Ctrl+G Sessions").shot("reminder")
+    # Two blocks, a line apart: what is pressed in a session, and the key of the list. Ctrl+S, which stops a terminal, is named nowhere.
+    rows = [w.screen.find(x)[0] for x in ("In a session there", "Ctrl+D        log out", "If ~ does not appear", "Here in the list", "Ctrl+G        your sessions")]
+    equal((rows, w.screen.line(rows[2] + 1).split("│")[2].strip()), ([rows[0], rows[0] + 4, rows[0] + 5, rows[0] + 7, rows[0] + 8], ""), "the two blocks")
+    w.key("?").see("╭─ Keys ─", "Ctrl+G", "the sessions that the chosen server keeps for you").key(PAGE_DOWN * 9).see("In a session on a bssh server, not here:", "Back here in the list:", "come back to a session that was left")
+    w.key(ESC).gone("╭─ Keys ─")
     # The same keys in every size that has room for the host.
-    w.resize(24, 80).see("Enter  ~  d   leave it running", "Ctrl+D        log out, ends the session").shot("reminder")
-    w.resize(20, 60).see("Enter ~ d  leave a session running").shot("reminder").resize(36, 120).see("╭─ Network ─")
-    w.key("\r").in_session().see("To leave this session running: Enter ~ d").prompt()
-    w.key("echo mar''ker\r").see("marker").prompt().key("\r~d").see("press ~d again").key("~d")
-    w.in_list().see("goes on there without you, for up to 24 hours. Ctrl+S brings you back.", "session left", "Session left", ", just now", "kept for up to 24 hours", "Ctrl+S  go back in").whole().shot("left")
+    w.resize(24, 80).see("Ctrl+]  d     leave it running", "Ctrl+D        log out, ends the session", "Ctrl+G        your sessions there").shot("reminder")
+    w.resize(20, 60).see("Ctrl+] d   leaves a session running").shot("reminder").resize(36, 120).see("╭─ Network ─")
+    w.key("\r").in_session().see("To leave this session running: Ctrl+] d. To see how to come back: Ctrl+] s").prompt()
+    # The key of the list, pressed in the shell by mistake, stops nothing there.
+    w.key("\x07echo mar''ker\r").see("marker").prompt().key("\r~d").see("press ~d again").key("~d")
+    w.in_list().see("goes on there without you, for up to 24 hours. Ctrl+G brings you back.", "session left", "Session left", ", just now", "kept for up to 24 hours", "Ctrl+G  go back in").whole().shot("left")
+    equal("Ctrl+S" in w.screen.text(), False, "a key that stops the output of a shell")
     equal((cell(w, "session left").fg, cell(w, "Session left").fg), (DARK["amber"], DARK["amber"]), "a session that waits is amber")
     name = re.search(r"box: session ([0-9a-f]+) goes on", w.screen.text())[1]
     equal((re.sub(r"^\d+", "N", text_of(left)), for_the_user_alone(left)), (f"N 86400 {name} box\n", True))
     w.quit()
-    # The next start of the list still says so, and Ctrl+S asks the server what is there.
+    # The next start of the list still says so, and Ctrl+G asks the server what is there.
     other = Terminal(home, "box", env={"TERM": "xterm-256color"}).expect("$ ")
-    w = Window(home).in_list().see("session left", "Session left", f"{name}, ").key("\x13")
+    w = Window(home).in_list().see("session left", "Session left", f"{name}, ").key("\x07")
     w.see("╭─ Sessions on box ─", "bssh  Sessions", "in use now", "free, left", "Enter Go in", "Esc Close", "Its screen comes back").whole().shot("sessions")
     w.resize(20, 60).see("╭─ Sessions on box ─", "free, left", "Enter Go in").whole().shot("sessions").resize(36, 120).see("STARTED", "╭─ Hosts ─")
     row = w.screen.find(f"▸ {name}")
     equal(row is not None, True, "the free session is the chosen one")
+    # With 16 colours the chosen one is inverted, and the whole row is.
+    v = Window(home, env={"COLORTERM": "", "TERM": "xterm", **OTHER}).in_list().see("session left").key("\x13").see("─ Sessions on box ─", "free, left")
+    equal(turned(v, f"{'►' if WINDOWS else '▸'} {name}"), True, "the chosen session with 16 colours")
+    v.shot("sessions-16").key(ESC).gone("─ Sessions on box ─").quit()
     # One that another client is in: bssh asks before it takes it over, as `bssh attach` does.
     w.key(UP if w.screen.find("in use now")[0] < row[0] else DOWN).see("Another client is in this one.").key("\r").in_session().see("Take it over?").key("no\r")
     w.see("press Enter for the host list.").key("\r").in_list().see("box: bssh ended with an error (255).")
@@ -699,15 +515,17 @@ def a_session_is_left_running_and_found_again():
     w.click("go back in").see("╭─ Sessions on box ─", "Enter Go in").click("Go in").in_session().see("marker").prompt().key("exit\r")
     w.in_list().see("box: the session ended.").gone("session left")
     equal(text_of(left), "")
-    w.key("\x13").see("box keeps no session of yours now.")
+    w.key("\x07").see("box keeps no session of yours now.")
     # A server of ordinary SSH keeps none, and says so itself.
-    w.key("\x15").pick("old").key("\x13").in_session().see("press Enter for the host list.").key("\r").in_list().see("old: bssh could not ask for the sessions.")
+    w.key("\x15").pick("old").key("\x07").in_session().see("press Enter for the host list.").key("\r").in_list().see("old: bssh could not ask for the sessions.")
     w.quit()
     # What the list remembers is no fact: when the server has no such session any more, the entry goes.
     # (The clock of the VM is its own.)
     now = int(vm("[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()").strip()) if WINDOWS else int(time.time())
     left.write_text(f"{now - 600} 86400 abcdef box\n{now - 90000} 86400 123456 box\nnonsense\n")
-    w = Window(home).in_list().pick("box").see("Session left", "abcdef, 10 min ago").key("\x13").see("box keeps no session of yours now.").gone("session left")
+    w = Window(home).in_list().pick("box").see("Session left", "abcdef, 10 min ago")
+    # Ctrl+S, the key of before, still does it for those who know it.
+    w.key("\x13").see("box keeps no session of yours now.").gone("session left")
     equal(text_of(left), "")
     w.quit()
 
@@ -738,6 +556,9 @@ def a_kill_leaves_the_terminal_usable():
     os.kill(its, signal.SIGHUP)
     os.kill(client, signal.SIGHUP)
     w.see("the shell goes on")
+    # The shell is back as soon as the list is gone. The client puts the terminal right when its own signal reaches it, which on a busy
+    # computer is a moment later.
+    wait_for(lambda: not os.path.exists(f"/proc/{client}"), "the end of the client")
     w.end(0)
     equal(w.screen.modes & ITS_MODES, set())
     # The client of a session is killed: the list comes back and says so.

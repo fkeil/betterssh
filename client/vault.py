@@ -39,6 +39,13 @@ def settings(home, name):
     return f.read_text() if f.exists() else None
 
 
+def put(home, name, data):
+    """A file of bssh's own, that nobody else may write to."""
+    f = home / OWN / name
+    f.write_bytes(data.encode())
+    f.chmod(0o600)
+
+
 def register(home, login="prompt", ca="ca.pem", favourite=None, told=True, **vaults):
     """Writes vaults.toml, as `vault add` does."""
     own = home / OWN
@@ -109,6 +116,8 @@ def kept(s):
     for i in map(s.opened, s.items.values()):
         if i["deletedDate"]:
             continue
+        # As the clients of Bitwarden do it: nothing in one item can take the place of something in another.
+        equal(bool(i["key"]), True, "a key of its own")
         if i["type"] == 5:
             out.append((i["name"], i["sshKey"]["privateKey"], [f["value"] for f in i["fields"] if f["name"] == "bssh.target"]))
         else:
@@ -553,14 +562,25 @@ def the_server_does_not_take_the_key():
         t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("does not let this login add a key").expect("The new key is not needed.").expect("It was taken out of the vault again.").expect("goes on")
         at_work(t)
         equal(kept(s), [])
-        equal("credential" in settings(home, "hosts.toml"), False)
+        equal(settings(home, "hosts.toml"), None)
         # The key that the login had before.
         old = f'version = 1\n# mine\n[host.web]\naddress = "{HOST}"\nport = {port}\nuser = "{me}"\nauth = "key"\ncredential = "infisical://gone/p/e/K"\n'
-        (home / OWN / "hosts.toml").write_text(old)
+        put(home, "hosts.toml", old)
         t = login(home, port).expect('There is no vault with the name "gone"')
         t = unlock(with_password(t).expect(ASKS).send("yes\r").expect("Which one?").expect("[new]: ").send("\r").expect("[lab]: ").send("\r"), s, "lab").expect("It was taken out of the vault again.")
         at_work(t)
         equal((kept(s), settings(home, "hosts.toml")), ([], old))
+    # Whatever else was there comes back as well, letter by letter.
+    s, entry = infisical(), f'[host.web]\r\naddress = "{HOST}"\r\nport = {port}\r\nuser = "{me}"\r\n'
+    for old in ("\ufeff# mine\r\n", "version = 1\n\n[host.other]\naddress = \"web9\"\n", f"\ufeffversion = 1\r\n{entry}auth =  'password'  # the one on paper\r\ntag = [ \"a\" ]\r\n",
+        f'version = 1\r\n{entry}credential = "prompt"', f"version = 1\r\n{entry}"):
+        port, _ = native("flags=6", "register=3")
+        old = re.sub(r"port = \d+", f"port = {port}", old)
+        home = register(new_home([port], key=None), lab=s)
+        put(home, "hosts.toml", old)
+        t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("It was taken out of the vault again.")
+        at_work(t)
+        equal((kept(s), (home / OWN / "hosts.toml").read_bytes()), ([], old.encode()))
     # The connection ends in the middle: the vault is asked all the same.
     port, _ = native("flags=6", "register=cut")
     s = infisical()
@@ -569,6 +589,96 @@ def the_server_does_not_take_the_key():
     t.end(255)
     # The server may have it.
     in_vault(home, s, port)
+
+
+def alive():
+    """How many times bssh has answered servers that ask whether it is there."""
+    return sum(f.read_text(errors="replace").count("the client is alive") for f in dir.glob("plain*.log"))
+
+
+@case
+def an_account_with_argon2id():
+    """Its key needs much memory, and time, in which the connection to the server has to live on."""
+    s, home = vaultwarden(version="1.38.0", rounds=3, argon=(64, 4)), new_home(key=None)
+    t = add(home, s)
+    unlock(t, s, "lab", password="not the right one").expect("The master password of \"lab\" is not right", 30)
+    unlock(t, s, "lab").expect("The login works, and so does reading", 30).expect('The vault "lab" is registered.').end(0)
+    s = vaultwarden(rounds=10, argon=(64, 4))
+    port, _ = ordinary(account(), "alive=always")
+    home = register(new_home([port], key=None), lab=s)
+    t = offer(home, port).expect("[lab]: ").send("\r")
+    before, start = alive(), time.time()
+    unlock(t, s, "lab").expect("came back from there as it was", 60)
+    if time.time() - start > 2:  # Which a fast computer may not need.
+        equal((alive() - before > 1, "This takes a moment." in t.out.decode()), (True, True), "the connection lives on")
+    clean(at_work(t.expect("The key works")))
+    in_vault(home, s, port)
+    unlock(login(home, port), s, "lab").expect("$ ", 60).send("exit 3\r").end(3)
+
+
+@case
+def a_configuration_of_openssl():
+    """The file that OPENSSL_CONF names can have code loaded, so bssh does not read it."""
+    home, s = new_home(key=None), vaultwarden()
+    register(home, lab=s)
+    port, _ = native("flags=6")
+    (home / ".ssh/known_hosts").write_text(line_for(port))
+    conf, mark = home / "openssl.cnf", home / "loaded"
+    if WINDOWS:
+        module, env = "C:/nothing/there.dll", {"OPENSSL_CONF": f"{os.environ['FAR_THERE']}/{dir.name}/{home.name}/openssl.cnf"}
+    else:
+        module, env = home / "module.so", {"OPENSSL_CONF": str(conf)}
+        (home / "module.c").write_text(f'#include <stdio.h>\n__attribute__((constructor)) static void hello(void) {{ FILE *f = fopen("{mark}", "a"); if (f) fclose(f); }}\n')
+        sh("cc", "-shared", "-fPIC", "-o", module, home / "module.c")
+    # With this first line it is an error, too, if the module does not work.
+    conf.write_text(f"config_diagnostics = 1\nopenssl_conf = start\n[start]\nproviders = all\n[all]\nit = it\n[it]\nmodule = {module}\nactivate = 1\n")
+    if not WINDOWS:
+        subprocess.run(["openssl", "rand", "1"], env={**os.environ, **env}, capture_output=True)
+        equal(mark.exists(), True, "the module works")
+        mark.unlink()
+    t = vault(home, "keygen", "deploy", "--to", "lab", "--target", "deploy@web9", env=env).expect("The new key: ssh-ed25519")
+    unlock(t, s, "lab").expect("came back from there as it was").end(0)
+    unlock(vault(home, "test", "lab", env=env), s, "lab").expect("lab: the certificate, the login and reading are fine").end(0)
+    at_work(unlock(with_password(login(home, port, env=env)).expect(ASKS).send("yes\r").expect("[lab]: ").send("\r"), s, "lab").expect("The key works"))
+    equal((mark.exists(), len(kept(s))), (False, 2))
+
+
+@case
+def files_that_notepad_has_written():
+    """They begin with a byte order mark. bssh writes into them, and can read them afterwards."""
+    s, home = vaultwarden(), new_home(key=None)
+    port, _ = native("flags=6")
+    (home / ".ssh/known_hosts").write_text(line_for(port))
+    own = register(home, lab=s) / OWN
+    for f in ("vaults.toml", "hosts.toml"):
+        put(home, f, "\ufeff# Größe\r\n")
+    unlock(add(home, s), s, "lab").expect('The vault "lab" is registered.').end(0)
+    has(run(home, "vault", "list")[0], "\nlab ", s.url)
+    at_work(unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("The key works"))
+    unlock(login(home, port), s, "lab").expect("$ ").send("exit 3\r").end(3)
+    for f in ("vaults.toml", "hosts.toml"):
+        text = (own / f).read_bytes().decode()
+        equal((text.startswith("\ufeffversion = 1"), text.count("\ufeff"), "# Größe\r\n" in text), (True, 1, True), text)
+
+
+@case
+def odd_addresses():
+    s, home = infisical(), new_home(key=None)
+    register(home, lab=s)
+    port, _ = native("flags=6")
+    (home / ".ssh/known_hosts").write_text(line_for(port))
+    # Letters that take more than one byte.
+    for x in ("anna@[::1]é", "é@[::1é]:22", "anna@é:é", "é", "https://é:1é", "anna@[::1]:é"):
+        text = vault(home, "save", "password", "--to", "lab", "--target", x).send("\x03").end()
+        equal(("trap" in text.lower() or "internal" in text, s.asked), (False, []), text)
+    for id in ("file:///é", "file:///éa:b", "é:/", "lab://é", "vaultwarden://é/é"):
+        put(home, "hosts.toml", f'version = 1\n[host.web]\naddress = "{HOST}"\nport = {port}\nuser = "{me}"\ncredential = "{id}"\n')
+        login(home, port).expect("assword: ").send("\x04").end(255)
+    (home / OWN / "hosts.toml").unlink()
+    # A key in a vault is used only where hosts.toml says so.
+    for args in (("-i", "infisical://lab/project-1/prod/ssh/A"), ("-oIdentityFile=vaultwarden://lab/x",)):
+        login(home, port, *args).expect(f"{args[-1].split('=')[-1]}: bssh uses a key in a vault only for the logins that it was saved for").expect("assword: ").send("\x04").end(255)
+    equal(s.asked, [])
 
 
 @case
@@ -629,7 +739,7 @@ def nothing_secret_is_left_behind():
     """In the memory of the client after the login, and in what -v says."""
     if WINDOWS:
         return
-    for s in (infisical(), vaultwarden()):
+    for s in (infisical(), vaultwarden(), vaultwarden(rounds=2, argon=(16, 2))):
         port, _ = native("flags=6")
         home = register(new_home([port], key=None), lab=s)
         t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab")
@@ -643,10 +753,10 @@ def nothing_secret_is_left_behind():
         unlock(t, s, "lab").expect("in\r\n")
         find["token"] = next(a for a in reversed(s.asked) if "authorization" in a[2])[2]["authorization"].removeprefix("Bearer ").encode()
         if not is_infisical(s):
-            k = vs.stretch(s.password, s.email, s.rounds)
-            find |= {"master": s.password.encode(), "stretched": k[:32], "account": s.key[:32]}
+            k = s.master()
+            find |= {"master": s.password.encode(), "key": k, "stretched": vs.halves(k)[:32], "account": s.key[:32], "item": vs.unseal(next(iter(s.items.values()))["key"], s.key)[:32]}
         found = search(t, home, find)
-        equal(found, {"control"})
+        equal(found, {"control"}, type(s).__name__ + str(getattr(s, "argon", "")))
         said = t.send("\x03").end()
         equal([l for l, x in find.items() if x.decode("latin-1") in said or x.hex() in said], [])
 

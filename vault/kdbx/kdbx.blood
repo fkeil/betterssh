@@ -27,9 +27,11 @@ pub linear struct Vault {
     priv entries: Vec<Entry>
 }
 
-/// Opens what the file `p.path` has in it.
-pub fn Vault.open(p: vault.base.Profile, password: [u8], file: [u8]) -> Vault needs { crypto.Sys } fails { vault.base.Error } {
-    let all = open_outer(file, password)?
+/// Opens what the file `p.path` has in it. `net` is as in vault/base/net.blood, only for the work with the password.
+pub fn Vault.open(p: vault.base.Profile, password: [u8], file: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    let all = open_outer(file, password, net)?
     let v = Vault { name: p.name.clone(), all: move all, pieces: [], xml: Span {}, stream: vault.base.Secret.new(64), entries: [] }
     match try v.read_all() { .Ok(_) => move v, .Err(e) => { v.close(); fail e } }
 }

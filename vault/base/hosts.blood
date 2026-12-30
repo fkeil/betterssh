@@ -43,7 +43,7 @@ priv fn with_login(file: [u8], user: str, host: str, port: u16) -> (str, Vec<str
     if is_taken(tables, name) { name = "$who@$host:$port" }
     let n: u64 = 2
     while is_taken(tables, name) { name = "$who@$host:$port#$n"; n += 1 }
-    if tables[0].get("version") is .None { text = "version = 1\n$text" }
+    if tables[0].get("version") is .None { text = with_first_line(text, "version = 1") }
     (with_table(text, ["host", name.clone()], [("address", quoted(host)), ("port", "$port"), ("user", quoted(user))]), ["host", name])
 }
 priv fn is_taken(tables: Vec<Table>, name: str) -> bool { tables.any({ t => t.name.len() == 2 && std.text.ascii_lower_str(t.name[1]) == std.text.ascii_lower_str(name) }) }
@@ -55,18 +55,20 @@ pub fn with_key(file: [u8], user: str, host: str, port: u16, id: ResourceId) -> 
     let next = set(set(text, name, "auth", .Some(quoted("key")))?, name, "credential", .Some(quoted(id.text())))?
     if old.password is .Some(p) { set(next, name, "password_fallback", .Some(quoted(p.text())))? } else { next }
 }
-/// Without it. The entry stays, for the user may have written more into it, and so does the password.
-pub fn without_key(file: [u8], user: str, host: str, port: u16) -> str fails { Error } {
+/// Undoes [[with_key]] in a file that somebody else has changed since then: what says how to log in gets the values back that it has in `before`,
+/// or goes if it was not there. The rest stays as it is now.
+pub fn without_key(file: [u8], before: [u8], user: str, host: str, port: u16) -> str fails { Error } {
     let text = std.text.from_utf8_lossy(file)
-    let old = noted_for(file, user, host, port)?
-    let .Some(i) = entry_for(read_toml(HOSTS_FILE, text)?, user, host, port) else { return text }
-    if old.key is .None { return text }
-    let name = read_toml(HOSTS_FILE, text)?[i].name.clone()
-    let next = set(text, name, "password_fallback", .None)?
-    match old.password {
-        .Some(p) => set(set(next, name, "auth", .Some(quoted("password")))?, name, "credential", .Some(quoted(p.text())))?
-        .None => set(set(next, name, "credential", .None)?, name, "auth", .None)?
+    let tables = read_toml(HOSTS_FILE, text)?
+    let .Some(i) = entry_for(tables, user, host, port) else { return text }
+    let name = tables[i].name.clone()
+    let old = read_toml(HOSTS_FILE, before)?
+    let was = entry_for(old, user, host, port)
+    for key in ["auth", "credential", "password_fallback"] {
+        let value: Option<str> = match was { .Some(k) => written_value(std.text.from_utf8_lossy(before), old, old[k].name, key), .None => .None }
+        text = with_entry(text, read_toml(HOSTS_FILE, text)?, name, key, value)
     }
+    text
 }
 /// The file with the place of the login's password. `host_key`: the fingerprint of the server that took it. Without one bssh asks before it sends
 /// it for the first time.
@@ -91,4 +93,10 @@ pub fn without_password(file: [u8], user: str, host: str, port: u16) -> str fail
     let next = set(set(text, name, "password_fallback", .None)?, name, "secret_host_keys", .None)?
     if old.key is .Some(_) { return next }
     set(set(next, name, "credential", .None)?, name, "auth", .None)?
+}
+
+/// Whether bssh itself can read what it is about to write. Nothing is worth a file that keeps people from their hosts.
+pub fn check_file(name: str, text: str) fails { Error } {
+    let r = try { if name == VAULTS_FILE { let _ = Vaults.read(text)? } else { let t = read_toml(name, text)?; if t.len() > 1 && t[0].get("version") != .Some(.Number(1)) { fail flaw(name, 0, "version = 1 is missing at the top") } } }
+    if r is .Err(e) { fail trouble(.ConfigInvalid, "bssh does not write $name, because it could not read it again afterwards. The file is as it was (${e.text})") }
 }

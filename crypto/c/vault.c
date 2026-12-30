@@ -7,7 +7,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "shim.h"
-#include <openssl/kdf.h>
+#include <stdlib.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -65,28 +65,13 @@ int32_t bssh_pbkdf2(const uint8_t *pass, size_t pn, const uint8_t *salt, size_t 
     bssh_scrub_deep();
     return done(ok);
 }
-/* Argon2id, or Argon2d if d, version 1.3. libcrypto has them since 3.2; before that this is UNSUPPORTED. mem is in KiB. */
-int32_t bssh_argon2(int32_t d, const uint8_t *pass, size_t pn, const uint8_t *salt, size_t sn, uint32_t mem, uint32_t rounds, uint32_t lanes,
-                      uint8_t *out, size_t on) {
-    EVP_KDF *kdf = EVP_KDF_fetch(NULL, d ? "ARGON2D" : "ARGON2ID", NULL);
-    if (!kdf) { ERR_clear_error(); return UNSUPPORTED; }
-    EVP_KDF_CTX *c = EVP_KDF_CTX_new(kdf);
-    EVP_KDF_free(kdf);
-    /* One thread computes all lanes: the result is the same. */
-    uint32_t threads = 1;
-    OSSL_PARAM p[] = {
-        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD, (void *)NN(pass), pn),
-        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, (void *)NN(salt), sn),
-        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ITER, &rounds),
-        OSSL_PARAM_construct_uint32("memcost", &mem),
-        OSSL_PARAM_construct_uint32("lanes", &lanes),
-        OSSL_PARAM_construct_uint32("threads", &threads),
-        OSSL_PARAM_construct_end(),
-    };
-    int ok = c && EVP_KDF_derive(c, out, on, p) == 1;
-    EVP_KDF_CTX_free(c);
-    bssh_scrub_deep();
-    return done(ok);
+/* Whether the system would give so much memory at once. Without it Blood's allocator ends the program. */
+int32_t bssh_has_memory(uint64_t n) {
+    /* A compiler may leave out a malloc that nobody uses. */
+    void *volatile p = n <= SIZE_MAX ? malloc((size_t)n) : NULL;
+    int got = p != NULL;
+    free(p);
+    return got;
 }
 
 /* AES-256-CBC with the padding of PKCS #7, from `in` to `out`, which has room for one more block. Returns the length. */

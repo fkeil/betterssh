@@ -31,9 +31,11 @@ pub const MOST_FILE: u64 = vault.kdbx.MOST_FILE
 /// Whether bssh can read this KeePass file, which it says before anybody has to type the password.
 pub fn check_file(file: [u8]) fails { vault.base.Error } { vault.kdbx.check(file)? }
 /// The same for a KeePass file, with what is in the file.
-pub fn Vault.open_file(p: vault.base.Profile, secrets: Vec<vault.base.Secret>, file: [u8]) -> Vault needs { crypto.Sys } fails { vault.base.Error } {
+pub fn Vault.open_file(p: vault.base.Profile, secrets: Vec<vault.base.Secret>, file: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault
+    needs { crypto.Sys } fails { vault.base.Error }
+{
     if p.kind != .Kdbx || secrets.len_linear() != p.needs().len() { fail vault.base.trouble(.CredentialUnavailable, "The login of \"${p.name}\" is not complete") }
-    let x = vault.kdbx.Vault.open(p, secrets[0].bytes(), file)?
+    let x = vault.kdbx.Vault.open(p, secrets[0].bytes(), file, net)?
     let v = none()
     v.kdbx.push_linear(move x)
     move v

@@ -58,7 +58,7 @@ priv const POWER_STEP: u64 = 60000
 
 /// After a login with a password, before the shell: one question at most, and only if a person is there to answer it. True if a key works now.
 priv fn offer_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let closes = w.hops[i].engine.wants_key()
@@ -86,7 +86,7 @@ priv fn offer_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bss
 }
 /// `bssh key add`. True if the key works.
 priv fn add_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command, typed: bool) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     if !w.hops[w.last()].engine.takes_keys() { info("${s.host} does not let this login add a key."); return false }
     if !s.methods.contains(.Key) { info("PubkeyAuthentication or PreferredAuthentications keeps bssh from using a key for ${s.host}."); return false }
@@ -95,7 +95,7 @@ priv fn add_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.
 
 /// `typed`: the login took only what the user typed, so none of their keys is on the server.
 priv fn give_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command, typed: bool) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let closes = w.hops[w.last()].engine.wants_key()
     let .Some(k) = choose_key(mut w, s, me, typed)? else { return false }
@@ -110,7 +110,7 @@ priv fn give_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh
 
 /// One of the user's keys, or a new one. `.None`: none, and the user knows why.
 priv fn choose_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, typed: bool) -> Option<NewKey>
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let vaults = vaults_of(s)
     let ring = new_keyring(mut w, s)?
@@ -182,7 +182,7 @@ priv fn pick(mut w: Way, s: bssh.plan.Settings, ring: Keyring, old: bool) -> Opt
 
 /// True if the key works, and then the way leads through a login with it.
 priv fn place_and_prove(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, mut k: NewKey, typed: bool) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let native = w.hops[w.last()].engine.is_native()
     let closes = w.hops[w.last()].engine.wants_key()
@@ -225,7 +225,7 @@ priv fn place_and_prove(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, 
     false
 }
 /// No server has it, so it is good for nothing.
-priv fn forget_new(s: bssh.plan.Settings, mut k: NewKey) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } {
+priv fn forget_new(s: bssh.plan.Settings, mut k: NewKey) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } {
     if k.kept.len_linear() > 0 { k.kept[0].take_back(s.own); return }
     if k.made { throw_away_key(k.path); info("The new key was deleted.") }
 }
@@ -250,7 +250,7 @@ priv fn Way.key_answer(mut w: Way) -> Result<(u8, str), Option<bssh.plan.Wrong>>
     .Err(.None)
 }
 priv fn register(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, mut k: NewKey) -> Placed
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let .Some(alg) = usable(w, s, k.blob, k.source) else { return .Not }

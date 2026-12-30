@@ -34,6 +34,8 @@ pub linear struct Found {
     pub public: str
     /// As they are written there. What other programs wrote may be anything.
     pub targets: Vec<str>
+    /// The server could have put the secret of another item here without anybody noticing it.
+    pub is_loose: bool = false
 }
 pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: Secret.plain(0), public: public.clone(), targets: targets.clone() } }
 pub fn Found.key(move secret: Secret, move passphrase: Secret, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: move passphrase, public: "", targets: targets.clone() } }

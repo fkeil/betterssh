@@ -30,6 +30,9 @@ int32_t bssh_ct_eq(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
     return an == bn && (an == 0 || CRYPTO_memcmp(a, b, an) == 0);
 }
 
+/* libcrypto reads no openssl.cnf from now on, if this comes before everything else that uses it. */
+int32_t bssh_without_configuration(void) { return done(OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1); }
+
 /* Bit 0: libcrypto keeps private numbers in locked, undumped pages. Bit 1: no core dumps. */
 int32_t bssh_harden(void) {
     int32_t got = 0;

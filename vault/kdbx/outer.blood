@@ -137,35 +137,44 @@ priv fn read_kdf(d: [u8]) -> Kdf from { d } fails { vault.base.Error } {
 linear struct Keys { cipher: vault.base.Secret, check: vault.base.Secret }
 fn Keys.close(move k: Keys) needs { crypto.Sys } { let Keys { cipher, check } = move k; cipher.close(); check.close() }
 
-priv fn keys_of(h: Header, password: [u8]) -> Keys needs { crypto.Sys } fails { vault.base.Error } {
-    let k = Keys { cipher: vault.base.Secret.new(32), check: vault.base.Secret.new(64) }
+/// `net` does the slow part (see [[vault.base.Slowly]]).
+priv fn keys_of(h: Header, password: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Keys needs { crypto.Sys } fails { vault.base.Error } {
     // The one password goes through SHA-256 twice: KeePass can put a key file beside it between the two.
     let (first, sum) = (vault.base.Secret.new(32), vault.base.Secret.new(32))
-    let (work, long) = (vault.base.Secret.new(32), vault.base.Secret.new(65))
-    let r = try work_out(h, password, mut first, mut sum, mut work, mut long, mut k)
+    let r = try hash_twice(password, mut first, mut sum)
     first.close()
+    if r is .Err(e) { sum.close(); fail inner(e) }
+    let (kib, rounds, lanes) = (h.kdf.kib.to_u32(), h.kdf.rounds, h.kdf.lanes.to_u32())
+    let how: vault.base.Slowly = match h.kdf.way {
+        .Argon2d => .Argon2d { kib, rounds: rounds.to_u32(), lanes },
+        .Argon2id => .Argon2id { kib, rounds: rounds.to_u32(), lanes },
+        .Aes => .AesRounds { rounds },
+    }
+    let got = net(.{ method: "", path: "", work: .Some(how) }, sum.bytes(), h.kdf.salt)
     sum.close()
+    let work = got?
+    let k = Keys { cipher: vault.base.Secret.new(32), check: vault.base.Secret.new(64) }
+    let long = vault.base.Secret.new(65)
+    let r = try split_up(h, work.body.bytes(), mut long, mut k)
     work.close()
     long.close()
     if r is .Err(e) { k.close(); fail inner(e) }
     move k
 }
-priv fn work_out(h: Header, password: [u8], mut first: vault.base.Secret, mut sum: vault.base.Secret, mut work: vault.base.Secret, mut long: vault.base.Secret, mut k: Keys) needs { crypto.Sys } fails { crypto.Error } {
+priv fn hash_twice(password: [u8], mut first: vault.base.Secret, mut sum: vault.base.Secret) needs { crypto.Sys } fails { crypto.Error } {
     crypto.digest(.Sha256, password, mut first.room())?
     first.filled(32)
     crypto.digest(.Sha256, first.bytes(), mut sum.room())?
     sum.filled(32)
-    match h.kdf.way {
-        .Argon2d => crypto.argon2d(sum.bytes(), h.kdf.salt, h.kdf.kib.to_u32(), h.kdf.rounds.to_u32(), h.kdf.lanes.to_u32(), mut work.room())?
-        .Argon2id => crypto.argon2id(sum.bytes(), h.kdf.salt, h.kdf.kib.to_u32(), h.kdf.rounds.to_u32(), h.kdf.lanes.to_u32(), mut work.room())?
-        .Aes => {
-            crypto.aes_rounds(h.kdf.salt, h.kdf.rounds, mut sum.change())?
-            crypto.digest(.Sha256, sum.bytes(), mut work.room())?
-        }
-    }
-    work.filled(32)
+}
+priv fn split_up(h: Header, work: [u8], mut long: vault.base.Secret, mut k: Keys) needs { crypto.Sys } fails { crypto.Error } {
     let _ = long.push(h.seed)
-    let _ = long.push(work.bytes())
+    if h.kdf.way is .Aes {
+        crypto.digest(.Sha256, work, mut k.cipher.room())?
+        k.cipher.filled(32)
+        let _ = long.push(k.cipher.bytes())
+        k.cipher.shorten(0)
+    } else { let _ = long.push(work) }
     crypto.digest(.Sha256, long.bytes(), mut k.cipher.room())?
     k.cipher.filled(32)
     let _ = long.push_byte(1)
@@ -191,7 +200,7 @@ priv fn is_right(key: [u8], n: u64, head: [u8], d: [u8], mac: [u8]) -> bool need
 }
 
 /// The inside of the file: a small header with the attachments, and behind it the XML with the entries.
-priv fn open_outer(file: [u8], password: [u8]) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+priv fn open_outer(file: [u8], password: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
     let h = read_header(file)?
     let c = Cursor { b: file, at: h.size }
     let (sum, mac) = (c.take(32)?.of(file), c.take(32)?.of(file))
@@ -200,7 +209,7 @@ priv fn open_outer(file: [u8], password: [u8]) -> vault.base.Secret needs { cryp
     // Before the work with the password, which would be for nothing.
     if !crypto.ct_eq(right, sum) { fail broken("its header") }
 
-    let keys = keys_of(h, password)?
+    let keys = keys_of(h, password, net)?
     defer keys.close()
     if !is_right(keys.check.bytes(), std.u64.MAX, "", file[0..h.size], mac)? {
         fail vault.base.trouble(.UnlockFailed, "The password does not open this KeePass file. bssh can use only a password, no key file and no security key")

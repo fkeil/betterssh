@@ -5,6 +5,7 @@ namespace bssh.cockpit
 /// The files of `ssh`, which nothing here writes.
 priv layer Files(all: Map<str, str>): bssh.plan.Place {
     fn read(path: str, _checked: bool) -> bssh.plan.Text { match all.get_view(path) { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
+    fn own(dir: str, name: str) -> bssh.plan.Text { match all.get_view("$dir/$name") { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
     fn find(_pattern: str) -> Vec<str> { [] }
     fn env(_name: str) -> Option<str> { .None }
     fn exists(path: str) -> bool { all.contains(path) }
@@ -180,7 +181,7 @@ test "the picture at every size: fewer panes, never a lost choice" {
         assert s.mode == .Help
         assert s.help_top == help_most(40, s.help_room) && s.help_top > 0
         assert app.contains("the end")
-        assert app.contains("Enter ~ ?")
+        assert app.contains("Enter ~ .")
         // No line of it is wider than its frame: 36 columns inside at 40, 86 from 90 on, less the column of the keys.
         for l in help_lines(40) { assert l.text.len() <= (if l.whole { 36 } else { 24 }) }
         for l in help_lines(200) { assert l.text.len() <= (if l.whole { 86 } else { 67 }) }
@@ -219,8 +220,11 @@ test "a session that was left is remembered until it cannot be there, or the ser
         assert [l.session.clone() for l in read_left("/own/left", NOW + 61)] == ["9c41d7"]
         forget_left("/own/left", "WEB1", "9c41d7")
         assert read_left("/own/left", NOW).len() == 1
-        // Ctrl+S leaves the list to ask, with the same way to the host as Enter.
+        // Ctrl+G leaves the list to ask, with the same way to the host as Enter. So does Ctrl+S, which it was before.
         assert key(mut s, 's', terminal.MOD_CTRL) == .Quit
+        assert s.leave is .Sessions { .. }
+        s.leave = .Stay
+        assert key(mut s, 'g', terminal.MOD_CTRL) == .Quit
         match move std.mem.replace(mut s.leave, .Stay) { .Sessions { arguments, name } => { assert arguments == ["sessions", "-oHostName=web1.example.lan", "-p2222", "-l", "deploy", "--", "web1"] && name == "web1" }, _ => { assert false } }
         // The answer: the free one is chosen, Enter goes in.
         s.show_sessions("web1", [Waiting { name: "9c41d7", started: "12 min ago", last: "in use now", size: "120x40", used: true }, Waiting { name: "03be5a", started: "3 h ago", last: "48 min ago", size: "80x24", used: false }])
@@ -270,6 +274,7 @@ test "the list in parts: groups, where a host is added, and the two files of ssh
 
 test "the colours: what the user sets, what the terminal says, and how many it has" {
     assert from_home("/home/me/.ssh/id_ed25519_me@web1", "/home/me") == "~/.ssh/id_ed25519_me@web1" && from_home("C:\\Users\\me\\.ssh\\id", "C:\\Users\\me") == "~\\.ssh\\id"
+    assert from_home("/home/me\u{e9}/id", "/home/me") == "/home/me\u{e9}/id" && from_home("/home/me/\u{e9}", "/home/me") == "~/\u{e9}"
     assert from_home("/home/meyer/.ssh/id", "/home/me") == "/home/meyer/.ssh/id" && from_home("/home/me", "/home/me") == "/home/me" && from_home("~/.ssh/id", "/home/me") == "~/.ssh/id"
     assert theme_named(" Light ") == .Some(true) && theme_named("dark") == .Some(false) && theme_named("") is .None && theme_named("blue") is .None
     assert light_by_colorfgbg("0;15") == .Some(true) && light_by_colorfgbg("15;0") == .Some(false) && light_by_colorfgbg("0;default;7") == .Some(true)

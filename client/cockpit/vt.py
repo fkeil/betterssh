@@ -48,6 +48,7 @@ class Screen:
         self.modes = set()  # Private modes that are on.
         self.keyboard = 0  # How often the keyboard was changed with `CSI > u`.
         self.title = ""
+        self.titles = []  # Those that were put aside with `CSI 22 t`.
         self.pending = b""
         self.answers = b""  # What the terminal says back; the test passes it on.
         self.bells = 0
@@ -291,12 +292,19 @@ class Screen:
             self.answers += b"\x1b[?62;22c"
         elif end == "n" and numbers == [6]:
             self.answers += f"\x1b[{self.r + 1};{self.c + 1}R".encode()
+        elif end == "t" and numbers[:1] in ([22], [23]) and self.keeps_titles:
+            # The title that was there is kept, and comes back.
+            if numbers[0] == 22:
+                self.titles.append(self.title)
+            elif self.titles:
+                self.title = self.titles.pop()
         elif end == "s":
             self.saved = (self.r, self.c)
         elif end == "u":
             self.r, self.c = self.saved
 
     kitty = False
+    keeps_titles = True  # Not every terminal has a place for a title that was put aside.
 
     def erase_screen(self, how):
         if how == 3:

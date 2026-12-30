@@ -35,6 +35,8 @@ linear struct Hop {
     coded: bool = false
     /// It has shown a code, or a security key that may be as good as one (auth.md A11.3).
     doubly: bool = false
+    /// The vault that gave the key of the login, or nothing.
+    vault: str = ""
     /// Why it is over, while the one inside still has something to read.
     over: Option<bssh.plan.Wrong> = .None
     /// The hop before it does not answer.

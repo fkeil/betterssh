@@ -3,7 +3,7 @@
 Package {
     name: "bssh"
     entry: "bssh.main"
-    caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Process]
+    caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Process, .Scheduler]
     ffi: Ffi {}
     deps: [Dep { name: "native", allow_ffi: true }, Dep { name: "bssh.plan", caps: [.Clock], allow_ffi: true }, Dep { name: "bssh.os", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true },
         Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", caps: [.Clock], allow_ffi: true }, Dep { name: "ssh2", allow_ffi: true },

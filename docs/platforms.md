@@ -4,7 +4,7 @@
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
 | Windows x64 | `windows-x64` | v1 | v1 | The client works, tested in the VM. No server yet |
-| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop; a login from there is still to be tried |
+| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop, with the list of hosts (2026-12-30, main 14d5923), and logins from there work, with a password and with a key |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
 
 ## The client on Windows
@@ -88,11 +88,27 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   the window was closed; hosts.toml and the list's own files in `%APPDATA%` and `%LOCALAPPDATA%`, with nobody but the user, the system
   and the administrators in their rights, and a hosts.toml that others can write to refused. `check.cmd` opens the list once and closes
   it with Ctrl+Q, so the Arm laptop says whether that works there.
-  **Not checked:** Arm; a real Windows Terminal window (the VM has a pseudo console, which keeps the list's question about the colour
+  On the Arm laptop `check.cmd` shows and closes it, too.
+  **Not checked:** the other keys of the list on Arm; a real Windows Terminal window by a test (the VM has a pseudo console, which keeps the list's question about the colour
   of the ground to itself, so a light scheme was only tried with `BSSH_THEME=light`); the console before Windows Terminal with its own
   font; Ctrl-Break. **Known:** when the list itself is killed, its screen stays in the window. To build there, the machine needs the
   Blood packages `tui`, `terminal` and `ui.tokens` and what they need in its cache (`package.lock` names them): the release archive
   has only the repository's own files, and the VM got them as copies from the Linux cache.
+- **In a session** (the title, `Ctrl+]` and its two pages, cli.md section 15) on Windows x64, in a pseudo console of the VM, 2026-12-30:
+  `client/windows/run.py focus.py` runs the cases of Linux there. Checked there: `Ctrl+]` with `d`, `s`, `?`, alone and twice; the two
+  pages on the other screen at every size of the test, with the shell afterwards as it was; a program that has the other screen itself;
+  what the server writes while a page is open; leaving and coming back, also with a forwarded connection open; the line and the title
+  while the server does not answer and when it answers again; nothing of it with `--as-ssh`, `TERM=dumb`, and what `-e none` and
+  `-e ^]` leave of it; Ctrl+5 for `Ctrl+]`, as the console reports that key (`own.py keys`). The pseudo console passes the title on in the older form (`OSC 0`) and the two sequences that put a title
+  aside and bring it back as they are.
+  **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those bring the old title back
+  (where they do not, the title is empty after the session); how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
+  the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
+- **Ctrl+S on Windows.** bssh.exe asks for a terminal on the server that does not hold its output at Ctrl+S (`IXON` off): a console
+  has no such thing, and a shell that stands still until Ctrl+Q looks dead. Checked in the VM, 2026-12-30, with `client/windows/run.py
+  own.py ctrl_s`, through sshd and through our server: `stty` there says `-ixon`, bash searches forward with the key, a program that
+  reads keys gets it, nano saves with it, and vi goes on writing after it. `check.cmd` says on any computer whether bssh.exe asked for
+  that. **Not checked:** a real server from the Arm laptop.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on

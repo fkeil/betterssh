@@ -4,8 +4,13 @@ namespace vault.kdbx
 priv const PASSWORD: str = "Größe 7"
 priv fn file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("vault/kdbx/testdata/$name.kdbx")? }
 priv fn profile() -> vault.base.Profile { vault.base.Profile { name: "mine", kind: .Kdbx, path: "/x.kdbx", login: .Prompt } }
+/// The work of [[vault.base.Ask.work]], here and now.
+priv fn at_once(a: vault.base.Ask, password: [u8], salt: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    let .Some(how) = a.work else { return .Err(vault.base.trouble(.Network, "this is a request")) }
+    vault.base.Stretch.new(password, salt, how).reply()
+}
 priv fn why(d: [u8], password: str) -> str needs { crypto.Sys } {
-    match move try Vault.open(profile(), password, d) { .Ok(v) => { v.close(); "" }, .Err(e) => "${e.why}: ${e.text}" }
+    match move try Vault.open(profile(), password, d, { a, t, b => at_once(a, t, b) }) { .Ok(v) => { v.close(); "" }, .Err(e) => "${e.why}: ${e.text}" }
 }
 priv fn at(n: u64) -> vault.base.ResourceId { vault.base.ResourceId { kind: .Kdbx, profile: "mine", path: ["uuid", std.enc.hex_str(Vec.filled<u8>(16, n.to_u8()))] } }
 priv fn shown(v: Vault, n: u64, what: vault.base.What, field: Option<str>) -> str needs { crypto.Sys } {
@@ -23,7 +28,7 @@ test "the same entries out of every kind of file" {
     provide { crypto.Sys, std.sys.SystemFs } {
         let keys = [std.text.from_utf8_lossy(std.enc.base64_decode_vec(l, .Standard)?) for l in std.sys.Fs.read_text("vault/kdbx/testdata/keys.txt")?.lines()]
         for name in ["argon2d_aes", "argon2id_chacha20", "aes_kdf"] {
-            let v = Vault.open(profile(), PASSWORD, file(name)?)?
+            let v = Vault.open(profile(), PASSWORD, file(name)?, { a, t, b => at_once(a, t, b) })?
             defer v.close()
             assert v.count() == 12
             // The first one has an older version, whose password comes before all others in the stream.
@@ -40,7 +45,7 @@ test "the same entries out of every kind of file" {
 }
 test "entries that cannot be used, and why" {
     provide { crypto.Sys, std.sys.SystemFs } {
-        let v = Vault.open(profile(), PASSWORD, file("argon2d_aes")?)?
+        let v = Vault.open(profile(), PASSWORD, file("argon2d_aes")?, { a, t, b => at_once(a, t, b) })?
         defer v.close()
         assert shown(v, 1, .Key, .None) == "Why.NotFound: The entry has no private key attached"
         assert shown(v, 2, .Key, .Some("x")) == "Why.NotFound: The entry has no attachment \"x\""

@@ -28,10 +28,12 @@ fn Queue.drop_last_line(mut q: Queue) {
 }
 
 /// Writes what the descriptor takes and returns how much that was, or below zero what [[bssh.os.Os.write]] said.
-fn Queue.write_to(mut q: Queue, fd: i32) -> i64 needs { bssh.os.Os } {
+fn Queue.write_to(mut q: Queue, fd: i32) -> i64 needs { bssh.os.Os } { q.write_first(fd, q.len()) }
+/// The same for the first `most` bytes only.
+fn Queue.write_first(mut q: Queue, fd: i32, most: u64) -> i64 needs { bssh.os.Os } {
     let done: i64 = 0
-    while q.len() > 0 {
-        let n = bssh.os.Os.write(fd, q.bytes())
+    while q.len() > 0 && done.to_u64() < most {
+        let n = bssh.os.Os.write(fd, q.bytes()[0..std.num.min(q.len(), most - done.to_u64())])
         if n == bssh.os.AGAIN { break }
         if n < 0 { return n }
         q.drop(n.to_u64())

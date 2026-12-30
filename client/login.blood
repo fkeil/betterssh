@@ -19,7 +19,7 @@ struct Entry {
 /// Connects to the servers one after the other, each through the one before. `native`: only bssh's own protocol has what is wanted there, and
 /// this is what to say about a server without it. `remembers`: see [[Way.remember]]. Returns how the last login went.
 priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str, native: Option<str>, remembers: bool) -> Entry
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let entry = Entry {}
     for i in 0..route.len() {
@@ -146,7 +146,7 @@ fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Dns, S
 }
 
 priv fn log_in(mut w: Way, s: bssh.plan.Settings, home: str) -> Entry
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let who = "${s.user}@${match s.alias { .Some(a) => a.clone(), .None => s.host.clone() }}"
     let entry = Entry {}
@@ -158,7 +158,7 @@ priv fn log_in(mut w: Way, s: bssh.plan.Settings, home: str) -> Entry
 }
 /// True if the login is good only for setting up a second factor.
 priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let stored = Stored {}
@@ -172,6 +172,9 @@ priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> b
     w.hops[i].engine.login_start(ring.offers.len() > 0 && methods.contains(.Key))?
     let e = w.reply()?
     while true {
+        // The key counts when the server takes it, alone or as the first half.
+        let from = ring.signed_from()
+        if from.len() > 0 && (e is .LoggedIn | .MayEnrol | .LoginFailed { last: .Half, .. }) { w.hops[i].vault = from }
         e = match move e {
             .LoggedIn => { stored.settle(s); entry.typed = login.by_typing() && !stored.used; entry.refused = stored.wrong; entry.device = ring.device; return false }
             .MayEnrol => { stored.settle(s); entry.typed = login.by_typing() && !stored.used; entry.refused = stored.wrong; return true }
@@ -198,7 +201,7 @@ priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> b
 }
 /// Takes the next step that sends anything, and returns what the server says to it.
 priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, mut stored: Stored, s: bssh.plan.Settings, who: str, offered: ssh2.Methods, last: bssh.plan.Outcome) -> Event
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let step = login.next(offered, last)
     while step is .Key(k) {
@@ -232,7 +235,7 @@ priv fn denied(who: str, offered: ssh2.Methods) -> bssh.plan.Wrong { wrong("$who
 
 /// Questions of the server.
 priv fn answer(mut w: Way, mut stored: Stored, s: bssh.plan.Settings, who: str, move d: Dialog, offered: ssh2.Methods) -> Event
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     for text in [std.text.trim_end(d.name), std.text.trim_end(d.instruction)] { if text.len() > 0 { w.tell(bssh.plan.signed(who, text)) } }
     let answers: Vec<Vec<u8>> = []

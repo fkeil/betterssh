@@ -190,7 +190,20 @@ priv fn console() -> str needs { bssh.os.Os, Win } fails { Bad } {
 }
 
 /// What the program BSSH did at the server.
-priv struct Visit { typed: std.bytes.Bytes, asked: bool = false, ch: Option<u32> = .None, echo: bool, left: std.bytes.Bytes, ends: bool = false }
+priv struct Visit {
+    typed: std.bytes.Bytes, asked: bool = false, ch: Option<u32> = .None, echo: bool, left: std.bytes.Bytes, ends: bool = false
+    /// Whether the terminal that it asked for holds its output at Ctrl-S, if it said so.
+    stops: Option<bool> = .None
+}
+/// RFC 4254 section 8: a number and four bytes for each setting, IXON is 38, and 0 ends the list.
+priv fn stops_at_ctrl_s(modes: [u8]) -> Option<bool> {
+    let at: u64 = 0
+    while at + 5 <= modes.len() && modes[at] != 0 && modes[at] < 160 {
+        if modes[at] == 38 { return .Some((modes[at + 1] | modes[at + 2] | modes[at + 3] | modes[at + 4]) != 0) }
+        at += 5
+    }
+    .None
+}
 
 /// Serves one connection until the program ends, and returns its exit status.
 priv fn serve(l: i32, mut v: Visit) -> i64 needs { bssh.os.Os, Win, crypto.Sys, std.sys.Clock, std.sys.Stdio } fails { Bad } {
@@ -244,7 +257,8 @@ priv fn answer(mut c: ssh2.Conn, host: keys.PrivateKey, mut v: Visit, e: ssh2.Ev
         .SignHost { alg, hash } => { let s = host.sign(alg, hash) catch { bad => { std.sys.Stdio.eprintln("the host key: $bad"); return } }; c.host_signature(s)? }
         .Password { .. } => { if std.bytes.eq(c.data(), "right answer") { c.accept_login()? } else { c.refuse_login()? } }
         .OpenSession { ch } => { c.accept_channel(ch)?; v.ch = .Some(ch) }
-        .Pty { .. } | .Env { .. } => c.reply(true)?,
+        .Pty { modes, .. } => { v.stops = stops_at_ctrl_s(modes); c.reply(true)? }
+        .Env { .. } => c.reply(true)?,
         .Exec { .. } | .Shell { .. } => { c.reply(true)?; if !v.echo { v.left.push_bytes("server here\r\n"); let _ = Win.type_keys(KEYS) } }
         .Data { ch, .. } => {
             let n = c.data().len()
@@ -270,6 +284,8 @@ priv fn session(program: str) -> str needs { bssh.os.Os, Win, crypto.Sys, std.sy
     want(std.bytes.eq(v.typed.view_of(), KEYS_THERE), "the server got ${std.enc.hex_str(v.typed.view_of())}")?
     want(code == 7, "exit status $code")?
     want(Win.modes() == before, "the console has other settings than before")?
+    // No console holds its output at Ctrl-S, so the terminal on the server must not either: a shell there would stand still without a word.
+    want(v.stops == .Some(false), "bssh asks for a terminal that ${if v.stops is .None { "may hold" } else { "holds" }} its output at Ctrl-S")?
     ""
 }
 /// A file goes there and comes back.

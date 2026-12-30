@@ -70,6 +70,7 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/native.py & all+=($!)
     client/attach.py & all+=($!)
     client/cockpit.py & all+=($!)
+    client/focus.py & all+=($!)
     client/here.py & all+=($!)
     client/factor.py & all+=($!)
     client/register.py & all+=($!) # client/passwords.py does this with real accounts, in 60 s

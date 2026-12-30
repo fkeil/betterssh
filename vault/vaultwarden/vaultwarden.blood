@@ -30,6 +30,8 @@ pub fn Vault.open(p: vault.base.Profile, client_secret: [u8], password: [u8], ne
     let json = r.body.bytes()
     if r.status is 400 | 401 | 403 {
         if vault.base.text_of(json, "error", 100) is .Some(e) { if e == "invalid_client_version" { fail is_v2() } }
+        // Only a program that is not Vaultwarden says nothing that can be read.
+        if login_words(json, "").len() == 0 && vault.base.field(json, "error") is .None { fail vault.base.not_from("Vaultwarden", p.shown, r.status) }
         let said = login_words(json, client_secret)
         fail vault.base.trouble(.AuthenticationFailed, "Vaultwarden does not take the client_id and the client_secret of \"${p.name}\"${if said.len() > 0 { ". It says: $said" } else { "" }}")
     }
@@ -73,7 +75,7 @@ priv fn open_account(p: vault.base.Profile, json: [u8], token: vault.base.Secret
     if kind > 1 { fail vault.base.trouble(.UnsupportedEncryption, "The account of \"${p.name}\" makes its key from the master password in a way that bssh does not know") }
     let k = Kdf { argon2: kind == 1, rounds: vault.base.number_of(json, "KdfIterations") ?? 0, mib: vault.base.number_of(json, "KdfMemory") ?? 0, lanes: vault.base.number_of(json, "KdfParallelism") ?? 0 }
     let email = match salt_in(json) { .Some(s) => s, .None => email_of(p, token, net)? }
-    let first = password_key(password, email, k)?
+    let first = password_key(password, email, k, net)?
     let opened = try open_text(sealed, first.bytes(), "The key of the account")
     first.close()
     match move opened {
@@ -164,7 +166,10 @@ pub fn Vault.read(v: Vault, id: vault.base.ResourceId, what: vault.base.What, ne
     let key = v.item_key(item)?
     let found = try open_item(item, id, what, key.bytes())
     key.close()
-    found?
+    let f = found?
+    // Encrypted with the key of the account, as all other items without a key of their own.
+    f.is_loose = vault.base.text_of(item, "key", 2000) is .None
+    move f
 }
 priv fn open_item(item: [u8], id: vault.base.ResourceId, what: vault.base.What, key: [u8]) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
     let public = ""
@@ -241,11 +246,16 @@ pub fn Vault.probe(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.b
 pub fn Vault.create(v: Vault, name: str, n: vault.base.NewItem, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId needs { crypto.Sys } fails { vault.base.Error } {
     n.check()?
     vault.base.check_name(.Vaultwarden, name)?
-    let k = v.key.bytes()
     let targets = [t.uri() for t in n.targets]
+    // A key of its own, as Bitwarden's clients give each new item. The server can exchange what is encrypted with the same key without anybody
+    // noticing it: the password of one item, say, for that of another.
+    let k = vault.base.Secret.new(KEY)
+    defer k.close()
+    crypto.random(mut k.room()) catch { e => fail inner(e) }
+    k.filled(KEY)
     // Ciphertext is a third longer than a text, and a bit.
     let w = vault.base.Writer.new(vault.base.json_room([n.secret.len(), n.public.len(), targets.map({ t => t.len() + 200 }).fold(0u64, { a, b => a + b })], 40 + 8 * targets.len()))
-    let r = try write_item(mut w, v, name, n, targets, k)
+    let r = try write_item(mut w, v, name, n, targets, k.bytes())
     if r is .Err(e) { w.close(); fail e }
     let body = w.finish()?
     let got = net(.{ method: "POST", path: "/api/ciphers", headers: headers() }, v.token.bytes(), body.bytes())
@@ -262,7 +272,8 @@ priv fn write_item(mut w: vault.base.Writer, v: Vault, name: str, n: vault.base.
     w.begin("", "{")
     w.raw("type", if n.what == .Key { "5" } else { "1" })
     w.text("name", seal_text(name, k)?)
-    for none in ["notes", "organizationId", "folderId", "key", "lastKnownRevisionDate"] { w.raw(none, "null") }
+    w.text("key", seal_text(k, v.key.bytes())?)
+    for none in ["notes", "organizationId", "folderId", "lastKnownRevisionDate"] { w.raw(none, "null") }
     w.raw("favorite", "false")
     w.raw("reprompt", "0")
     // 1.37.5 wants to know for whom it is encrypted.

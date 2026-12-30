@@ -37,6 +37,8 @@ test "why a server says no" {
         let e = answer(403, "{\"message\":\"no \\u001b[2Jway\"}", "", false)
         assert e.why == .AccessDenied && e.text == "Reading: this login may not do that. It says: no ?[2Jway"
         assert !answer(403, "{\"message\":\"bad value hunter2!\"}", "hunter2", false).text.contains("says") && !answer(400, "{\"message\":\"x\"}", "", true).text.contains("says")
-        for (s, w) in [(400u32, Why.Protocol), (401u32, Why.AuthenticationFailed), (404u32, Why.NotFound), (409u32, Why.AlreadyExists), (429u32, Why.RateLimited), (500u32, Why.ServerError), (302u32, Why.Protocol)] { assert answer(s, "<html>", "", false).why == w }
+        for (s, w) in [(400u32, Why.Protocol), (401u32, Why.Protocol), (403u32, Why.Protocol), (404u32, Why.NotFound), (409u32, Why.AlreadyExists), (429u32, Why.RateLimited), (500u32, Why.ServerError), (302u32, Why.Protocol)] { assert answer(s, "<html>", "", false).why == w }
+        // A page of something in front of the vault says nothing about the login.
+        assert answer(401, "{\"error\":{\"code\":401}}", "", false).why == .AuthenticationFailed && answer(403, "", "", true).text.contains("through to the API") && answer(403, "{\"message\":7}", "", true).why == .AccessDenied
     }
 }

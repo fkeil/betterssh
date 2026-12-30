@@ -17,6 +17,7 @@ pub enum Error {
 priv struct Handle { priv raw: u64 }
 
 pub shareable extern service Sys {
+    priv fn without_configuration() -> i32 = "bssh_without_configuration"
     priv fn harden() -> i32 = "bssh_harden"
     priv fn random(mut out: [u8]) -> i32 = "bssh_random"
     priv fn cleanse(mut b: [u8]) = "bssh_cleanse"
@@ -73,9 +74,10 @@ pub shareable extern service Sys {
     priv fn lock(mut b: [u8]) -> i64 = "bssh_lock"
     priv fn unlock(mut b: [u8]) = "bssh_unlock"
     priv fn pbkdf2(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) -> i32 = "bssh_pbkdf2"
-    priv fn argon2(d: i32, pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) -> i32 = "bssh_argon2"
     priv fn aes_rounds(key: [u8], rounds: u64, mut b: [u8]) -> i32 = "bssh_aes_rounds"
     priv fn chacha20(key: [u8], nonce: [u8], at: u64, mut b: [u8]) -> i32 = "bssh_chacha20"
+    priv fn has_memory(n: u64) -> i32 = "bssh_has_memory"
+    priv fn scrub() = "bssh_scrub_deep"
     priv fn cbc_seal(key: [u8], iv: [u8], b: [u8], mut out: [u8]) -> i64 = "bssh_cbc_seal"
     priv fn cbc_open(key: [u8], iv: [u8], b: [u8], mut out: [u8]) -> i64 = "bssh_cbc_open"
 }
@@ -93,6 +95,11 @@ pub struct Hardened {
     /// The process writes no core dump and other processes of this user cannot read its memory.
     pub undumpable: bool,
 }
+
+/// libcrypto reads no `openssl.cnf`. Call it before everything else here: the first use of an algorithm reads the file. It can name libraries that
+/// libcrypto loads, and which file it is, `OPENSSL_CONF` says, or a directory that was fixed when libcrypto was built. bssh-server does not call it:
+/// see docs/vaults.md 0.5.
+pub fn without_configuration() needs { Sys } fails { Error } { check(Sys.without_configuration())? }
 
 /// Call once, first thing in `main`. Best effort: a small memlock limit can refuse the locked part.
 /// Secrets in Blood's own memory are not locked either way.

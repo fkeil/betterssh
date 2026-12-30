@@ -396,6 +396,9 @@ def terminal():
     # The settings of the terminal are the same there.
     t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty -a; echo end", shell='old=$(stty -g); stty 19200 -ixon intr ^g; "$@"; stty $old')
     has(t.expect("end").end(0), "speed 19200 baud", " cs8 ", " -ixon ", "intr = ^G")
+    # Also the one that holds the output at Ctrl-S: here it is the user's own, and only bssh.exe switches it off (client/windows/own.py).
+    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty -a; echo end", shell='old=$(stty -g); stty ixon; "$@"; stty $old')
+    has(t.expect("end").end(0), " ixon ")
     # A shell, and Ctrl-C goes to it and not to bssh.
     t = Terminal(home, "-p", plain, "127.0.0.1", env={"PS1": "$ "})
     t.send("echo a$((1+1))b\r").expect("a2b").send("sleep 9\r")
@@ -421,8 +424,10 @@ def escape_keys():
     # Without a terminal there are no such keys.
     equal(run(home, "-p", plain, "127.0.0.1", "cat", input=b"~.\n~?\n")[0], "~.\n~?\n")
     # Output without end keeps neither these keys nor Ctrl-C waiting.
-    Terminal(home, "-p", plain, "127.0.0.1", "-t", "yes").expect("y").send("\r~.").end(255, 3)
-    Terminal(home, "-p", plain, "127.0.0.1", "-t", "trap : INT; yes; exit 6").expect("y").send("\x03").end(6, 3)
+    # What `yes` writes, and not the y in the title of the window (cli.md section 15).
+    YES = "y\r\ny\r\n"
+    Terminal(home, "-p", plain, "127.0.0.1", "-t", "yes").expect(YES).send("\r~.").end(255, 3)
+    Terminal(home, "-p", plain, "127.0.0.1", "-t", "trap : INT; yes; exit 6").expect(YES).send("\x03").end(6, 3)
     # They work as soon as Ctrl-C does not, and what is typed waits.
     home = new_home([nasty["mute"]])
     is_raw = lambda t: not termios.tcgetattr(t.fd)[3] & termios.ISIG
@@ -498,7 +503,7 @@ def what_a_dead_connection_leaves():
     net.cut()
     equal(t.end(255).split("AAAA")[1][0], "\x18")
     # The program came to its own end, and may have meant it.
-    equal("\x1b" in Terminal(home, "-p", plain, "127.0.0.1", "-t", on + "exit 3").end(3).split("go")[1], False)
+    equal("\x1b" in OWN_TITLE.sub("", Terminal(home, "-p", plain, "127.0.0.1", "-t", on + "exit 3").end(3).split("go")[1]), False)
     out, _, _ = run(home, "-tt", "-p", plain, "127.0.0.1", on + "kill -9 $$")
     equal(out.split("go")[1], "", "a file")
 

@@ -57,6 +57,13 @@ pub fn look_for(depth: std.sys.ColorDepth, light: bool, signs: u8) -> Look {
     }
 }
 
+/// The signs that this terminal is known to show (see [[Look.signs]]). Windows Terminal says who it is; the console before it shows only the
+/// signs of its font. Elsewhere the locale says whether there is more than ASCII.
+pub fn signs_here() -> u8 needs { std.sys.Env } {
+    if std.os.windows() { return if (std.sys.Env.var("WT_SESSION") ?? "").len() > 0 { 2 } else { 1 } }
+    if utf8_named(std.sys.Env.var("LC_ALL") ?? "", std.sys.Env.var("LC_CTYPE") ?? "", std.sys.Env.var("LANG") ?? "") { 2 } else { 0 }
+}
+
 /// What `BSSH_THEME` asks for: `.Some(true)` light, `.Some(false)` dark, `.None` as the terminal says.
 pub fn theme_named(word: str) -> Option<bool> {
     let w = lower(std.text.trim(word))

@@ -3,10 +3,12 @@ namespace bssh
 
 priv const NUMBER: str = "0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     provide { crypto.Sys, keys.Files, bssh.os.Os } {
         // On Windows it makes room for the memory that the other one locks.
         bssh.os.Os.start()
+        // Before anything else touches libcrypto.
+        crypto.without_configuration() catch { _ => { std.sys.Stdio.eprintln("bssh: libcrypto does not start"); return 255 } }
         let _ = crypto.harden()
         provide { HerePlace } {
             let list = false
@@ -24,7 +26,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns,
 }
 
 /// `list`: `main` shows the host list (docs/cli.md section 13) and has the exit status.
-priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns } fails { bssh.plan.Wrong } {
+priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns, std.sys.Threads } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
     let me = here()?
@@ -99,7 +101,7 @@ priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh
     back
 }
 priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let program: Option<bssh.plan.Program> = .None
     let terminal = c.task is .Attach(_)
@@ -137,7 +139,7 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
         .Sessions => { show_sessions(mut w, s.host)?; return 0 }
         .Attach(name) => { program = .Some(attach(mut w, s, me.home, name, bssh.plan.again("attach", c.way))?) }
     }
-    run_session(mut w, s, program, terminal, trip)?
+    run_session(mut w, s, program, terminal, trip, !c.as_ssh)?
 }
 /// The file of `-E`, which messages are added to.
 priv fn open_log(path: str) -> i32 needs { bssh.os.Os } fails { bssh.plan.Wrong } {

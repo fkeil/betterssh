@@ -605,7 +605,14 @@ def native_protocol():
         handle = next(l.split()[1] for l in a.said if l.startswith("opened"))
         a.do("detach")
         check("attach: detached", a.wait("ended .*Detached.*"), a.said[-3:])
-        where = lambda: {(r, p) for p, r in s.processes().items() if finds(p, secret.encode())}
+        def has_it(pid):
+            # The net process of a connection that has just ended may go between the list and the look at it.
+            try:
+                return finds(pid, secret.encode())
+            except (FileNotFoundError, ProcessLookupError):
+                return 0
+
+        where = lambda: {(r, p) for p, r in s.processes().items() if has_it(p)}
         check("attach: what it said is in its session and nowhere else", {r for r, _ in where()} == {"=session"} and len(where()) == 1, where())
         e, b, c = begin("eve"), begin("ben", password=OLD), drive.Drive(s, user="anna")
         c.login()

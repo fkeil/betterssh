@@ -70,7 +70,8 @@ read after the host name, up to the command.
 
 Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
 `~d` detaches: the session goes on without bssh for as long as the server keeps it (section 10). Without a terminal, or where the
-server keeps no sessions, `~d` goes to the program like any other key, and `~?` does not list it.
+server keeps no sessions, `~d` goes to the program like any other key, and `~?` does not list it. At a terminal bssh has `Ctrl+]` as a
+second key of its own, which works anywhere in a line (section 15); `-e none` switches both off.
 
 ## 4. ssh_config
 
@@ -204,8 +205,8 @@ With a bssh server the session outlives its connection. bssh connects again by i
 output, input, forwarded connections (`-L`, `-W`) and the exit status.
 
 - **In a terminal** nothing is shown for a pause of less than three seconds. After that the top row says for how long the server
-  has not answered. What you type is kept and sent later. The row disappears when the connection is back, and the program gets a
-  change of size, so that it paints the screen again.
+  has not answered. What you type is kept and sent later. When the connection is back the row says so for four seconds and then
+  disappears, and the program gets a change of size, so that it paints the screen again. The window's title says the same (section 15).
 - **A paste is never sent with a hole.** bssh keeps up to 4 MiB of what you type while the server does not take it. If that is not
   enough, it says so, keeps the whole lines it has, and drops everything after them with a bell. Once the server has got what was
   kept, and nothing was typed for a moment, bssh says that typing counts again. A pipe or a file as stdin just waits, also with `-tt`.
@@ -251,6 +252,10 @@ program runs, bssh switches off what the program had switched on.
 
 - No `ProxyCommand` and no `-f`, as on Linux. `ProxyJump` works, and starts no second program.
 - `~^Z` does nothing but say so: Windows cannot suspend a program.
+- Ctrl+S does not stop the output of a session and Ctrl+Q is not needed to go on: bssh.exe asks the server for a terminal without that
+  (`IXON` off in the terminal modes it sends), because no Windows console has it and there is no setting of the user to copy. The key goes
+  to the program: bash searches forward with it, nano saves. On Linux and macOS the terminal there gets the settings of the user's own
+  terminal, as with `ssh`.
 - At a question, Ctrl-D ends the input as Ctrl-Z does.
 - Ctrl-Break and a closed window end bssh at once, and the session on the server with it. Detach with `~d` first to keep it.
 - The command that `~d` prints is quoted for `cmd` and PowerShell 7, with double quotes. The old Windows PowerShell 5.1 loses quotes *inside*
@@ -258,7 +263,7 @@ program runs, bssh switches off what the program had switched on.
 
 ## 10. Coming back to a session
 
-A session on a bssh server can go on without a client: after `~d`, after the computer with the client is gone, or after a pause that was
+A session on a bssh server can go on without a client: after `Ctrl+]` `d` or `~d`, after the computer with the client is gone, or after a pause that was
 too long for it. The server keeps it for its `ResumeTimeout`, 24 hours unless the administrator says otherwise.
 
 ```
@@ -303,8 +308,9 @@ If a full-screen program started so long ago that the history does not know its 
 it paints after the change of size is right.
 
 **`~d`.** The first press says what will happen: how long the session is kept, and which forwarded connections end. The second one does it.
-What was typed before goes first; if the program does not read it, bssh says so, and one more `~d` leaves without it. bssh says what became
-of the session only when it knows:
+What was typed before goes first; if the program does not read it, bssh says so, and one more `~d` leaves without it. `Ctrl+]` `d` (section
+14) is the same with one press, and asks first only if a forwarded connection would end. bssh says what became of the session only when it
+knows:
 
 | Answer | bssh says | Status |
 | --- | --- | --- |
@@ -322,7 +328,7 @@ In a shell on the server, after a login with any SSH program, the same two comma
 - ssh_config does not count here. Of the options `-v`, `-q`, `-E`, `-e` and `-o` have a meaning; `-L` is refused.
 - The session that the command runs in is "you are here" in the list. Without a name it is never taken, and it does not count as one of several.
 - **`~d`** detaches as always. In a session that is shown in another bssh the outer one takes the first `~` at the beginning of a line, so it is `~~d`
-  there, and then `~d` as bssh says. `~~.` ends the session that is shown.
+  there, and then `~d` as bssh says. `~~.` ends the session that is shown. In the same way `Ctrl+]` twice and then `d` is for the inner one.
 - Only that and the end of its program **end the session**. If the terminal goes away, the login ends, somebody ends bssh with a signal, or nobody reads
   its output any more, the session goes on. (Over the network the client ends the session in these cases, as `ssh` does.)
 - Without a server, and on Windows and macOS, bssh says so in one sentence that also names the form with a HOST: 255.
@@ -513,7 +519,7 @@ the panes.
 | Up, Down, PgUp, PgDn, Home, End, the wheel | choose |
 | Enter, double click | connect |
 | Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
-| Ctrl+S | ask the chosen server for the sessions it keeps (section 10), and go into one |
+| Ctrl+G | ask the chosen server for the sessions it keeps (section 10), and go into one |
 | Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
 | Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
 | Ctrl+L | read the files again |
@@ -530,12 +536,18 @@ wins over ssh_config, which fills in the rest. The session is the one of `bssh h
 list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. Ctrl-C at a
 question of the client ends the client and not the list. If the list is killed, the terminal is put back; only `kill -9` cannot be caught.
 
-**Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line: Enter `~` `d`
-leaves a session running, Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session, Ctrl+S shows the sessions there. A session that is started from the list says one line before the shell appears:
-`To leave this session running: Enter ~ d`. After `~d` the list says with that host that a session was left, when, and for how long the
-server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as a fact: Ctrl+S asks the server, and
-what the server does not name is forgotten. Ctrl+S runs `bssh sessions` for the host and shows its answer; Enter runs `bssh attach HOST
-SESSION`, which asks before it takes a session over that another client is in.
+**Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line, in two
+blocks that stand apart. `In a session there`: `Ctrl+]` `d` leaves a session running, `Ctrl+]` `s` shows how to come back (section 15),
+Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session. `Here in the list`: Ctrl+G shows the sessions there. A session
+that is started from the list says one line before the shell appears:
+`To leave this session running: Ctrl+] d. To see how to come back: Ctrl+] s`. After that the list says with that host that a session was
+left, when, and for how long the server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as
+a fact: Ctrl+G asks the server, and what the server does not name is forgotten. Ctrl+G runs `bssh sessions` for the host and shows its
+answer; Enter runs `bssh attach HOST SESSION`, which asks before it takes a session over that another client is in.
+
+The key is Ctrl+G because a key of the list is sometimes pressed a moment late, in the shell of a session: there Ctrl+G rings the bell and
+does nothing else. Until 2026-12-30 it was Ctrl+S, which makes a terminal on Linux hold all output until Ctrl+Q, so the session looked dead.
+The list still takes Ctrl+S, and names it nowhere. (If a shell stands still after Ctrl+S: Ctrl+Q.)
 
 The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
 reads it.
@@ -548,8 +560,25 @@ the list puts the console back as it was. If the list itself is killed, nothing 
 way out. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
 can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
 
-**Not there yet.** A status line while a session is connected, a side panel, and `Ctrl+]` as the key for both. A view of the vaults: until then
-`bssh vault` does all of it (section 14).
+**The keys of the list in a shell.** A key that is pressed a moment late, or by habit, lands in the shell of a session. None of the list's
+keys stops a shell there, and a test presses each of them in bash and sees the next command run:
+
+| Key | In bash | In an editor or a pager (from their manuals, not tried) |
+| --- | --- | --- |
+| Ctrl+G | rings the bell | vim and less show the file's name, nano its help |
+| Ctrl+Q | nothing; it also lets output go on that Ctrl+S has stopped. Where the terminal does not stop at Ctrl+S (bssh.exe, `stty -ixon`): the next key is taken as it is | vim begins a block |
+| Ctrl+R | begins a search in the lines of before, which shows; Ctrl+G or Esc leaves it | vim does again what was undone |
+| Ctrl+T | swaps the last two signs of the line | |
+| Ctrl+W, Ctrl+U | take the last word, or the whole line, away that was typed and not sent | vim waits for a window key, or scrolls |
+| Ctrl+E, Ctrl+A | move to the end or the start of the line | vim scrolls a line; Ctrl+A adds one to the number under the cursor |
+| Ctrl+O | runs the line that is typed, like Enter | nano asks for a name to write to. On macOS and the BSDs a program that reads lines loses its output until Ctrl+O again; Linux has no such key |
+| Ctrl+L | clears the screen; the lines of before stay in the terminal | they paint again |
+| Up, Down, Enter | the line of before, and Enter runs it | |
+
+Enter is the one that no choice of key can make harmless: in the list it connects, in a shell it runs what is typed, or with Up the command
+of before. The window's title says where one is (section 15).
+
+**Not there yet.** A view of the vaults: until then `bssh vault` does all of it (section 14).
 
 ## 14. Vaults
 
@@ -601,3 +630,84 @@ port, and takes it from there at the next login. For other logins no vault is as
 
 **With a second factor** (section 12) the vault is asked once per login, not again for the code.
 
+## 15. In a session: the title, Ctrl+] and its two pages
+
+`bssh user@server` at a terminal is `ssh user@server`: the shell there has the whole window, and what it writes goes to the terminal as it
+is. bssh has no terminal of its own in between. So copying, pasting, the mouse, the wheel, scrolling back and programs that take the whole
+screen work as with `ssh`, and as the terminal does them. On top of that bssh has three things of its own:
+
+**The title of the window** says where it is: `server - bssh (Ctrl+] ? for keys)`, with the name as you typed it. A shell on the server that
+sets a title of its own replaces it, as with `ssh`. While the server does not answer it is `server: no answer - bssh`. At the end the
+title from before comes back where the terminal keeps one, and an empty one where it does not.
+
+**A line only when something happens**, in the top row: that the server does not answer and for how long (section 8), and for four seconds
+that it answers again. After `Ctrl+]` `d` bssh says that the session goes on, and the command that leads back to it.
+
+**`Ctrl+]`, then a key**, anywhere in a line:
+
+| Keys | What they do |
+| --- | --- |
+| `Ctrl+]` `d` | leave the session running (section 10). At once; bssh asks first only if a forwarded connection would end with it |
+| `Ctrl+]` `s` | the page about the session |
+| `Ctrl+]` `?` | the page with the keys. `Ctrl+]` alone shows it after 0.7 seconds |
+| `Ctrl+]` `Ctrl+]` | one `Ctrl+]` for the program on the server |
+| `Ctrl+]` and any other key | both go to the program, which they were meant for then |
+
+The `~` keys work as before. Where no session outlives its connection (an ordinary SSH server, or a bssh server that keeps none), `Ctrl+]`
+`d` says so and how to end the session instead.
+
+**The two pages** take the terminal's other screen, so nothing of the shell is lost: after Esc it is there as it was, with its scrollback.
+While a page is open, the output of the server waits; nothing is dropped. A program that has the other screen itself (an editor, `less`)
+gives its place and paints again afterwards. On a page `d`, `s` and `?` work without `Ctrl+]`; Esc, `q`, Enter and Space close it; other
+keys and the mouse do nothing, and nothing typed there reaches the server.
+
+```
+ ● bssh  server                                                                           Connected
+╭─ Session ────────────────────────────────────────────────────────────╮ ╭─ Link ──────────────────╮
+│ Leave it running  Ctrl+] d, or Enter ~ d                             │ │ ● Connected             │
+│ Come back         bssh attach server 3fa9c2                          │ │                         │
+│ See what runs     bssh sessions server                               │ │ Protocol   bssh         │
+│ Kept for          24 hours without bssh, also if the connection is   │ │ Here for   14 min 22 s  │
+│                   lost: bssh connects again by itself.               │ │ Shown      142 kB       │
+│                                                                      │ │ Typed      38 bytes     │
+│ Host              me@server.example port 22                          │ │                         │
+│ Second factor     set up, 8 recovery codes left                      │ │ If the link drops       │
+│ Sessions there    this one and 2 more                                │ │ shell kept for 24 hours │
+╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯
+ d Leave it running   ? Keys   Esc Back
+```
+
+Every value is one that bssh has: the names and the port it connected to, the jump hosts, the protocol, the time and the bytes since this
+bssh came into the session, and what the server answers when the page asks it about the second factor (section 12) and the sessions of the
+account. If the key that the server took at this login came out of a vault (section 14), a line `Key` says `from the vault` and its name;
+for a key from a file or the agent, and for a password, there is no such line. What is not known is not shown: there is no time that an
+answer takes, because bssh does not measure one yet, and no line about the second factor from a server that does not say. Both pages begin with how to leave the session running and how to come back, with the name
+of this session. The frame about the link stands beside the other one from 90 columns and 14 rows on; below that its lines are in the one
+frame, and a window that is too small for everything loses the lines that are only good to know first.
+
+The colours are those of the list (section 13), with the same rules: `NO_COLOR`, 16 or 256 colours, `BSSH_THEME=light`, and frames of
+`+ - |` where the locale is not UTF-8.
+
+**None of this** when bssh is called as `ssh` or with `--as-ssh`, when stdin, stdout or stderr is not the terminal (a pipe, a file, a
+script, also with `-tt`), with `TERM=dumb`, or in a session without a terminal. Then not a byte goes to the terminal that `ssh` would not
+write. With `-e none` the title and the lines stay, and every key goes to the server. With `-e ^]` the key is the escape key after Enter,
+as you said, and not bssh's.
+
+**Where `]` needs AltGr** (German, Portuguese, Spanish keyboards and others): `Ctrl+5` is the same key. The VT220 sent the code of
+`Ctrl+]` for it, and so do xterm and the terminals that follow it (kitty's documentation has the table). bssh.exe takes `Ctrl+5` from the
+console itself, so on Windows it does not depend on the window. `Ctrl+AltGr+9` on a German or Portuguese keyboard is `Ctrl+]` too, where
+the terminal makes one key of the three. The page with the keys names `Ctrl+5`. Checked: what bssh.exe does with the key as the console
+reports it. Not checked: real keyboards and real terminal windows.
+
+**If the output stands still after Ctrl+S**, Ctrl+Q lets it go on: the terminal on the server holds it, as with `ssh`. bssh does not say
+that this has happened, because it cannot know: whether that terminal stops at Ctrl+S is set there and changes with the program (an
+editor takes the key for itself), and an ordinary SSH server tells the client nothing about it. The page with the keys names Ctrl+Q for
+it. bssh.exe asks for a terminal that never stops (section 9).
+
+What a terminal sends for `Ctrl+]` when a program asked it for more than a byte is understood too (`CSI 93 ; 5 u` of kitty's keyboard
+protocol, also with Caps Lock or Num Lock, and `CSI 27 ; 5 ; 93 ~` of xterm; with 53 in place of 93 for `Ctrl+5`). Between the marks of a paste (`CSI 200 ~` and `CSI 201 ~`)
+no byte is a key. A program that asks the terminal to send *every* key as a sequence gets `d`, `s` and `?` after `Ctrl+]` itself.
+
+**Not there yet.** A line that is always there (the drawing has one at the bottom) and a panel beside the shell both need a terminal of
+bssh's own between the server and the real one, which would take scrolling back and copying away from the terminal. The time an answer
+takes is not measured yet. Files, ports and vaults from the menu of the drawing do not exist yet.

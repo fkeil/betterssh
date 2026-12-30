@@ -76,8 +76,11 @@ pub struct Settings {
     pub own: str
 }
 
-/// `made`: bssh made it for this account, or saved it in a vault for it, and it is tried first. Then `path` can be a place in a vault.
-pub struct Identity { pub path: str, pub shown: str, pub asked: bool, pub made: bool = false }
+/// `made`: bssh made it for this account, or saved it in a vault for it, and it is tried first.
+/// `in_vault`: `path` is a place in a vault. Only hosts.toml can say that. With `-i` and in ssh_config it is a file with a strange name.
+pub struct Identity { pub path: str, pub shown: str, pub asked: bool, pub made: bool = false, pub in_vault: bool = false }
+/// The answer to a place in a vault that is given in one of these ways.
+pub fn only_noted(place: str) -> str { "${vault.base.harmless(place, 200)}: bssh uses a key in a vault only for the logins that it was saved for: bssh vault save key, or bssh vault keygen" }
 
 /// OpenSSH's order.
 priv const USUAL_FILES: [str; 5] = ["~/.ssh/id_rsa", "~/.ssh/id_ecdsa", "~/.ssh/id_ecdsa_sk", "~/.ssh/id_ed25519", "~/.ssh/id_ed25519_sk"]
@@ -151,7 +154,7 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
     // and hosts.toml names this one.
     let exactly = is_on(o, "identitiesonly", false) && o.all.any({ e => e.key == "identityfile" && e.at == LINE })
     let kept: Option<str> = if exactly { .None } else { vault_key(local.own, user, host, port, mut warnings) }
-    if kept is .Some(id) { identities.push(Identity { path: id.clone(), shown: id, asked: true, made: true }) }
+    if kept is .Some(id) { identities.push(Identity { path: id.clone(), shown: id, asked: true, made: true, in_vault: true }) }
     let revoked: Option<str> = .None
     if word_of(o, "revokedhostkeys") is .Some(f) { if !same(f, "none") { revoked = .Some(expand(f, tokens, local)?) } }
 

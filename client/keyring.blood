@@ -7,6 +7,8 @@ struct KeyFile {
     asked: bool
     /// The public key, if it can be known without a passphrase.
     public: Option<Vec<u8>>
+    /// `path` is a place in a vault.
+    in_vault: bool = false
 }
 linear struct Keyring {
     /// -1 without an agent.
@@ -17,6 +19,8 @@ linear struct Keyring {
     /// The key that was offered last, and its private half if that was in a file: the server may want it again with another code.
     last: Option<bssh.plan.Offer>
     device: bool = false
+    /// The vault that gave the key which has signed last, as long as nobody has asked: see [[Keyring.signed_from]].
+    vault: str = ""
     open: Vec<keys.PrivateKey>
 }
 
@@ -27,8 +31,9 @@ priv fn new_keyring(mut w: Way, s: bssh.plan.Settings) -> Keyring
     if s.agent is .Some(path) { r.open_agent(mut w, path) catch { e => { r.close(); fail e } } }
     for i in s.identities {
         // Its public half is known when the vault has given the key, and that is asked only when it is this key's turn.
-        if vault.base.is_resource_id(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: true, public: .None }) }
+        if i.in_vault { r.files.push(KeyFile { path: i.path.clone(), asked: true, public: .None, in_vault: true }) }
         else if bssh.plan.Place.exists(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: i.asked, public: public_of(i.path) }) }
+        else if i.asked && vault.base.is_resource_id(i.shown) { info(bssh.plan.only_noted(i.shown)) }
         else if i.asked { info("no such identity: ${i.path}: No such file or directory") }
     }
     let all = bssh.plan.arrange([f.public.clone() for f in r.files], [k.blob.clone() for k in r.held], s.identities_only)
@@ -120,9 +125,9 @@ priv fn load(path: str, passphrase: Option<[u8]>) -> keys.PrivateKey needs { cry
 }
 /// Asks for the passphrase if it needs one. `.None`: go on without this key.
 priv fn open_key(mut w: Way, s: bssh.plan.Settings, f: KeyFile) -> Option<keys.PrivateKey>
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
-    if vault.base.is_resource_id(f.path) { return key_from_vault(mut w, s, f.path)? }
+    if f.in_vault { return key_from_vault(mut w, s, f.path)? }
     match try load(f.path, .None) {
         .Ok(k) => { return .Some(move k) }
         .Err(.Because(why)) => { tell(f, why); return .None }
@@ -152,9 +157,10 @@ priv fn tell(f: KeyFile, because: str) needs { bssh.os.Os, Say } {
 
 /// Offers one key and returns the server's answer, or `.None` if the key is of no use. The same one twice in a row was right the first time.
 fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan.Offer) -> Option<Event>
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let i = w.last()
+    r.vault = ""
     let again = r.last == .Some(o)
     if !again { r.last = .Some(o); r.forget() }
     let shown: Option<Vec<u8>> = match o.agent { .Some(a) => .Some(r.held[a].blob.clone()), .None => r.files[o.file ?? 0].public.clone() }
@@ -185,8 +191,12 @@ fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan
         r.open.push_linear(move key)
     }
     let blob = r.open[0].public().blob().to_vec()
-    if sign_and_send(mut w, s, r.open[0], shown, blob, source)? { .Some(w.reply()?) } else { .None }
+    if !sign_and_send(mut w, s, r.open[0], shown, blob, source)? { return .None }
+    if (try vault.base.ResourceId.parse(source)) is .Ok(id) { r.vault = id.profile.clone() }
+    .Some(w.reply()?)
 }
+/// The vault of the key that has signed since the last call, or nothing: for the one answer of the server that is about this signature.
+fn Keyring.signed_from(mut r: Keyring) -> str { let name = r.vault.clone(); r.vault = ""; name }
 priv fn sign_and_send(mut w: Way, s: bssh.plan.Settings, key: keys.PrivateKey, shown: Option<Vec<u8>>, blob: Vec<u8>, source: str) -> bool
     needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong }
 {

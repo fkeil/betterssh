@@ -33,6 +33,8 @@ pub struct Command {
     pub way: Vec<str>
     /// Lines to show before anything else.
     pub warnings: Vec<str>
+    /// Called as `ssh`, or with `--as-ssh`: nothing of bssh's own shows.
+    pub as_ssh: bool = false
 }
 
 /// What to do on the server.
@@ -100,6 +102,7 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
     }
 
     let c = Command { options: Options.new(), file: .None, host: "", command: .None, print: false, log: .None, through: .None, task: .Run, way: [], warnings: [] }
+    c.as_ssh = as_ssh
     let ended = false
     while i < args.len() {
         let arg = args[i].clone()
@@ -225,7 +228,7 @@ priv fn letter_with(mut c: Command, letter: u8, value: str, local: Local) needs 
         }
         'i' => {
             let path = home_path(value, local)?
-            if !Place.exists(path) { c.warnings.push("Warning: Identity file $path not accessible."); return }
+            if !Place.exists(path) { c.warnings.push(if vault.base.is_resource_id(value) { only_noted(value) } else { "Warning: Identity file $path not accessible." }); return }
             if !words_of(c.options, "identityfile").contains(value) { c.options.add("identityfile", [value.clone()], LINE) }
         }
         'F' => { c.file = .Some(value.clone()) }

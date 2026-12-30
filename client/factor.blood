@@ -31,7 +31,7 @@ priv fn strange_answer() -> bssh.plan.Wrong { wrong("the server gave an answer t
 
 /// `bssh mfa`. True if there is nothing left to do.
 priv fn second_factor(mut w: Way, s: bssh.plan.Settings, home: str, wish: bssh.plan.FactorWish, entry: Entry) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let account = bssh.plan.account_name(s)
     // The login has led through it already.
@@ -78,7 +78,7 @@ priv fn second_factor(mut w: Way, s: bssh.plan.Settings, home: str, wish: bssh.p
 /// Logs in once more, so that the server asks for a code, which it wants to have seen lately before it changes anything. The new connection takes the
 /// place of the old one. False: that did not lead to a code. `coded`: the last login did.
 priv fn become_fresh(mut w: Way, s: bssh.plan.Settings, home: str, coded: bool) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     if coded {
         info("${s.host} wants to see a new code for that. Logging in again.")
@@ -94,7 +94,7 @@ priv fn become_fresh(mut w: Way, s: bssh.plan.Settings, home: str, coded: bool) 
     w.factor()?.fresh
 }
 priv fn log_in_beside(mut w: Way, s: bssh.plan.Settings, home: str)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let same = w.hops[w.last()].key.clone()
     w.step_aside()
@@ -105,7 +105,7 @@ priv fn log_in_beside(mut w: Way, s: bssh.plan.Settings, home: str)
 
 /// The login is good only for this. Afterwards it is one like any other.
 priv fn enrol_now(mut w: Way, s: bssh.plan.Settings, home: str, entry: Entry) -> Entry
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     match set_up(mut w, s, home, "")? {
         .Done => Entry { typed: entry.typed, coded: true, enrolled: true },
@@ -115,7 +115,7 @@ priv fn enrol_now(mut w: Way, s: bssh.plan.Settings, home: str, entry: Entry) ->
 }
 /// The server may have set it up or not, and only a new login can tell: it asks for a code of the new app, or for the enrolment code again.
 priv fn find_out(mut w: Way, s: bssh.plan.Settings, home: str, entry: Entry) -> Entry
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let again = "${s.host} did not say whether the new app counts now. Logging in again shows it: if a code is asked for, take one of the new app."
     w.tell(again)

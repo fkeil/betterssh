@@ -26,7 +26,7 @@ struct KeyFound { path: str, print: str, open: bool }
 
 /// Looks for private keys without a passphrase, in one directory and not in those inside it, and puts those into a vault that the user wants there.
 priv fn scan(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand) -> bool
-    needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let dir = if c.word.len() == 0 { "${me.home}/.ssh" } else if c.word.starts_with("~/") { "${me.home}${c.word[1..c.word.len()]}" } else { c.word.clone() }
     while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
@@ -50,7 +50,7 @@ priv fn scan(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand) -> bool
     r?
 }
 priv fn save_some(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, v: vault.base.Vaults, paths: Vec<str>, mut open: Vec<Opened>) -> bool
-    needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let good = true
     for path in paths {
@@ -182,7 +182,7 @@ priv fn logins_in_config(path: str, me: bssh.plan.Local) -> bool needs { bssh.pl
 // Entries in KeePass.
 
 /// Notes which logins the entries of a KeePass file are for. bssh writes nothing into the file, so the user has written the entries.
-priv fn link(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+priv fn link(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
     let p = find_vault(read_vaults(me.own)?, name)?
     if p.is_writable() { fail vault.base.trouble(.UnsupportedProvider, "\"${p.name}\" is no KeePass file. What bssh saves in it belongs to its logins already") }
     let o = open_vault(mut w, p, "", true)?

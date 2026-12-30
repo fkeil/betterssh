@@ -18,22 +18,21 @@ priv fn check_kdf(k: Kdf) fails { vault.base.Error } {
     if !ok { fail vault.base.trouble(.LimitExceeded, "The server wants the master password to be worked on with settings that no Bitwarden client allows, so bssh does not do it") }
 }
 /// The key of the master password, which opens the account's key.
-priv fn password_key(password: [u8], email: str, k: Kdf) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+priv fn password_key(password: [u8], email: str, k: Kdf, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
     check_kdf(k)?
-    let salt = std.text.ascii_lower_str(std.text.trim(email))
-    let master = vault.base.Secret.new(32)
-    defer master.close()
-    let hashed: [u8; 32] = [0u8; 32]
-    let r = if k.argon2 {
+    let salt: Vec<u8> = std.bytes.of_str(std.text.ascii_lower_str(std.text.trim(email)))
+    if k.argon2 {
+        let hashed: [u8; 32] = [0u8; 32]
         crypto.digest(.Sha256, salt, mut hashed) catch { e => fail inner(e) }
-        try crypto.argon2id(password, hashed, (k.mib * 1024).to_u32(), k.rounds.to_u32(), k.lanes.to_u32(), mut master.room())
-    } else { try crypto.pbkdf2(password, salt, k.rounds.to_u32(), mut master.room()) }
-    if r is .Err(e) { fail inner(e) }
-    master.filled(32)
+        salt = hashed.to_vec()
+    }
+    let how: vault.base.Slowly = if k.argon2 { .Argon2id { kib: (k.mib * 1024).to_u32(), rounds: k.rounds.to_u32(), lanes: k.lanes.to_u32() } } else { .Pbkdf2 { rounds: k.rounds.to_u32() } }
+    let got = net(.{ method: "", path: "", work: .Some(how) }, password, salt)?
+    defer got.close()
     let both = vault.base.Secret.new(KEY)
     for part in ["enc", "mac"] {
         let one: [u8; 32] = [0u8; 32]
-        let r = try crypto.hkdf_expand(master.bytes(), part, mut one)
+        let r = try crypto.hkdf_expand(got.body.bytes(), part, mut one)
         let _ = both.push(one)
         crypto.cleanse(mut one)
         if r is .Err(e) { both.close(); fail inner(e) }
