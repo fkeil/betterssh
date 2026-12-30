@@ -743,6 +743,34 @@ def copy_back(c):
 
 
 @case
+def stdin_and_stdout_through():
+    home = known_home()
+    echo, _ = raw_server(lambda c, n: [c.sendall(b"hello "), copy_back(c)])
+    data = os.urandom(3_000_000)
+    # A shell in it: the options win over `-tt` of the file, and a command has no meaning.
+    for more in ([], ["-tt", "-L", f"{free_port()}:127.0.0.1:1"]):
+        out, err, got = run(home, *more, "-W", f"127.0.0.1:{echo}", "-p", plain, "127.0.0.1", input=data, text=False)
+        equal((out == b"hello " + data, err, got), (True, "", 0), f"{len(out)} bytes")
+    out, err, got = run(home, "-W", "127.0.0.1:1", "-p", plain, "127.0.0.1")
+    equal((out, got), ("", 255))
+    has(err, "open failed: connect failed: Connection refused", "stdio forwarding failed")
+    (home / ".ssh/known_hosts").write_text(line_for(closed) + line_for(plain) + line_for(other, "other", "inner"))
+    out, err, got = run(home, "-W", f"127.0.0.1:{echo}", "-p", closed, "127.0.0.1")
+    equal((out, got), ("", 255))
+    has(err, "open failed: administratively prohibited", "stdio forwarding failed")
+    # The other end closes first: whoever reads stdout sees it, though stdin is still open.
+    once, _ = raw_server(lambda c, n: [c.sendall(b"bye"), c.close()])
+    p = subprocess.Popen([bssh, "-W", f"127.0.0.1:{once}", "-p", str(plain), "127.0.0.1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=home_env(home), start_new_session=True)
+    equal(p.stdout.read(), b"bye")
+    p.stdin.close()
+    equal(p.wait(5), 0)
+    # What people have it for.
+    r = subprocess.run(["ssh", "-F", "none", "-i", home / ".ssh/id_ed25519", "-o", f"UserKnownHostsFile={home}/.ssh/known_hosts", "-o", "HostKeyAlias=inner", "-o", f"ProxyCommand={bssh} -W %h:%p -p {plain} 127.0.0.1",
+                        "-p", str(other), "127.0.0.1", "cat; exit 3"], input=data, capture_output=True, timeout=20, env=home_env(home))
+    equal((r.stdout == data, r.stderr, r.returncode), (True, b"", 3))
+
+
+@case
 def jump_hosts():
     home = new_home([plain, other, third])
     (home / ".ssh/known_hosts").write_text(line_for(plain) + line_for(other, "other") + line_for(third, "third"))

@@ -4,11 +4,12 @@ namespace bssh.plan
 priv fn started(words: str, config: str) -> str fails { Wrong } {
     let s = settled(words, config)?
     let c = provide { Files(Map.new<str, str>()) } { connect(words)? }
-    let .Some(p) = program(s, c.command)? else { return "nothing" }
+    let .Some(p) = program(s, c.command, c.through)? else { return "nothing" }
     let what = match p {
         .Shell => "shell",
         .Command(b) => "command ${std.text.from_utf8_lossy(b)}",
         .Subsystem(n) => "subsystem $n",
+        .Through { host, port } => "$host $port",
     }
     let with = [match wants_terminal(s, p, at) { (true, _) => "yes", (_, true) => "missing", _ => "no" } for at in [true, false]]
     "$what, ${with[0]}, ${with[1]}"
@@ -29,6 +30,8 @@ test "what is started, with a terminal here and without one" {
         ("h", "RemoteCommand none", "shell, yes, missing"),
         ("h", "RequestTTY force", "shell, yes, yes"),
         ("h", "SessionType none", "nothing"),
+        ("-W a:22 h", "", "a 22, no, no"),
+        ("-tt h -W [::1]:22", "", "::1 22, no, no"),
     ]
     for (words, config, want) in table {
         let got = started(words, config)?
@@ -36,6 +39,7 @@ test "what is started, with a terminal here and without one" {
     }
     assert refusal("h ls", "RemoteCommand uptime").contains("remote command")
     assert refusal("h", "SessionType subsystem").contains("subsystem")
+    for bad in ["a", "a:", ":1", "a:0", "a:1:2", "[a]"] { assert refusal("-W $bad h", "").contains("Bad stdio") }
 }
 
 priv fn sent(words: str, config: str) -> str fails { Wrong } {

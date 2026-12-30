@@ -127,6 +127,17 @@ priv fn field(s: str, mut at: u64) -> Option<(str, bool)> {
     .Some((std.text.from_utf8_lossy(out), has(out, '/')))
 }
 
+/// `host:port` of `-W`.
+priv fn parse_target(s: str) -> (str, u16) fails { Wrong } {
+    let text = std.text.trim(s)
+    let at: u64 = 0
+    if field(text, mut at) is .Some((host, path)) {
+        if path { fail wrong("Forwarding to a socket file is not supported by bssh: '$s'") }
+        if at < text.len() && host.len() > 0 && host.len() <= 255 { if port_of(text[at..text.len()]) is .Some(p) { return (host, p) } }
+    }
+    fail wrong("Bad stdio forwarding specification '$s'")
+}
+
 /// `[address:]port:host:port`.
 pub fn parse_forward(s: str) -> Forward fails { Wrong } {
     let bad = "Bad local forwarding specification '$s'"

@@ -25,6 +25,8 @@ pub struct Command {
     pub print: bool
     /// `-E`
     pub log: Option<str>
+    /// `-W`: where stdin and stdout go from the server, instead of a program there.
+    pub through: Option<(str, u16)>
     /// Lines to show before anything else.
     pub warnings: Vec<str>
 }
@@ -33,12 +35,13 @@ priv const OWN_WORDS: [str; 6] = ["attach", "sessions", "vault", "mfa", "scp", "
 /// Letters that take a value, as OpenSSH's `getopt` has them.
 priv const WITH_VALUE: str = "bceilmopBDEFIJLOPQRSWw"
 /// Letters for things that bssh cannot do. Those without a row in docs/cli.md are here, too.
-priv const REFUSED: str = "AXYRDWwfgMSOIKcmBPQy1"
+priv const REFUSED: str = "AXYRDwfgMSOIKcmBPQy1"
 
 pub const USAGE: str = """
     usage: bssh [-46aCGkNnqsTtVvx] [-b bind_address] [-E log_file] [-e escape_char]
                 [-F configfile] [-i identity_file] [-J destination] [-L address]
-                [-l login_name] [-o option] [-p port] destination [command [argument ...]]
+                [-l login_name] [-o option] [-p port] [-W host:port]
+                destination [command [argument ...]]
     """
 
 /// `name` is how the program was called, `args` what follows it.
@@ -54,7 +57,7 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
         for w in OWN_WORDS { if first == w { return .Own(w.clone()) } }
     }
 
-    let c = Command { options: Options.new(), file: .None, host: "", command: .None, print: false, log: .None, warnings: [] }
+    let c = Command { options: Options.new(), file: .None, host: "", command: .None, print: false, log: .None, through: .None, warnings: [] }
     let ended = false
     while i < args.len() {
         let arg = args[i].clone()
@@ -162,6 +165,12 @@ priv fn letter_with(mut c: Command, letter: u8, value: str, local: Local) needs 
         }
         'o' => c.options.take(value, c.host, local)?,
         'L' => { let _ = parse_forward(value)?; c.options.add("localforward", [value.clone()], LINE) }
+        'W' => {
+            if c.through is .Some(_) { fail wrong("stdio forward already specified") }
+            c.through = .Some(parse_target(value)?)
+            c.options.set("sessiontype", ["none"], LINE)
+            c.options.set("requesttty", ["false"], LINE)
+        }
         'J' => {
             if c.options.entry("proxy") is .Some(e) {
                 fail wrong(if e.args[0] == "jump" { "Only a single -J option is permitted (use commas to separate multiple jump hops)" } else { "Cannot specify -J with ProxyCommand" })
@@ -171,6 +180,12 @@ priv fn letter_with(mut c: Command, letter: u8, value: str, local: Local) needs 
         }
         _ => {}
     }
+}
+
+/// What `-W` implies, unless the command line or a file says otherwise. For after the files.
+pub fn Options.imply_through(mut o: Options) {
+    o.offer("clearallforwardings", ["yes"], "-W")
+    o.offer("exitonforwardfailure", ["yes"], "-W")
 }
 
 /// `host`, `user@host` or `ssh://user@host:port`. False if it is none of these.

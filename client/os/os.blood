@@ -53,6 +53,8 @@ pub extern service Os {
     fn write(fd: i32, b: [u8]) -> i64 = "bssh_os_write"
     /// The other end of a socket is told that no more comes.
     fn shut(fd: i32) = "bssh_os_shut"
+    /// Whoever reads this output sees its end. The number stays taken.
+    fn end_output(fd: i32) = "bssh_os_end_output"
     fn close(fd: i32) = "bssh_os_close"
     /// Waits until a descriptor is ready, a signal came, or the time is over; `ms` below 0 waits for ever. `events` is replaced by
     /// what is ready. A descriptor whose events are 0 is left out.

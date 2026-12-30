@@ -36,6 +36,7 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
         .Connect(c) => {
             let o = c.options.clone()
             o.read_files(c.file, c.host, me)?
+            if c.through is .Some(_) { o.imply_through() }
             let s = o.settle(c.host, me)?
             let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
             provide { Say.To(s.level, log, if bssh.os.Os.is_terminal(log) != 0 { "\r\n" } else { "\n" }) } {
@@ -72,7 +73,7 @@ priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh
 priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
-    let program = bssh.plan.program(s, c.command)?
+    let program = bssh.plan.program(s, c.command, c.through)?
     let terminal = false
     if program is .Some(p) {
         let (gets, misses) = bssh.plan.wants_terminal(s, p, bssh.os.Os.is_terminal(0) != 0)

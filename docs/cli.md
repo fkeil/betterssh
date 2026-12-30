@@ -57,7 +57,8 @@ read after the host name, up to the command.
 | `-a` `-x` `-k` | Accepted. They switch off things bssh does not have. |
 | `-C` | Accepted, one line with `-v`: v1 does not compress (protocol.md Q1) |
 | `-J [user@]host[:port][,...]` | As in OpenSSH, see section 6 |
-| `-A` `-X` `-Y` `-R` `-D` `-W` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
+| `-W host:port` | As in OpenSSH: stdin and stdout go to that place, as the server reaches it, and no program is started. Implies `-N`, `-T`, `ExitOnForwardFailure` and `ClearAllForwardings`. Good for a `ProxyCommand` of another program. A socket file instead of `host:port` is refused. |
+| `-A` `-X` `-Y` `-R` `-D` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
 
 Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
 `~d` detaches and leaves the session running.

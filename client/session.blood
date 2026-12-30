@@ -19,6 +19,8 @@ struct Session {
     out_fd: i32
     err_fd: i32
     running: bool
+    /// Close stdout once everything is out.
+    ends: bool
     closed: bool
     /// 255 until the server says something else.
     code: u8
@@ -42,13 +44,17 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     let escape: Option<u8> = if terminal { s.escape } else { .None }
     let x = Session {
         host: s.host.clone(), ch: 0, program: program.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), typed: new_queue(),
-        reading: false, out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), err_fd: bssh.os.Os.output(2), running: false,
+        reading: false, out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), err_fd: bssh.os.Os.output(2), running: false, ends: false,
         closed: false, code: 255,
     }
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
     defer bssh.os.Os.restore()
-    if program is .Some(_) { x.ch = w.hops[w.last()].engine.open_session()? }
+    match program {
+        .Some(.Through { host, port }) => { x.ch = w.hops[w.last()].engine.open_tcp(host, port, "127.0.0.1", 65535)? }
+        .Some(_) => { x.ch = w.hops[w.last()].engine.open_session()? }
+        .None => {}
+    }
     let done = try x.loop_until_over(mut w, mut f, s)
     x.drain()
     bssh.os.Os.restore()
@@ -104,12 +110,15 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
     let i = w.last()
     match e {
         .Opened(ch) if mine && ch == x.ch => x.start(mut w, s)?,
-        .Refused { ch, why } if mine && ch == x.ch => fail wrong("${x.host} refused a session: $why"),
+        .Refused { ch, why } if mine && ch == x.ch => {
+            if x.program is .Some(.Through { .. }) { info("open failed: $why"); fail wrong("stdio forwarding failed") }
+            fail wrong("${x.host} refused a session: $why")
+        }
         .Reply { to, ok } => {
             if to == .Pty {
                 if !ok { x.terminal = false; bssh.os.Os.restore(); info("PTY allocation request failed") }
             } else if !ok { fail wrong("${x.host} refused to start ${if to == .Shell { "a shell" } else if to == .Exec { "the command" } else { "the subsystem" }}") }
-            else { x.running = true; x.reading = !s.no_input; if s.no_input { w.hops[i].engine.send_eof(x.ch)? } }
+            else { x.run(mut w, s)? }
         }
         .Data { ch, stderr } if mine && ch == x.ch => {
             if stderr { x.err.push(w.hops[i].engine.data()) } else { x.out.push(w.hops[i].engine.data()) }
@@ -117,12 +126,20 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
         }
         .Exited(code) => { x.code = (code & 255).to_u8() }
         .Killed(signal) => debug("the command was ended by SIG$signal"),
-        .Eof(ch) if mine && ch == x.ch => {}
-        .Closed(ch) if mine && ch == x.ch => { x.closed = true; x.reading = false }
+        // A program's end shows in its exit status; that of a connection has to reach whoever reads stdout.
+        .Eof(ch) if mine && ch == x.ch => { if x.program is .Some(.Through { .. }) { x.ends = true; x.write_out(mut w)? } }
+        .Closed(ch) if mine && ch == x.ch => { x.closed = true; x.reading = false; if x.program is .Some(.Through { .. }) { x.code = 0 } }
         other => f.handle(mut w, other)?,
     }
 }
+/// The other end is there: stdin goes to it.
+fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    x.running = true
+    x.reading = !s.no_input
+    if s.no_input { w.hops[w.last()].engine.send_eof(x.ch)? }
+}
 fn Session.start(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.os.Os, crypto.Sys, std.sys.Env } fails { bssh.plan.Wrong } {
+    if x.program is .Some(.Through { .. }) { x.run(mut w, s)?; return }
     let i = w.last()
     if x.terminal {
         let modes: [u8; 1024] = [0u8; 1024]
@@ -154,6 +171,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys 
         return
     }
     if !x.closed { w.hops[i].engine.consumed(x.ch, had - x.out.len())? }
+    if x.ends && x.out.len() == 0 { x.ends = false; bssh.os.Os.end_output(x.out_fd) }
 }
 /// The last output may take its time.
 fn Session.drain(mut x: Session) needs { bssh.os.Os } {

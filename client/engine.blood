@@ -177,6 +177,7 @@ fn Engine.start(mut e: Engine, ch: u32, what: bssh.plan.Program) needs { crypto.
         .Shell => try e.ssh2.start_shell(ch),
         .Command(c) => try e.ssh2.start_exec(ch, c),
         .Subsystem(name) => try e.ssh2.start_subsystem(ch, name),
+        .Through { .. } => { return }
     }
     if done is .Err(x) { fail inside(x) }
 }

@@ -45,6 +45,7 @@ SAME = [
     ("LocalForward 80 a:90\nLocalForward *:80 [::1]:90\nLocalForward [::1]:5 a:1\nLocalForward localhost:6 a:1", "foo"), ("", "-L 1:h:2 -L x:1:h:2 -L :1:h:2 foo -L [::1]:1:[::2]:2"), ("", "-L 1:h foo"), ("", "-L 0:h:1 foo"),
     ("", "-L 1:h:0 foo"), ("", "-L 1:h:x foo"), ("", "-L 1:h:2:3:4 foo"), ("LocalForward 1 a:1\nClearAllForwardings yes", "foo"), ("LocalForward 1:a:2", "foo"),
     ("ProxyJump a", "foo"), ("ProxyJump u@a:1,b,[::1]:3", "foo"), ("ProxyJump none\nProxyJump a", "foo"), ("ProxyJump a", "-J none foo"), ("ProxyJump a", "-J x@y:4 foo"), ("ProxyCommand none\nProxyJump a", "foo"),
+    ("", "-W a:1 foo"), ("ExitOnForwardFailure no\nClearAllForwardings no\nLocalForward 1 a:2", "-W [::1]:1 foo"), ("RequestTTY yes", "-W a:1 -t foo"), ("", "-W a foo"), ("", "-W a:1 -W a:1 foo"),
     ("ProxyJump a # comment", "foo"), ("", "-J a -J b foo"), ("", "-J a,,b foo"), ("ProxyJump ssh://u@a:5", "foo"), ("", "-J u@10.0.0.1 foo"), ("", "-J a:x foo"),
     # The rest
     ("SendEnv A B*\nSendEnv -B*\nSetEnv X=1 X=2 Y=\"a b\"\nSetEnv Z=1", "foo"), ("SetEnv X", "foo"), ("SendEnv A=B", "foo"), ("EscapeChar ^a", "foo"), ("EscapeChar none", "foo"), ("EscapeChar ab", "foo"), ("EscapeChar x", "-e none foo"),
@@ -68,7 +69,7 @@ STOPS = [
     ("Host foo\nMatch exec true\nPort 1", "foo", "line 2: bssh cannot tell"), ("Match final\nPort 1", "foo", "line 1: bssh cannot tell"), ("Match host foo localnetwork 10.0.0.0/8", "foo", "Match localnetwork"),
     ("CanonicalizeHostname yes", "foo", "canonicalizehostname"), ("KnownHostsCommand /bin/x", "foo", "knownhostscommand"), ("BindInterface lo", "foo", "bindinterface"), ("ForkAfterAuthentication yes", "foo", "forkafterauthentication"),
     ("SetupTimeOut 5", "foo", "setuptimeout"), ("LocalForward /a /b", "foo", "socket file"), ("Ciphers 3des-cbc", "foo", "no cipher"), ("KexAlgorithms sntrup761x25519-sha512", "foo", "no key exchange"), ("HostKeyAlgorithms ssh-rsa", "foo", "no key algorithm"),
-    ("IdentityFile ~root/x", "foo", "write the whole path"), ("", "-A foo", "-A"), ("", "-NfL 1:a:1 foo", "-f"), ("", "-R 1:a:1 foo", "-R"), ("", "-D 1 foo", "-D"), ("", "-W a:1 foo", "-W"), ("", "-M foo", "-M"), ("", "-O exit foo", "-O"),
+    ("IdentityFile ~root/x", "foo", "write the whole path"), ("", "-A foo", "-A"), ("", "-NfL 1:a:1 foo", "-f"), ("", "-R 1:a:1 foo", "-R"), ("", "-D 1 foo", "-D"), ("", "-M foo", "-M"), ("", "-O exit foo", "-O"),
     ("", "-c aes256-ctr foo", "-c"), ("", "-m x foo", "-m"), ("", "-y foo", "-y"), ("", "-Q cipher", "-Q"), ("", "-X foo", "-X"),
 ]
 # Goes on, without the feature: the message must have these words, and nothing else may be said.
