@@ -11,7 +11,7 @@ test "logins in the form that is compared" {
         ("jos\u{e9}@web1", "ssh://jos%C3%A9@web1:22"), ("ssh://a%40b@c:23", "ssh://a%40b@c:23"),
     ] { assert login_of(typed) == uri; assert login_of(uri) == uri }
     for bad in ["", "web1", "@web1", "a@", "a@b:0", "a@b:65536", "a@b:", "a@b:2x", "a@[::1", "a@[::1]x", "a@1:2:3", "a@we b", "a@-oProxyCommand", "a\n@b", "a@b/c", "a@b\u{e9}",
-        "ssh://a%0a@b", "ssh://a%4@b", "a@b..", "a@.b", "a@b..c", "a@."] { assert login_of(bad) == "Why.TargetMissing" }
+        "ssh://a%0a@b", "a\u{202e}b@c", "a\u{9b}31mb@c", "a\u{200b}@c", "a\u{feff}@c", "ssh://a%E2%80%AEb@c", "ssh://a%C2%9B31m@c", "ssh://a%4@b", "a@b..", "a@.b", "a@b..c", "a@."] { assert login_of(bad) == "Why.TargetMissing" }
     assert login("anna", "Web1", 22)?.shown() == "anna@web1:22"
 }
 
@@ -19,7 +19,7 @@ test "services" {
     let t = service("https://api.example.com/v1", "ci-bot")?
     assert t.uri() == "https://api.example.com/v1" && t.shown() == "ci-bot at https://api.example.com/v1"
     for bad in ["", "api.example.com", "ftp://x", "https://", "https:///x", "https://user:pw@x/", "https://a b", "https://a\u{1b}"] { assert (try service(bad, "x")) is .Err(_) }
-    assert (try service("https://x", "a\nb")) is .Err(_)
+    for bad in ["a\nb", "a\u{202e}b", "a\u{9b}31m"] { assert (try service("https://x", bad)) is .Err(_) }
 }
 
 test "addresses of items" {

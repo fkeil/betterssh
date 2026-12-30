@@ -5,6 +5,25 @@ namespace vault.base
 @derive(Copy, Eq, Show)
 pub enum Slowly { Pbkdf2 { rounds: u32 }, Argon2id { kib: u32, rounds: u32, lanes: u32 }, Argon2d { kib: u32, rounds: u32, lanes: u32 }, AesRounds { rounds: u64 } }
 
+/// What it costs, for a question, if that is more than somebody would expect: more than 512 MiB of memory, or than some ten seconds. `.None`: it is
+/// less. The speed is that of a computer of 2024, and only one thread works.
+pub fn Slowly.price(s: Slowly) -> Option<str> {
+    let (mib, seconds): (u64, u64) = match s {
+        .Argon2id { kib, rounds, .. } | .Argon2d { kib, rounds, .. } => (kib.to_u64() / 1024, kib.to_u64() * rounds.to_u64() / 870000),
+        .Pbkdf2 { rounds } => (0, rounds.to_u64() / 2000000),
+        .AesRounds { rounds } => (0, rounds / 23000000),
+    }
+    if mib <= 512 && seconds <= 10 { return .None }
+    .Some("${if mib > 0 { "$mib MiB of memory and " } else { "" }}${if seconds < 2 { "a second or two" } else { "some $seconds seconds" }} of work")
+}
+test "what costs more than somebody would expect" {
+    assert Slowly.Argon2d { kib: 65536, rounds: 40, lanes: 4 }.price() == .None && Slowly.Argon2id { kib: 524288, rounds: 16, lanes: 1 }.price() == .None && Slowly.AesRounds { rounds: 200000000 }.price() == .None
+    assert Slowly.Argon2d { kib: 1048576, rounds: 32, lanes: 1 }.price() == .Some("1024 MiB of memory and some 38 seconds of work")
+    assert Slowly.Argon2id { kib: 525312, rounds: 1, lanes: 1 }.price() == .Some("513 MiB of memory and a second or two of work")
+    assert Slowly.Argon2id { kib: 8, rounds: 4194304, lanes: 1 }.price() == .Some("some 38 seconds of work")
+    assert Slowly.AesRounds { rounds: 500000000 }.price() == .Some("some 21 seconds of work")
+}
+
 /// All that the work needs, so that another thread can do it.
 pub linear struct Stretch { priv password: Secret, priv salt: Vec<u8>, priv how: Slowly }
 /// Limit the numbers in `how` first.

@@ -5,7 +5,8 @@ namespace vault.kdbx
 /// Bigger files are refused.
 pub const MOST_FILE: u64 = 33554432
 priv const MOST_PLAIN: u64 = 67108864
-/// Argon2: 1 GiB at once, and 32 GiB altogether, which is some ten seconds. AES: about the same time.
+/// Argon2: 1 GiB at once, and 32 GiB altogether, which is some forty seconds. AES: half of that. Whoever asks for the work can say so first: see
+/// [[vault.base.Slowly.price]].
 priv const MOST_KIB: u64 = 1048576
 priv const MOST_WORK: u64 = 33554432
 priv const MOST_AES_ROUNDS: u64 = 500000000

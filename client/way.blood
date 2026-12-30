@@ -65,6 +65,8 @@ linear struct Way {
     /// The password that was typed for the login, if bssh may offer to save it: see [[Way.remember]].
     typed: Vec<vault.base.Secret>
     remembers: bool = false
+    /// The work that the user has allowed for a KeePass file: see [[Way.pays]].
+    agreed: Option<vault.base.Slowly> = .None
     mending: Mending
 }
 

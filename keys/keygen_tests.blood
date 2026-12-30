@@ -11,6 +11,7 @@ test "key files, public keys and signatures agree with ssh-keygen" {
         for e in std.sys.Fs.list(dir.path())? {
             if !e.name.ends_with(".pub") { continue }
             let name = e.name[0..e.name.len() - 4].clone()
+            assert is_private(std.sys.Fs.read("${dir.path()}/$name")?) && !is_private(std.sys.Fs.read("${dir.path()}/${e.name}")?)
             check_fixture(dir.path(), name)?
             // Damaged numbers of every kind reach libcrypto's arithmetic.
             if !name.contains("enc") { damage(std.sys.Fs.read("${dir.path()}/$name")?, files + 1)? }
@@ -18,7 +19,7 @@ test "key files, public keys and signatures agree with ssh-keygen" {
         }
         for e in std.sys.Fs.list("${dir.path()}/refused")? {
             let got = parse_error(std.sys.Fs.read("${dir.path()}/refused/${e.name}")?, .Some("correct horse"))
-            assert got == .Some(.Unsupported)
+            assert got == .Some(.Unsupported) && is_private(std.sys.Fs.read("${dir.path()}/refused/${e.name}")?)
         }
         assert files >= 35
     }

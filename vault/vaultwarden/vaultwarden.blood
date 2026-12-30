@@ -129,27 +129,68 @@ priv fn Vault.item_key(v: Vault, item: [u8]) -> vault.base.Secret needs { crypto
 priv fn open_field(json: [u8], name: str, key: [u8]) -> Option<vault.base.Secret> needs { crypto.Sys } fails { vault.base.Error } {
     match vault.base.text_of(json, name, 4 * vault.base.MOST_SECRET) { .Some(s) => .Some(open_text(s, key, "The item")?), .None => .None }
 }
-/// The same for what is no secret.
-priv fn plain_field(json: [u8], name: str, key: [u8]) -> str needs { crypto.Sys } fails { vault.base.Error } {
-    let .Some(s) = open_field(json, name, key)? else { return "" }
-    let t = std.text.from_utf8_lossy(s.bytes())
+/// The same, and nothing if it cannot be opened.
+priv fn try_field(json: [u8], name: str, key: [u8]) -> Option<vault.base.Secret> needs { crypto.Sys } { match move try open_field(json, name, key) { .Ok(s) => move s, .Err(_) => .None } }
+/// Whether an encrypted field says exactly this. What it says otherwise stays here, for it could be anything: see [[places_in]].
+priv fn says(json: [u8], name: str, key: [u8], text: str) -> bool needs { crypto.Sys } {
+    let .Some(s) = try_field(json, name, key) else { return false }
+    let same = std.bytes.eq(s.bytes(), text)
     s.close()
-    t
+    same
 }
+
+// An encryption says that somebody with the key has written a text, and not for which place in the item. So the server can put the password of an
+// item where its address was, or its private key where a password was, and everything opens as usual. The rule against that: what comes out of an
+// item is a secret whatever its place is called, until its form or a check beside it proves that it is something else (docs/vaults.md 1.4).
+
+/// What an item says about the logins that it is for. `unsure`: how many places more there are that prove nothing.
+priv struct Places { good: Vec<str> = [], unsure: u64 = 0 }
 priv const MARK: str = "bssh.target"
-/// Which logins the item is for: an SSH key says it in fields of its own, everything else in its addresses.
-priv fn targets_in(item: [u8], key: [u8]) -> Vec<str> needs { crypto.Sys } {
-    let all: Vec<str> = []
-    if vault.base.field(item, "fields") is .Some(list) {
-        vault.base.for_each(list, { f =>
-            if (plain_field(f, "name", key) ?? "") == MARK { all.push(plain_field(f, "value", key) ?? "") }
-            all.len() < vault.base.MOST_TARGETS
-        })
-    }
-    if vault.base.field(item, "login") is .Some(l) {
-        if vault.base.field(l, "uris") is .Some(list) { vault.base.for_each(list, { u => all.push(plain_field(u, "uri", key) ?? ""); all.len() < vault.base.MOST_TARGETS }) }
-    }
-    [t for t in move all if t.len() > 0]
+/// An SSH key names its logins in fields of its own, a login has addresses, and nothing else is for a login.
+priv fn places_in(item: [u8], key: [u8]) -> Places needs { crypto.Sys } {
+    let p = Places {}
+    let kind = vault.base.number_of(item, "type") ?? 0
+    let is_key = kind == 5
+    let list: Option<[u8]> = if is_key { vault.base.field(item, "fields") } else if kind == 1 { vault.base.field(vault.base.field(item, "login") ?? "", "uris") } else { .None }
+    vault.base.for_each(list ?? "", { f =>
+        if !is_key || says(f, "name", key, MARK) {
+            let one: Option<str> = if is_key { marked(f, key) } else { address(f, key) }
+            match one { .Some(t) => p.good.push(t), .None => { p.unsure += 1 } }
+        }
+        p.good.len() + p.unsure < vault.base.MOST_TARGETS
+    })
+    p
+}
+/// Only what looks exactly as bssh writes it, which no password and no key does.
+priv fn marked(f: [u8], key: [u8]) -> Option<str> needs { crypto.Sys } {
+    let .Some(s) = try_field(f, "value", key) else { return .None }
+    let is_one = s.len() < 2000 && s.bytes().starts_with("ssh://")
+    let text = if is_one { std.text.from_utf8_lossy(s.bytes()) } else { "" }
+    s.close()
+    match try vault.base.Target.parse(text) { .Ok(t) if is_one && t.uri() == text => .Some(text), _ => .None }
+}
+/// Only with the right checksum beside it. Nobody can make one without the key, and one that is there belongs to an address.
+priv fn address(u: [u8], key: [u8]) -> Option<str> needs { crypto.Sys } {
+    let .Some(s) = try_field(u, "uri", key) else { return .None }
+    let is_one = match try checksum(s.bytes()) { .Ok(sum) => says(u, "uriChecksum", key, sum), .Err(_) => false }
+    let text = if is_one { std.text.from_utf8_lossy(s.bytes()) } else { "" }
+    s.close()
+    if is_one { .Some(text) } else { .None }
+}
+priv fn checksum(uri: [u8]) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let sum: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, uri, mut sum) catch { e => fail inner(e) }
+    std.enc.base64_str(sum, .Standard)
+}
+/// The public half beside a private key, written anew from what it means, or `?` if it is none.
+priv fn public_in(part: [u8], key: [u8]) -> str needs { crypto.Sys } {
+    let .Some(s) = try_field(part, "publicKey", key) else { return "" }
+    let b = s.bytes()
+    let one = std.bytes.find_byte(b, 0, b.len(), ' ')
+    let two = std.bytes.find_byte(b, std.num.min(one + 1, b.len()), b.len(), ' ')
+    let k: Option<keys.PublicKey> = if one < b.len() { try keys.PublicKey.from_text(b[0..one], b[one + 1..two]) } else { .None }
+    s.close()
+    match k { .Some(k) => k.to_text(), .None => "?" }
 }
 
 /// Reads one item. `what`: an item of another kind is an error and never a guess. The address can name a field of the user's own instead.
@@ -173,22 +214,28 @@ pub fn Vault.read(v: Vault, id: vault.base.ResourceId, what: vault.base.What, ne
 }
 priv fn open_item(item: [u8], id: vault.base.ResourceId, what: vault.base.What, key: [u8]) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
     let public = ""
+    let kind = vault.base.number_of(item, "type") ?? 0
+    // Only what is a login has addresses with checksums, so only that can have the password of one.
+    if what == .Password && kind != 1 { fail vault.base.trouble(.WrongItemType, "The item is no password") }
     let got = if id.field is .Some(name) { own_field(item, name, key)? } else {
         // The part of the item that has the secret, and its name there.
-        let (part, name) = match (vault.base.number_of(item, "type") ?? 0, what) { (5, .Key) => ("sshKey", "privateKey"), (1, .Password | .ApiKey) => ("login", "password"), (2, .Password | .ApiKey) => ("", "notes"), _ => ("", "") }
+        let (part, name) = match (kind, what) { (5, .Key) => ("sshKey", "privateKey"), (1, .Password | .ApiKey) => ("login", "password"), (2, .ApiKey) => ("", "notes"), _ => ("", "") }
         let inside = if part.len() > 0 { vault.base.field(item, part) ?? "" } else { item }
         if name.len() == 0 { fail vault.base.trouble(.WrongItemType, "The item is no ${what.shown()}") }
-        if what == .Key { public = plain_field(inside, "publicKey", key)? }
+        if what == .Key { public = public_in(inside, key) }
         open_field(inside, name, key)?
     }
     let .Some(s) = move got else { fail vault.base.trouble(.NotFound, "The item has nothing in the place where the ${what.shown()} should be") }
-    vault.base.Found.new(move s, public, targets_in(item, key))
+    let places = places_in(item, key)
+    let f = vault.base.Found.new(move s, public, places.good)
+    f.unsure = places.unsure
+    move f
 }
 /// The value of a field that the user has made.
 priv fn own_field(item: [u8], name: str, key: [u8]) -> Option<vault.base.Secret> needs { crypto.Sys } fails { vault.base.Error } {
     let sealed: Vec<str> = []
     if vault.base.field(item, "fields") is .Some(list) {
-        vault.base.for_each(list, { f => if (plain_field(f, "name", key) ?? "") == name { sealed.push(vault.base.text_of(f, "value", 4 * vault.base.MOST_SECRET) ?? "") }; true })
+        vault.base.for_each(list, { f => if says(f, "name", key, name) { sealed.push(vault.base.text_of(f, "value", 4 * vault.base.MOST_SECRET) ?? "") }; true })
     }
     if sealed.len() > 1 { fail vault.base.trouble(.Ambiguous, "The item has more than one field of this name") }
     if sealed.len() == 0 || sealed[0].len() == 0 { return .None }
@@ -219,11 +266,14 @@ pub fn Vault.find(v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> Resu
 /// An item that cannot be read has no name that anybody could mean.
 priv fn Vault.if_named(v: Vault, item: [u8], name: str) -> Option<vault.base.Seen> needs { crypto.Sys } {
     let .Ok(key) = move try v.item_key(item) else { return .None }
-    let is = (plain_field(item, "name", key.bytes()) ?? "") == name
-    let targets: Vec<str> = if is { targets_in(item, key.bytes()) } else { [] }
+    let is = says(item, "name", key.bytes(), name)
+    let targets: Vec<str> = if is { places_in(item, key.bytes()).good } else { [] }
     key.close()
     let uuid = vault.base.text_of(item, "id", 100) ?? ""
     if is && is_uuid(uuid) { .Some(vault.base.Seen { id: v.id(uuid), targets }) } else { .None }
+}
+priv fn opens(json: [u8], name: str, key: [u8]) -> bool needs { crypto.Sys } {
+    match move try open_field(json, name, key) { .Ok(.Some(s)) => { s.close(); true }, .Ok(.None) => true, .Err(_) => false }
 }
 /// Whether the items can be read. Returns what else to tell the user, as a sentence with a blank in front.
 pub fn Vault.probe(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
@@ -234,7 +284,7 @@ pub fn Vault.probe(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.b
         vault.base.for_each(list, { c =>
             if vault.base.field(c, "organizationId") is .None {
                 all += 1
-                match move try v.item_key(c) { .Ok(key) => { if (try plain_field(c, "name", key.bytes())) is .Err(_) { bad += 1 }; key.close() }, .Err(_) => { bad += 1 } }
+                match move try v.item_key(c) { .Ok(key) => { if !opens(c, "name", key.bytes()) { bad += 1 }; key.close() }, .Err(_) => { bad += 1 } }
             }
             true
         })
@@ -303,12 +353,10 @@ priv fn write_item(mut w: vault.base.Writer, v: Vault, name: str, n: vault.base.
         w.raw("totp", "null")
         w.begin("uris", "[")
         for t in targets {
-            let sum: [u8; 32] = [0u8; 32]
-            crypto.digest(.Sha256, t, mut sum) catch { e => fail inner(e) }
             w.begin("", "{")
             w.text("uri", seal_text(t, k)?)
-            // Clients do not show an address without the right one.
-            w.text("uriChecksum", seal_text(std.enc.base64_str(sum, .Standard), k)?)
+            // Neither bssh nor Bitwarden's clients take an address without the right one.
+            w.text("uriChecksum", seal_text(checksum(t)?, k)?)
             w.raw("match", "null")
             w.end("}")
         }

@@ -33,6 +33,9 @@ pub fn aes_rounds(key: [u8], rounds: u64, mut b: [u8]) needs { Sys } fails { Err
 /// Encrypts or decrypts `b` with ChaCha20 and a nonce of 12 bytes, from byte `at` of its stream on. Nothing notices a change of `b`.
 pub fn chacha20(key: [u8], nonce: [u8], at: u64, mut b: [u8]) needs { Sys } fails { Error } { check(Sys.chacha20(key, nonce, at, mut b))? }
 
+/// Wipes what the calls before it have left on the stack, 32 KiB deep. For whoever has just handled a secret that stays in memory somewhere else.
+pub fn scrub() needs { Sys } { Sys.scrub() }
+
 /// Whether the system would give so much memory at once. Without it Blood ends the program.
 pub fn has_memory(n: u64) -> bool needs { Sys } { Sys.has_memory(n) != 0 }
 

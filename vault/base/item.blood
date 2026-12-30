@@ -21,7 +21,25 @@ pub fn NewItem.check(n: NewItem) fails { Error } {
     if n.secret.len() == 0 { fail trouble(.ValueNotStorable, "There is nothing to save") }
     if n.secret.len() > MOST_SECRET { fail trouble(.ValueNotStorable, "This is longer than ${MOST_SECRET / 1024} KiB") }
     if !std.bytes.is_valid_utf8(n.secret) { fail trouble(.ValueNotStorable, "This has bytes in it that are no text (UTF-8), and vaults keep only text") }
+    if n.what == .Password { check_password(n.secret)? }
 }
+/// The same for a password alone, as soon as somebody has typed it.
+pub fn check_password(b: [u8]) fails { Error } {
+    if no_password(b) is .Some(what) { fail trouble(.ValueNotStorable, "This is $what, and not the password of a login${if keys.is_private(b) { ". For a key there is: bssh vault save key FILE" } else { "" }}") }
+}
+/// What it is if it cannot be the password of a login. A password goes to a server as it is, so this is looked at before it is saved and before it
+/// is sent, whatever the vault says that it is.
+pub fn no_password(b: [u8]) -> Option<str> {
+    if keys.is_private(b) { return .Some("a private key") }
+    if b.any({ c => c is '\n' | '\r' | 0 }) { return .Some("a text of more than one line") }
+    .None
+}
+
+/// that have a line with BEGIN, and that of PuTTY.
+pub fn is_private_key(b: [u8]) -> bool {
+    (has(b, "BEGIN ") && has(b, "PRIVATE KEY")) || has(b, "PuTTY-User-Key-File-") || has(b, "b3BlbnNzaC1rZXktdjE") || has(b, "openssh-key-v1")
+}
+priv fn has(b: [u8], text: str) -> bool { std.bytes.find(b, 0, b.len(), text) < b.len() }
 /// Bitwarden's clients take 10000 letters of ciphertext in some fields. A key of 16384 bits has 12700 bytes.
 pub const MOST_SECRET: u64 = 65536
 
@@ -30,10 +48,13 @@ pub linear struct Found {
     pub secret: Secret
     /// For a key, if the vault keeps it beside the key. Empty: there is none.
     pub passphrase: Secret
-    /// For a key, if the vault keeps it: the public half as in a `.pub` file.
+    /// For a key, if the vault keeps it: the public half as in a `.pub` file. It is there to be compared, and is not proven to belong to the
+    /// secret: whoever needs the public half derives it from the private one.
     pub public: str
-    /// As they are written there. What other programs wrote may be anything.
+    /// As they are written there. What other programs wrote may be anything, so show nobody one that [[Target.parse]] does not take.
     pub targets: Vec<str>
+    /// How many there are besides that prove nothing, because the server could have put another text of the item there.
+    pub unsure: u64 = 0
     /// The server could have put the secret of another item here without anybody noticing it.
     pub is_loose: bool = false
 }

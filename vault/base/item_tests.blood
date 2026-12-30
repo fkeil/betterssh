@@ -26,6 +26,19 @@ test "what can be saved" {
     }
 }
 
+test "a private key and a text of more than one line are no password" {
+    let (t, inside): (Vec<Target>, str) = ([Target.parse("a@b")?], "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=")
+    for (text, what) in [("-----BEGIN OPENSSH PRIVATE KEY-----\n$inside\n-----END OPENSSH PRIVATE KEY-----\n", "a private key"), ("-----BEGIN ENCRYPTED PRIVATE KEY-----\nMII\n", "a private key"),
+        ("\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n", "a private key"), ("PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: aes256-cbc\n", "a private key"),
+        ("---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----", "a private key"), (inside, "a private key"), ("one\ntwo", "a text of more than one line"), ("one\r\n", "a text of more than one line")] {
+        assert no_password(text) == .Some(what.clone())
+        match try (NewItem { what: .Password, secret: text, targets: t.clone() }).check() { .Ok(_) => std.test.fail_msg("saved"), .Err(e) => { assert e.why == .ValueNotStorable && e.text.contains(what) && !e.text.contains("one\n") } }
+        // A key for some service can be anything.
+        (NewItem { what: .ApiKey, secret: text, targets: t.clone() }).check()?
+    }
+    for good in ["PRIVATE KEY", "BEGIN ", "correct horse battery staple", " \t", "\u{e9}\u{1b}[31m", "ssh-ed25519 AAAA"] { assert no_password(good) == .None }
+}
+
 priv fn answer(status: u32, body: str, hidden: str, quiet: bool) -> Error needs { crypto.Sys } {
     let r = Reply.new(status, Secret.of(body), .None).to("/api/x?name=y")
     let e = refused(r, "Reading", hidden, quiet)

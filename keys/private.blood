@@ -88,6 +88,14 @@ pub fn PrivateKey.parse(file: [u8], passphrase: Option<[u8]>) -> PrivateKey need
     }
 }
 
+/// Whether there is a private key in it, in any of the forms in which programs write one, with a passphrase or without: all that begin with a line
+/// that says so, that of PuTTY, and only the inside of OpenSSH's. For whoever wants to be sure that a text is none: it need not be one that
+/// [[PrivateKey.parse]] can read.
+pub fn is_private(file: [u8]) -> bool {
+    (has(file, "BEGIN ") && has(file, "PRIVATE KEY")) || has(file, "PuTTY-User-Key-File-") || has(file, "b3BlbnNzaC1rZXktdjE") || has(file, "openssh-key-v1")
+}
+priv fn has(b: [u8], text: str) -> bool { std.bytes.find(b, 0, b.len(), text) < b.len() }
+
 /// The public key in the clear part of an OpenSSH private key file, so that a server can be asked about it
 /// before the user types a passphrase. `.None` for other formats. Only decrypting proves that the private
 /// half fits.

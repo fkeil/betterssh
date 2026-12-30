@@ -255,6 +255,24 @@ Argon2id with 2 to 10 rounds, 16 to 1024 MiB and 1 to 16 lanes, which is all tha
 connection to the SSH server, which may be waiting for the new key, is looked after meanwhile. After a second bssh says that this takes a moment. If the
 computer does not give the memory that the account needs, bssh says so and goes on without the vault.
 
+**What a seal does not say.** An EncString proves that somebody with the key has written the text, and not for which place in the item. So a hostile server can exchange the texts of one item among
+its places, drop some, give the item another `type`, and answer with an older version, and every MAC is right. **The rule of bssh: what comes out of an item is a secret whatever its place is called,
+until its form or a check beside it proves that it is something else.** For each text that an item can have:
+
+| Text | What bssh does with it | If another text of the item is there |
+| --- | --- | --- |
+| `name` | compares it with the name that is looked for | another name; it is shown nowhere |
+| `login.username`, `sshKey.keyFingerprint`, `login.totp` | never reads them | nothing |
+| `login.uris[].uri` | whom a password is for; shown if it is for another login | it does not count without its `uriChecksum`, which nobody can make without the key. bssh says only how many do not count, and shows only addresses that are logins |
+| `fields[]` named `bssh.target` | whom a key is for (type 5 only) | it counts only if it looks exactly as bssh writes it, `ssh://user@host:port` |
+| `sshKey.publicKey` | compares it after saving with what was saved | only a text that is a public key comes out, written anew from its numbers. At a login the public half is made from the private one |
+| `sshKey.privateKey` | signs with it | it is no key, and bssh says only that |
+| `login.password` | sent to the login that an address names | not sent if it is a private key in any format, or has more than one line |
+| `notes`, other fields | read for an API key, or if the address of the item names the field (`?field=`) | never the password of a login |
+
+What is left: another text of one line in the same item, such as an older password or a hidden field, could go to the server of that login as its password. Nothing in the format of Bitwarden
+prevents that. The items that bssh makes have no such text. So keep no other secret in the item of a login's password.
+
 **V2 accounts are a moving target and the main risk.** Vaultwarden 1.38.0 (released 2026-12-20,
 [release notes](https://github.com/dani-garcia/vaultwarden/releases/tag/1.38.0)) makes new accounts V2 by
 default and says clients will upgrade existing accounts later. V2 uses EncString type 7 (`CoseEncrypt0`,
@@ -546,8 +564,9 @@ References to other entries (`{REF:...}`) are not followed, and neither is a key
   several copies: use wipeable buffers.
 - A hostile file can request enormous KDF memory or a decompression bomb: cap both, and bound every length.
 - Do not follow external references or XML entities.
-- **Built:** nothing is decrypted before its HMAC was right. The limits are 32 MiB for the file, 64 MiB for what is in it, 50000 entries, 1 GiB of memory and some ten
-  seconds for the key. bssh asks for the memory before it begins, so too little of it is a sentence and no crash. The XML stays in one locked buffer, and in it the protected values stay
+- **Built:** nothing is decrypted before its HMAC was right. The limits are 32 MiB for the file, 64 MiB for what is in it, 50000 entries, and for the key 1 GiB of memory and some forty
+  seconds. Whoever writes a file chooses what the key costs and needs no password for that, so above 512 MiB or some ten seconds bssh says what the file asks for and asks whether to go on,
+  once in each run. Where nobody can be asked, it does not open such a file. Ctrl+C stops the work. bssh asks for the memory before it begins, so too little of it is a sentence and no crash. The XML stays in one locked buffer, and in it the protected values stay
   encrypted: only the field that somebody asks for is decrypted. The key is made beside the connections, which go on meanwhile.
 - `keepassxc-cli`: the password over stdin and plaintext over stdout are acceptable pipes, but it adds a
   dependency and another process holding the whole database.
@@ -1120,6 +1139,8 @@ ssh://<user>@<host>:<port>          user percent-encoded, port always written, I
 <service-url>  +  <account>         for API keys, for example https://api.example.com and ci-bot
 ```
 
+A user or an account must not have letters in it that a terminal acts on or that turn the direction of writing around (control characters, also U+0080 to U+009F, and U+202E and its kind).
+
 Canonical form before storing or comparing: host name in ASCII lowercase without a trailing dot
 (international names must be given in punycode in v1), IPv6 in
 [RFC 5952](https://www.rfc-editor.org/rfc/rfc5952) form, user name byte for byte. A name and an IP address
@@ -1138,7 +1159,8 @@ are **different targets**, even when they reach the same machine.
 Bitwarden clients drop URIs whose checksum does not match on items that have their own item key
 ([login.rs](https://github.com/bitwarden/sdk-internal/blob/main/crates/bitwarden-vault/src/cipher/login.rs),
 [cipher.rs](https://github.com/bitwarden/sdk-internal/blob/main/crates/bitwarden-vault/src/cipher/cipher.rs)),
-so always write it. Whether the custom fields of an SSH key item and `ssh://` URIs survive editing in every
+so always write it. bssh drops them as well, on every item (1.4). An item that an old client has made may have an address without a checksum. bssh then says so, and that opening
+the item in a Bitwarden client of today and saving it there helps, or `bssh vault save password`. Whether the custom fields of an SSH key item and `ssh://` URIs survive editing in every
 official client is **unconfirmed**: test it.
 
 **Keeper** ([field types](https://docs.keeper.io/en/keeperpam/secrets-manager/about/field-record-types)).
@@ -1321,6 +1343,9 @@ target that is not on its list. After success, offer to add the target.
 - **An item in Vaultwarden without a key of its own is refused for passwords.** Bitwarden's older clients make such items. All their texts are under the one key of the account, so a hostile server could put
   another item's password in this one's place, and bssh would send it to the wrong host. Saving it again with bssh helps, or editing it with a current client.
   Infisical gives no such protection: its server has the values in the clear (3.5), so it could change them as it likes. A KeePass file is checked as a whole.
+- **A private key is never a password.** Whatever the vault says, a text that is a private key in any format (PEM and OpenSSH, with a passphrase or without, and PuTTY), or that has more than one line,
+  is not sent as a password, and not saved as one. Otherwise a vault and an SSH server that work together could get a key that also opens other servers (1.4).
+- In Vaultwarden only a login item (type 1) has the password of a login, and only its addresses with the right checksum say for whom it is. A place that says something else is counted and not shown.
 - Not built: adding a target to an item (rows 1 and 2 offer it). bssh offers to save another item instead.
 
 ### 10.2 Saving after success

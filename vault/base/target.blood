@@ -15,7 +15,8 @@ priv const LONGEST_NAME: u64 = 255
 /// if they reach the same computer.
 pub fn login(user: str, host: str, port: u16) -> Target fails { Error } {
     let u: [u8] = user
-    if u.len() == 0 || u.len() > LONGEST_NAME || !u.all({ c => c >= ' ' && c != 0x7f }) { fail bad_target("the user name is empty, too long, or has control characters in it") }
+    // Terminals show it, so nothing in it may move their cursor or turn the direction of writing around.
+    if u.len() == 0 || u.len() > LONGEST_NAME || !is_all_harmless(user) { fail bad_target("the user name is empty, too long, or has control characters in it") }
     let h = host.clone()
     if h.starts_with("[") && h.ends_with("]") { h = h[1..h.len() - 1].clone() }
     if port == 0 { fail bad_target("0 is no port") }
@@ -37,7 +38,7 @@ pub fn service(url: str, account: str) -> Target fails { Error } {
     let end = [std.bytes.find_byte(rest, 0, rest.len(), c) for c in std.bytes.of_str("/?#")].fold(rest.len(), { a, b => std.num.min(a, b) })
     if end == 0 || rest[0..end].contains("@") { fail bad_target("the address of the service must not have a user name or a password in it") }
     let a: [u8] = account
-    if a.len() > LONGEST_NAME || !a.all({ c => c >= ' ' && c != 0x7f }) { fail bad_target("the name of the account is too long or has control characters in it") }
+    if a.len() > LONGEST_NAME || !is_all_harmless(account) { fail bad_target("the name of the account is too long or has control characters in it") }
     .Service { url: url.clone(), account: account.clone() }
 }
 priv fn bad_target(text: str) -> Error { trouble(.TargetMissing, "This is not for a login that bssh knows how to name: $text") }

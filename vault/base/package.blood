@@ -4,5 +4,5 @@ Package {
     name: "vault.base"
     caps: []
     test_caps: [.Fs]
-    deps: [Dep { name: "crypto", allow_ffi: true }]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
 }

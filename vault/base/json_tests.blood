@@ -50,3 +50,18 @@ test "what is no json" {
     assert field("  {\"A\" : {\"b\":{\"C\": 3 }} } ", "a") is .Some(a) && std.text.from_utf8_lossy(a) == "{\"b\":{\"C\": 3 }}"
     assert number_of("{\"a\":-1}", "a") == .None && number_of("{\"a\": 7 }", "a") == .Some(7) && is_true("{\"a\": true}", "A") && !is_true("{\"a\":\"true\"}", "a")
 }
+test "json that is very deep" {
+    // As deep as a server wants: it is passed over or refused, and never ends the program.
+    for (open, close) in [("[", "]"), ("{\"b\":", "}")] {
+        let (a, z): (Vec<u8>, Vec<u8>) = ([], [])
+        for _ in 0..300000u32 { a.push_str(open); z.push_str(close) }
+        let (front, end) = (std.text.from_utf8_lossy(a), std.text.from_utf8_lossy(z))
+        for json in ["{\"x\":${front}1$end,\"a\":\"ok\"}", "{\"x\":$front"] {
+            let got = text_of(json, "a", 9)
+            assert got == .None || (got == .Some("ok") && json.ends_with("}"))
+        }
+        let n: u64 = 0
+        for_each("[1,${front}1$end,2]", { _ => { n += 1; true } })
+        assert n <= 3
+    }
+}

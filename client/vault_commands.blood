@@ -130,7 +130,7 @@ priv fn try_vault(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile, mu
     let server = server_of(p)?
     for _ in 0..3u32 {
         let .Some(secrets) = type_login(mut w, p, "")? else { info("Nothing was saved."); r = .Some(false); return }
-        let entered = w.enter(p, server, secrets) catch { e => { forget(move secrets); fail e } }
+        let entered = w.enter(p, server, secrets, true) catch { e => { forget(move secrets); fail e } }
         match move entered {
             .Err(why) => { forget(move secrets); info(why) }
             .Ok(o) => {
@@ -265,6 +265,7 @@ priv fn save_value(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, w
         k.close()
         info("${if from.len() > 0 { "The key" } else { "The new key" }}: ${std.text.split(public, " ")[0]} $print")
     } else if !(if c.stdin { read_input(mut w, mut secret)? } else { type_twice(mut w, what, mut secret)? }) { info("Nothing was saved."); return false }
+    if what == .Password { vault.base.check_password(secret.bytes())? }
 
     if !open.any({ o => o.p.name == p.name }) { open.push_linear(open_vault(mut w, p, "", true)?) }
     let i = open.find_index({ o => o.p.name == p.name }) ?? 0
