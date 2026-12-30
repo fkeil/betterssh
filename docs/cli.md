@@ -193,7 +193,7 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
   the Windows client. On the server itself (10.1): `client/here.py`.
-- Vaults: `client/vault.py`, with servers of its own that behave like Infisical and Vaultwarden (platforms.md).
+- Vaults: `client/vault.py`, and `client/saved.py` for KeePass, `scan` and saved passwords, with servers of their own that behave like Infisical and Vaultwarden (platforms.md).
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
@@ -240,7 +240,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | `~` | `%USERPROFILE%`, so `%USERPROFILE%\.ssh\config`, `known_hosts` and the keys. `/` and `\` both work in paths |
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
-| Accounts never to ask about (section 11), and the registered vaults (section 14) | `%APPDATA%\bssh\no_key_offer`, `vaults.toml` |
+| Accounts never to ask about (sections 11 and 14), and the registered vaults (section 14) | `%APPDATA%\bssh\no_key_offer`, `no_password_offer`, `vaults.toml` |
 | The hosts of the list (section 13), and which login has its key in a vault | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
@@ -584,8 +584,8 @@ of before. The window's title says where one is (section 15).
 
 ## 14. Vaults
 
-A vault keeps keys, passwords and API keys, so that nobody has to keep them in files. bssh knows **Infisical** and **Vaultwarden** so far. How it
-talks to them, what it checks and what each of them can see is in [vaults.md](vaults.md), with the screens in its section 7.9.
+A vault keeps keys, passwords and API keys, so that nobody has to keep them in files. bssh knows **Infisical**, **Vaultwarden** and **KeePass** files (KDBX 4) so far. It only
+reads KeePass files and never changes one. How it talks to them, what it checks and what each of them can see is in [vaults.md](vaults.md), with the screens in its section 7.9.
 
 | Command | What it does |
 | --- | --- |
@@ -593,12 +593,21 @@ talks to them, what it checks and what each of them can see is in [vaults.md](va
 | `bssh vault list`, `test [VAULT]` | shows them; tries certificate, login and reading |
 | `bssh vault favourite VAULT`, `--none` | the one that is offered first |
 | `bssh vault remove VAULT` | forgets it, and its login in the keychain. What is in the vault stays there |
-| `bssh vault save key FILE` | puts a key file into a vault. The file stays where it is |
+| `bssh vault save key FILE` | puts a key file into a vault, and asks then whether to delete the file. Enter means no |
 | `bssh vault save password [NAME]`, `save api [NAME]` | asks for the secret without showing it, or reads it from another program with `--stdin` |
 | `bssh vault keygen [NAME]` | makes a new key in a vault and prints its public half |
+| `bssh vault scan [DIRECTORY]` | lists the private keys without a passphrase in `~/.ssh` or that directory, and puts those into a vault that you choose |
+| `bssh vault link VAULT` | lists the entries of a KeePass file that are for logins with ssh, and uses those that you choose from then on |
 
 `--to VAULT` chooses the vault, and `--target user@host[:port]` says what it is for: what is saved carries the user and the host. A secret is never
 an argument. Everything that is saved is read back and compared before bssh says that it is there.
+
+**A key file is deleted** only after its key came back from the vault as it was, only after a typed `yes` for exactly this file, and never without a terminal. Deleting does not make sure that
+the key is gone: an SSD, snapshots, a cloud folder or a backup may keep copies. bssh says that before it asks, and also if `ssh`, `scp` or `git` use the file.
+
+**In a KeePass entry** the field URL says for which login it is: `ssh://anna@web1` or `ssh://anna@web1:2222`, or `ssh://web1` with the user name beside it. The password is in its own field.
+A key is an attachment, and its passphrase is the password of the entry, as KeeAgent and KeePassXC have it. More addresses go into the fields `KP2A_URL`, `KP2A_URL_1` and so on.
+The file has to open with a password alone.
 
 **The login of a vault** is kept in the system's keychain if there is one and the user wants that, otherwise it is typed each time.
 
@@ -629,6 +638,31 @@ port, and takes it from there at the next login. For other logins no vault is as
 | The server does not take the key, or the key does not work | Takes it out of the vault again; in Vaultwarden it is in the trash then. What `hosts.toml` said before counts again |
 | Nobody can tell whether the server has the key | The key stays in the vault, and bssh says so |
 | The login of the vault has to be typed, and nobody can be asked (`BatchMode`, a script) | Says so, and goes on without this key |
+
+**A password goes into a vault, too.** If you say no to the key, or the server takes none, bssh asks once more before the shell begins:
+
+```
+bssh can keep the password for anna@web1 in the vault "lab", and send it the next time by itself.
+Save it? (yes/no/never) [no] yes
+client secret of the vault "lab":
+The password is in the vault "lab", and came back from there as it was. bssh sends it only to anna@web1:22, and only if the server has the host key SHA256:7Yb...
+```
+
+`never` writes the account to `no_password_offer`, a file like `no_key_offer` (section 11). The question comes only if a vault is registered that bssh can write to.
+
+bssh sends a saved password only to the user, address and port it was saved for, only if the item in the vault says the same, and only to a server with a host key that belongs to it.
+If the server has another key now, or the password was saved by hand and never used, bssh shows the fingerprints and asks:
+
+```
+The server has another host key than when the password for anna@web1 was saved.
+Then: SHA256:7Yb...
+Host key now: SHA256:q0D...
+Send the saved password to this server? (yes/no):
+```
+
+It is sent once. If it is wrong, bssh says so, asks for the right one, and offers to save that in its place. With `BatchMode=yes` it is not sent, and
+without a terminal only if there is nothing to ask.
+Once a key works for the login, bssh asks whether to take the password out of the vault. If it stays, it is a way back in, and bssh asks each time before it sends it.
 
 **With a second factor** (section 12) the vault is asked once per login, not again for the code.
 

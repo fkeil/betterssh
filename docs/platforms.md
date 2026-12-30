@@ -34,7 +34,7 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 | What | How |
 | --- | --- |
 | Unit tests | `windows/test.ps1` in the VM |
-| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py`, `attach.py`, `register.py` or `vault.py` |
+| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py`, `attach.py`, `register.py`, `vault.py` or `saved.py` |
 | bssh on Linux puts a key on the OpenSSH server of Windows | `client/windows/enrol.py`, with an sshd of its own for each case in the VM |
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
 
@@ -62,7 +62,7 @@ Which library does the encryption of the connection, and why, is in vaults.md se
 | Keychain (`client/os/keychain.c`) | `libsecret-1.so.0` if it is there, over D-Bus. It is no dependency of a package | Credential Manager | None yet |
 | Locked memory (`crypto/c/vault.c`) | `mlock`, `MADV_DONTDUMP` | `VirtualLock` | `mlock` |
 
-**Tests.** `client/vault.py` starts servers of its own on 127.0.0.1 (`client/vault_servers.py`), and for the keychain a `gnome-keyring` on a D-Bus of its own. It never touches the
+**Tests.** `client/vault.py` and `client/saved.py` start servers of their own on 127.0.0.1 (`client/vault_servers.py`), and for the keychain a `gnome-keyring` on a D-Bus of its own. It never touches the
 keychain of whoever runs it: with `BSSH_TEST_HOME` bssh uses none, unless `BSSH_TEST_KEYCHAIN` names it. On Windows it runs through `run.py` like the others.
 The case with the Credential Manager is skipped there, because a login over the network has none (error 1312). To try it by hand, at the screen of a Windows computer: `bssh vault add`, answer yes to the question about the
 keychain, then `bssh vault test` must ask for nothing.
