@@ -364,7 +364,7 @@ pub fn new_lines(text: [u8], key: keys.UserKey) -> Vec<NewLine> needs { std.sys.
         if rule.key != key || !rule.grant.is_new() { continue }
         let end = std.bytes.find_byte(text, start, text.len(), '\n')
         let next = std.num.min(end + 1, text.len())
-        if end > start && end < text.len() && text[end - 1] == '\r' { end -= 1 }
+        if end > start && text[end - 1] == '\r' { end -= 1 }
         all.push(NewLine { start, end, next, tag: end - rule.grant.comment.len() })
     }
     all
