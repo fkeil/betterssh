@@ -94,6 +94,11 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   font; Ctrl-Break. **Known:** when the list itself is killed, its screen stays in the window. To build there, the machine needs the
   Blood packages `tui`, `terminal` and `ui.tokens` and what they need in its cache (`package.lock` names them): the release archive
   has only the repository's own files, and the VM got them as copies from the Linux cache.
+- **Ctrl+S on Windows.** bssh.exe asks for a terminal on the server that does not hold its output at Ctrl+S (`IXON` off): a console
+  has no such thing, and a shell that stands still until Ctrl+Q looks dead. Checked in the VM, 2026-12-30, with `client/windows/run.py
+  own.py ctrl_s`, through sshd and through our server: `stty` there says `-ixon`, bash searches forward with the key, a program that
+  reads keys gets it, nano saves with it, and vi goes on writing after it. `check.cmd` says on any computer whether bssh.exe asked for
+  that. **Not checked:** a real server from the Arm laptop.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on
