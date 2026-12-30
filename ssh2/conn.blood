@@ -92,6 +92,7 @@ pub fn Conn.server(move o: ServerOptions, now: u64) -> Conn needs { crypto.Sys }
     algorithms.host_keys = move usable
     let c = fresh(true, version, move algorithms, limits, now)?
     c.kex.host_keys = move host_keys
+    c.kex.movable = true
     c.login.methods = methods
     if !version_sent { send_line(mut c) }
     c
