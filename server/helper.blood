@@ -54,6 +54,8 @@ struct Link {
     /// The key's line, hashed, and whether it allows less than everything (protocol.md 8.8.5).
     line: [u8; 32] = [0u8; 32]
     restricted: bool = false
+    /// It is new, and this login is its proof (auth.md A6.4).
+    new: bool = false
     alg: str = ""
     /// The client has left properly before there was anything to judge.
     left: bool = false
@@ -400,9 +402,10 @@ fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64
     let native = h.links[i].is_native()
     match m {
         _ if step == .Lines => h.on_lines(i, m, now),
-        .Allowed { line, waive_touch, need_verified, restricted } if step == .Key || step == .Door => {
+        .Allowed { line, waive_touch, need_verified, restricted, new } if step == .Key || step == .Door => {
             h.links[i].known = true
             h.links[i].restricted = restricted
+            h.links[i].new = new
             h.links[i].line = hash_of(line)
             h.links[i].waive_touch = waive_touch
             h.links[i].need_verified = need_verified
@@ -421,7 +424,7 @@ fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64
             let order: server.rules.Msg = .Login {
                 user: h.links[i].user.clone(), address: h.links[i].address.clone(), line: line.clone(), blob: if step == .Key { h.links[i].blob.clone() } else { [] },
                 password: std.mem.replace(mut h.links[i].password, []), dialog: native || (h.links[i].dialog && step == .Door),
-                until: (h.links[i].until - now).to_u32(), grant: h.grant(i),
+                until: (h.links[i].until - now).to_u32(), grant: h.grant(i), new,
             }
             let sent = tell(h.links[i].child, order)
             wipe(move order)
@@ -469,10 +472,19 @@ fn Link.protocol(l: Link) -> str { if l.is_native() { "bssh" } else { "ssh2" } }
 fn Helper.grant(h: Helper, i: u64) -> Vec<u8> {
     let b: Vec<u8> = []
     if !h.links[i].is_native() { return b }
+    let password = h.links[i].method != "publickey"
+    // The key goes to the account's first key file.
+    let has_file = h.s.settings.key_files(h.links[i].user, "/", 0).len() > 0
+    let flags = if password { native.LOGIN_PASSWORD } else { 0 }
+    if has_file && !h.links[i].restricted {
+        flags |= native.LOGIN_MAY_REGISTER
+        // It would not have been let in if there was a key already.
+        if password && h.s.settings.password_login == .UntilKey { flags |= native.LOGIN_SHOULD_REGISTER }
+    }
     // How often somebody else has failed (failed_logins) is not kept yet.
     let grant = native.AuthSuccess {
         max_channels: TASKS.to_u16(), resume_timeout: (h.s.settings.resume_ms / 1000).to_u32(), replay_buffer: native.SERVER_REPLAY.to_u32(), idle_timeout: 90,
-        flags: if h.links[i].method == "publickey" { 0 } else { native.LOGIN_PASSWORD }, failed_logins: 0,
+        flags, failed_logins: 0,
     }
     let _ = native.AuthMsg.Success { grant }.encode(mut b)
     b

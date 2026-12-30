@@ -339,7 +339,33 @@ pub fn has_closing_key(text: [u8]) -> Option<bool> needs { std.sys.Clock } {
         if lines > MAX_AUTHORIZED_LINES { return .None }
         if says_nothing(line) { continue }
         let .Some(rule) = parse_rule(line) else { continue }
-        if rule.grant.is_unrestricted() && !std.bytes.starts_with(rule.grant.comment, "bssh-new:") { return .Some(true) }
+        if rule.grant.is_unrestricted() && !rule.grant.is_new() { return .Some(true) }
     }
     .Some(false)
+}
+
+/// How the comment of a key begins that was registered over a connection and not used yet, and afterwards (auth.md A6.4).
+pub const NEW_KEY: str = "bssh-new:"
+pub const PROVEN_KEY: str = "bssh-key:"
+pub fn Grant.is_new(g: Grant) -> bool { std.bytes.starts_with(g.comment, NEW_KEY) }
+
+/// A line of the file: from `start` to `end`, its line end not included, and the next one at `next`. `tag`: where [[NEW_KEY]] is.
+@derive(Copy, Eq, Show)
+pub struct NewLine { pub start: u64, pub end: u64, pub next: u64, pub tag: u64 }
+/// The lines with this key that are new.
+pub fn new_lines(text: [u8], key: keys.UserKey) -> Vec<NewLine> needs { std.sys.Clock } {
+    let all: Vec<NewLine> = []
+    let at: u64 = 0
+    while all.len() < MAX_AUTHORIZED_LINES {
+        let start = at
+        let .Some(line) = next_line(text, mut at) else { break }
+        if says_nothing(line) { continue }
+        let .Some(rule) = parse_rule(line) else { continue }
+        if rule.key != key || !rule.grant.is_new() { continue }
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        let next = std.num.min(end + 1, text.len())
+        if end > start && end < text.len() && text[end - 1] == '\r' { end -= 1 }
+        all.push(NewLine { start, end, next, tag: end - rule.grant.comment.len() })
+    }
+    all
 }

@@ -8,17 +8,18 @@ priv struct Welcome { texts: Vec<u8>, environment: Vec<u8> }
 /// `reason`: that of protocol.md 5.1.
 priv struct Refusal { text: str, why: str, reason: u8 = 0 }
 
-priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
+priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, std.sys.Stdio } {
     let helper = FIRST
     let net = FIRST + 2
     let .Some(s) = read_shared(FIRST + 4) else { return 1 }
     let _ = crypto.harden()
     let .Some(m) = wait_for(helper, server.os.Os.ms() + 5000) else { return 1 }
-    let .Login { user, address, line, blob, password, dialog, until, grant } = m else { return 1 }
+    let .Login { user, address, line, blob, password, dialog, until, grant, new } = m else { return 1 }
     let .Some(a) = account(s, user) else { return 1 }
     let order = Order { user: user.clone(), address: address.clone(), key: blob.len() > 0, dialog, until: server.os.Os.ms() + until.to_u64() }
     let result: Result<Welcome, Refusal> = .Ok(Welcome { texts: [], environment: [] })
     if s.settings.use_pam { result = ask_pam(s, order, password, a, net) } else if a.uid != 0 { result = ask_nologin() }
+    let proves: Vec<u8> = if new { blob.clone() } else { [] }
     let start: server.rules.Msg = .Start { line: line.clone(), blob: blob.clone(), texts: [], environment: [], grant: grant.clone() }
     wipe(move m)
     match result {
@@ -27,7 +28,11 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
             // If the helper has given up on this connection meanwhile, nobody is let in.
             if tell(helper, .Ready { stamp: if order.key { [] } else { stamp_of(order.user) } }) {
                 server.os.Os.close(helper)
-                if start is .Start { line, blob, grant, .. } { run_session(order.user, .Start { line: line.clone(), blob: blob.clone(), texts: w.texts.clone(), environment: w.environment.clone(), grant: grant.clone() }) }
+                if start is .Start { line, blob, grant, .. } { 
+                    let texts = w.texts.clone()
+                    if !order.key && grant.len() == 0 && s.settings.password_login == .UntilKey { texts.push_bytes(how_to_add_a_key(order.user)) }
+                    run_session(order, .Start { line: line.clone(), blob: blob.clone(), texts, environment: w.environment.clone(), grant: grant.clone() }, proves)
+                }
             }
         }
     }
@@ -86,12 +91,21 @@ priv fn stamp_of(user: str) -> Vec<u8> needs { server.os.Os, crypto.Sys } {
     if good { sum.to_vec() } else { [] }
 }
 
-/// Starts the session with the connection and waits for its end.
-priv fn run_session(user: str, start: server.rules.Msg) needs { server.os.Os, crypto.Sys } {
+/// For somebody with an ordinary `ssh`, which cannot offer to register a key (auth.md A2). Shown to whoever sits at a terminal.
+priv fn how_to_add_a_key(user: str) -> str needs { server.os.Os } {
+    let port: u16 = if server.os.place(FIRST + 1, true) is .Some(p) { p.port } else { 22 }
+    let option = if port == 22 { "" } else { "-p $port " }
+    "This account still lets you in with a password, because it has no key yet. With one it is safer, and\nthe password does not work here any more. To add one, run this on your own computer, with the\nname or address of this server that you have just used:\n\n    ssh-copy-id $option$user@SERVER\n\n"
+}
+
+/// Starts the session with the connection and waits for its end. `proves`: the key of this login, if it is new.
+priv fn run_session(o: Order, start: server.rules.Msg, proves: [u8]) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some((mine, its)) = server.os.pair() else { return }
     let pid = server.os.Os.spawn("=session", [its, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4])
-    server.os.close_all([its, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4])
+    server.os.close_all([its, FIRST + 1, FIRST + 2, FIRST + 3])
     if pid < 0 { return }
-    if !tell(mine, .Become { user: user.clone() }) || !tell(mine, start) { server.os.Os.kill(pid, KILL) }
+    if !tell(mine, .Become { user: o.user.clone() }) || !tell(mine, start) { server.os.Os.kill(pid, KILL) }
+    if proves.len() > 0 { prove(FIRST + 4, o.user, o.address, proves) }
+    server.os.Os.close(FIRST + 4)
     let _ = server.os.Os.wait(pid)
 }

@@ -8,6 +8,8 @@ priv const RESUMING: u64 = 20000
 /// Where the session is, and how it gets elsewhere.
 struct Stay {
     helper: i32
+    /// The settings, for the process that changes a key file.
+    settings: i32
     /// Its connection, -1 without one.
     wire: i32
     resume_ms: u64
@@ -43,6 +45,9 @@ struct Stay {
     /// Somebody else is about to get this session, and when that was last done to a client who was in it.
     guest: Option<Guest> = .None
     forced: Option<u64> = .None
+    /// For registering a key, see `server/keeper.blood`: whether that may be over this connection, and who is at it.
+    desk: Option<Desk> = .None
+    keeper: Option<Keeper> = .None
 }
 /// A connection that wants to take over, and the net process that has its handshake.
 @derive(Copy)
@@ -66,6 +71,7 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     c.s.tick(now)
     h.tell_about(c, x, now)
     h.go_on_with_lists(mut c, now)
+    h.hear_keeper(mut c, now)
     h.see_off(now)
     let .Some(_) = x.pump(mut c, mut h, now) else { return false }
     c.pay()
@@ -103,6 +109,7 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     let soon = end.saturating_sub(now)
     for i in 0u64..x.tasks.len() { soon = x.watch_task(i, c.room(x.tasks[i].ch), now, soon) }
     for l in h.leaving { x.watch(l.fd, if l.at < l.rest.len() { 3 } else { 1 }) }
+    if h.keeper is .Some(k) { x.watch(k.fd, 1); soon = std.num.min(soon, k.until.saturating_sub(now)) }
     if c.s.deadline() is .Some(t) { soon = std.num.min(soon, t.saturating_sub(now)) }
     if server.os.Os.poll(x.fds, mut x.ready, soon.to_i64()) < 0 { return false }
 
@@ -252,7 +259,7 @@ priv fn serve_native(mut t: Task, mut c: Channels, mut buffer: Vec<u8>, now: u64
         }
     }
 }
-/// Keys and second factors are not there yet.
+/// Second factors are not there yet.
 fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs { server.os.Os, crypto.Sys } {
     let .Some(m) = native.SessionMsg.decode(c.s.body()) else { return }
     let answer: native.SessionMsg = match m {
@@ -262,13 +269,17 @@ fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64
             return
         }
         .Attach { handle, force, .. } => {
+            if h.is_keeping() { return c.s.end(now, .ProtocolError) }
             h.asks = h.helper >= 0 && tell(h.helper, .Attach { handle: handle.to_vec(), force })
             if h.asks { return }
             .AttachFail { reason: NOT_FOUND }
         }
         .Detach => return x.detach(mut c, mut h, now),
-        .KeyRegister { .. } => .KeyRegisterReply { status: 3, text: "" },
-        .KeyRemove { .. } => .KeyRemoveReply { status: 3, text: "" },
+        .KeyRegister { .. } | .KeyRemove { .. } => {
+            if h.is_keeping() { return c.s.end(now, .ProtocolError) }
+            let .Some(status) = x.change_keys(mut h, m, now) else { return }
+            if m is .KeyRegister { .. } { .KeyRegisterReply { status, text: "" } } else { .KeyRemoveReply { status, text: "" } }
+        }
         .MfaStatus => .MfaStatusReply { policy: 0, totp: false, recovery_left: 0, fresh: false },
         .MfaEnrolStart { .. } => .MfaEnrolChallenge { status: 4, seed: [0u8; 20], digits: 6, period: 30, label: "", issuer: "" },
         .MfaEnrolConfirm { .. } | .MfaNewRecovery => .MfaCodes { status: 4, codes: native.List.empty() },
@@ -431,6 +442,7 @@ fn Session.take_over(mut x: Session, mut c: Channels, mut h: Stay, k: Coming, pa
 /// The session has another connection now.
 fn Session.move_to(mut x: Session, mut h: Stay, wire: i32) needs { server.os.Os } {
     h.wire = wire
+    h.desk = .None
     x.set_alone(mut h, .None)
     h.forget_lists()
     if server.os.place(wire, false) is .Some(p) { x.u.client = p }
@@ -451,9 +463,10 @@ priv fn native_session(s: Shared, u: User, grant: [u8]) -> i32 needs { server.os
     let admitted = native.session.open_login(b.content() ?? "", granted, server.os.Os.ms())
     b.close()
     let .Some(a) = move admitted else { return 1 }
+    let desk = desk_of(granted, a.session_id)
     let c = Channels.new(native.session.ServerSession.new(move a, granted.replay_buffer.to_u64(), server.os.Os.ms()))
     let x = Session { s: s.settings.clone(), u: u.clone(), signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
-    let h = Stay { helper: FIRST + 3, wire: FIRST + 1, resume_ms: granted.resume_timeout.to_u64() * 1000 }
+    let h = Stay { helper: FIRST + 3, settings: FIRST + 4, desk, wire: FIRST + 1, resume_ms: granted.resume_timeout.to_u64() * 1000 }
     x.live(mut c, mut h)
     if h.door >= 0 { return if hand_on(move c, h.door, h.wire) { 0 } else { 1 } }
     c.close()

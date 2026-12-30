@@ -10,7 +10,6 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     // Raising the limit takes root, so it comes before everything else.
     if root { let _ = server.os.Os.lock_memory() }
     let .Some(s) = read_shared(FIRST + 4) else { return 1 }
-    server.os.Os.close(FIRST + 4)
     let .Some(.Become { user }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
     let .Some(a) = account(s, user) else { return 1 }
     // Before anything that the account or a stranger has written.
@@ -22,6 +21,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     let .Start { grant, .. } = m else { return 1 }
     let .Some(u) = who(s, a, m) else { return 1 }
     if grant.len() > 0 { return native_session(s, u, grant) }
+    server.os.Os.close(FIRST + 4)
 
     let .Some(parcel) = take_over(FIRST + 2) else { return 1 }
     server.os.Os.close(FIRST + 2)

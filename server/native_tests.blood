@@ -77,7 +77,7 @@ test "a native session's data allocates nothing: to a program and back" {
         defer s.close()
         let x = a_session(far.fd)?
         let .Some((helper, its)) = server.os.pair() else { assert false; return }
-        let h = Stay { helper: its, wire: far.fd, resume_ms: 1000, listed: true }
+        let h = Stay { helper: its, settings: -1, wire: far.fd, resume_ms: 1000, listed: true }
         assert c.send(1, .OpenSession { window: 1 << 30, mode: 2, command: "exec cat", pty: .None, env: native.List.empty() })
         let data = Vec.filled<u8>(32768, 'x')
         let sent: u64 = 0

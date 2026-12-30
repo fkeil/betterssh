@@ -41,6 +41,12 @@ pub extern service Os {
     fn is_directory(path: [u8]) -> i32 = "bssh_os_is_directory"
     fn is_program(path: [u8]) -> i32 = "bssh_os_is_program"
 
+    priv fn open_keys(path: [u8], home: [u8], uid: u32, make: i32, mut bad: [u32]) -> i32 = "bssh_os_open_keys"
+    priv fn add_key(fd: i32, line: [u8], mut span: [u64]) -> i32 = "bssh_os_add_key"
+    priv fn cut_keys(fd: i32, from: u64, to: u64) -> i32 = "bssh_os_cut_keys"
+    priv fn change_key(fd: i32, at: u64, old: [u8], now: [u8]) -> i32 = "bssh_os_change_key"
+    priv fn is_file_at(fd: i32, path: [u8]) -> i32 = "bssh_os_is_file_at"
+
     priv fn pair(mut fds: [i32]) -> i32 = "bssh_os_pair"
     fn send(fd: i32, b: [u8], fds: [i32]) -> i64 = "bssh_os_send"
     fn recv(fd: i32, mut b: [u8], mut fds: [i32]) -> i64 = "bssh_os_recv"
@@ -164,6 +170,35 @@ pub fn read_file(path: str, most: u64) -> Vec<u8> needs { Os } fails { FileError
     out.truncate(n.to_u64())
     out
 }
+
+/// Why a key file cannot be changed. `.Unsafe`: somebody else could change what this path leads to, or it is a link.
+@derive(Eq, Show)
+pub enum KeysError { Unsafe(str), Missing, Failed }
+/// An account's key file for changes, which is locked until it is closed. All of it by the rules of auth.md A6.4.
+pub struct KeyFile { pub path: str, priv fd: i32 }
+/// `make`: to add a line, so the file is made if it is missing. Otherwise to change what is there.
+pub fn open_keys(path: str, a: Account, make: bool) -> KeyFile needs { Os } fails { KeysError } {
+    let bad: [u32; 1] = [0]
+    match Os.open_keys(path, a.home, a.uid, if make { 1 } else { 0 }, mut bad) {
+        -1 => fail KeysError.Unsafe(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..bad[0].to_u64()])),
+        -3 => fail KeysError.Missing,
+        n if n < 0 => fail KeysError.Failed,
+        fd => KeyFile { path: path.clone(), fd }
+    }
+}
+pub fn KeyFile.close(f: KeyFile) needs { Os } { Os.close(f.fd) }
+pub fn KeyFile.read(f: KeyFile, most: u64) -> Option<Vec<u8>> needs { Os } { load(f.fd, most) }
+/// A line at the end. Where the file has grown, for [[KeyFile.cut]]. `.None`: nothing has changed.
+pub fn KeyFile.add(f: KeyFile, line: [u8]) -> Option<(u64, u64)> needs { Os } {
+    let span: [u64; 2] = [0; 2]
+    if Os.add_key(f.fd, line, mut span) == 1 { .Some((span[0], span[1])) } else { .None }
+}
+/// The end of the file goes, if nobody has written behind it.
+pub fn KeyFile.cut(f: KeyFile, from: u64, to: u64) -> bool needs { Os } { Os.cut_keys(f.fd, from, to) == 1 }
+/// Other bytes in the place of as many.
+pub fn KeyFile.change(f: KeyFile, at: u64, old: [u8], now: [u8]) -> bool needs { Os } { Os.change_key(f.fd, at, old, now) == 1 }
+/// Whether its path still leads to it: an editor may have put a new file there meanwhile.
+pub fn KeyFile.is_there(f: KeyFile) -> bool needs { Os } { Os.is_file_at(f.fd, f.path) == 1 }
 
 @derive(Copy, Eq, Show)
 pub struct Place { pub address: std.sys.IpAddr, pub port: u16 }

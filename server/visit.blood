@@ -170,6 +170,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
     if !std.bytes.eq(handle, c.s.handle()) || x.about().terminals == 0 || server.os.place(wire, false) is .None { return false }
     let came = native.session.open_attach(content, g.granted, server.os.Os.ms())
     let .Some(a) = move came else { return false }
+    let desk = desk_of(g.granted, a.session_id)
 
     // The helper has to know the id before the client can come back with it. If it does not take it, nobody comes back with it, but
     // the session can be attached to again.
@@ -198,6 +199,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
         x.tasks[i].show_all(cols.to_u32(), rows.to_u32(), xpixel.to_u32(), ypixel.to_u32())
     }
     x.move_to(mut h, wire)
+    h.desk = desk
     true
 }
 /// What a new client may send: what the last one sent and the program has not taken yet has its place in the window.

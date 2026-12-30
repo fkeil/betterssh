@@ -1,0 +1,219 @@
+/// Registering a key over the connection of a login, and what comes of it (auth.md A6; protocol.md 8.8.9). The session decides, because
+/// it has the session id that the new key must sign. A process of its own, which is the account as well, changes the file: that may
+/// be on a network and take a while. The same process marks a new key as proven after the first login with it.
+namespace server
+
+/// The answers to a KeyRegister, of which 0, 1, 3 and 5 are also those to a KeyRemove.
+priv const DONE: u8 = 0
+priv const NOTHING_TO_DO: u8 = 1
+priv const RESTRICTED_KEY: u8 = 2
+priv const NOT_ALLOWED: u8 = 3
+priv const UNSAFE_PATH: u8 = 4
+priv const WRITE_FAILED: u8 = 5
+priv const BAD_PROOF: u8 = 7
+priv const UNSUPPORTED: u8 = 8
+
+/// How often one connection may ask (protocol.md 11.3), and how long the file may take.
+priv const CHANGES: u32 = 4
+priv const KEEPING: u64 = 15000
+
+// In the session.
+
+/// A connection over which keys may change: its session id, and how often that was asked.
+@derive(Copy)
+struct Desk { session: [u8; 40], asked: u32 = 0 }
+/// The process at work, for the connection with this number.
+struct Keeper { fd: i32, pid: i32, until: u64, serial: u32, adds: bool, blob: Vec<u8> }
+
+/// Only over the connection of the login itself, not after a resume.
+fn desk_of(granted: native.AuthSuccess, session: [u8; 40]) -> Option<Desk> {
+    if granted.flags & native.LOGIN_MAY_REGISTER != 0 { .Some(Desk { session }) } else { .None }
+}
+/// The client waits for an answer, and until then sends nothing that needs one of these.
+fn Stay.is_keeping(h: Stay) -> bool { if h.keeper is .Some(k) { k.serial == h.serial } else { false } }
+
+/// A KeyRegister or a KeyRemove. The answer now, or `.None` if it comes later.
+fn Session.change_keys(x: Session, mut h: Stay, m: native.SessionMsg, now: u64) -> Option<u8> needs { server.os.Os, crypto.Sys } {
+    let .Some(desk) = h.desk else { return .Some(NOT_ALLOWED) }
+    if desk.asked >= CHANGES { return .Some(NOT_ALLOWED) }
+    h.desk = .Some(Desk { asked: desk.asked + 1, ..desk })
+    let (blob, comment, adds): (Vec<u8>, str, bool) = match m {
+        .KeyRegister { sig_alg, pubkey, comment, signature, .. } => {
+            if check_proof(desk.session, x.u.account.name, sig_alg, pubkey, signature) is .Some(no) { return .Some(no) }
+            (pubkey.to_vec(), std.text.from_utf8_lossy(comment), true)
+        }
+        .KeyRemove { pubkey } => { if (try keys.UserKey.from_blob(pubkey)) is .Err(_) { return .Some(NOTHING_TO_DO) }; (pubkey.to_vec(), "", false) }
+        _ => return .Some(NOT_ALLOWED),
+    }
+    h.drop_keeper()
+    let order: server.rules.Msg = .KeyOrder { what: if adds { .Add } else { .Remove }, user: x.u.account.name.clone(), address: x.u.client.address.text(), blob: blob.clone(), comment }
+    let .Some((fd, pid)) = start_keeper(h.settings, order) else { return .Some(WRITE_FAILED) }
+    h.keeper = .Some(Keeper { fd, pid, until: now + KEEPING, serial: h.serial, adds, blob })
+    .None
+}
+/// Whether the client has the key: it has signed what no login and no other connection asks for (auth.md A6.3).
+priv fn check_proof(session: [u8; 40], user: str, sig_alg: [u8], blob: [u8], signature: [u8]) -> Option<u8> needs { crypto.Sys } {
+    let .Ok(key) = try keys.UserKey.from_blob(blob) else { return .Some(UNSUPPORTED) }
+    let .Some(alg) = keys.UserAlg.from_name(sig_alg) else { return .Some(BAD_PROOF) }
+    if !key.fits(alg) { return .Some(BAD_PROOF) }
+    let said: Vec<u8> = []
+    keys.push_string(mut said, session)
+    said.push(50)
+    for part in [std.bytes.of_str(user), b"ssh-connection", b"publickey"] { keys.push_string(mut said, part) }
+    said.push(1)
+    keys.push_string(mut said, sig_alg)
+    keys.push_string(mut said, blob)
+    let proof: Option<keys.Presence> = try key.verify(alg, said, signature)
+    // As a line without options asks for it at every login.
+    if proof is .Some(p) { if p.touched { return .None } }
+    .Some(BAD_PROOF)
+}
+fn Stay.drop_keeper(mut h: Stay) needs { server.os.Os } {
+    if h.keeper is .Some(k) { server.os.Os.close(k.fd) }
+    h.keeper = .None
+}
+/// What the process has to say. If the client that asked has another connection by now, it does not hear of it.
+fn Stay.hear_keeper(mut h: Stay, mut c: Channels, now: u64) needs { server.os.Os, crypto.Sys } {
+    let .Some(k) = h.keeper else { return }
+    let none: [i32; 0] = []
+    let (status, text): (u8, str) = match move hear(k.fd, mut none) {
+        .Msg(.KeyResult { status, text }) => (status, text.clone()),
+        .Nothing if now < k.until => return,
+        .Nothing => { server.os.Os.kill(k.pid, KILL); (WRITE_FAILED, "it takes too long") }
+        _ => (WRITE_FAILED, ""),
+    }
+    let (asked, adds, blob) = (h.is_keeping(), k.adds, k.blob.clone())
+    h.drop_keeper()
+    if status == DONE && h.helper >= 0 { let _ = tell(h.helper, .KeyNews { blob, added: adds }) }
+    if !asked { return }
+    let b = std.bytes.of_str(text)
+    let short = b[0..std.num.min(b.len(), 255)]
+    let answer: native.SessionMsg = if adds { .KeyRegisterReply { status, text: short } } else { .KeyRemoveReply { status, text: short } }
+    if !c.s.reply(now, answer) { c.s.end(now, .ProtocolError) }
+}
+
+/// The process, and the channel to it. `settings`: as every process gets them.
+priv fn start_keeper(settings: i32, order: server.rules.Msg) -> Option<(i32, i32)> needs { server.os.Os, crypto.Sys } {
+    let .Some((mine, its)) = server.os.pair() else { return .None }
+    let pid = server.os.Os.spawn("=keys", [its, settings])
+    server.os.Os.close(its)
+    if pid < 0 || !tell(mine, order) { server.os.Os.close(mine); return .None }
+    .Some((mine, pid))
+}
+
+// The process. Its descriptors: who asks, the settings.
+
+priv fn keeper_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Clock } {
+    // A session starts it as the account, which could attach to it.
+    let _ = crypto.harden()
+    let .Some(s) = read_shared(FIRST + 1) else { return 1 }
+    let .Some(.KeyOrder { what, user, address, blob, comment }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    let .Some(a) = account(s, user) else { return 1 }
+    if !turn_into(a, .Own) { return 1 }
+    let (.Ok(key), .Ok(from)) = (try keys.UserKey.from_blob(blob), try std.sys.IpAddr.parse(address)) else { return 1 }
+    let said = match what {
+        .Add => add_key(s, a, key, from, comment),
+        .Remove => remove_key(s, a, key),
+        .Prove => prove_key(s, a, key),
+    }
+    if tell(FIRST, .KeyResult { status: said.0, text: server.rules.printable(said.1, false) }) { 0 } else { 1 }
+}
+
+/// How often it starts over because an editor has put another file in the place of the one it has changed (protocol.md Q34).
+priv const TRIES: u32 = 3
+
+/// What the account's files say about the key now, read as at a login.
+/// [[NOTHING_TO_DO]] for a line that is as good as a new one, [[RESTRICTED_KEY]] for any other.
+priv fn standing(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr) -> Option<u8> needs { server.os.Os, keys.Files, std.sys.Clock } {
+    if find_grant(s, a, key, from) is .Ok(x) { return .Some(if x.0.is_unrestricted() { NOTHING_TO_DO } else { RESTRICTED_KEY }) }
+    // A line that does not let it in now, or that nobody understands, is one all the same.
+    let words = key.to_text()
+    let base64 = std.text.split(words, " ")[1].clone()
+    for path in s.settings.key_files(a.name, a.home, a.uid) {
+        let .Ok(text) = try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) else { continue }
+        for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(line, "#") && std.text.contains(line, base64) { return .Some(RESTRICTED_KEY) } }
+    }
+    .None
+}
+priv fn failed(e: server.os.KeysError, path: str) -> (u8, str) { match e { .Unsafe(what) => (UNSAFE_PATH, what.clone()), _ => (WRITE_FAILED, path.clone()) } }
+
+/// A line for the key at the end of the first file, unless there is one somewhere.
+priv fn add_key(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr, comment: str) -> (u8, str) needs { server.os.Os, keys.Files, std.sys.Clock } {
+    let files = s.settings.key_files(a.name, a.home, a.uid)
+    if files.len() == 0 { return (NOT_ALLOWED, "") }
+    let path = files[0].clone()
+    let line = "${key.to_text()} ${hostfiles.NEW_KEY}$comment\n"
+    // Before a file is made for nothing.
+    if standing(s, a, key, from) is .Some(status) { return (status, "") }
+    for _ in 0u32..TRIES {
+        let f = match try server.os.open_keys(path, a, true) { .Ok(f) => f, .Err(e) => return failed(e, path) }
+        defer f.close()
+        // Once more, because now nobody else can add it meanwhile.
+        if standing(s, a, key, from) is .Some(status) { return (status, "") }
+        let .Some((start, end)) = f.add(line) else { return (WRITE_FAILED, path) }
+        if standing(s, a, key, from) == .Some(NOTHING_TO_DO) { return (DONE, "") }
+        // The file is as it should be, and still no login would find the key, for example behind a thousand lines.
+        if f.is_there() { let _ = f.cut(start, end); return (WRITE_FAILED, path) }
+    }
+    (WRITE_FAILED, path)
+}
+
+/// Takes out or marks each line in the file that has the key and still says that it is new. How many there were, or why that does not
+/// go. From the last to the first, so that a line that goes does not move the others.
+priv fn with_new_lines(path: str, a: server.os.Account, key: keys.UserKey, what: server.rules.KeyWork) -> Result<u64, (u8, str)> needs { server.os.Os, std.sys.Clock } {
+    let n: u64 = 0
+    for _ in 0u32..TRIES {
+        let f = match try server.os.open_keys(path, a, false) { .Ok(f) => f, .Err(.Missing) => return .Ok(n), .Err(e) => return .Err(failed(e, path)) }
+        defer f.close()
+        let .Some(text) = f.read(hostfiles.MAX_AUTHORIZED_KEYS) else { return .Err((WRITE_FAILED, path.clone())) }
+        let lines = hostfiles.new_lines(text, key)
+        for i in 0u64..lines.len() {
+            let line = lines[lines.len() - 1 - i]
+            let good = if what == .Remove { take_out(f, text, line) } else { f.change(line.tag, hostfiles.NEW_KEY, hostfiles.PROVEN_KEY) }
+            if !good { return .Err((WRITE_FAILED, path.clone())) }
+            n += 1
+        }
+        if f.is_there() { return .Ok(n) }
+    }
+    .Err((WRITE_FAILED, path.clone()))
+}
+priv fn remove_key(s: Shared, a: server.os.Account, key: keys.UserKey) -> (u8, str) needs { server.os.Os, std.sys.Clock } {
+    let files = s.settings.key_files(a.name, a.home, a.uid)
+    if files.len() == 0 { return (NOTHING_TO_DO, "") }
+    match with_new_lines(files[0], a, key, .Remove) { .Ok(0) => (NOTHING_TO_DO, ""), .Ok(_) => (DONE, ""), .Err((_, why)) => (WRITE_FAILED, why.clone()) }
+}
+/// The last line goes. In the place of any other comes a comment of the same length: nothing behind it may move, because whoever
+/// writes there without the lock would be lost.
+priv fn take_out(f: server.os.KeyFile, text: [u8], line: hostfiles.NewLine) -> bool needs { server.os.Os } {
+    if line.next == text.len() { if f.cut(line.start, line.next) { return true } }
+    let old = text[line.start..line.end]
+    let blank = Vec.filled<u8>(old.len(), ' ')
+    blank[0] = '#'
+    f.change(line.start, old, blank)
+}
+/// After the first login with the key: from now on it closes the account to passwords (auth.md A6.4).
+priv fn prove_key(s: Shared, a: server.os.Account, key: keys.UserKey) -> (u8, str) needs { server.os.Os, std.sys.Clock } {
+    let n: u64 = 0
+    let why: (u8, str) = (NOTHING_TO_DO, "")
+    for path in s.settings.key_files(a.name, a.home, a.uid) {
+        match with_new_lines(path, a, key, .Prove) { .Ok(m) => { n += m }, .Err(e) => { why = e.clone() } }
+    }
+    if n > 0 && why.0 == NOTHING_TO_DO { (DONE, "") } else { why }
+}
+
+// In the login process, which outlives the session.
+
+/// Has the key marked that somebody has just logged in with for the first time, and says in the log what came of it.
+priv fn prove(settings: i32, user: str, address: str, blob: [u8]) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let done: Option<server.rules.Msg> = match start_keeper(settings, .KeyOrder { what: .Prove, user: user.clone(), address: address.clone(), blob: blob.to_vec(), comment: "" }) {
+        .Some((fd, _)) => { let m = wait_for(fd, server.os.Os.ms() + KEEPING); server.os.Os.close(fd); move m }
+        .None => .None,
+    }
+    match done {
+        .Some(.KeyResult { status, .. }) if status == DONE => log("First login of $user with the new ${describe(blob)}: it counts as the account's key from now on"),
+        // Another login was first.
+        .Some(.KeyResult { status, .. }) if status == NOTHING_TO_DO => {}
+        .Some(.KeyResult { text, .. }) => log("the new ${describe(blob)} of $user cannot be marked as used, so passwords stay possible: $text"),
+        _ => log("the new ${describe(blob)} of $user cannot be marked as used, so passwords stay possible"),
+    }
+}

@@ -2,7 +2,8 @@
 ///
 ///     query | key | password HEX | methods | answer HEX...
 ///     open N shell|exec|sub PTY(0|1) HEX | tcp N HOST PORT | data N HEX | flood N BYTES | eof N | close N | window N ADD | signal N NAME | resize N COLS ROWS
-///     list | attach HANDLE FORCE(0|1) COLS ROWS WINDOW | detach | register | mfa
+///     list | attach HANDLE FORCE(0|1) COLS ROWS WINDOW | detach | mfa
+///     register KEYFILE COMMENT [login|session|user|alg|damaged|nonsense] | remove KEYFILE
 ///     cut | offline | online | wake | rekey | leave | quit | fork INPUT OUTPUT | hold | take
 ///
 /// `cut` drops the connection and gets a new one without a wait, `wake` asks at once whether it is still good or gets a new one, `hold` gives back no window from then on.
@@ -155,7 +156,8 @@ priv fn say_session(m: native.SessionMsg) needs { std.sys.Stdio } {
             say("attached $next_channel")
         }
         .AttachFail { reason } => say("attachfail $reason"),
-        .KeyRegisterReply { status, .. } => say("register $status"),
+        .KeyRegisterReply { status, text } => say("register $status ${std.text.from_utf8_lossy(text)}"),
+        .KeyRemoveReply { status, text } => say("remove $status ${std.text.from_utf8_lossy(text)}"),
         .MfaStatusReply { policy, .. } => say("mfa $policy"),
         _ => say("session"),
     }
@@ -227,7 +229,19 @@ fn Drive.obey(mut d: Drive, mut c: native.Client, w: Vec<str>, now: u64) -> bool
             c.send_session(now, .Attach { handle, force: w[2] == "1", window: number(w, 5), cols: number(w, 3).to_u16(), rows: number(w, 4).to_u16(), xpixel: 0, ypixel: 0 })
         }
         "detach" => c.send_session(now, .Detach),
-        "register" => c.send_session(now, .KeyRegister { shared_file_ok: false, sig_alg: "ssh-ed25519", pubkey: "x", comment: "", signature: "x" }),
+        "register" | "remove" if w.len() >= 2 => {
+            let loaded: Option<keys.PrivateKey> = try keys.PrivateKey.load(w[1], .None)
+            let .Some(k) = move loaded else { return false }
+            defer k.close()
+            let blob = k.public().blob().to_vec()
+            if w[0] == "remove" || w.len() < 3 { return c.send_session(now, .KeyRemove { pubkey: blob }) }
+            let wrong = if w.len() > 3 { w[3].clone() } else { "" }
+            let said = if wrong == "login" { d.key_message(c, blob) } else { d.key_proof(c, blob, wrong) }
+            let signature = k.sign(.Ed25519, said) ?? []
+            if wrong == "damaged" { signature[40] ^= 1 }
+            if wrong == "nonsense" { blob = b"nonsense" }
+            c.send_session(now, .KeyRegister { shared_file_ok: false, sig_alg: if wrong == "alg" { "rsa-sha2-256" } else { "ssh-ed25519" }, pubkey: blob, comment: w[2], signature })
+        }
         "mfa" => c.send_session(now, .MfaStatus),
         "cut" => { for x in d.wires.clone() { server.os.Os.shut(x.1, 1); d.lose(mut c, x.0, now) }; if d.online { c.network_changed(now, false) }; true }
         "offline" => { d.online = false; true }
@@ -246,6 +260,19 @@ fn Drive.obey(mut d: Drive, mut c: native.Client, w: Vec<str>, now: u64) -> bool
         }
         _ => false,
     }
+}
+/// What a client signs to register a key (auth.md A6.3). `wrong`: something about it is.
+fn Drive.key_proof(d: Drive, c: native.Client, blob: [u8], wrong: str) -> Vec<u8> {
+    let m: Vec<u8> = []
+    let id = c.session_id()
+    if wrong == "session" { id[39] ^= 1 }
+    keys.push_string(mut m, id)
+    m.push(50)
+    for part in [std.bytes.of_str(if wrong == "user" { "somebody" } else { d.user }), b"ssh-connection", b"publickey"] { keys.push_string(mut m, part) }
+    m.push(1)
+    keys.push_string(mut m, "ssh-ed25519")
+    keys.push_string(mut m, blob)
+    m
 }
 /// What a client signs to log in (protocol.md 5.3).
 fn Drive.key_message(d: Drive, c: native.Client, blob: [u8]) -> Vec<u8> {

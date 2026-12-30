@@ -12,7 +12,7 @@ fn Helper.settle(mut h: Helper, b: u8) -> i32 needs { server.os.Os, crypto.Sys, 
 }
 /// `k` asks for a session, and the checker finds its login as good as ever.
 fn Helper.wants(mut h: Helper, k: u64, its: i32, handle: [u8], force: bool) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false })))
+    h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false })))
 }
 /// As if the checker had said this.
 fn Helper.finds(mut h: Helper, k: u64, m: Option<server.rules.Msg>) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
@@ -146,8 +146,8 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
 
 test "a login that waited gets to a session only if it would still be let in" {
     provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
-        let line = server.rules.Msg.Allowed { line: b"line", waive_touch: false, need_verified: false, restricted: false }
-        let other = server.rules.Msg.Allowed { line: b"restrict line", waive_touch: false, need_verified: false, restricted: true }
+        let line = server.rules.Msg.Allowed { line: b"line", waive_touch: false, need_verified: false, restricted: false, new: false }
+        let other = server.rules.Msg.Allowed { line: b"restrict line", waive_touch: false, need_verified: false, restricted: true, new: false }
         let h = empty_helper()?
         let (t, a) = (h.settle(1), h.begin())
         h.lives[1].pass.key = b"key"
@@ -224,7 +224,7 @@ test "through a session's door comes only a connection that asked for it, and af
         defer s.close()
         let x = a_session(far.fd)?
         let .Some((helper, its)) = server.os.pair() else { assert false; return }
-        let h = Stay { helper: its, wire: far.fd, resume_ms: 100000, listed: true }
+        let h = Stay { helper: its, settings: -1, wire: far.fd, resume_ms: 100000, listed: true }
         assert c.send(1, .OpenSession { window: 1 << 20, mode: 2, command: "stty -echo; echo up; exec cat", pty: .Some(native.Pty { term: "xterm", cols: 80, rows: 24, xpixel: 0, ypixel: 0, modes: "\x00" }), env: native.List.empty() })
         for _ in 0u32..200 { m.turn(mut c); assert x.round(mut s, mut h, 10); if m.back >= 4 { break } }
         assert m.back >= 4
