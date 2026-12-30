@@ -476,7 +476,7 @@ Those texts are in `ksm/LICENCES.txt` (`ksm/licences.py` writes it, and `ksm/bui
 `client/keeper_server.py` stands for Keeper, with a P-256 key and a certificate of its own. `ksm/against_sdk.py` tries it with Keeper's official SDK for Python (18.0.0): what one side writes the other can read, both ways, with
 shared folders, folders in them, and Keeper Drive. `ksm/test.py` tries the helper with bad answers, slow ones and long ones, and `client/keeper.py` tries bssh: the cases that Infisical and Vaultwarden have to pass, and those of the token,
 the keychain, and a helper that is missing, hangs, crashes or talks too much. On Windows x64 `client/keeper.py` ran, too, without the cases that need a keychain, look into another process or
-put a script in the place of the helper: there it is a program. `test.sh` runs all of it if the computer has Rust and Python's `cryptography`, and otherwise says that it did not.
+put a script in the place of the helper: there it is a program. `test.sh` runs all of it but `ksm/against_sdk.py`, which needs Keeper's SDK, if the computer has Rust and Python's `cryptography`, and otherwise says that it did not.
 
 **Nothing of this has ever spoken to Keeper.** Only the real service can show:
 
