@@ -516,6 +516,27 @@ test "a dead connection is replaced after 1.5 s, and nothing is lost" {
     }
 }
 
+test "the client tells since when the server is silent" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        assert w.client.silent_since(w.now) == .None && w.client.stalls_at() == .None
+        w.peers[0].dead = true
+        assert w.say("b")
+        let from = w.now
+        w.run_client()
+        let at = w.client.stalls_at() ?? 0
+        // One round trip and its spread, long before a race starts.
+        assert at >= from + 100 && at <= from + 1000
+        assert w.client.silent_since(at - 1) == .None && w.client.silent_since(at) == .Some(from)
+        w.cut(0)
+        assert w.client.stalls_at() == .None && w.client.silent_since(w.now) == .Some(from)
+        let _ = w.redial()?
+        w.settle()?
+        assert w.has(.Resumed) && w.client.silent_since(w.now) == .None
+    }
+}
+
 test "the old connection speaks before the switch: the race is off and nothing changed" {
     provide { crypto.Sys } {
         let w = open()?

@@ -835,6 +835,21 @@ pub fn Client.network_changed(mut c: Client, now: u64, address_gone: bool) needs
     if c.main.id == 0 && c.resumable && !c.ended { c.connect(now) }
 }
 
+/// Since when the server has not answered: the session has no connection, or its connection is stalled in the sense of section
+/// 7.3. `.None` while all is well, and without a session to resume. For the user's display, and for a client whose
+/// connection runs inside this one: [[Client.pause]] is for that.
+pub fn Client.silent_since(c: Client, now: u64) -> Option<u64> {
+    if c.ended || !c.resumable { return .None }
+    if !c.is_live() { return .Some(c.lost_at) }
+    if (c.stalls_at() ?? now + 1) > now { return .None }
+    .Some(std.num.max(c.pulse.probed_at, c.pulse.heard))
+}
+/// When the connection counts as stalled if nothing is heard until then. `.None` if nothing was asked.
+pub fn Client.stalls_at(c: Client) -> Option<u64> {
+    if c.ended || !c.is_live() || c.pulse.probe is .None { return .None }
+    .Some(std.num.max(c.pulse.probed_at, c.pulse.heard) + c.pulse.rto())
+}
+
 /// The connection that carries this one is not answering: no timer runs and nothing is opened (section 7.3).
 pub fn Client.pause(mut c: Client) { c.paused = true }
 pub fn Client.unpause(mut c: Client, now: u64) needs { crypto.Sys } {
