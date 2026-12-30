@@ -239,6 +239,7 @@ pub fn Client.output(c: Client, id: u32) -> [u8] from { c } {
     if id == c.going.id { return c.going.link.output() }
     ""
 }
+/// Call [[Client.next]] again after this, before waiting for anything: the stream may hold more than the output had room for.
 pub fn Client.wrote(mut c: Client, id: u32, n: u64) {
     if id == 0 { return }
     if id == c.main.id { c.main.link.wrote(n) } else if id == c.race.id { c.race.link.wrote(n) } else if id == c.going.id { c.going.link.wrote(n) }

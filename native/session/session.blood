@@ -96,6 +96,7 @@ pub fn ServerSession.body(s: ServerSession) -> [u8] from { s } {
 pub fn ServerSession.room(mut s: ServerSession) -> [u8] { s.link.room() }
 pub fn ServerSession.filled(mut s: ServerSession, n: u64) { s.link.filled(n) }
 pub fn ServerSession.output(s: ServerSession) -> [u8] from { s } { s.link.output() }
+/// Call [[ServerSession.next]] again after this, before waiting for anything: the stream may hold more than the output had room for.
 pub fn ServerSession.wrote(mut s: ServerSession, n: u64) { s.link.wrote(n) }
 
 priv fn ServerSession.is_live(s: ServerSession) -> bool { s.stage is .EnrolOnly | .Select | .Attaching | .Open }
