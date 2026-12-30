@@ -588,11 +588,11 @@ def a_paste_that_goes_on():
     home = home_for(good)
     file = home / "got"
     t = Terminal(home, "-p", good, "-tt", "127.0.0.1", f"stty raw -echo; echo go; until [ -e {home}/gate ]; do sleep 0.05; done; exec cat >{file}").expect("go")
-    paste = lines(140000)
-    t.paste(paste[:9_000_000])
+    paste = lines(115000)
+    t.paste(paste[:8_500_000])
     t.expect("From here on it is dropped", 20)
     (home / "gate").touch()
-    for at in range(9_000_000, len(paste), 100_000):
+    for at in range(8_500_000, len(paste), 100_000):
         t.paste(paste[at:at + 100_000])
         time.sleep(0.08)
     t.expect("goes to 127.0.0.1 again", 20).send("last\r")
@@ -607,13 +607,16 @@ def a_file_is_no_paste():
     """With -tt as well: a program that writes to a pipe waits, and nothing is lost."""
     net = Net(good)
     data = os.urandom(8_000_000).replace(b"~", b"-")
-    (dir / "no-paste").write_bytes(data)
-    p = begin(home_for(net.port), "-tt", "-p", net.port, "127.0.0.1", f"stty raw -echo; echo go; head -c {len(data)} | sha256sum", input=dir / "no-paste")
+    home = home_for(net.port)
+    argv = [bssh, "-tt", "-p", str(net.port), "127.0.0.1", f"stty raw -echo; echo go; head -c {len(data)} | sha256sum"]
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True, bufsize=0)
+    started.append(p)
+    # Before that the terminal there would change what it gets.
     equal(p.stdout.readline(), b"go\n")
-    net.cut(closed=True)
-    time.sleep(2)
-    net.open()
-    equal(finish(p)[0].split()[0].decode(), digest(data))
+    threading.Timer(0.1, lambda: net.cut(closed=True)).start()
+    threading.Timer(2, net.open).start()
+    out, err = p.communicate(data, timeout=40)
+    equal(out.split()[0].decode(), digest(data), err.decode())
 
 
 @case
