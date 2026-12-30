@@ -1,0 +1,33 @@
+/// Messages of bssh itself: to stderr, or to the file of `-E`. Never to stdout.
+namespace bssh
+
+pub service Say {
+    fn say(level: bssh.plan.Level, text: str)
+    /// Whether anybody sees messages of this level.
+    fn shows(level: bssh.plan.Level) -> bool
+}
+
+/// A raw terminal needs the carriage return, and a file is better off without it.
+pub layer Say.To(most: bssh.plan.Level, fd: i32, end: str): Say needs { bssh.os.Os } {
+    fn say(level: bssh.plan.Level, text: str) { if level <= most { put(fd, "${std.text.replace(text, "\n", end)}$end") } }
+    fn shows(level: bssh.plan.Level) -> bool { level <= most }
+}
+
+priv fn error(text: str) needs { Say } { Say.say(.Error, text) }
+priv fn info(text: str) needs { Say } { Say.say(.Info, text) }
+priv fn debug(text: str) needs { Say } { Say.say(.Debug, "debug: $text") }
+
+/// Writes all of it, and waits if it has to. Gives up when nobody reads any more.
+priv fn put(fd: i32, text: [u8]) needs { bssh.os.Os } {
+    let at: u64 = 0
+    while at < text.len() {
+        match bssh.os.Os.write(fd, text[at..text.len()]) {
+            bssh.os.AGAIN => {
+                let events = [bssh.os.WRITE]
+                bssh.os.Os.poll([fd], mut events, 1000)
+                if bssh.os.Os.ended() != 0 { return }
+            }
+            n => { if n < 0 { return }; at += n.to_u64() }
+        }
+    }
+}

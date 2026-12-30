@@ -1,0 +1,219 @@
+/// What applies to one server, after all options are read.
+namespace bssh.plan
+
+@derive(Copy, Eq, Show)
+pub enum Strict { Ask, Yes, AcceptNew, Off }
+@derive(Copy, Eq, Show)
+pub enum Terminal { Auto, Yes, Force, No }
+@derive(Copy, Eq, Show)
+pub enum Session { Default, Subsystem, Nothing }
+@derive(Copy, Eq, Show)
+pub enum Family { Any, V4, V6 }
+@derive(Copy, Eq, Show)
+pub enum Method { Key, Dialog, Password }
+/// How much bssh says on stderr.
+@derive(Copy, Eq, Ord, Show)
+pub enum Level { Quiet, Error, Info, Verbose, Debug }
+
+pub struct Settings {
+    /// As typed, and the name or address to connect to.
+    pub typed: str
+    pub host: str
+    pub port: u16
+    pub user: str
+    pub family: Family
+    pub bind: Option<str>
+    /// Milliseconds.
+    pub connect_timeout: Option<u64>
+    pub attempts: u64
+
+    /// The name in known_hosts, if it is not `host`.
+    pub alias: Option<str>
+    pub strict: Strict
+    pub hash_names: bool
+    /// Whole paths. The first one gets new entries.
+    pub user_known: Vec<str>
+    pub system_known: Vec<str>
+    pub revoked: Option<str>
+    pub algorithms: ssh2.Algorithms
+
+    pub batch: bool
+    pub methods: Vec<Method>
+    pub prompts: u64
+    /// `path` is where the file is, `shown` how the user wrote it. `asked` is false for the usual files.
+    pub identities: Vec<Identity>
+    pub identities_only: bool
+    /// The agent's socket.
+    pub agent: Option<str>
+    /// In bits.
+    pub min_rsa: u64
+
+    pub session: Session
+    pub terminal: Terminal
+    pub remote_command: Option<str>
+    pub no_input: bool
+    /// Names or patterns of variables, and `NAME=value`.
+    pub send_env: Vec<str>
+    pub set_env: Vec<str>
+    pub escape: Option<u8>
+    pub forwards: Vec<Forward>
+    pub forwards_must_work: bool
+    pub rekey_bytes: u64
+    pub rekey_ms: u64
+    pub level: Level
+
+    /// The way there, first step first.
+    pub jumps: Vec<Stop>
+    /// What the user asked for and will not get, a line each.
+    pub warnings: Vec<str>
+    /// The same for things that make no difference; shown with `-v`.
+    pub remarks: Vec<str>
+}
+
+pub struct Identity { pub path: str, pub shown: str, pub asked: bool }
+
+/// OpenSSH's order.
+priv const USUAL_FILES: [str; 5] = ["~/.ssh/id_rsa", "~/.ssh/id_ecdsa", "~/.ssh/id_ecdsa_sk", "~/.ssh/id_ed25519", "~/.ssh/id_ed25519_sk"]
+
+/// Whether a value switches the option off.
+priv fn is_off(e: Entry) -> bool { ["no", "false", "none"].any({ x => same(e.args[0], x) }) }
+
+/// Refuses what bssh cannot do for this host, and collects what it does without.
+priv fn judge(o: Options, mut warnings: Vec<str>, mut remarks: Vec<str>) fails { Wrong } {
+    let forwards = !is_on(o, "clearallforwardings", false)
+    for e in o.all {
+        if e.key == "proxy" && e.args[0] == "command" && !same(std.text.trim(e.args[1]), "none") { fail wrong(proxy_message(e)) }
+        let .Some(r) = row(e.key) else { continue }
+        match r.use {
+            .Honoured => {}
+            .Stop => { if !is_off(e) { fail wrong("${e.at}: bssh does not support ${e.key}, which applies to this host") } }
+            .Unlisted => fail wrong("${e.at}: bssh does not know what ${e.key} is for, so it does not connect"),
+            .Ignored => remarks.push("${e.at}: ${e.key} has no effect in bssh"),
+            .Lacking => {
+                if is_off(e) || (e.key == "localcommand" && !is_on(o, "permitlocalcommand", false)) { continue }
+                if !forwards && (e.key == "remoteforward" || e.key == "dynamicforward") { continue }
+                // X11 forwarding itself is what matters.
+                if e.key == "forwardx11trusted" || (e.key == "securitykeyprovider" && e.args[0] == "internal") { continue }
+                warnings.push("${e.at}: bssh does not support ${e.key}; the connection is made without it")
+            }
+        }
+    }
+}
+/// `ssh -W %h:%p HOST` was the way to jump before ProxyJump.
+priv fn proxy_message(e: Entry) -> str {
+    let words = split_words(e.args[1]) ?? []
+    let hint = ""
+    if words.len() >= 4 && words[0].ends_with("ssh") && (words.contains("%h:%p") || words.contains("[%h]:%p")) {
+        let host = words[words.len() - 1].clone()
+        if host.contains("%h") && words.len() > 4 { host = words[words.len() - 2].clone() }
+        if !host.starts_with("-") && !host.contains("%") { hint = ". Try: ProxyJump $host" }
+    }
+    "${e.at}: bssh does not support ProxyCommand, which applies to this host$hint"
+}
+
+/// The settings for the server that the user calls `typed`.
+pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { Place } fails { Wrong } {
+    let warnings: Vec<str> = []
+    let remarks: Vec<str> = []
+    judge(o, mut warnings, mut remarks)?
+    let tokens = tokens(o, typed, local)?
+    let left_out: Vec<str> = []
+    let algorithms = algorithms(o, mut left_out)?
+    if left_out.len() > 0 { remarks.push("not in bssh and left out: ${std.text.join(left_out, ", ")}") }
+    let host = host_so_far(o, typed)?
+    if (try std.sys.IpAddr.parse(host)).is_err() { host = std.text.ascii_lower_str(host) }
+    if !is_host_name(host) { fail wrong("hostname contains invalid characters") }
+    let user = word_of(o, "user") ?? local.user.clone()
+
+    let written = words_of(o, "identityfile")
+    let asked = written.len() > 0
+    if !asked { for f in USUAL_FILES { written.push(f.clone()) } }
+    let identities: Vec<Identity> = []
+    for w in written {
+        if !same(w, "none") { identities.push(Identity { path: expand(w, tokens, local)?, shown: w.clone(), asked }) }
+    }
+    let revoked: Option<str> = .None
+    if word_of(o, "revokedhostkeys") is .Some(f) { if !same(f, "none") { revoked = .Some(expand(f, tokens, local)?) } }
+
+    let forwards: Vec<Forward> = []
+    if !is_on(o, "clearallforwardings", false) { for f in words_of(o, "localforward") { forwards.push(parse_forward(f)?) } }
+    let rekey: Option<view Entry> = o.entry("rekeylimit")
+    let rekey_bytes = match rekey { .Some(e) => whole(e.args[0], 1 << 62) ?? 0, .None => 0 }
+    let rekey_s = match rekey { .Some(e) => whole(e.args[1], 1 << 62) ?? 0, .None => 0 }
+    let timeout = number(o, "connecttimeout", 0)
+    let command = word_of(o, "remotecommand")
+    if command is .Some(c) { command = if same(c, "none") { .None } else { .Some(fill(c, tokens)?) } }
+    let jumps: Vec<Stop> = []
+    if o.entry("proxy") is .Some(e) {
+        if e.args[0] == "jump" {
+            let near = [t.clone() for t in tokens if fits_list(t.0, "h,n,p,r")]
+            let .Some(all) = parse_jumps(fill(e.args[1], near)?) else { fail wrong("${e.at}: Invalid ProxyJump \"${e.args[1]}\"") }
+            jumps = all
+        }
+    }
+    let alias: Option<str> = match word_of(o, "hostkeyalias") { .Some(a) => .Some(std.text.ascii_lower_str(a)), .None => .None }
+    Settings {
+        typed: typed.clone(), host, port: port_of(word_of(o, "port") ?? "22") ?? 22, user,
+        family: match word_of(o, "addressfamily") ?? "any" { "inet" => .V4, "inet6" => .V6, _ => .Any },
+        bind: word_of(o, "bindaddress"),
+        connect_timeout: if timeout > 0 { .Some(timeout * 1000) } else { .None },
+        attempts: std.num.max(number(o, "connectionattempts", 1), 1),
+        alias,
+        strict: match word_of(o, "stricthostkeychecking") ?? "ask" { "true" => .Yes, "false" => .Off, "accept-new" => .AcceptNew, _ => .Ask },
+        hash_names: is_on(o, "hashknownhosts", false),
+        user_known: known_files(o, "userknownhostsfile", ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"], tokens, local)?,
+        system_known: known_files(o, "globalknownhostsfile", ["${local.system}/ssh_known_hosts", "${local.system}/ssh_known_hosts2"], tokens, local)?,
+        revoked, algorithms,
+        batch: is_on(o, "batchmode", false),
+        methods: methods(o),
+        prompts: number(o, "numberofpasswordprompts", 3),
+        identities, identities_only: is_on(o, "identitiesonly", false), agent: agent_path(o, tokens, local)?,
+        min_rsa: std.num.max(number(o, "requiredrsasize", 2048), 2048),
+        session: match word_of(o, "sessiontype") ?? "" { "none" => .Nothing, "subsystem" => .Subsystem, _ => .Default },
+        terminal: match word_of(o, "requesttty") ?? "auto" { "true" => .Yes, "false" => .No, "force" => .Force, _ => .Auto },
+        remote_command: command, no_input: is_on(o, "stdinnull", false),
+        send_env: words_of(o, "sendenv"), set_env: words_of(o, "setenv"),
+        escape: match word_of(o, "escapechar") ?? "126" { "none" => .None, c => .Some((whole(c, 255) ?? 126).to_u8()) },
+        forwards, forwards_must_work: is_on(o, "exitonforwardfailure", false),
+        rekey_bytes, rekey_ms: rekey_s * 1000,
+        level: match word_of(o, "loglevel") ?? "INFO" { "SILENT" => .Quiet, "FATAL" | "ERROR" => .Error, "INFO" => .Info, "VERBOSE" => .Verbose, _ => .Debug },
+        jumps, warnings, remarks,
+    }
+}
+priv fn number(o: Options, key: str, default: u64) -> u64 { whole(word_of(o, key) ?? "", 2147483647) ?? default }
+
+priv fn known_files(o: Options, key: str, usual: Vec<str>, tokens: Vec<(str, str)>, local: Local) -> Vec<str> needs { Place } fails { Wrong } {
+    let out: Vec<str> = []
+    let written = words_of(o, key)
+    for w in if written.len() > 0 { written } else { usual.clone() } {
+        if !same(w, "none") { out.push(expand(w, tokens, local)?) }
+    }
+    out
+}
+
+/// The methods in the order they are tried. Batch mode asks no questions, so only keys are left.
+priv fn methods(o: Options) -> Vec<Method> {
+    let asks = !is_on(o, "batchmode", false)
+    let out: Vec<Method> = []
+    for name in std.text.split(word_of(o, "preferredauthentications") ?? "publickey,keyboard-interactive,password", ",") {
+        let m: Option<Method> = match name {
+            "publickey" => if (word_of(o, "pubkeyauthentication") ?? "true") == "false" { .None } else { .Some(.Key) },
+            "keyboard-interactive" => if asks && is_on(o, "kbdinteractiveauthentication", true) { .Some(.Dialog) } else { .None },
+            "password" => if asks && is_on(o, "passwordauthentication", true) { .Some(.Password) } else { .None },
+            _ => .None
+        }
+        if m is .Some(x) { if !out.contains(x) { out.push(x) } }
+    }
+    out
+}
+
+/// `IdentityAgent` is a path, `none`, `SSH_AUTH_SOCK`, or `$NAME` for another variable that has the path.
+priv fn agent_path(o: Options, tokens: Vec<(str, str)>, local: Local) -> Option<str> needs { Place } fails { Wrong } {
+    let written = word_of(o, "identityagent") ?? "SSH_AUTH_SOCK"
+    if same(written, "none") { return .None }
+    let path = if written == "SSH_AUTH_SOCK" { Place.env("SSH_AUTH_SOCK") }
+        else if written.starts_with("$$") && !written.starts_with("$${") { Place.env(written[1..written.len()].clone()) }
+        else { .Some(expand(written, tokens, local)?) }
+    if (path ?? "").len() == 0 { return .None }
+    path
+}

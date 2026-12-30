@@ -1,0 +1,334 @@
+/// Collects what the command line and the configuration files say (`ssh_config(5)`, docs/cli.md section 4). The first value of
+/// an option counts, except for those that add up.
+namespace bssh.plan
+
+/// What the configuration needs from this computer.
+pub service Place {
+    /// `checked`: refuse a file that somebody else could have written.
+    fn read(path: str, checked: bool) -> Text from {}
+    /// The files that fit a pattern with `*` and `?`, sorted.
+    fn find(pattern: str) -> Vec<str> from {}
+    fn env(name: str) -> Option<str> from {}
+    fn exists(path: str) -> bool
+}
+pub enum Text { Bytes(Vec<u8>), Missing, Insecure, Unreadable }
+
+/// The person who started bssh, and the computer.
+pub struct Local {
+    pub user: str
+    pub home: str
+    pub uid: str
+    /// The whole name of the computer.
+    pub computer: str
+    /// Where the system's ssh_config and ssh_known_hosts are.
+    pub system: str
+}
+
+/// An option as it was given. `at` says where, for messages.
+pub struct Entry { pub key: str, pub args: Vec<str>, pub at: str }
+
+pub struct Options {
+    priv all: Vec<Entry>
+    /// A `Host` line has the name itself, not just a pattern that fits it.
+    pub names_host: bool = false
+}
+
+pub fn Options.new() -> Options { Options { all: [] } }
+
+pub fn Options.entry(o: Options, key: str) -> Option<view Entry> {
+    let .Some(i) = o.all.find_index({ e => e.key == key }) else { return .None }
+    o.all.get_view(i)
+}
+/// The option's first word.
+priv fn word_of(o: Options, key: str) -> Option<str> {
+    let .Some(e) = o.entry(key) else { return .None }
+    e.args.get_cloned(0)
+}
+priv fn words_of(o: Options, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in o.all { if e.key == key { for a in e.args { out.push(a.clone()) } } }
+    out
+}
+priv fn is_on(o: Options, key: str, default: bool) -> bool {
+    match word_of(o, key) { .Some(w) => w == "yes", .None => default }
+}
+
+/// Another value of an option that adds up.
+fn Options.add(mut o: Options, key: str, args: Vec<str>, at: str) { o.all.push(Entry { key: key.clone(), args: args.clone(), at: at.clone() }) }
+/// The first value stays.
+fn Options.offer(mut o: Options, key: str, args: Vec<str>, at: str) { if o.entry(key) is .None { o.add(key, args, at) } }
+/// For letters of the command line, where the last one counts.
+fn Options.set(mut o: Options, key: str, args: Vec<str>, at: str) {
+    o.all.retain { e => e.key != key }
+    o.add(key, args, at)
+}
+
+/// Where a line stands.
+priv struct Spot {
+    host: str
+    /// Paths may start with `~`, and relative ones live in `~/.ssh`.
+    personal: bool
+    /// The lines count: the last `Host` or `Match` fits.
+    active: bool = true
+    /// Included from a block that does not fit, so nothing in here ever counts.
+    never: bool = false
+    depth: u64 = 0
+    path: str = ""
+    line: u64 = 0
+}
+priv fn Spot.at(s: Spot) -> str { "${s.path} line ${s.line}" }
+
+/// `-o` and the options that a letter stands for.
+pub fn Options.take(mut o: Options, line: str, host: str, local: Local) needs { Place } fails { Wrong } {
+    let spot = Spot { host: host.clone(), personal: true, path: "command-line" }
+    read_line(mut o, line, mut spot, local)?
+}
+
+/// `file` is the argument of `-F`.
+pub fn Options.read_files(mut o: Options, file: Option<str>, host: str, local: Local) needs { Place } fails { Wrong } {
+    if file is .Some(path) {
+        if same(path, "none") { return }
+        let spot = Spot { host: host.clone(), personal: true, path: path.clone() }
+        if !read_file(mut o, mut spot, false, local)? { fail wrong("Can't open user config file $path") }
+        return
+    }
+    let user = Spot { host: host.clone(), personal: true, path: "${local.home}/.ssh/config" }
+    let _ = read_file(mut o, mut user, true, local)?
+    let system = Spot { host: host.clone(), personal: false, path: "${local.system}/ssh_config" }
+    let _ = read_file(mut o, mut system, false, local)?
+}
+
+priv const MAX_DEPTH: u64 = 16
+
+/// False if there is no such file.
+priv fn read_file(mut o: Options, mut spot: Spot, checked: bool, local: Local) -> bool needs { Place } fails { Wrong } {
+    if spot.depth > MAX_DEPTH { fail wrong("Too many recursive configuration includes: ${spot.path}") }
+    let text: Vec<u8> = match move Place.read(spot.path, checked) {
+        .Bytes(b) => b,
+        .Missing => { return false }
+        .Insecure => fail wrong("Bad owner or permissions on ${spot.path}"),
+        .Unreadable => fail wrong("Can't read the config file ${spot.path}"),
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        spot.line += 1
+        let line = std.bytes.to_str(text.view_of()[start..end]) catch {
+            _ => { if is_comment(text.view_of()[start..end]) { continue }; fail wrong("${spot.at()}: not valid UTF-8") }
+        }
+        read_line(mut o, line, mut spot, local)?
+    }
+    true
+}
+priv fn is_comment(line: [u8]) -> bool {
+    let at: u64 = 0
+    skip_spaces(line, mut at)
+    at == line.len() || line[at] == '#'
+}
+
+priv fn read_line(mut o: Options, whole_line: str, mut spot: Spot, local: Local) needs { Place } fails { Wrong } {
+    let line = std.text.trim_matches(std.text.trim_end(whole_line), "\x0c")
+    if is_comment(line) { return }
+    let at = spot.at()
+    let .Some((name, start)) = split_keyword(line) else { fail wrong("$at: invalid quotes") }
+    let .Some(r) = row(name) else {
+        if fits_list(name, std.text.ascii_lower_str(word_of(o, "ignoreunknown") ?? "")) { return }
+        fail wrong("$at: Bad configuration option: $name")
+    }
+    let rest = line[start..line.len()].clone()
+    let .Some(args) = split_words(rest) else { fail wrong("$at: invalid quotes") }
+    if args.len() == 0 && r.kind != .Rest { fail wrong("$at: no argument after keyword \"$name\"") }
+    let first = args.get_cloned(0) ?? ""
+    let one = args.len() == 1
+    let active = spot.active
+    let bad = "$at: bad value for $name: \"$first\""
+
+    match r.kind {
+        .Special => { read_special(mut o, r.key, rest, args, mut spot, local)?; return }
+        .Free => {
+            if !active { return }
+            if r.key == "remoteforward" || r.key == "dynamicforward" || r.key == "certificatefile" { o.add(r.key, args, at) } else { o.offer(r.key, args, at) }
+            return
+        }
+        .Rest => {
+            if rest.len() == 0 { fail wrong("$at: no argument after keyword \"$name\"") }
+            if active { o.offer(r.key, [rest], at) }
+            return
+        }
+        .Many => {
+            if args.len() > 1 && args.any({ a => same(a, "none") }) { fail wrong("$at: keyword $name \"none\" argument must appear alone.") }
+            if active { o.offer(r.key, args, at) }
+            return
+        }
+        _ => {}
+    }
+    if !one { fail wrong("$at: keyword $name extra arguments at end of line") }
+    if first.len() == 0 { fail wrong("$at: empty argument for $name") }
+    let value: str = match r.kind {
+        .Flag => match flag(first) { .Some(true) => "yes", .Some(false) => "no", .None => fail wrong(bad) },
+        .Choice => { let .Some(c) = choice(r.key, first) else { fail wrong(bad) }; c }
+        .Number => { let .Some(n) = whole(first, 2147483647) else { fail wrong(bad) }; "$n" }
+        .Time => if first == "none" { "none" } else { let .Some(n) = seconds(first) else { fail wrong(bad) }; "$n" },
+        .Names => { check_names(r.key, first) catch { Wrong { text } => fail wrong("$at: $text") }; first.clone() }
+        _ => first.clone()
+    }
+    if !active { return }
+    if r.key != "identityfile" { o.offer(r.key, [value], at); return }
+    if words_of(o, "identityfile").contains(value) { return }
+    if words_of(o, "identityfile").len() >= 100 { fail wrong("$at: Too many identity files specified (max 100)") }
+    o.add("identityfile", [value], at)
+}
+
+priv fn read_special(mut o: Options, key: str, rest: str, args: Vec<str>, mut spot: Spot, local: Local) needs { Place } fails { Wrong } {
+    let at = spot.at()
+    let first = args[0].clone()
+    let active = spot.active
+    if spot.path == "command-line" && (key == "host" || key == "match" || key == "include") {
+        fail wrong("$key directive not supported as a command-line option")
+    }
+    match key {
+        "host" => {
+            if args.contains(spot.host) { o.names_host = true }
+            spot.active = !spot.never && host_fits(spot.host, args)
+        }
+        "match" => {
+            let fits = match_fits(o, args, spot, local)?
+            spot.active = !spot.never && fits
+        }
+        "include" => include(mut o, args, mut spot, local)?,
+        "port" => {
+            let .Some(p) = port_of(first) else { fail wrong("$at: Bad port '$first'.") }
+            single(args, key, at)?
+            if active { o.offer(key, ["$p"], at) }
+        }
+        "localforward" => {
+            if args.len() > 2 { fail wrong("$at: keyword $key extra arguments at end of line") }
+            if args.len() < 2 { fail wrong("$at: Missing target argument.") }
+            let text = std.text.join(args, ":")
+            let _ = parse_forward(text) catch { Wrong { text: why } => fail wrong("$at: $why") }
+            if active { o.add(key, [text], at) }
+        }
+        "sendenv" => for name in args {
+            if name.len() == 0 || name.contains("=") { fail wrong("$at: Invalid environment name.") }
+            if !active { continue }
+            if name.starts_with("-") { o.all.retain { e => e.key != "sendenv" || !fits_pattern(e.args[0], name[1..name.len()]) } }
+                else { o.add(key, [name.clone()], at) }
+        },
+        "setenv" => {
+            let kept: Vec<str> = []
+            for pair in args {
+                let end = std.text.find(pair, "=") catch { _ => fail wrong("$at: Invalid environment.") }
+                // The first value of a name counts.
+                if !kept.any({ k => k.starts_with(pair[0..end + 1]) }) { kept.push(pair.clone()) }
+            }
+            if active { o.offer(key, kept, at) }
+        }
+        "escapechar" => {
+            single(args, key, at)?
+            let .Some(c) = escape_code(first) else { fail wrong("$at: Bad escape character.") }
+            if active { o.offer(key, [c], at) }
+        }
+        "rekeylimit" => {
+            let bytes: Option<u64> = if first == "default" { .Some(0) } else { size_of(first) }
+            let .Some(b) = bytes else { fail wrong("$at: Bad number '$first'") }
+            if b > 0 && b < 16 { fail wrong("$at: RekeyLimit too small") }
+            let time = args.get_cloned(1) ?? "none"
+            let .Some(s) = if time == "none" { Option.Some(0u64) } else { seconds(time) } else { fail wrong("$at: invalid time value.") }
+            if args.len() > 2 { fail wrong("$at: keyword $key extra arguments at end of line") }
+            if active { o.offer(key, ["$b", "$s"], at) }
+        }
+        "refuseconnection" => { if active { fail wrong("$at: RefuseConnection: ${harmless(first, 1000)}") } }
+        "ignoreunknown" => { single(args, key, at)?; if active { o.offer(key, [first], at) } }
+        // Whichever of the two comes first decides how the connection goes.
+        "proxycommand" => { if active { o.offer("proxy", ["command", rest.clone()], at) } }
+        "proxyjump" => {
+            if parse_jumps(rest) is .None { fail wrong("$at: Invalid ProxyJump \"$rest\"") }
+            if active { o.offer("proxy", ["jump", std.text.trim(rest[0..std.bytes.find_byte(rest, 0, rest.len(), '#')])], at) }
+        }
+        _ => {}
+    }
+}
+priv fn single(args: Vec<str>, key: str, at: str) fails { Wrong } {
+    if args.len() > 1 { fail wrong("$at: keyword $key extra arguments at end of line") }
+}
+
+/// The code of an escape character written as `x`, `^X` or `none`.
+priv fn escape_code(s: str) -> Option<str> {
+    let b: [u8] = s
+    if s == "none" { return .Some("none") }
+    if b.len() == 1 { return .Some("${b[0]}") }
+    if b.len() == 2 && b[0] == '^' { return .Some("${b[1] & 31}") }
+    .None
+}
+
+/// Patterns with spaces between them; one that fits with `!` in front rules everything out.
+priv fn host_fits(host: str, patterns: Vec<str>) -> bool {
+    let found = false
+    for p in patterns {
+        let negated = p.starts_with("!")
+        if fits_pattern(host, if negated { p[1..p.len()] } else { p[0..p.len()] }) {
+            if negated { return false }
+            found = true
+        }
+    }
+    found
+}
+
+/// Whether the conditions of a `Match` line hold. One that bssh cannot judge stops it, unless another one says no anyway.
+priv fn match_fits(o: Options, args: Vec<str>, spot: Spot, local: Local) -> bool fails { Wrong } {
+    let at = spot.at()
+    let user = word_of(o, "user") ?? local.user.clone()
+    let fits = true
+    let unknown: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        let negated = word.starts_with("!")
+        if negated { word = word[1..word.len()].clone() }
+        // `host=name` is the same as `host name`.
+        let inside: Option<str> = .None
+        let cut = std.bytes.find_byte(word, 0, word.len(), '=')
+        if cut < word.len() { inside = .Some(word[cut + 1..word.len()].clone()); word = word[0..cut].clone() }
+        let name = std.text.ascii_lower_str(word)
+        if name == "all" { if negated { fits = false }; continue }
+        if name == "final" || name == "canonical" { unknown = .Some(name); continue }
+        let value = if inside is .Some(v) { v.clone() } else { i += 1; args.get_cloned(i - 1) ?? "" }
+        if value.len() == 0 { fail wrong("$at: Missing Match criteria for $name") }
+        let yes = match name {
+            "host" => fits_list(std.text.ascii_lower_str(host_so_far(o, spot.host)?), std.text.ascii_lower_str(value)),
+            "originalhost" => fits_list(std.text.ascii_lower_str(spot.host), std.text.ascii_lower_str(value)),
+            "user" => fits_list(user, value),
+            "localuser" => fits_list(local.user, value),
+            "exec" | "localnetwork" | "tagged" | "command" | "version" | "sessiontype" => { unknown = .Some(name); continue }
+            _ => fail wrong("$at: Unsupported Match attribute $name")
+        }
+        if yes == negated { fits = false }
+    }
+    if fits && !spot.never {
+        if unknown is .Some(name) { fail wrong("$at: bssh cannot tell whether \"Match $name\" applies to this host") }
+    }
+    fits
+}
+/// The name to connect to, as far as it is known.
+priv fn host_so_far(o: Options, host: str) -> str fails { Wrong } {
+    let .Some(e) = o.entry("hostname") else { return host.clone() }
+    fill(e.args[0], [("h", host.clone())]) catch { Wrong { text } => fail wrong("${e.at}: $text") }
+}
+
+priv fn include(mut o: Options, args: Vec<str>, mut spot: Spot, local: Local) needs { Place } fails { Wrong } {
+    let at = spot.at()
+    for word in args {
+        if word.len() == 0 { fail wrong("$at: keyword include empty argument") }
+        if word.starts_with("~") && !spot.personal { fail wrong("$at: bad include path $word.") }
+        let path = expand(word, tokens(o, spot.host, local)?, local) catch { Wrong { text } => fail wrong("$at: $text") }
+        if !path.starts_with("/") && !(std.os.windows() && path.contains(":")) {
+            path = if spot.personal { "${local.home}/.ssh/$path" } else { "${local.system}/$path" }
+        }
+        for found in Place.find(path) {
+            let inner = Spot { host: spot.host.clone(), personal: spot.personal, never: spot.never || !spot.active, active: spot.active, depth: spot.depth + 1, path: found.clone() }
+            let _ = read_file(mut o, mut inner, true, local)?
+        }
+    }
+}

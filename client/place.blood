@@ -1,0 +1,51 @@
+/// This computer, as the configuration sees it.
+namespace bssh
+
+priv const MAX_CONFIG: u64 = 4194304
+
+pub layer HerePlace: bssh.plan.Place needs { bssh.os.Os, std.sys.Env, std.sys.Fs } {
+    fn read(path: str, checked: bool) -> bssh.plan.Text {
+        let buf = Vec.filled<u8>(MAX_CONFIG, 0)
+        match bssh.os.Os.read_file(path, if checked { 1 } else { 0 }, mut buf) {
+            bssh.os.MISSING => .Missing,
+            bssh.os.INSECURE => .Insecure,
+            n => if n < 0 || n.to_u64() == MAX_CONFIG { .Unreadable } else { buf.truncate(n.to_u64()); .Bytes(buf) }
+        }
+    }
+    fn find(pattern: str) -> Vec<str> { find_files(pattern) }
+    fn env(name: str) -> Option<str> { std.sys.Env.var(name) }
+    fn exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
+}
+
+/// The files that fit a path with `*` and `?` in any of its parts, sorted as `glob(3)` does. A name that starts with a dot needs a dot
+/// in the pattern.
+priv fn find_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = [""]
+    let parts = std.text.split(pattern, "/")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let next: Vec<str> = []
+        for base in found {
+            if !part.contains("*") && !part.contains("?") { next.push(if i == 0 { part.clone() } else { "$base/$part" }); continue }
+            let names = [e.name.clone() for e in std.sys.Fs.list(if base.len() == 0 { "/" } else { base.clone() }) ?? []]
+            names.sort()
+            for n in names { if bssh.plan.fits_pattern(n, part) && (!n.starts_with(".") || part.starts_with(".")) { next.push("$base/$n") } }
+        }
+        found = next
+    }
+    [f for f in move found if std.sys.Fs.exists(f) ?? false]
+}
+
+priv fn here() -> bssh.plan.Local needs { bssh.os.Os, std.sys.Env } {
+    let user = account(0) ?? std.sys.Env.var("USERNAME") ?? "unknown"
+    let home = match std.sys.Env.var("HOME") { .Some(h) if h.starts_with("/") => h, _ => account(1) ?? std.sys.Env.var("USERPROFILE") ?? "/" }
+    bssh.plan.Local {
+        user, home, uid: "${bssh.os.Os.uid()}", computer: std.sys.Env.hostname() ?? "localhost",
+        system: if std.os.windows() { "${std.sys.Env.var("ProgramData") ?? "C:/ProgramData"}/ssh" } else { "/etc/ssh" },
+    }
+}
+priv fn account(what: i32) -> Option<str> needs { bssh.os.Os } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = bssh.os.Os.account(what, mut buf)
+    if n <= 0 { .None } else { .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()])) }
+}

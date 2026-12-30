@@ -1,0 +1,67 @@
+/// `%h`, `${HOME}` and `~` in values.
+namespace bssh.plan
+
+/// Replaces `%x` by the text for `x`. Unknown letters are an error.
+priv fn fill(s: str, tokens: Vec<(str, str)>) -> str fails { Wrong } {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' { out.push(b[i]); i += 1; continue }
+        i += 1
+        if i == b.len() { fail wrong("\"$s\" ends with a single %") }
+        if b[i] == '%' { out.push('%'); i += 1; continue }
+        let letter = std.text.from_utf8_lossy(b[i..i + 1])
+        let .Some(t) = tokens.find_index({ t => t.0 == letter }) else { fail wrong("unknown token %$letter in \"$s\"") }
+        out.push_bytes(tokens[t].1)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Replaces `${NAME}` by the environment variable, which must exist.
+priv fn fill_env(s: str) -> str needs { Place } fails { Wrong } {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let start = std.text.find_from(s, "$${", at) ?? s.len()
+        out.push(s[at..start])
+        if start == s.len() { break }
+        let end = std.text.find_from(s, "}", start) catch { _ => fail wrong("missing } in \"$s\"") }
+        let name = s[start + 2..end].clone()
+        let .Some(value) = Place.env(name) else { fail wrong("env var $name has no value") }
+        out.push(value)
+        at = end + 1
+    }
+    out
+}
+
+/// `~` and `~/x`. Another person's home (`~name/x`) is refused: who that is, only the system knows.
+priv fn home_path(s: str, local: Local) -> str fails { Wrong } {
+    if !s.starts_with("~") { return s.clone() }
+    if s == "~" { return local.home.clone() }
+    if !s.starts_with("~/") { fail wrong("bssh cannot expand \"$s\": write the whole path") }
+    "${local.home}/${s[2..s.len()]}"
+}
+
+/// Everything a path in the configuration may contain.
+priv fn expand(s: str, tokens: Vec<(str, str)>, local: Local) -> str needs { Place } fails { Wrong } {
+    home_path(fill(fill_env(s)?, tokens)?, local)?
+}
+
+/// The tokens of `ssh_config(5)`, with the values known so far.
+priv fn tokens(o: Options, typed: str, local: Local) -> Vec<(str, str)> fails { Wrong } {
+    let host = host_so_far(o, typed)?
+    let port = word_of(o, "port") ?? "22"
+    let user = word_of(o, "user") ?? local.user.clone()
+    // Only the last stop's name, as in OpenSSH.
+    let jump = ""
+    if o.entry("proxy") is .Some(e) { if e.args[0] == "jump" { for j in parse_jumps(e.args[1]) ?? [] { jump = j.host.clone() } } }
+    let short = std.text.split(local.computer, ".")[0].clone()
+    let sum = std.crypto.sha1(std.bytes.of_str("${local.computer}$host$port$user$jump"))
+    [
+        ("C", std.enc.hex_str(sum)), ("d", local.home.clone()), ("h", host), ("i", local.uid.clone()), ("j", jump),
+        ("k", match word_of(o, "hostkeyalias") { .Some(a) => std.text.ascii_lower_str(a), .None => typed.clone() }), ("L", short), ("l", local.computer.clone()), ("n", typed.clone()), ("p", port),
+        ("r", user), ("u", local.user.clone()),
+    ]
+}

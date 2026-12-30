@@ -1,0 +1,54 @@
+/// Better SSH's client.
+namespace bssh
+
+priv const VERSION: str = "bssh 0.1.0"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { crypto.Sys, keys.Files, bssh.os.Os } {
+        let _ = crypto.harden()
+        bssh.os.Os.start()
+        provide { HerePlace } {
+            try { run()? } catch { bssh.plan.Wrong { text } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { bssh.plan.Wrong } {
+    let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
+    let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
+    let me = here()
+    match move bssh.plan.read_arguments(name, args, me)? {
+        .Version => { std.sys.Stdio.eprintln(VERSION); 0 }
+        .Help => { std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.USAGE)); 0 }
+        .Usage(why) => {
+            if why.len() > 0 { std.sys.Stdio.eprintln(why) }
+            std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.USAGE))
+            255
+        }
+        .HostList => { std.sys.Stdio.eprintln("The host list is not there yet.\n${std.text.trim_end(bssh.plan.USAGE)}"); 255 }
+        .Own(word) => {
+            let o = bssh.plan.Options.new()
+            o.read_files(.None, word, me)?
+            if o.names_host { std.sys.Stdio.eprintln("bssh: \"$word\" is a command of bssh here. For the host of that name: bssh -- $word") }
+            std.sys.Stdio.eprintln("bssh: the command \"$word\" is not there yet")
+            255
+        }
+        .Connect(c) => {
+            let o = c.options
+            o.read_files(c.file, c.host, me)?
+            let s = o.settle(c.host, me)?
+            let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
+            provide { Say.To(s.level, log, if bssh.os.Os.is_terminal(log) != 0 { "\r\n" } else { "\n" }) } {
+                for w in c.warnings { info(w) }
+                for w in s.warnings { info("bssh: $w") }
+                for r in s.remarks { debug(r) }
+                if c.print { put(1, s.dump(o)); 0 } else { 0 }
+            }
+        }
+    }
+}
+/// The file of `-E`, which messages are added to.
+priv fn open_log(path: str) -> i32 needs { std.sys.Fs } fails { bssh.plan.Wrong } {
+    let fd = std.sys.Fs.open(path, .Append) catch { _ => fail bssh.plan.Wrong { text: "Couldn't open logfile $path" } }
+    std.os.into_raw(move fd)
+}
