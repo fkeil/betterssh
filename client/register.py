@@ -682,4 +682,5 @@ def a_line_in_the_configuration():
     equal(run(home, "web1", "echo in"), ("in\n", "", 0))
 
 
-main(lambda: None)
+if __name__ == "__main__":  # client/vault.py uses the helpers above.
+    main(lambda: None)

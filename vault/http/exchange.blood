@@ -62,7 +62,8 @@ priv fn send_and_receive(s: Server, a: vault.base.Ask, out: vault.base.Secret, w
         .Err(e) => { answer.close(); fail e }
     }
     bssh.os.Os.tls_end(t)
-    let _ = try push(fd, t, bssh.os.Os.now() + 1000, wait)
+    // The answer is there, whether the server hears this or not.
+    if (try push(fd, t, bssh.os.Os.now() + 1000, wait)).is_err() {}
     if answer.status >= 300 && answer.status < 400 && answer.status != 304 {
         let to = if answer.elsewhere.len() > 0 { " to ${answer.elsewhere}" } else { "" }
         answer.close()

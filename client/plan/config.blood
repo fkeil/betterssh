@@ -22,6 +22,8 @@ pub struct Local {
     pub computer: str
     /// Where the system's ssh_config and ssh_known_hosts are.
     pub system: str
+    /// Where bssh's own settings are, or nothing.
+    pub own: str = ""
 }
 
 /// An option as it was given. `at` says where, for messages.

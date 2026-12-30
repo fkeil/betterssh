@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Vaults (docs/vaults.md sections 7 to 9), against servers that this script starts: client/vault.py [PATTERN]
+
+See rig.py for the servers and terminals, and vault_servers.py for the vaults. A keychain is tried only with one of this script's own."""
+from rig import *
+from register import ASKS, PASSWORD, account, at_work, lines, login, native, ordinary, with_password
+import json, vault_servers as vs
+
+cases.clear()  # Those of register.py have their own run.
+WINDOWS = "FAR_PORT" in os.environ
+OWN = "AppData/Roaming/bssh" if WINDOWS else ".config/bssh"
+MASTER, CLIENT = "correct horse battery staple", "the client secret of a machine"
+API = "0123456789abcdefghijklmnopqrst"
+DB = "p\"a\\ss wörd"
+SECRETS += [MASTER, CLIENT, API, DB, "a token that nobody may see"]
+HOST = "127.0.0.1"
+
+
+def infisical(cert="good", **more):
+    return vs.Infisical(dir / "certs" / cert, **more)
+
+
+def vaultwarden(cert="good", **more):
+    return vs.Vaultwarden(dir / "certs" / cert, **more)
+
+
+def is_infisical(s):
+    return isinstance(s, vs.Infisical)
+
+
+def settings(home, name):
+    f = home / OWN / name
+    return f.read_text() if f.exists() else None
+
+
+def register(home, login="prompt", ca="ca.pem", favourite=None, told=True, **vaults):
+    """Writes vaults.toml, as `vault add` does."""
+    own = home / OWN
+    own.mkdir(parents=True, exist_ok=True)
+    for d in (own, own.parent):
+        d.chmod(0o700)
+    out = "version = 1\n" + (f'favourite = "{favourite}"\n' if favourite else "")
+    for name, s in vaults.items():
+        out += f'\n[vault.{name}]\ntype = "{"infisical" if is_infisical(s) else "vaultwarden"}"\nurl = "{s.url}"\n' + (f'ca_file = "{dir}/certs/{ca}"\n' if ca else "") + f'client_id = "{s.client}"\nlogin = "{login}"\n'
+        out += f'project_id = "{s.project}"\nenv = "{s.env}"\npath = "/ssh"\n' + ("server_can_read_ack = true\n" if told else "") if is_infisical(s) else f'device_id = "{uuid4()}"\n'
+    f = own / "vaults.toml"
+    f.write_text(out)
+    f.chmod(0o600)
+    return home
+
+
+def uuid4():
+    return str(vs.uuid.uuid4())
+
+
+def unlock(t, s, name, secret=None, password=None):
+    """Types the login of a vault."""
+    if is_infisical(s):
+        return t.expect(f'client secret of the vault "{name}"').expect(": ").send(f"{secret or s.secret}\r")
+    t.expect(f'API client_secret of the vault "{name}"').expect(": ").send(f"{secret or s.secret}\r")
+    return t.expect(f'master password of the vault "{name}"').expect(": ").send(f"{password or s.password}\r")
+
+
+def vault(home, *args, **o):
+    return Terminal(home, "vault", *args, **o)
+
+
+def add(home, s, name="lab", ca="ca.pem", url=None):
+    """All questions up to the login."""
+    t = vault(home, "add")
+    t.expect("Which kind of vault is it?").expect("The number: ").send("1\r" if is_infisical(s) else "2\r")
+    t.expect("A short name for it: ").send(f"{name}\r")
+    t.expect("Address of the server").expect(": ").send(f"{url or s.url}\r")
+    t.expect("File with the certificate").expect(": ").send(f"{dir}/certs/{ca}\r" if ca else "\r")
+    t.expect("lient").expect(": ").send(f"{s.client}\r")
+    if is_infisical(s):
+        t.expect("Project ID").expect(": ").send(f"{s.project}\r")
+        t.expect("Environment [prod]: ").send("\r")
+        t.expect("Folder [/ssh]: ").send("\r")
+    return t
+
+
+def kept(s):
+    """What is in a vault, as its owner sees it: name, value, and whom it is for."""
+    if is_infisical(s):
+        return [(k[1], v["value"], [m["value"] for m in v["metadata"] if m["key"].startswith("bssh.target")] or [l[12:] for l in v["comment"].split("\n") if l.startswith("bssh.target=")]) for k, v in s.secrets.items()]
+    out = []
+    for i in map(s.opened, s.items.values()):
+        if i["deletedDate"]:
+            continue
+        if i["type"] == 5:
+            out.append((i["name"], i["sshKey"]["privateKey"], [f["value"] for f in i["fields"] if f["name"] == "bssh.target"]))
+        else:
+            for u in i["login"]["uris"]:
+                equal(base64.b64decode(u["uriChecksum"]), hashlib.sha256(u["uri"].encode()).digest(), "the checksum of an address")
+            out.append((i["name"], i["login"]["password"], [u["uri"] for u in i["login"]["uris"]]))
+    return out
+
+
+def public_of(text):
+    """What ssh-keygen says about a private key."""
+    f = pathlib.Path(tempfile.mkstemp(dir=dir, prefix="id_ed25519")[1]).rename(dir / f"check-{uuid4()}")
+    try:
+        f.write_text(text)
+        f.chmod(0o600)
+        return sh("ssh-keygen", "-y", "-P", "", "-f", f).split()
+    finally:
+        f.unlink()
+
+
+# --- the list of vaults ---
+
+
+@case
+def a_vault_is_added():
+    for make in (infisical, vaultwarden, lambda: vaultwarden(version="1.38.0"), lambda: infisical(old=True)):
+        s, home = make(), new_home(key=None)
+        t = add(home, s)
+        unlock(t, s, "lab", secret="not the right one").expect("does not take the client").expect("Invalid credentials" if is_infisical(s) else "Incorrect client_secret")
+        if not is_infisical(s):
+            unlock(t, s, "lab", password="not the right one").expect("The master password of \"lab\" is not right")
+        unlock(t, s, "lab").expect("The login works, and so does reading").expect("There is no keychain that bssh can use here").expect('The vault "lab" is registered.')
+        text = t.end(0)
+        clean(text)
+        toml = settings(home, "vaults.toml")
+        for secret in SECRETS + ["not the right one"]:
+            equal((secret in text, secret in toml), (False, False), secret)
+        has(toml, "version = 1\n", "[vault.lab]", f'url = "{s.url}"', f'client_id = "{s.client}"', 'login = "prompt"', f'ca_file = "{dir}/certs/ca.pem"')
+        if not WINDOWS:
+            equal(oct((home / OWN / "vaults.toml").stat().st_mode & 0o777), "0o600")
+        # Nothing was written there.
+        equal({m for m, p, *_ in s.asked if "login" not in p and "token" not in p}, {"GET"})
+        # The master password goes nowhere in any form.
+        k = vs.stretch(MASTER, "anna@example.com", 100000)
+        for form in (MASTER, MASTER.replace(" ", "+"), MASTER.replace(" ", "%20"), base64.b64encode(k[:32]).decode(), k.hex()):
+            equal([a for a in s.asked if form in a[1] + a[3]], [])
+
+        out, err, code = run(home, "vault", "list")
+        equal((out.split("\n")[1].split(), err, code), (["lab", "infisical" if is_infisical(s) else "vaultwarden", "prompt", s.url], "", 0))
+        t = vault(home, "test", "lab")
+        unlock(t, s, "lab").expect("lab: the certificate, the login and reading are fine").end(0)
+        # A second one.
+        other = infisical()
+        t = add(home, other, "work")
+        unlock(t, other, "work").expect("is registered").end(0)
+        equal(run(home, "vault", "favourite", "work")[2], 0)
+        has(settings(home, "vaults.toml"), 'favourite = "work"', "[vault.lab]", "[vault.work]")
+        has(run(home, "vault", "list")[0], "\nwork *")
+        vault(home, "remove", "work").expect("(yes/no): ").send("no\r").expect("Everything is as it was").end(1)
+        vault(home, "remove", "work").expect("(yes/no): ").send("yes\r").end(0)
+        equal(settings(home, "vaults.toml"), toml)
+        has(run(home, "vault", "favourite", "work")[1], 'There is no vault with the name "work"')
+
+
+@case
+def answers_that_make_no_sense():
+    s, home = infisical(), new_home(key=None)
+    t = vault(home, "add").expect("The number: ").send("3\r").expect("Please type 1 or 2: ").send("1\r")
+    t.expect("A short name").send("a b\r").expect("At most 32 letters").send("lab\r")
+    t.expect("Address").expect(": ").send("http://127.0.0.1\r").expect("https only").expect("The address: ").send("https://anna:pw@127.0.0.1\r").expect("The address: ").send(f"{s.url}\r")
+    t.expect("File").expect(": ").send("ca.pem\r").expect("the whole path").expect(": ").send(f"{dir}/no-such-file\r").expect("is not there").expect(": ").send(f"{dir}/certs/ca.pem\r")
+    t.expect("Client ID").expect(": ").send("a b\r").expect("characters in it").expect(": ").send(f"{s.client}\r")
+    t.expect("Project ID").expect(": ").send("project-2\r").expect("Environment").expect(": ").send("\r").expect("Folder").expect(": ").send("ssh\r").expect("like /ssh").expect(": ").send("/ssh\r")
+    unlock(t, s, "lab").expect("That does not work.").expect("not a member of this project").expect("Change something and try again?").expect("[yes] ").send("\r")
+    # What was typed is still there.
+    t.expect("The number [1]: ").send("\r").expect("[lab]: ").send("\r").expect(f"[{s.url}]: ").send("\r").expect("ca.pem]: ").send("\r").expect(f"[{s.client}]: ").send("\r")
+    t.expect("[project-2]: ").send(f"{s.project}\r").expect("[prod]: ").send("\r").expect("[/ssh]: ").send("\r")
+    unlock(t, s, "lab").expect("is registered").end(0)
+    before = settings(home, "vaults.toml")
+    # Enough of it, at any place.
+    vault(home, "add").expect("The number: ").send("\x04").end(1)
+    t = add(home, s, "other").expect("client secret").expect(": ").send("\r").expect("Nothing was saved")
+    t.end(1)
+    vault(home, "add").expect("The number: ").send("1\r").expect("A short name").send("lab\r").expect('There is a vault "lab" already').send("\x04").end(1)
+    equal(settings(home, "vaults.toml"), before)
+
+
+@case
+def certificates():
+    """Nothing is said to a server that cannot prove who it is."""
+    if not WINDOWS:
+        time.sleep(1.1)  # The old one is valid for the second in which it was made.
+    for cert, ca, why in (("othername", "ca.pem", "name"), ("unknown", "ca.pem", ""), ("old", "ca.pem", "expired"), ("good", None, ""), ("good", "stranger.pem", "")):
+        s = infisical(cert)
+        home = register(new_home(key=None), ca=ca, lab=s)
+        t = unlock(vault(home, "test"), s, "lab")
+        t.expect("certificate").expect(why)
+        clean(t.end(1))
+        equal(s.asked, [], cert)
+    # A file that others may write to decides nothing.
+    if not WINDOWS:
+        s = infisical()
+        home = register(new_home(key=None), lab=s)
+        mine = home / "ca.pem"
+        shutil.copy(dir / "certs/ca.pem", mine)
+        mine.chmod(0o666)
+        f = home / OWN / "vaults.toml"
+        f.write_text(f.read_text().replace(f"{dir}/certs/ca.pem", str(mine)))
+        has(vault(home, "test").end(1), "others may write to it")
+        for path, mode in ((f, 0o666), (f.parent, 0o777)):
+            path.chmod(mode)
+            has(run(home, "vault", "list")[1], "is not used")
+            path.chmod(0o700)
+        f.unlink()
+        f.symlink_to(dir / "certs/ca.pem")
+        has(run(home, "vault", "list")[1], "is not used")
+        equal(s.asked, [])
+
+
+@case
+def a_server_that_behaves_badly():
+    s = infisical()
+    home = register(new_home(key=None), lab=s)
+    token = "a token that nobody may see"
+    login, look = "POST /api/v1/auth", "GET /api/v4"
+    for pattern, trick, says in ((login, vs.cut_before, "without an answer|ended|closed|cut"), (login, vs.half, "ended|closed|cut"), (login, vs.answer(200, {"accessToken": 7}), "no token"), (login, b"SSH-2.0-x\r\n\r\n", "HTTP"),
+            (login, vs.answer(200, "[" * 100000), "no token"), (login, vs.endless, "long"), (login, vs.answer(500, "<html>"), "HTTP 500"), (login, vs.answer(429, {}, "Retry-After: 7"), "7 seconds"),
+            (login, vs.answer(307, "", "Location: https://evil.example.com/x"), "elsewhere to https://evil.example.com"), (look, vs.answer(302, "", f"Location: {s.url}/other"), "elsewhere"),
+            (login, vs.answer(401, {"message": f"no: {CLIENT}"}), "does not take"), (login, vs.answer(400, {"message": "\x1b]0;x\x07\u202eevil\r\nmore"}), "does not take"),
+            (look, vs.answer(401, {"message": "gone"}), "does not accept the login"), (look, vs.answer(200, "{}"), "not that of Infisical"), (login, vs.answer(200, {"accessToken": "a\r\nX: y"}), "")):
+        s.tricks = []
+        s.trick(pattern, trick)
+        t = vault(home, "-v", "test")
+        for _ in range(3 if says == "does not take" else 1):
+            unlock(t, s, "lab")
+        text = t.end(1, seconds=20)
+        clean(text)
+        equal(bool(re.search(says, text)), True, f"{says!r} in {text}")
+        equal([x for x in (CLIENT, token, "evil\r") if x in text], [])
+    # What is only unusual works.
+    for trick in (vs.slowly, vs.chunked):
+        s.tricks = []
+        s.trick(".", trick)
+        unlock(vault(home, "test"), s, "lab").expect("are fine").end(0)
+
+
+@case
+def a_new_account_of_vaultwarden():
+    """Encryption V2 is seen at the login, whatever the server says about it."""
+    for version in ("1.38.0", "1.37.5"):
+        s = vaultwarden(version=version, v2=True)
+        home = register(new_home(key=None), lab=s)
+        text = unlock(vault(home, "test"), s, "lab").end(1)
+        has(text, "V2")
+        equal([a[1] for a in s.asked], ["/identity/connect/token"])
+    # The mail address may have to be asked for.
+    s = vaultwarden(salt=False)
+    unlock(vault(register(new_home(key=None), lab=s), "test"), s, "lab").expect("are fine").end(0)
+
+
+# --- saving ---
+
+
+def saved(t, name, s, code=0):
+    """The end of a saving, and the place it says on stdout."""
+    text = t.expect(f'Saved in the vault "{name}", and it came back from there as it was.').end(code)
+    clean(text)
+    equal([x for x in SECRETS if x in text], [])
+    return re.search(r"(infisical|vaultwarden)://\S+", text)[0]
+
+
+@case
+def passwords_and_api_keys():
+    for make in (infisical, vaultwarden, lambda: vaultwarden(version="1.38.0"), lambda: infisical(old=True)):
+        s, other, home = make(), infisical(), new_home(key=None)
+        register(home, lab=s, other=other)
+        t = vault(home, "save", "password", "db-admin").expect("For which login is it?").expect(": ").send("admin@db1\r").expect("For another one as well?").expect(": ").send("admin@[::1]:2222\r")
+        t.expect("another one").expect(": ").send("\r").expect("Where should it be kept?").expect('the vault "lab"').expect('the vault "other"').expect(": ").send("lab\r")
+        t.expect("The password: ").send(f"{DB}\r").expect("The same again: ").send(f"{DB}x\r").expect("These were not the same.").expect("The password: ").send(f"{DB}\r").expect("The same again: ").send(f"{DB}\r")
+        unlock(t, s, "lab")
+        id = saved(t, "lab", s)
+        (name, value, targets), = kept(s)
+        equal((value, targets), (DB, ["ssh://admin@db1:22", "ssh://admin@[::1]:2222"]))
+        equal(bool(re.fullmatch(r"SSH_PW_DB_ADMIN_[0-9A-F]{8}" if is_infisical(s) else "db-admin", name)), True, name)
+        equal(settings(home, "hosts.toml"), None)
+
+        # An API key from another program, without a question but for the login of the vault.
+        def pipe(value, *args):
+            return Terminal(home, "vault", "save", "api", *args, shell=f"printf %s '{value}' | \"$@\"")
+        t = pipe(API + "\n", "github", "--to", "lab", "--target", "https://api.github.com", "--account", "ci-bot", "--stdin")
+        saved(unlock(t, s, "lab"), "lab", s)
+        name, value, targets = kept(s)[1]
+        equal((value, targets, "GITHUB" in name or name == "api github"), (API, ["https://api.github.com"], True), name)
+        if is_infisical(s) and not s.old:
+            equal(s.secrets[("/ssh", name)]["metadata"][-1]["value"], "ci-bot")
+        # Once more, under the name that is taken now.
+        t = pipe(API, "github", "--to", "lab", "--target", "https://api.github.com", "--account", "ci-bot", "--stdin")
+        unlock(t, s, "lab").expect("There is something with the name").end(1)
+        for args, why in ((("x", "--stdin"), "needs --to and --target"), (("x", "--to", "nowhere"), "There is no vault"), (("x", "--stdin", "--to", "lab", "--target", "http//x"), "")):
+            has(pipe(API, *args).end(), why)
+        has(pipe("", "x", "--stdin", "--to", "lab", "--target", "https://x").end(1), "nothing on stdin")
+        equal(len(kept(s)), 2)
+        # Without a name bssh proposes one.
+        t = vault(home, "save", "password", "--to", "lab", "--target", "anna@web1").expect("The password: ").send("x y\r").expect("again: ").send("x y\r")
+        unlock(t, s, "lab").expect("Name in the vault [").expect("]: ").send("\r")
+        saved(t, "lab", s)
+        # The favourite is what Enter means.
+        register(home, lab=s, other=other, favourite="other")
+        t = vault(home, "save", "password", "--target", "anna@web2").expect("your favourite").expect("[other]: ").send("\r").expect("The password: ").send("z\r").expect("again: ").send("z\r")
+        unlock(t, other, "other").expect("Name in the vault").expect(": ").send("MINE\r")
+        saved(t, "other", other)
+        equal(kept(other), [("MINE", "z", ["ssh://anna@web2:22"])])
+        equal(id.startswith("infisical://lab/project-1/prod/ssh/SSH_PW" if is_infisical(s) else "vaultwarden://lab/"), True, id)
+
+
+@case
+def what_goes_wrong_while_saving():
+    s = infisical()
+    home = register(new_home(key=None), lab=s)
+
+    def put(value, *says, code=1, target="anna@web1"):
+        t = Terminal(home, "vault", "save", "password", "x", "--to", "lab", "--target", target, "--stdin", shell=f"printf %s '{value}' | \"$@\"")
+        text = unlock(t, s, "lab").end(code, seconds=20)
+        clean(text)
+        has(text, *says)
+        equal([x for x in SECRETS if x in text], [])
+        s.tricks = []
+    # Infisical would take the blank away, so nothing is sent.
+    put(" x", "Infisical would take away")
+    equal(kept(s), [])
+    # The answer is lost, but not what was saved: it is looked up, and not sent again.
+    s.folders.add("/ssh")
+    s.trick("POST /api/v4/secrets", vs.cut_after)
+    put(DB, "came back from there as it was", code=0)
+    equal([a[0] for a in s.asked if a[0] == "POST" and "/secrets/" in a[1]], ["POST"])
+    equal([k[1] for k in kept(s)], [DB])
+    # The request is lost.
+    s.secrets.clear()
+    s.trick("POST /api/v4/secrets", vs.cut_before)
+    put(DB, "ended the connection")
+    equal(kept(s), [])
+    # Something else comes back.
+    s.trick("GET /api/v4/secrets/SSH_PW.*", vs.answer(200, {"secret": {"secretKey": "SSH_PW_X_4B68AB38", "secretValue": "other"}}))
+    s.tricks[-1][2] = 0
+    s.trick("POST /api/v4/secrets", lambda server, t, *r: (s.answer(*r), next(iter(s.secrets.values())).update(value="other"), t.sendall(vs.answer(200, {"secret": {}}))))
+    put(DB, "gives back something else than what was saved", "still in the vault, as infisical://lab/")
+    s.secrets.clear()
+    # The server repeats what it got, and somebody has to agree first.
+    s.trick("POST /api/v4/secrets", lambda server, t, m, p, h, b: t.sendall(vs.answer(422, {"message": b})))
+    put(DB, "HTTP 422")
+    s.trick("POST /api/v4/secrets", vs.answer(200, {"approval": {"id": "1"}}))
+    put(DB, "approve")
+    s.trick("POST /api/v4/secrets", vs.answer(403, {"message": "You are not allowed to create"}))
+    put(DB, "may not do that")
+    equal(kept(s), [])
+    # The user hears once who can read it.
+    register(home, lab=s, told=False)
+    t = vault(home, "save", "password", "--to", "lab", "--target", "anna@web1").expect("so that its server can read it").expect("(yes/no): ").send("no\r")
+    t.expect("Nothing was saved").end(1)
+    t = vault(home, "save", "password", "x", "--to", "lab", "--target", "anna@web1").expect("(yes/no): ").send("yes\r").expect("The password: ").send("z\r").expect("again: ").send("z\r")
+    saved(unlock(t, s, "lab"), "lab", s)
+    has(settings(home, "vaults.toml"), "server_can_read_ack = true")
+
+
+@case
+def keys_go_into_a_vault():
+    for make in (infisical, vaultwarden):
+        s, home = make(), new_home(key=None)
+        register(home, lab=s)
+        # A plain one.
+        shutil.copy(dir / "user-ed25519", home / "deploy")
+        t = vault(home, "save", "key", "~/deploy", "--target", "deploy@web1", "--target", "deploy@web2:2222").expect("The key: ssh-ed25519 SHA256:")
+        unlock(t, s, "lab").expect("Name in the vault [").expect("]: ").send("\r")
+        id = saved(t, "lab", s)
+        name, value, targets = kept(s)[0]
+        equal((value, targets), ((dir / "user-ed25519").read_text(), ["ssh://deploy@web1:22", "ssh://deploy@web2:2222"]))
+        equal(name.startswith("SSH_KEY_DEPLOY_WEB1_22_") if is_infisical(s) else name == "ssh key deploy@web1:22", True, name)
+        equal((home / "deploy").read_text(), value)
+        hosts = settings(home, "hosts.toml")
+        equal((hosts.count(f'credential = "{id}"'), hosts.count("[host.")), (2, 2), hosts)
+        # One with a passphrase: only Infisical takes it as it is.
+        t = vault(home, "save", "key", dir / "user-ed25519-locked", "--target", "deploy@web1", "--name", "locked").expect("Enter passphrase for key").expect(": ").send("wrong\r").expect("Bad passphrase").expect(": ").send("secret words\r")
+        unlock(t, s, "lab").expect("came back from there as it was").expect("deploy@web1:22 has a key in the vault").expect("(yes/no): ").send("yes\r")
+        id = re.search(r"\n((infisical|vaultwarden)://\S+)", t.end(0))[1]
+        value, want = kept(s)[1][1], (dir / "user-ed25519-locked").read_text()
+        if is_infisical(s):
+            equal(value, want)
+        else:
+            equal(public_of(value)[:2], (dir / "user-ed25519-locked.pub").read_text().split()[:2])
+        equal(settings(home, "hosts.toml").count(id), 1)
+        # An old format, and things that are no keys.
+        t = vault(home, "save", "key", dir / "user-rsa-pem", "--target", "deploy@web3")
+        if is_infisical(s):
+            unlock(t, s, "lab").expect("Name in the vault").expect(": ").send("\r")
+            saved(t, "lab", s)
+        else:
+            t.expect("ssh-keygen -p -f").end(1)
+        for f, why in ((dir / "user-ed25519.pub", "This is the public half"), (dir / "nothing", "There is no file"), (dir / "banner", "no private key"), (dir, "cannot read")):
+            has(vault(home, "save", "key", f).end(1), why)
+        # A new one.
+        before = len(kept(s))
+        t = vault(home, "keygen", "deploy", "--to", "lab", "--target", "deploy@web9").expect("The new key: ssh-ed25519")
+        unlock(t, s, "lab").expect("came back from there as it was").expect("bssh uses it for deploy@web9:22 from now on").expect("authorized_keys")
+        text = t.end(0)
+        line = re.search(r"^ssh-ed25519 \S+ deploy$", text, re.M)[0].split()
+        equal(public_of(kept(s)[before][1]), line)
+        equal([f.name for f in (home / ".ssh").iterdir()], ["config"])
+
+
+# --- the login ---
+
+
+def offer(home, port, *more):
+    return with_password(login(home, port, *more)).expect(ASKS).send("yes\r")
+
+
+def in_vault(home, s, port, name="lab"):
+    """The new key is in the vault, for this login, and nowhere else."""
+    (title, value, targets), = kept(s)
+    equal(targets, [f"ssh://{me}@{HOST}:{port}"])
+    has(settings(home, "hosts.toml"), f'address = "{HOST}"', f"port = {port}", f'user = "{me}"', 'auth = "key"', f'credential = "{"infisical" if is_infisical(s) else "vaultwarden"}://{name}/')
+    equal([f.name for f in (home / ".ssh").iterdir() if f.name.startswith("id_")], [])
+    body = "".join(value.split("\n")[1:-2])
+    for f in home.rglob("*"):
+        if f.is_file():
+            equal(body[80:160] in f.read_text(errors="replace"), False, f)
+    return public_of(value)
+
+
+@case
+def a_new_key_goes_into_a_vault():
+    for make in (infisical, vaultwarden, lambda: vaultwarden(version="1.38.0")):
+        s, there = make(), account()
+        port, log = native("flags=6")
+        plain, _ = ordinary(there)
+        for p in (port, plain):
+            home = register(new_home([p], key=None), lab=s)
+            t = offer(home, p).expect("Where should it be kept?").expect('1  the vault "lab"').expect("2  a file in ~/.ssh").expect("[lab]: ").send("\r")
+            unlock(t, s, "lab").expect('The new key is in the vault "lab", and came back from there as it was.').expect("The key works")
+            if p == port:
+                t.expect('only the key in the vault "lab"')
+            text = at_work(t)
+            clean(text)
+            equal([x for x in SECRETS if x in text], [])
+            public = in_vault(home, s, p)
+            equal(public[2], f"{me}@{HOST}", "the comment")
+            equal(public[1] in (log.read_text() if p == port else lines(there)), True)
+            # The next login takes it from there.
+            asked = len(s.asked)
+            t = login(home, p)
+            unlock(t, s, "lab").expect("$ ").send("exit 3\r")
+            equal("assword" in t.end(3).replace("master password", ""), False)
+            equal([a[0] for a in s.asked[asked:]], ["POST", "GET"])
+            # Another login does not ask the vault for anything.
+            asked = len(s.asked)
+            t = login(home, p, "-l", "somebody").expect("assword: ").send("\x03")
+            t.end()
+            equal(len(s.asked), asked)
+            # In a script nobody can type the login of the vault.
+            out, err, code = run(home, "-p", p, "-oBatchMode=yes", HOST, "echo in")
+            equal((out, code), ("", 255))
+            has(err, "has to be typed, and nobody can be asked now")
+            (s.secrets if is_infisical(s) else s.items).clear()
+
+
+@case
+def the_vault_is_not_there():
+    """A clear sentence, and the other ways to log in go on."""
+    s = infisical()
+    port, _ = native("flags=6")
+    home = register(new_home([port], key=None), lab=s)
+    unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("The key works")
+    # Nobody answers, the key is gone, the vault is not registered any more, the file is broken.
+    t = login(home, port).expect("client secret").expect(": ").send("wrong\r").expect("Invalid credentials").expect(": ").send("\r").expect("goes on without the key").expect("assword: ")
+    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r"))
+    secrets = dict(s.secrets)
+    s.secrets.clear()
+    t = unlock(login(home, port), s, "lab").expect("goes on without the key").expect("There is no").expect("assword: ")
+    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r"))
+    s.secrets.update({k: {**v, "value": "no key"} for k, v in secrets.items()})
+    unlock(login(home, port), s, "lab").expect("bssh cannot read the key").expect("assword: ").send("\x04").end()
+    s.secrets.update(secrets)
+    s.close()
+    t = unlock(login(home, port), s, "lab").expect("goes on without the key").expect(f"127.0.0.1:{s.port}").expect("assword: ")
+    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r"))
+    file = home / OWN / "vaults.toml"
+    text = file.read_text()
+    file.write_text(text + "\npassword = 1\n")
+    login(home, port).expect('bssh does not know "password"').expect("assword: ").send("\x04").end()
+    file.unlink()
+    login(home, port).expect('There is no vault with the name "lab"').expect("assword: ").send("\x04").end()
+    file.write_text(text)
+    file.chmod(0o600)
+    hosts = home / OWN / "hosts.toml"
+    hosts.write_text(hosts.read_text() + "[host.x\n")
+    login(home, port).expect("hosts.toml line").expect("assword: ").send("\x04").end()
+
+
+@case
+def the_vault_does_not_take_the_new_key():
+    s = infisical()
+    port, log = native("flags=6")
+    home = register(new_home([port], key=None), lab=s)
+    s.trick("POST /api/v4/secrets", vs.answer(403, {"message": "You are not allowed to create"}), 2)
+    t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("The new key is not in the vault").expect("may not do that")
+    # The server has heard nothing yet. A file is still possible.
+    equal(log.exists(), False)
+    t.expect("Where should it be kept?").expect(": ").send("2\r").expect("Passphrase for the new key").expect(": ").send("\r").expect("The new key is in").expect("The key works")
+    at_work(t)
+    equal((kept(s), settings(home, "hosts.toml")), ([], None))
+    # It arrives in another form: it is taken out again, and the login goes on with the password.
+    s = infisical()
+    port, log = native("flags=6")
+    home = register(new_home([port], key=None), lab=s)
+    s.trick("POST /api/v4/secrets", lambda server, t, *r: (s.answer(*r), [v.update(value=v["value"][:-40] + "\n") for v in s.secrets.values()], t.sendall(vs.answer(200 if s.secrets else 404, {"secret": {}, "message": "Folder with path '/ssh' not found"}))))
+    t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("It was taken out of the vault again.").expect("gives back something else").expect("Where should it be kept?").expect(": ").send("\x04")
+    at_work(t.expect("The login with your password goes on."))
+    equal((kept(s), settings(home, "hosts.toml"), log.exists()), ([], None, False))
+
+
+@case
+def the_server_does_not_take_the_key():
+    """Then nothing stays in the vault, and what was there before counts again."""
+    for make in (infisical, vaultwarden):
+        s = make()
+        port, _ = native("flags=6", "register=3")
+        home = register(new_home([port], key=None), lab=s)
+        t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("does not let this login add a key").expect("The new key is not needed.").expect("It was taken out of the vault again.").expect("goes on")
+        at_work(t)
+        equal(kept(s), [])
+        equal("credential" in settings(home, "hosts.toml"), False)
+        # The key that the login had before.
+        old = f'version = 1\n# mine\n[host.web]\naddress = "{HOST}"\nport = {port}\nuser = "{me}"\nauth = "key"\ncredential = "infisical://gone/p/e/K"\n'
+        (home / OWN / "hosts.toml").write_text(old)
+        t = login(home, port).expect('There is no vault with the name "gone"')
+        t = unlock(with_password(t).expect(ASKS).send("yes\r").expect("Which one?").expect("[new]: ").send("\r").expect("[lab]: ").send("\r"), s, "lab").expect("It was taken out of the vault again.")
+        at_work(t)
+        equal((kept(s), settings(home, "hosts.toml")), ([], old))
+    # The connection ends in the middle: the vault is asked all the same.
+    port, _ = native("flags=6", "register=cut")
+    s = infisical()
+    home = register(new_home([port], key=None), lab=s)
+    t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("Nobody can tell whether", 30)
+    t.end(255)
+    # The server may have it.
+    in_vault(home, s, port)
+
+
+@case
+def a_key_with_a_passphrase_and_one_of_two_vaults():
+    s, other = infisical(), vaultwarden()
+    there = account()
+    port, _ = ordinary(there, authorized=dir / "authorized")
+    home = register(new_home([port], key=None), lab=s, other=other)
+    t = vault(home, "save", "key", dir / "user-ed25519-locked", "--target", f"{me}@{HOST}:{port}", "--name", "x", "--to", "lab").expect("Enter passphrase").expect(": ").send("secret words\r")
+    saved(unlock(t, s, "lab"), "lab", s)
+    t = unlock(login(home, port), s, "lab").expect(f'in the vault "lab": ').send("no\r").expect("Bad passphrase, try again: ").send("secret words\r")
+    at_work(t)
+    # Without a favourite Enter chooses nothing.
+    port, _ = native("flags=6")
+    home = register(new_home([port], key=None), lab=s, other=other)
+    t = offer(home, port).expect("3  a file in ~/.ssh").expect(": ").send("\r").expect("Please type a number from 1 to 3, or a name: ").send("other\r")
+    at_work(unlock(t, other, "other").expect("The key works"))
+    in_vault(home, other, port, "other")
+
+
+@case
+def nothing_secret_is_left_behind():
+    """In the memory of the client after the login, and in what -v says."""
+    if WINDOWS:
+        return
+    for s in (infisical(), vaultwarden()):
+        port, _ = native("flags=6")
+        home = register(new_home([port], key=None), lab=s)
+        t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab")
+        at_work(t.expect("The key works"))
+        text = kept(s)[0][1]
+        data = base64.b64decode("".join(text.split("\n")[1:-2]))
+        pub = base64.b64decode(public_of(text)[1])[-32:]
+        seed = data[data.rindex(pub) - 32:data.rindex(pub)]
+        find = {"client": s.secret.encode(), "seed": seed, "text": text.split("\n")[3].encode()}
+        t = Terminal(home, "-v", "-p", port, HOST, f"echo in; cat # {CONTROL}", env=searching(home))
+        unlock(t, s, "lab").expect("in\r\n")
+        find["token"] = next(a for a in reversed(s.asked) if "authorization" in a[2])[2]["authorization"].removeprefix("Bearer ").encode()
+        if not is_infisical(s):
+            k = vs.stretch(s.password, s.email, s.rounds)
+            find |= {"master": s.password.encode(), "stretched": k[:32], "account": s.key[:32]}
+        found = search(t, home, find)
+        equal(found, {"control"})
+        said = t.send("\x03").end()
+        equal([l for l, x in find.items() if x.decode("latin-1") in said or x.hex() in said], [])
+
+
+if __name__ == "__main__":
+    main(lambda: vs.certificates(dir / "certs"))

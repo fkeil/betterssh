@@ -129,4 +129,11 @@ pub extern service Os {
     /// Why it did not work, for people. It is OpenSSL's text and nothing that the server sent.
     fn tls_why(t: Tls, mut out: [u8]) -> i64 = "bssh_os_tls_why"
     fn tls_free(t: Tls) = "bssh_os_tls_free"
+
+    /// Asks the keychain of the system for the entry `name`: 0 whether it has one, 1 for the secret in it, 2 to put `secret` there, 3 to throw it
+    /// away. A descriptor that can be read when that is done, [[AGAIN]] if it is done already, or [[GONE]] without a keychain.
+    fn keychain_start(what: i32, name: [u8], secret: [u8]) -> i32 = "bssh_os_keychain_start"
+    /// What came of it: how long the secret is (which only 1 puts into `out`), or 0, [[MISSING]], [[GONE]] for a keychain that cannot be used, or
+    /// [[AGAIN]] if it was not done and nobody will wait for it any more.
+    fn keychain_finish(fd: i32, mut out: [u8]) -> i64 = "bssh_os_keychain_finish"
 }

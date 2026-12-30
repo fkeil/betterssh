@@ -1,0 +1,63 @@
+namespace vault
+
+/// A small Infisical that keeps one secret, and can lose answers or mix something up.
+struct Fake { value: str = "", comment: str = "", deaf: bool = false, loses: bool = false, spoils: bool = false, posts: u64 = 0 }
+priv fn reply(status: u32, text: str) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } { .Ok(vault.base.Reply.new(status, vault.base.Secret.of(text), .None)) }
+priv fn serve(mut s: Fake, a: vault.base.Ask, body: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    if a.path.contains("/login") { return reply(200, "{\"accessToken\":\"t\"}") }
+    if a.method == "GET" {
+        if s.value.len() == 0 { return reply(404, "{\"message\":\"Secret not found\"}") }
+        return reply(200, "{\"secret\":{\"secretKey\":\"K\",\"secretValue\":${s.value},\"secretComment\":${s.comment}}}")
+    }
+    s.posts += 1
+    if s.deaf { return .Err(vault.base.trouble(.Timeout, "takes too long")) }
+    s.value = std.text.from_utf8_lossy(vault.base.field(body, "secretValue") ?? "")
+    s.comment = std.text.from_utf8_lossy(vault.base.field(body, "secretComment") ?? "")
+    if s.spoils { s.value = std.text.replace(s.value, "A", "B") }
+    if s.loses { .Err(vault.base.trouble(.Network, "cut")) } else { reply(200, "{\"secret\":{}}") }
+}
+/// What the saving says, and what stayed there.
+priv fn save(mut s: Fake, n: vault.base.NewItem) -> (str, bool) needs { crypto.Sys } fails { vault.base.Error } {
+    let p = vault.base.Profile { name: "lab", kind: .Infisical, url: vault.base.Url.parse("https://i")?, shown: "https://i", client_id: "c", project: "p", env: "e", path: "/", login: .Prompt }
+    let secrets = Vec.new_linear<vault.base.Secret>()
+    secrets.push_linear(vault.base.Secret.of("x"))
+    let v = try Vault.open(p, secrets, { a, _, b => serve(mut s, a, b) })
+    secrets.drain_with { move x => x.close() }
+    let v = move v?
+    let left: Option<vault.base.ResourceId> = .None
+    let r = try v.save("K", n, .None, mut left, { a, _, b => serve(mut s, a, b) })
+    v.close()
+    (match r { .Ok(id) => id.text(), .Err(e) => "${e.why}" }, left is .Some(_))
+}
+
+test "nothing counts as saved before it came back" {
+    provide { crypto.Sys } {
+        let n = vault.base.NewItem { what: .Password, secret: "Anton", targets: [vault.base.Target.parse("anna@web1")?] }
+        let id = "infisical://lab/p/e/K"
+        assert save(mut Fake {}, n)? == (id.clone(), false)
+        // The answer got lost, but the secret is there. It is not sent twice.
+        let s = Fake { loses: true }
+        assert save(mut s, n)? == (id, false) && s.posts == 1
+        assert save(mut Fake { deaf: true }, n)? == ("Why.Timeout", false)
+        assert save(mut Fake { spoils: true }, n)? == ("Why.VerifyFailed", true)
+        let taken = Fake { value: "\"old\"", comment: "\"\"" }
+        assert save(mut taken, n)? == ("Why.AlreadyExists", false) && taken.posts == 0
+        let nobody = vault.base.NewItem { what: .Password, secret: "Anton", targets: [] }
+        assert save(mut Fake {}, nobody)? == ("Why.TargetMissing", false)
+    }
+}
+
+test "a key has to work after it came back" {
+    provide { crypto.Sys } {
+        let file: [u8; 4096] = [0u8; 4096]
+        let n = keys.write_ed25519("", "c", mut file)?
+        let k = keys.PrivateKey.parse(file[0..n], .None)?
+        let public = k.public().to_text()
+        k.close()
+        let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        for (p, says) in [(public, "infisical://lab/p/e/K"), (other, "Why.VerifyFailed")] {
+            let item = vault.base.NewItem { what: .Key, secret: file[0..n], public: p.clone(), fingerprint: "SHA256:x", targets: [vault.base.Target.parse("anna@web1")?] }
+            assert save(mut Fake {}, item)?.0 == says
+        }
+    }
+}

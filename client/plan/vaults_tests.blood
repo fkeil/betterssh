@@ -1,0 +1,33 @@
+namespace bssh.plan
+
+priv fn vault_line(line: str) -> str {
+    let .Some(c) = read_vault_arguments([w.clone() for w in std.text.split(line, " ") if w.len() > 0]) else { return "-" }
+    let call = match c.call { .Add => "add", .List => "list", .Test => "test", .Remove => "remove", .Favourite => "favourite", .Keygen => "keygen", .Save(w) => "save ${w.shown()}" }
+    "$call|${c.word}|${c.to}|${c.name}|${c.account}|${std.text.join(c.targets, ",")}|${if c.stdin { "stdin" } else { "" }}${if c.none { "none" } else { "" }}${if c.verbose { "v" } else { "" }}"
+}
+test "bssh vault" {
+    for (line, want) in [("add", "add||||||"), ("list -v", "list||||||v"), ("test", "test||||||"), ("test lab", "test|lab|||||"), ("remove lab", "remove|lab|||||"), ("favourite lab", "favourite|lab|||||"), ("favourite --none", "favourite||||||none"),
+        ("save key ~/.ssh/id --to lab --target a@b --target=c@d:23 --name x", "save SSH key|~/.ssh/id|lab|x||a@b,c@d:23|"), ("save password --stdin --to lab --target a@b", "save password||lab|||a@b|stdin"),
+        ("save api gh --account ci --target https://x", "save API key|gh|||ci|https://x|"), ("keygen --name x", "keygen|||x|||"), ("keygen x", "keygen|x|||||"),
+        ("", "-"), ("save", "-"), ("save key", "-"), ("save thing x", "-"), ("remove", "-"), ("remove a b", "-"), ("test a b", "-"), ("favourite", "-"), ("favourite a --none", "-"), ("list --to x", "-"), ("save key a --stdin", "-"), ("keygen a --name b", "-"),
+        ("save password --password x", "-"), ("add --to", "-"), ("save password --to=", "-"), ("keygen --account x", "-"), ("scan", "-")] {
+        assert vault_line(line) == want
+    }
+}
+
+test "a key in a vault belongs to a login" {
+    let hosts = "version = 1\n[host.web1]\naddress = \"10.0.0.1\"\nuser = \"anna\"\nauth = \"key\"\ncredential = \"infisical://lab/p/e/K\"\n"
+    let all: Map<str, str> = Map.new()
+    all.insert("/own/hosts.toml", hosts.clone())
+    all.insert("/broken/hosts.toml", "version = 1\n[host.x\n")
+    provide { Files(all) } {
+        for (words, own, want) in [("anna@10.0.0.1", "/own", "infisical://lab/p/e/K"), ("-o hostname=10.0.0.1 -l anna web1", "/own", "infisical://lab/p/e/K"), ("-o IdentitiesOnly=yes anna@10.0.0.1", "/own", "infisical://lab/p/e/K"),
+            ("-i /broken/hosts.toml -o IdentitiesOnly=yes anna@10.0.0.1", "/own", ""), ("10.0.0.1", "/own", ""), ("-p 23 anna@10.0.0.1", "/own", ""), ("anna@web1", "/own", ""), ("anna@10.0.0.1", "", ""), ("anna@10.0.0.1", "/none", ""), ("anna@10.0.0.1", "/broken", "")] {
+            let me = me()
+            me.own = own.clone()
+            let c = connect(words)?
+            let s = c.options.settle(c.host, me)?
+            assert std.text.join([i.path.clone() for i in s.identities if i.made], " ") == want && s.warnings.len() == (if own == "/broken" { 1 } else { 0 })
+        }
+    }
+}

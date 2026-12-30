@@ -1,0 +1,98 @@
+/// `bssh vault ...` (docs/vaults.md section 7.9), and the keys in vaults that belong to a login (section 9).
+namespace bssh.plan
+
+@derive(Copy)
+pub enum VaultCall { Add, List, Test, Remove, Favourite, Save(vault.base.What), Keygen }
+pub struct VaultCommand {
+    pub call: VaultCall
+    /// The vault, the file or the name that stands behind the command, or nothing.
+    pub word: str = ""
+    /// `--to`, `--name` and `--account`
+    pub to: str = ""
+    pub name: str = ""
+    pub account: str = ""
+    /// `--target`: as typed.
+    pub targets: Vec<str> = []
+    pub stdin: bool = false
+    /// `favourite --none`
+    pub none: bool = false
+    pub verbose: bool = false
+}
+
+pub const VAULT_USAGE: str = """
+    usage: bssh vault add
+           bssh vault list
+           bssh vault test [vault]
+           bssh vault remove vault
+           bssh vault favourite vault | --none
+           bssh vault save key file [--to vault] [--target user@host[:port]] [--name name]
+           bssh vault save password [name] [--to vault] [--target user@host[:port]] [--stdin]
+           bssh vault save api [name] [--to vault] [--target https://service] [--account name] [--stdin]
+           bssh vault keygen [name] [--to vault] [--target user@host[:port]]
+    """
+
+/// What follows `bssh vault`. `.None`: it makes no sense.
+pub fn read_vault_arguments(args: Vec<str>) -> Option<VaultCommand> {
+    let words: Vec<str> = []
+    let c = VaultCommand { call: .List }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") || a == "-" { words.push(a); continue }
+        if a == "-v" { c.verbose = true; continue }
+        if a == "--stdin" { c.stdin = true; continue }
+        if a == "--none" { c.none = true; continue }
+        let (option, value) = (a.clone(), "")
+        match try std.text.find(a, "=") {
+            .Ok(n) => { value = a[n + 1..a.len()].clone(); option = a[0..n].clone() }
+            .Err(_) => {
+                if i == args.len() { return .None }
+                value = args[i].clone()
+                i += 1
+            }
+        }
+        if value.len() == 0 { return .None }
+        match option { "--to" => { c.to = value }, "--name" => { c.name = value }, "--account" => { c.account = value }, "--target" => c.targets.push(value), _ => { return .None } }
+    }
+    if words.len() == 0 { return .None }
+    let at: u64 = 1
+    // How many words may follow, and how many have to.
+    let (most, least): (u64, u64) = match words[0] {
+        "add" => { c.call = .Add; (0, 0) }
+        "list" => (0, 0),
+        "test" => { c.call = .Test; (1, 0) }
+        "remove" => { c.call = .Remove; (1, 1) }
+        "favourite" | "favorite" => { c.call = .Favourite; if c.none { (0, 0) } else { (1, 1) } }
+        "keygen" => { c.call = .Keygen; (1, 0) }
+        "save" => {
+            if words.len() < 2 { return .None }
+            at = 2
+            match words[1] { "key" => { c.call = .Save(.Key); (1, 1) }, "password" => { c.call = .Save(.Password); (1, 0) }, "api" => { c.call = .Save(.ApiKey); (1, 0) }, _ => { return .None } }
+        }
+        _ => { return .None }
+    }
+    if words.len() - at > most || words.len() - at < least { return .None }
+    if words.len() > at { c.word = words[at].clone() }
+    let saves = c.call is .Save(_) | .Keygen
+    if !saves && (c.to.len() > 0 || c.name.len() > 0 || c.targets.len() > 0) { return .None }
+    if (c.stdin && !(c.call is .Save(.Password) | .Save(.ApiKey))) || (c.account.len() > 0 && !(c.call is .Save(.ApiKey))) || (c.none && !(c.call is .Favourite)) { return .None }
+    // Both would be its name.
+    if c.name.len() > 0 && c.word.len() > 0 && !(c.call is .Save(.Key)) { return .None }
+    .Some(c)
+}
+
+/// The key in a vault that was saved for exactly this login, if there is one. Nobody asks a vault for that.
+priv fn vault_key(dir: str, user: str, host: str, port: u16, mut warnings: Vec<str>) -> Option<str> needs { Place } {
+    if dir.len() == 0 { return .None }
+    let file = "$dir/${vault.base.HOSTS_FILE}"
+    match Place.read(file, true) {
+        .Bytes(b) => match try vault.base.key_for(b, user, host, port) {
+            .Ok(.Some(id)) => .Some(id.text()),
+            .Ok(.None) => .None,
+            .Err(e) => { warnings.push("${e.text}. Until that is put right, bssh does not know which keys are in vaults."); .None }
+        }
+        .Missing => .None,
+        _ => { warnings.push("$file is not used, because others may write to it or it cannot be read. So bssh does not know which keys are in vaults."); .None }
+    }
+}

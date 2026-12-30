@@ -12,13 +12,15 @@ pub fn request(u: vault.base.Url, a: vault.base.Ask, token: [u8], body: [u8]) ->
     // One of these in the wrong place would begin another line, or another request.
     let lines = [c for c in std.bytes.of_str(head) if c == '\n'].len()
     let wanted: u64 = 6 + a.headers.len() + (if body.len() > 0 || a.method != "GET" { 2 } else { 0 })
-    if lines != wanted || !std.bytes.of_str("${a.path}${u.prefix}").all({ c => c > ' ' && c < 0x7f }) || !token.all({ c => c > ' ' && c < 0x7f }) { fail vault.base.trouble(.Protocol, "internal error (request)") }
+    if lines != wanted || !std.bytes.of_str("${a.path}${u.prefix}").all({ c => c > ' ' && c < 0x7f }) { fail vault.base.trouble(.Protocol, "internal error (request)") }
+    if !token.all({ c => c > ' ' && c < 0x7f }) { fail vault.base.trouble(.Protocol, "the server gave a token at the login that cannot be sent back") }
     let out = vault.base.Secret.new(head.len() + token.len() + body.len() + 40)
     let ok = out.push(head) && (token.len() == 0 || (out.push("Authorization: Bearer ") && out.push(token) && out.push("\r\n"))) && out.push("\r\n") && out.push(body)
     if !ok { out.close(); fail vault.base.trouble(.LimitExceeded, "internal error (request)") }
     move out
 }
 
+@derive(Copy)
 priv enum Part { Head, Length(u64), ToTheEnd, ChunkSize, Chunk(u64), ChunkEnd, Trailer, Done }
 /// Reads an answer piece by piece.
 pub linear struct Answer {

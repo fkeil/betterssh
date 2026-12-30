@@ -125,14 +125,14 @@ pub fn Vault.find(mut v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> 
         .None => [],
     }
 }
-/// Whether the login may look into its folder, without reading a secret. Returns what to tell the user.
+/// Whether the login may look into its folder, without reading a secret. Returns what else to tell the user, as a sentence with a blank in front.
 pub fn Vault.probe(mut v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
     let r = v.send("GET", v.own_folder(), "", "&viewSecretValue=false", "", net)?
     defer r.close()
-    if r.status == 404 { return "the folder ${v.p.path} is not there yet and is made with the first secret" }
+    if r.status == 404 { return " The folder ${v.p.path} is not there yet, and is made with the first secret." }
     if r.status != 200 { fail vault.base.refused(r, "Looking into ${v.p.path} of the environment ${v.p.env}", "", false) }
     if vault.base.field(r.body.bytes(), "secrets") is .None { fail vault.base.trouble(.Protocol, "the answer is not that of Infisical") }
-    if v.old { "the server is an older one, with version 3 of the addresses" } else { "" }
+    if v.old { " It is an older server, which bssh talks to in the older way." } else { "" }
 }
 
 /// JavaScript's trim() takes these away at both ends, and the server applies it to every value.

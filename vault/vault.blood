@@ -1,0 +1,116 @@
+/// An open vault. `net` is as in vault/base/net.blood.
+namespace vault
+
+/// One of the two has one in it. An enum would not let them change anything of their own.
+pub linear struct Vault { priv infisical: Vec<vault.infisical.Vault>, priv vaultwarden: Vec<vault.vaultwarden.Vault> }
+
+/// Logs in. `secrets` are those of [[vault.base.Profile.needs]], in that order.
+pub fn Vault.open(p: vault.base.Profile, secrets: Vec<vault.base.Secret>, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    if secrets.len_linear() != p.needs().len() { fail vault.base.trouble(.CredentialUnavailable, "The login of \"${p.name}\" is not complete") }
+    match p.kind {
+        .Infisical => {
+            let x = vault.infisical.Vault.open(p, secrets[0].bytes(), net)?
+            let v = Vault { infisical: Vec.new_linear<vault.infisical.Vault>(), vaultwarden: Vec.new_linear<vault.vaultwarden.Vault>() }
+            v.infisical.push_linear(move x)
+            move v
+        }
+        .Vaultwarden => {
+            let x = vault.vaultwarden.Vault.open(p, secrets[0].bytes(), secrets[1].bytes(), net)?
+            let v = Vault { infisical: Vec.new_linear<vault.infisical.Vault>(), vaultwarden: Vec.new_linear<vault.vaultwarden.Vault>() }
+            v.vaultwarden.push_linear(move x)
+            move v
+        }
+        _ => fail vault.base.trouble(.UnsupportedProvider, "This version of bssh cannot use a vault of the type ${p.kind.scheme()}"),
+    }
+}
+pub fn Vault.close(move v: Vault) needs { crypto.Sys } {
+    let Vault { infisical, vaultwarden } = move v
+    infisical.drain_with { move x => x.close() }
+    vaultwarden.drain_with { move x => x.close() }
+}
+pub fn Vault.kind(v: Vault) -> vault.base.Kind { if v.is_infisical() { .Infisical } else { .Vaultwarden } }
+priv fn Vault.is_infisical(v: Vault) -> bool { v.infisical.len_linear() > 0 }
+
+pub fn Vault.read(mut v: Vault, id: vault.base.ResourceId, what: vault.base.What, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Found
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    if v.is_infisical() { v.infisical[0].read(id, net)? } else { v.vaultwarden[0].read(id, what, net)? }
+}
+/// Everything with this name.
+pub fn Vault.find(mut v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vec<vault.base.Seen>
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    if v.is_infisical() { v.infisical[0].find(name, net)? } else { v.vaultwarden[0].find(name, net)? }
+}
+/// Reads a little, and says what works. Writes nothing.
+pub fn Vault.probe(mut v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    if v.is_infisical() { v.infisical[0].probe(net)? } else { v.vaultwarden[0].probe(net)? }
+}
+/// Only for what this run of bssh has made, or after a question.
+pub fn Vault.delete(mut v: Vault, id: vault.base.ResourceId, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } {
+    if v.is_infisical() { v.infisical[0].delete(id, net)? } else { v.vaultwarden[0].delete(id, net)? }
+}
+priv fn Vault.create(mut v: Vault, name: str, n: vault.base.NewItem, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    if v.is_infisical() { v.infisical[0].create(name, n, net)? } else { v.vaultwarden[0].create(name, n, net)? }
+}
+
+/// Saves something new under a name that is free, fetches it again and compares. `left`: where something of it stayed in the vault although this
+/// failed. `passphrase`: for a key file that stays encrypted in the vault.
+pub fn Vault.save(mut v: Vault, name: str, n: vault.base.NewItem, passphrase: Option<[u8]>, mut left: Option<vault.base.ResourceId>,
+    net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId needs { crypto.Sys } fails { vault.base.Error }
+{
+    left = .None
+    n.check()?
+    vault.base.check_name(v.kind(), name)?
+    if v.find(name, net)?.len() > 0 { fail vault.base.trouble(.AlreadyExists, "There is something with the name \"${vault.base.harmless(name, 200)}\" in the vault already") }
+    let id = v.create_once(name, n, net)?
+    left = .Some(id.clone())
+    v.compare(id, n, passphrase, net)?
+    left = .None
+    id
+}
+/// Creates it, and if the answer got lost, looks whether it is there: two of them would be worse than one that takes a moment longer.
+priv fn Vault.create_once(mut v: Vault, name: str, n: vault.base.NewItem, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    let (why, text) = match try v.create(name, n, net) { .Ok(id) => { return id }, .Err(e) => (e.why, e.text) }
+    if !(why is .Timeout | .Network | .ServerError | .Protocol | .Tls) { fail vault.base.trouble(why, text) }
+    match try v.find(name, net) {
+        .Ok(all) if all.len() == 1 => all[0].id.clone(),
+        .Ok(all) if all.len() == 0 => fail vault.base.trouble(why, text),
+        _ => fail vault.base.trouble(why, "$text. Nobody can tell whether \"${vault.base.harmless(name, 200)}\" is in the vault now"),
+    }
+}
+priv fn Vault.compare(mut v: Vault, id: vault.base.ResourceId, n: vault.base.NewItem, passphrase: Option<[u8]>,
+    net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error }
+{
+    let f = v.read(id, n.what, net) catch { e => fail vault.base.trouble(.VerifyFailed, "It cannot be read back from the vault. ${e.text}") }
+    let r = try same_as(f, n, passphrase)
+    f.close()
+    r?
+}
+/// Whether what came back is what was sent.
+priv fn same_as(f: vault.base.Found, n: vault.base.NewItem, passphrase: Option<[u8]>) needs { crypto.Sys } fails { vault.base.Error } {
+    let got = f.secret.bytes()
+    if got.len() != n.secret.len() || !crypto.ct_eq(got, n.secret) { fail vault.base.trouble(.VerifyFailed, "The vault gives back something else than what was saved") }
+    for t in n.targets { if !f.targets.contains(t.uri()) { fail vault.base.trouble(.VerifyFailed, "The vault does not give back what the ${n.what.shown()} is for") } }
+    if n.what != .Key { return }
+    if f.public.len() > 0 && f.public != n.public { fail vault.base.trouble(.VerifyFailed, "The vault gives back another public key") }
+    if !signs(got, passphrase, n.public) { fail vault.base.trouble(.VerifyFailed, "The key that the vault gives back does not work") }
+}
+/// Whether the private key makes signatures that fit the public one.
+priv fn signs(file: [u8], passphrase: Option<[u8]>, line: str) -> bool needs { crypto.Sys } {
+    let words = std.text.split(line, " ")
+    if words.len() != 2 { return false }
+    let .Ok(public) = try keys.PublicKey.from_text(words[0], words[1]) else { return false }
+    let .Ok(k) = try keys.PrivateKey.parse(file, passphrase) else { return false }
+    let asked: [u8; 32] = [0u8; 32]
+    let alg: keys.SigAlg = match public.kind() { .Ed25519 => .Ed25519, .EcdsaP256 => .EcdsaP256, .EcdsaP384 => .EcdsaP384, .EcdsaP521 => .EcdsaP521, .Rsa => .RsaSha512 }
+    let signature: Option<Vec<u8>> = if (try crypto.random(mut asked)).is_ok() { try k.sign(alg, asked) } else { .None }
+    k.close()
+    match signature { .Some(s) => (try public.verify(alg, asked, s)).is_ok(), .None => false }
+}

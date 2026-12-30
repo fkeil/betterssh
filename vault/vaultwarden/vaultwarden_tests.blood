@@ -148,7 +148,7 @@ test "items are found by their names" {
         let n = Script { answers: [(200, good.clone()), (200, list.clone())] }
         assert run(mut n, .Find("My key")) == ""
         let p = Script { answers: [(200, good.clone()), (200, list.clone())] }
-        assert run(mut p, .Look) == "1 of 4 items cannot be read by this version of bssh"
+        assert run(mut p, .Look) == " This version of bssh cannot read 1 of the 4 items."
         let e = Script { answers: [(200, good.clone()), (200, "{}")] }
         assert run(mut e, .Find("my key")).starts_with("Why.Protocol")
     }

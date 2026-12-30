@@ -64,6 +64,7 @@ pub const USAGE: str = """
            bssh sessions [option ...] destination
            bssh attach [option ...] destination [session]
            bssh key add [option ...] destination
+           bssh vault add | list | test | remove | favourite | save | keygen
     """
 
 /// `name` is how the program was called, `args` what follows it.

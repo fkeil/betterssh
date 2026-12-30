@@ -220,7 +220,7 @@ priv fn Vault.if_named(v: Vault, item: [u8], name: str) -> Option<vault.base.See
     let uuid = vault.base.text_of(item, "id", 100) ?? ""
     if is && is_uuid(uuid) { .Some(vault.base.Seen { id: v.id(uuid), targets }) } else { .None }
 }
-/// Whether the items can be read. Returns what to tell the user.
+/// Whether the items can be read. Returns what else to tell the user, as a sentence with a blank in front.
 pub fn Vault.probe(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
     let r = v.items(net)?
     defer r.close()
@@ -234,7 +234,7 @@ pub fn Vault.probe(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.b
             true
         })
     }
-    if bad > 0 { "$bad of $all items cannot be read by this version of bssh" } else { "" }
+    if bad > 0 { " This version of bssh cannot read $bad of the $all items." } else { "" }
 }
 
 /// Saves something new. Names are not unique, so look for one before.

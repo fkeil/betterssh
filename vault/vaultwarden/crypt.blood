@@ -10,6 +10,7 @@ priv fn broken(what: str) -> vault.base.Error { vault.base.trouble(.IntegrityFai
 priv fn inner(e: crypto.Error) -> vault.base.Error { vault.base.trouble(.Io, "internal error ($e)") }
 
 /// How the master password becomes a key. The numbers come from the server.
+@derive(Copy)
 pub struct Kdf { pub argon2: bool, pub rounds: u64, pub mib: u64, pub lanes: u64 }
 /// Neither so weak that somebody could have made it so, nor so strong that the computer stands still. Bitwarden's clients draw the same lines.
 priv fn check_kdf(k: Kdf) fails { vault.base.Error } {
