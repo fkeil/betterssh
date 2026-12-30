@@ -93,7 +93,9 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   The page of the vaults (Tab) was checked there as well: a test, a new vault, the favourite and a removal as `bssh vault ...` in the
   same window, Ctrl-C at the question of a vault, and the inverted row with 16 colours and with none; a KeePass file on the page,
   `bssh vault link` and `bssh vault scan` from there, and the password of a host in the form. With the vaults' second stage in the
-  same program, `cockpit.py`, `focus.py`, `vault.py` and `saved.py` ran there whole, four cases at a time: 19, 8, 22 and 12 cases, all good.
+  same program, `cockpit.py`, `focus.py`, `vault.py` and `saved.py` ran there whole, four cases at a time: 19, 8, 22 and 15 cases.
+  All were good but one, once: after the first test of a vault the page did not come back within ten seconds of Enter. The same four
+  cases passed six more times, and that step a hundred times, alone and in four windows at once, so the cause is not known.
   The window's title: on the Arm laptop the tab was still called `bssh` after the list. The list names the window no more on Windows.
   Tried in the pseudo console with a copy that asked the console for its title (`GetConsoleTitleW`) and set it again: the console passes a
   title on to the terminal when it paints next, only the last one, and never the one that it began with. So neither that title nor an
