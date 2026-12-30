@@ -1716,7 +1716,7 @@ The client first checks with `SO_PEERCRED` that the other end belongs to root or
 | Step | From | Bytes |
 | --- | --- | --- |
 | 1 | server | A greeting of 41 bytes: `"BSSHLOC1"`, `answer u8`, 32 bytes. Answer 0: go on, and the 32 bytes are a fresh secret. 1 NO_LOGIN, 2 NOT_ALLOWED, 3 BUSY: the 32 bytes are zero and the connection ends. |
-| 2 | both | The protocol of this document in the state after a login, with ChaCha20-Poly1305 and the traffic secrets `Label(secret, "c local", "", 32)` and `Label(secret, "s local", "", 32)` (§4.3 has `Label`); the same with `"local id"` takes the place of the transcript hash in the `session_id`. The server's first frame is `AuthSuccess` with `max_channels` 0 and no flags. There is no hello, no host key, no login and no resume. |
+| 2 | both | The protocol of this document in the state after a login, with ChaCha20-Poly1305 and the traffic secrets `Label(secret, "c local", "", 32)` and `Label(secret, "s local", "", 32)` (§4.5); the same with `"local id"` takes the place of the transcript hash in the `session_id`. The server's first frame is `AuthSuccess` with `max_channels` 0 and no flags. There is no hello, no host key, no login and no resume. |
 
 The encryption protects nothing here that the kernel does not protect already. It is there so that both sides have one
 protocol and not two: the session process gets a connection like any other (§8.8.4), and lists, attaching, windows, history and detaching are those of
