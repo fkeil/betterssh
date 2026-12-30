@@ -655,7 +655,8 @@ def a_question_while_somebody_types():
         t.send(answer + "\r")
         # The answer was right the first time, and the shell has every key.
         t.send("\r").expect("typed2echo typed2\r\n").expect("$ ")
-        equal(t.out.decode().count(question), 2, t.out.decode())
+        # A Windows console paints the usual page again when it comes back from the other one.
+        equal(t.out.decode().count(question) in ((2, 3) if "FAR_PORT" in os.environ else (2,)), True, t.out.decode())
         t.send("exit 3\r").end(3)
 
     # It knows no keys.
