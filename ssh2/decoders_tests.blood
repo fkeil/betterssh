@@ -1,0 +1,251 @@
+/// Every message the engine can read, cut at every length, with a byte too many, and with every byte changed. None may
+/// trap, none may be taken for whole, and none may count as a failure of this side.
+namespace ssh2
+
+/// The state in which a message is read.
+@derive(Copy, Eq, Show)
+priv enum Place { Service, Request, Answers, Connected, Init, Share, Reply, Asked(Asked), Questions }
+
+/// Puts the engine into that state, whatever the message before did to it.
+priv fn put(mut c: Conn, at: Place, init: Vec<u8>) needs { crypto.Sys } fails { crypto.Error } {
+    c.tx.buf.clear()
+    c.tx.at = 0
+    c.bye.clear()
+    c.due = .None
+    c.alive = 3
+    c.login.extensions = 0
+    c.login.named = false
+    c.login.failures = 0
+    c.login.passwords = 0
+    c.login.requests = 0
+    c.login.done = at == .Connected
+    c.login.questions = if at == .Answers { .Some(2) } else { .None }
+    c.login.phase = match at { .Service => .Service, .Answers => .Answers, _ => .Request }
+    if at is .Asked(a) { c.login.asked = a }
+    c.kex.busy = false
+    if at == .Init || at == .Share || at == .Reply {
+        c.kex.step = match at { .Init => .Init, .Share => .Share, _ => .Reply }
+        c.kex.own_init = init.clone()
+        c.kex.rounds = 0
+        if at == .Reply {
+            let old = std.mem.replace(mut c.kex.private, .Some(crypto.Ephemeral.from_private(.X25519, Vec.filled<u8>(32, 7))?))
+            if move old is .Some(o) { o.close() }
+        }
+    }
+    c.channels = [
+        Channel { life: .Open, session: true, room: 1000, credit: 1000, most: 1000, asked: [.Shell] },
+        Channel { life: .Open, room: 1000, credit: 1000, most: 1000 },
+        Channel { life: .Asked, room: 1000 },
+    ]
+}
+
+/// `loose`: a byte too many, or too few at the end, does not matter.
+priv fn abuse(mut c: Conn, at: Place, m: Vec<u8>, loose: bool) needs { crypto.Sys, std.test.Asserts } fails { crypto.Error } {
+    let init = c.kex.own_init.clone()
+    put(mut c, at, init)?
+    let whole = attempt(mut c, m)
+    // A reply is signed for another share, see [[put]].
+    if !(whole is .None || (at == .Reply && whole == .Some(.HostKey)) || (loose && whole is .Some(.Disconnected { .. }))) { let _ = dbg((m[0], whole)); assert false }
+    if !loose {
+        for cut in 1..m.len() {
+            put(mut c, at, init)?
+            let got = attempt(mut c, m.view_of()[0..cut])
+            if got != .Some(.Protocol) { let _ = dbg((m[0], cut, got)); assert false }
+        }
+        put(mut c, at, init)?
+        let more = m.clone()
+        more.push(0)
+        let got = attempt(mut c, more)
+        if got != .Some(.Protocol) { let _ = dbg((m[0], m.len(), got)); assert false }
+    }
+    for i in 1..m.len() {
+        for how in 0u64..4 {
+            let bad = m.clone()
+            bad[i] = match how { 0 => bad[i] ^ 1, 1 => bad[i] ^ 0x80, 2 => 0, _ => 0xff }
+            put(mut c, at, init)?
+            let got = attempt(mut c, bad)
+            if got == .Some(.Backend) || got == .Some(.Misuse) || got == .Some(.Corrupt) { let _ = dbg((m[0], i, got)); assert false }
+        }
+    }
+    put(mut c, at, init)?
+}
+priv fn attempt(mut c: Conn, p: [u8]) -> Option<Error> needs { crypto.Sys } { match move (try dispatch(mut c, p)) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn channel_ask(kind: str, rest: Vec<u8>) -> Vec<u8> { msg(CHANNEL_REQUEST, [n32(0), st(kind), b"\x01", rest.clone()]) }
+
+test "messages a server reads" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let host = d.host_keys[0].public().blob().to_vec()
+        let blob = d.host_keys[2].public().blob().to_vec()
+        let signed = msg(1, [st("ecdsa-sha2-nistp256"), st(blob)])
+        abuse(mut d.s, .Service, msg(SERVICE_REQUEST, [st("ssh-userauth")]), false)?
+        abuse(mut d.s, .Request, msg(EXT_INFO, [n32(2), st("ext-info-in-auth@openssh.com"), st("0"), st("x"), st("")]), false)?
+        abuse(mut d.s, .Request, request_for("ann", "ssh-connection", "none", []), false)?
+        abuse(mut d.s, .Request, request_for("ann", "ssh-connection", "password", msg(0, [st("secret")])), false)?
+        abuse(mut d.s, .Request, request_for("ann", "ssh-connection", "password", msg(1, [st("secret"), st("new")])), false)?
+        abuse(mut d.s, .Request, msg(USERAUTH_REQUEST, [st("ann"), st("ssh-connection"), st("keyboard-interactive"), st(""), st("pam")]), false)?
+        abuse(mut d.s, .Request, request_for("ann", "ssh-connection", "publickey", msg(0, [st("ecdsa-sha2-nistp256"), st(blob)])), false)?
+        let sig = d.host_keys[2].sign(.EcdsaP256, "something")?
+        let with_sig = signed.clone()
+        with_sig.push_bytes(st(sig))
+        abuse(mut d.s, .Request, request_for("ann", "ssh-connection", "publickey", with_sig), false)?
+        let bound = signed.clone()
+        bound.push_bytes(st(host))
+        bound.push_bytes(st(sig))
+        abuse(mut d.s, .Request, request_for("ann", "ssh-connection", "publickey-hostbound-v00@openssh.com", bound), false)?
+        abuse(mut d.s, .Answers, msg(INFO_RESPONSE, [n32(2), st("one"), st("")]), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_OPEN, [st("session"), n32(5), n32(100), n32(100)]), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_OPEN, [st("direct-tcpip"), n32(5), n32(100), n32(100), st("host"), n32(80), st("::1"), n32(9)]), false)?
+        abuse(mut d.s, .Connected, msg(WINDOW_ADJUST, [n32(0), n32(5)]), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_DATA, [n32(0), st("data")]), false)?
+        abuse(mut d.s, .Connected, msg(EXTENDED_DATA, [n32(0), n32(1), st("data")]), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_EOF, [n32(0)]), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_CLOSE, [n32(0)]), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_REQUEST, [n32(0), st("pty-req"), b"\x01", st("xterm"), n32(80), n32(24), n32(0), n32(0), st("\x01\x02")]), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_REQUEST, [n32(0), st("env"), b"\x00", st("LANG"), st("C")]), false)?
+        abuse(mut d.s, .Connected, channel_ask("shell", []), false)?
+        abuse(mut d.s, .Connected, channel_ask("exec", st("ls")), false)?
+        abuse(mut d.s, .Connected, channel_ask("subsystem", st("sftp")), false)?
+        abuse(mut d.s, .Connected, msg(CHANNEL_REQUEST, [n32(0), st("window-change"), b"\x00", n32(80), n32(24), n32(0), n32(0)]), false)?
+        abuse(mut d.s, .Connected, channel_ask("signal", st("INT")), false)?
+        abuse(mut d.s, .Connected, msg(GLOBAL_REQUEST, [st("keepalive@openssh.com"), b"\x01"]), true)?
+        abuse(mut d.s, .Connected, msg(DISCONNECT, [n32(11), st("bye"), st("")]), true)?
+    }
+}
+
+test "messages a client reads" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        d.c.login.alg = b"ssh-ed25519"
+        d.c.login.blob = b"blob"
+        abuse(mut d.c, .Asked(.Nothing), server_extensions(d.s), false)?
+        abuse(mut d.c, .Asked(.Service), msg(SERVICE_ACCEPT, [st("ssh-userauth")]), false)?
+        abuse(mut d.c, .Asked(.Nothing), msg(USERAUTH_BANNER, [st("hello"), st("")]), false)?
+        abuse(mut d.c, .Asked(.Key), msg(USERAUTH_FAILURE, [st("publickey,password"), b"\x01"]), false)?
+        abuse(mut d.c, .Asked(.Key), msg(USERAUTH_SUCCESS, []), false)?
+        abuse(mut d.c, .Asked(.Query), msg(USERAUTH_60, [st("ssh-ed25519"), st("blob")]), false)?
+        abuse(mut d.c, .Asked(.Password), msg(USERAUTH_60, [st("change"), st("")]), false)?
+        abuse(mut d.c, .Asked(.Dialog), msg(USERAUTH_60, [st("name"), st("do"), st(""), n32(2), st("Password: "), b"\x00", st("Code: "), b"\x01"]), false)?
+        abuse(mut d.c, .Connected, msg(OPEN_CONFIRMATION, [n32(2), n32(5), n32(100), n32(100)]), false)?
+        abuse(mut d.c, .Connected, msg(OPEN_FAILURE, [n32(2), n32(1), st("no"), st("")]), false)?
+        abuse(mut d.c, .Connected, msg(CHANNEL_REQUEST, [n32(0), st("exit-status"), b"\x00", n32(3)]), false)?
+        abuse(mut d.c, .Connected, msg(CHANNEL_REQUEST, [n32(0), st("exit-signal"), b"\x00", st("TERM"), b"\x00", st("text"), st("")]), false)?
+        abuse(mut d.c, .Connected, msg(CHANNEL_SUCCESS, [n32(0)]), false)?
+        abuse(mut d.c, .Connected, msg(EXTENDED_DATA, [n32(0), n32(1), st("data")]), false)?
+        abuse(mut d.c, .Connected, msg(CHANNEL_OPEN, [st("x11"), n32(5), n32(100), n32(100)]), true)?
+        abuse(mut d.c, .Connected, msg(REQUEST_FAILURE, []), true)?
+    }
+}
+
+test "the messages of a key exchange" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for kex in [Kex.Curve25519, .Group14, .NistP256] {
+            let o = standard()
+            o.client.kex = [kex]
+            // Shorter lists make shorter work; every field is still there.
+            o.client.ciphers = [.Aes256Gcm]
+            o.server.ciphers = [.Aes256Gcm, .Aes128Ctr]
+            let d = at_kexinit(move o)?
+            defer close_duo(move d)
+            send_first(mut d)?
+            let ours = d.c.kex.own_init.clone()
+            let theirs = d.s.kex.own_init.clone()
+            if kex == .Curve25519 {
+                // Number 1, as after the first packet; without it the strict rules would hide everything else.
+                d.s.rx.count.seq = 1
+                abuse(mut d.s, .Init, ours, false)?
+                d.c.rx.count.seq = 1
+                abuse(mut d.c, .Init, theirs, false)?
+                d.s.kex.own_init = theirs.clone()
+                d.c.kex.own_init = ours.clone()
+                d.s.rx.count.seq = 0
+                d.c.rx.count.seq = 0
+                d.s.tx.buf.clear()
+                continue
+            }
+            assert carry(mut d.c, mut d.s, 100000)
+            assert d.s.next()? is .None
+            let share = Vec.filled<u8>(kex_group(kex).client_share_len(), 0)
+            let e = crypto.Ephemeral.generate(kex_group(kex))?
+            defer e.close()
+            e.public(mut share)?
+            let m = message(KEX_FIRST, 600)
+            push_share(mut m, kex, share)
+            // Cuts and additions; what a changed share does is in the attack tests.
+            for cut in 1..m.len() { put(mut d.s, .Share, theirs)?; assert attempt(mut d.s, m.view_of()[0..cut]) == .Some(.Protocol) }
+            put(mut d.s, .Share, theirs)?
+            m.push(0)
+            assert attempt(mut d.s, m) == .Some(.Protocol)
+        }
+        // The answer, with a signature that could be right.
+        let o = standard()
+        o.client.kex = [.Curve25519]
+        let d = at_kexinit(move o)?
+        defer close_duo(move d)
+        at_signature(mut d)?
+        d.s.host_signature(d.host_keys[0].sign(.Ed25519, d.s.kex.hash)?)?
+        let m = msg(KEX_REPLY, [st(d.host_keys[0].public().blob()), st(d.s.kex.share), st(d.host_keys[0].sign(.Ed25519, d.s.kex.hash)?)])
+        abuse(mut d.c, .Reply, m, false)?
+    }
+}
+
+test "keys and signatures of users" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let all = test_keys()?
+        defer std.Vec.drain_with(move all) { move k => k.close() }
+        let samples: Vec<(keys.UserAlg, Vec<u8>)> = []
+        for i in 0..all.len_linear() {
+            let alg: keys.SigAlg = match all[i].public().kind() { .Ed25519 => .Ed25519, .EcdsaP256 => .EcdsaP256, .EcdsaP384 => .EcdsaP384, .EcdsaP521 => .EcdsaP521, .Rsa => .RsaSha512 }
+            samples.push((.Plain(alg), all[i].public().blob().to_vec()))
+        }
+        for line in std.text.split(std.sys.Fs.read_text("keys/testdata/security_keys.txt")?, "\n") {
+            let f = std.text.split(line, "|")
+            if f.len() == 4 { samples.push((if f[0] == "ed25519_sk" { .SkEd25519 } else { .SkEcdsa }, std.enc.hex_decode_vec(f[1])?)) }
+        }
+        for (alg, blob) in samples {
+            assert keys.UserKey.from_blob(blob)?.fits(alg)
+            for cut in 0..blob.len() { assert (try keys.UserKey.from_blob(blob.view_of()[0..cut])) is .Err(_) }
+            let more = blob.clone()
+            more.push(0)
+            assert (try keys.UserKey.from_blob(more)) is .Err(_)
+            for i in 0..blob.len() {
+                let bad = blob.clone()
+                bad[i] = bad[i] ^ 0x80
+                // A changed key may still look like one, but never works.
+                if (try keys.UserKey.from_blob(bad)) is .Ok(k) { assert (try k.verify(alg, "", "nonsense")) is .Err(.BadSignature) }
+            }
+        }
+    }
+}
+
+test "noise" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let x: u64 = 88172645463325252
+        let none: Vec<u8> = []
+        for round in 0u64..20000 {
+            let m: Vec<u8> = []
+            let n = 1 + round % 60
+            while m.len() < n {
+                x = x ^ (x << 13)
+                x = x ^ (x >> 7)
+                x = x ^ (x << 17)
+                // Mostly small numbers, which look like lengths.
+                m.push(if x & 0x300 != 0 { (x & 7).to_u8() } else { (x >> 20).to_u8() })
+            }
+            let types: [u8; 20] = [1, 5, 6, 7, 50, 51, 53, 60, 61, 80, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99]
+            m[0] = types[x % 20]
+            let at: Place = match round % 6 { 0 => .Request, 1 => .Answers, 2 => .Asked(.Dialog), 3 => .Asked(.Query), _ => .Connected }
+            put(mut d.s, at, none)?
+            put(mut d.c, at, none)?
+            assert attempt(mut d.s, m) != .Some(.Backend) && attempt(mut d.c, m) != .Some(.Backend)
+        }
+    }
+}

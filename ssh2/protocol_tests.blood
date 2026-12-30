@@ -1,0 +1,391 @@
+/// The ordinary rules: version lines, guesses, login steps, limits of time and number, new keys at awkward moments, channels.
+namespace ssh2
+
+/// Feeds the lines to a new client and says how it went.
+priv fn client_hears(lines: [u8], refuse_native: bool) -> str needs { crypto.Sys } fails { Error } {
+    let c = Conn.client(ClientOptions { version: "SSH-2.0-x", user: "ann", algorithms: Algorithms.standard(), refuse_native }, 0)?
+    defer c.close()
+    let _ = c.feed(lines)
+    match move (try c.next()) {
+        .Ok(_) => if c.peer_line.len() > 0 { "ok ${std.text.from_utf8_lossy(c.peer_line)}" } else { "more" }
+        .Err(e) => if c.output().len() == 0 { "$e" } else { "it spoke" }
+    }
+}
+test "version lines, and what may come before them" {
+    provide { crypto.Sys } {
+        let long = std.text.repeat("x", 246)
+        for (lines, want) in [
+            ("SSH-2.0-OpenSSH_10.2\r\n", "ok SSH-2.0-OpenSSH_10.2"), ("SSH-2.0-a b c\n", "ok SSH-2.0-a b c"), ("SSH-1.99-old\r\n", "ok SSH-1.99-old"),
+            ("hello\r\nworld\nSSH-2.0-a\r\n", "ok SSH-2.0-a"), ("SSH-2.0-a", "more"), ("", "more"), ("\n\nSSH-2.0-a\r\n", "ok SSH-2.0-a"),
+            ("SSH-1.5-old\r\n", "Error.Version"), ("SSH-2.0-\r\n", "Error.Version"), ("SSH-2.0- x\r\n", "Error.Version"), ("SSH-2.1-a\r\n", "Error.Version"),
+            ("SSH-2.0-a\x07\r\n", "Error.Version"), ("SSH-2.0-a\rb\r\n", "Error.Version"), ("SSH-2.0-é\r\n", "Error.Version"),
+            ("SSH-2.0-${long[0..245]}\r\n", "ok SSH-2.0-${long[0..245]}"), ("SSH-2.0-$long\r\n", "Error.Version"), ("$long$long", "Error.Version"),
+            ("${std.text.repeat("a\n", 32)}SSH-2.0-a\r\n", "ok SSH-2.0-a"), ("${std.text.repeat("a\n", 33)}SSH-2.0-a\r\n", "Error.Version"),
+            ("${std.text.repeat("${long[0..200]}\n", 21)}SSH-2.0-a\r\n", "Error.Version"),
+        ] {
+            let got = client_hears(lines, false)?
+            if got != want { let _ = dbg(got.clone()); assert got == want }
+        }
+        // A server takes nothing before the client's line.
+        for (lines, fine) in [("SSH-2.0-a\r\n", true), ("x\r\nSSH-2.0-a\r\n", false), ("GET / HTTP/1.1\r\n", false), ("SSH-1.99-a\r\n", false)] {
+            let s = Conn.server(ServerOptions { version: "SSH-2.0-x", host_keys: [keys.PublicKey.from_blob(ed_blob())?], algorithms: Algorithms.standard(), methods: Methods {} }, 0)?
+            defer s.close()
+            let _ = s.feed(lines)
+            assert (try s.next()) is .Ok(_) == fine
+        }
+        for own in ["", "SSH-2.0-", "SSH-1.99-a", "SSH-2.0-a\r\nx", long] {
+            let made = try Conn.client(ClientOptions { version: own.clone(), user: "ann", algorithms: Algorithms.standard() }, 0)
+            match move made { .Ok(c) => { c.close(); assert false }, .Err(e) => { assert e == .Version } }
+        }
+    }
+}
+priv fn ed_blob() -> Vec<u8> { let b = st("ssh-ed25519"); keys.push_string(mut b, Vec.filled<u8>(32, 7)); b }
+
+test "mode auto: a server that offers the native protocol is not spoken to" {
+    provide { crypto.Sys } {
+        for (line, native) in [
+            ("SSH-2.0-bssh_1 native=1", true), ("SSH-2.0-bssh_1 native=2,1", true), ("SSH-2.0-bssh_1 x native=1 y", true), ("SSH-2.0-bssh_1  native=1", true),
+            ("SSH-2.0-bssh_1", false), ("SSH-2.0-bssh_1 native=", false), ("SSH-2.0-bssh_1 native=2", false), ("SSH-2.0-bssh_1 native=11", false),
+            ("SSH-2.0-native=1", false), ("SSH-2.0-bssh_1 xnative=1", false),
+        ] {
+            assert client_hears("$line\r\n", true)? == (if native { "Error.Native" } else { "ok $line" })
+            assert client_hears("$line\r\n", false)? == "ok $line"
+        }
+        // The token counts in the version line only.
+        assert client_hears("native=1\r\nSSH-2.0-x\r\n", true)? == "ok SSH-2.0-x"
+        assert client_hears("x\r\nSSH-2.0-x native=1\r\n", true)? == "Error.Native"
+    }
+}
+
+test "nothing in common, and nothing to offer" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for how in 0u64..4 {
+            let o = standard()
+            let need: Need = match how {
+                0 => { o.client.kex = [.Group14]; o.server.kex = [.Curve25519]; .Kex }
+                1 => { o.client.host_keys = [.Ed25519]; o.server.host_keys = [.RsaSha512]; .HostKey }
+                2 => { o.client.ciphers = [.Aes128Ctr]; o.server.ciphers = [.Aes256Gcm]; .Cipher }
+                _ => { o.client.ciphers = [.Aes128Ctr]; o.client.macs = [.Sha256]; o.server.macs = [.Sha512]; .Mac }
+            }
+            let d = new_duo(move o)?
+            defer close_duo(move d)
+            talk(mut d)?
+            assert s_failed(d, .NoCommon(need)) || c_failed(d, .NoCommon(need))
+            // Both can see it, or one hears it from the other.
+            assert d.c_error is .Some(.NoCommon(_)) || c_failed(d, .Disconnected { reason: 3 })
+            assert d.s_error is .Some(.NoCommon(_)) || s_failed(d, .Disconnected { reason: 3 })
+            let empty = Algorithms.standard()
+            match need { .Kex => { empty.kex = [] }, .HostKey => { empty.host_keys = [] }, .Cipher => { empty.ciphers = [] }, _ => { empty.macs = [] } }
+            let made = try Conn.client(ClientOptions { version: "SSH-2.0-x", user: "ann", algorithms: empty }, 0)
+            match move made { .Ok(c) => { c.close(); assert false }, .Err(e) => { assert e == .NoCommon(need) } }
+        }
+    }
+}
+
+test "a guessed key exchange message is used or skipped" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for right in [true, false] {
+            let o = standard()
+            if !right { o.server.kex = [.NistP256] }
+            let d = at_kexinit(move o)?
+            defer close_duo(move d)
+            // first_kex_packet_follows, on the wire and in the hash.
+            let n = d.c.kex.own_init.len()
+            d.c.kex.own_init[n - 5] = 1
+            let at = std.bytes.find(d.c.tx.buf.view_of(), 0, d.c.tx.buf.len(), d.c.kex.own_init.view_of()[0..n - 5])
+            d.c.tx.buf.set(at + n - 5, 1)
+            if right {
+                // The client's own share is the guess: it goes out before the server's KEXINIT has come.
+                talk(mut d)?
+            } else {
+                inject(mut d.c, msg(KEX_FIRST, [st("a share of another method")]))?
+                talk(mut d)?
+            }
+            assert d.s_error is .None && d.c_error is .None && std.text.contains(heard(mut d), "LoginReady")
+        }
+    }
+}
+
+test "login: queries, partial success, dialogs, and the limits" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let _ = heard(mut d)
+        let blob = d.host_keys[0].public().blob().to_vec()
+        assert d.c.server_takes(.Plain(.Ed25519)) == .Some(true) && d.c.login.host_bound
+        d.c.login_none()?
+        talk(mut d)?
+        expect(mut d, "c LoginFailed false true true true")
+        d.s.banner("hello")?
+        talk(mut d)?
+        expect(mut d, "c Banner")
+        assert std.bytes.eq(d.c_data, "hello")
+        d.c.query_key(.Plain(.Ed25519), blob)?
+        assert (try d.c.login_none()) is .Err(.Misuse)
+        talk(mut d)?
+        d.s.accept_login()?
+        talk(mut d)?
+        expect(mut d, "s Key ann ssh-ed25519 query; c KeyWelcome")
+        assert !d.s.login.done
+        d.c.login_key(.Plain(.Ed25519), blob, d.host_keys[0].sign(.Ed25519, d.c.key_message(.Plain(.Ed25519), blob)?)?)?
+        talk(mut d)?
+        d.s.partial_login(Methods { interactive: true })?
+        talk(mut d)?
+        expect(mut d, "s Key ann ssh-ed25519 valid; c LoginFailed true false false true")
+        // A method that is not in the list any more.
+        d.c.login_password("x")?
+        talk(mut d)?
+        expect(mut d, "c LoginFailed false false false true")
+        d.c.login_interactive()?
+        talk(mut d)?
+        d.s.ask("name", "text", [Prompt { text: b"Code: ", echo: true }, Prompt { text: b"More: ", echo: false }])?
+        talk(mut d)?
+        expect(mut d, "s Dialog ann; c Questions 2")
+        assert (try d.c.answer([b"1"])) is .Err(.Misuse)
+        d.c.answer([b"123", b""])?
+        talk(mut d)?
+        expect(mut d, "s Answers 2")
+        assert std.bytes.eq(d.s.answer_at(0), "123") && d.s.answer_at(1).len() == 0 && d.s.answer_at(2).len() == 0
+        d.s.ask("", "", [])?
+        assert d.s.answer_at(0).len() == 0
+        talk(mut d)?
+        d.c.answer([])?
+        talk(mut d)?
+        d.s.accept_login()?
+        talk(mut d)?
+        expect(mut d, "c Questions 0; s Answers 0; c LoggedIn")
+        // RFC 4252 section 5.1: more requests are ignored.
+        inject(mut d.c, request_for("bob", "ssh-connection", "none", []))?
+        talk(mut d)?
+        assert d.s_error is .None
+    }
+}
+
+/// Wrong passwords or keys until the server has enough; returns how many it answered.
+priv fn attempts(what: str) -> u64 needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let d = new_duo(standard())?
+    defer close_duo(move d)
+    talk(mut d)?
+    let blob = d.host_keys[0].public().blob().to_vec()
+    let n: u64 = 0
+    while n < 100 {
+        if what == "password" { d.c.login_password("wrong")? } else if what == "empty" { d.c.login_password("")? } else if what == "dialog" { d.c.login_interactive()? }
+        else if what == "none" { d.c.login_none()? } else { d.c.query_key(.Plain(.Ed25519), blob)? }
+        talk(mut d)?
+        if has_trial(d.s) { if what == "welcome" { d.s.accept_login()? } else { let _ = try d.s.refuse_login() } }
+        // The refusal that was one too many shows at the next call.
+        talk(mut d)?
+        if s_failed(d, .TooMany) { assert d.c_error == .Some(.Disconnected { reason: 14 }); return n }
+        n += 1
+    }
+    n
+}
+test "attempts are counted" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        // The sixth refusal ends the connection; the first `none` is free; passwords have three tries.
+        assert attempts("query")? == 5 && attempts("none")? == 6
+        assert attempts("password")? == 3 && attempts("empty")? == 3 && attempts("dialog")? == 3
+        // Even welcome questions end somewhere.
+        assert attempts("welcome")? == MAX_REQUESTS.to_u64()
+    }
+}
+
+test "a password change is refused, and one that is asked for ends the attempt" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let _ = heard(mut d)
+        d.c.login.asked = .Password
+        inject(mut d.c, request_for("ann", "ssh-connection", "password", msg(1, [st("old"), st("new")])))?
+        talk(mut d)?
+        expect(mut d, "c LoginFailed false true true true")
+        d.c.login_password("old")?
+        talk(mut d)?
+        inject(mut d.s, msg(USERAUTH_60, [st("change it"), st("")]))?
+        talk(mut d)?
+        expect(mut d, "s Password ann; c PasswordExpired")
+    }
+}
+
+test "time limits, and new keys by time and by bytes" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        // Nothing arrives at all.
+        let o = standard()
+        o.limits.login_ms = 50000
+        let d = new_duo(move o)?
+        defer close_duo(move d)
+        assert d.s.deadline() == .Some(51000) && d.c.deadline() == .Some(121000)
+        d.s.tick(50999)?
+        assert (try d.s.tick(51000)) is .Err(.Timeout) && (try d.s.next()) is .Err(.Timeout) && d.s.deadline() is .None
+        // A slow user has no limit on the client's side, the server's has one.
+        let e = new_duo(standard())?
+        defer close_duo(move e)
+        talk(mut e)?
+        assert e.c.deadline() is .None && e.s.deadline() == .Some(121000)
+        login(mut e)?
+        assert e.c.deadline() == .Some(3601000)
+        let before = e.c.kex.hash.clone()
+        e.c.tick(3600999)?
+        assert e.c.kex.step == .Idle
+        e.c.tick(3601000)?
+        assert e.c.kex.step == .Init && e.c.deadline() == .Some(3721000)
+        talk(mut e)?
+        assert e.c.kex.step == .Idle && e.c.kex.hash != before
+        // A peer that never finishes new keys.
+        e.c.rekey()?
+        assert (try e.c.tick(3601000 + 120000)) is .Err(.Timeout)
+        // By bytes, from either side, while data flows.
+        for by_server in [false, true] {
+            let f = new_duo(standard())?
+            defer close_duo(move f)
+            if by_server { f.s.limits.rekey_bytes = 100000 } else { f.c.limits.rekey_bytes = 100000 }
+            login(mut f)?
+            let ch = session(mut f)?
+            f.s_data.clear()
+            let sent: u64 = 0
+            let hashes: Vec<Vec<u8>> = []
+            while sent < 1000000 {
+                sent += f.c.send_data(ch, false, Vec.filled<u8>(30000, 5))?
+                talk(mut f)?
+                if hashes.len() == 0 || hashes[hashes.len() - 1] != f.c.kex.hash { hashes.push(f.c.kex.hash.clone()) }
+            }
+            assert f.s_data.len() == sent && hashes.len() >= 8 && f.c_error is .None && f.s_error is .None
+        }
+    }
+}
+
+test "during new keys nothing else is sent, and nothing is lost" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        let ch = session(mut d)?
+        let _ = heard(mut d)
+        // Both start at once, with data and requests on their way.
+        assert d.s.send_data(ch, false, "before")? == 6
+        d.c.rekey()?
+        d.s.rekey()?
+        let waiting = queued(d.c.tx)
+        d.c.signal(ch, "INT")?
+        d.c.keepalive()?
+        d.c.resize(ch, Size { cols: 1, rows: 2 })?
+        d.s.send_exit(ch, 3)?
+        assert d.c.room(ch) == 0 && d.c.send_data(ch, false, "x")? == 0
+        assert queued(d.c.tx) == waiting && d.c.held.len() > 0
+        talk(mut d)?
+        assert d.c.held.len() == 0 && d.c.room(ch) > 0
+        expect(mut d, "c Data 0 false; c Exited 0 3; s Signal 0 INT; s Resize 0 1x2; c Alive")
+        // What waits has a bound.
+        d.c.rekey()?
+        let last: Option<Error> = .None
+        for i in 0u64..100 { if (try d.c.set_env(ch, "X", Vec.filled<u8>(10000, 1))) is .Err(e) { last = .Some(e); break } }
+        assert last == .Some(.Protocol)
+    }
+}
+
+test "channels: refusals, many at once, forwarding, and the end" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let o = standard()
+        o.limits.channels = 3
+        let d = new_duo(move o)?
+        defer close_duo(move d)
+        login(mut d)?
+        let _ = heard(mut d)
+        let a = d.c.open_session()?
+        let b = d.c.open_tcp("example.org", 80, "127.0.0.1", 5000)?
+        let e = d.c.open_session()?
+        assert (try d.c.open_session()) is .Err(.Misuse)
+        talk(mut d)?
+        expect(mut d, "s OpenSession 0; s OpenTcp 1 example.org:80 127.0.0.1:5000; s OpenSession 2")
+        d.s.accept_channel(b)?
+        d.s.refuse_channel(e, 2)?
+        assert (try d.s.accept_channel(e)) is .Err(.Misuse)
+        d.s.accept_channel(a)?
+        talk(mut d)?
+        expect(mut d, "c Opened 1; c OpenRefused 2 2; c Opened 0")
+        // Requests the server's caller never sees, and one it does not answer.
+        for (kind, rest) in [("x11-req", "abc"), ("auth-agent-req@openssh.com", ""), ("nonsense", "")] {
+            d.c.channels[0].asked.push(.Shell)
+            inject(mut d.c, msg(CHANNEL_REQUEST, [n32(0), st(kind), b"\x01", std.bytes.of_str(rest)]))?
+            talk(mut d)?
+            expect(mut d, "c Reply 0 Request.Shell false")
+        }
+        d.c.start_shell(a)?
+        assert carry(mut d.c, mut d.s, 1000) && d.s.next()? is .Some(.Shell { .. }) && d.s.next()? is .None
+        assert (try d.s.reply(true)) is .Err(.Misuse)
+        talk(mut d)?
+        expect(mut d, "c Reply 0 Request.Shell false")
+        // One command for each session.
+        d.c.start_exec(a, "one")?
+        talk(mut d)?
+        d.s.reply(true)?
+        d.c.start_exec(a, "two")?
+        d.c.request_pty(a, "xterm", Size { cols: 80, rows: 24 }, "\x00")?
+        talk(mut d)?
+        expect(mut d, "s Exec 0 one; c Reply 0 Request.Exec true; c Reply 0 Request.Exec false; c Reply 0 Request.Pty false")
+        // A connection has no commands.
+        assert (try d.c.start_shell(b)) is .Err(.Misuse) && (try d.s.send_exit(b, 0)) is .Err(.Misuse)
+        // Unknown kinds, and a server that opens something.
+        d.c.channels[2].life = .Asked
+        inject(mut d.c, msg(CHANNEL_OPEN, [st("x11"), n32(2), n32(1), n32(1), st("more")]))?
+        inject(mut d.s, msg(CHANNEL_OPEN, [st("forwarded-tcpip"), n32(2), n32(1), n32(1)]))?
+        d.s.channels[2].life = .Asked
+        talk(mut d)?
+        expect(mut d, "c OpenRefused 2 3; s OpenRefused 2 1")
+        inject(mut d.c, msg(GLOBAL_REQUEST, [st("tcpip-forward"), b"\x01", st(""), n32(0)]))?
+        d.c.alive = 1
+        talk(mut d)?
+        expect(mut d, "c Alive")
+        // Both close at once; numbers come back.
+        d.c.close_channel(b)?
+        d.s.close_channel(b)?
+        assert d.c.room(b) == 0 && (try d.c.send_eof(b)) is .Err(.Misuse)
+        talk(mut d)?
+        expect(mut d, "s Closed 1; c Closed 1")
+        assert d.c.open_session()? == 1
+        // A goodbye with a text.
+        d.s.disconnect(11, "see you")
+        talk(mut d)?
+        assert d.c_error == .Some(.Disconnected { reason: 11 }) && std.bytes.eq(d.c.farewell(), "see you")
+        assert (try d.c.open_session()) is .Err(.Misuse)
+    }
+}
+
+test "a peer that asks without reading cannot fill the memory" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        d.s.sent(d.s.output().len())
+        let flood = msg(GLOBAL_REQUEST, [st("x"), b"\x01"])
+        let taken: u64 = 0
+        for i in 0u64..2000 {
+            for j in 0u64..100 { inject(mut d.c, flood)? }
+            let out = d.c.output().to_vec()
+            let n = d.s.feed(out)
+            d.c.sent(n)
+            taken += n
+            assert d.s.next()? is .None
+            if n == 0 { break }
+        }
+        assert d.s.output().len() < STALL + 1000 && d.s.rx.buf.cap() < 4 * MAX_PACKET && taken < 2000000
+    }
+}
+
+test "the agent's session binding" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        assert d.c.session_bind() is .None
+        talk(mut d)?
+        let .Some(m) = d.c.session_bind() else { fail Error.Protocol }
+        let at: u64 = 1
+        assert m[0] == 27 && std.bytes.eq(take_string(m, mut at)?, "session-bind@openssh.com")
+        let host = keys.PublicKey.from_blob(take_string(m, mut at)?)?
+        let id = take_string(m, mut at)?
+        host.verify(.Ed25519, id, take_string(m, mut at)?)?
+        assert std.bytes.eq(id, d.s.session_id()) && !take_bool(m, mut at)? && at == m.len() && d.s.session_bind() is .None
+    }
+}

@@ -1,0 +1,7 @@
+/// For tests only: a whole SSH-2 connection in memory, which `smoke` runs on every system and `memtest` searches for what it
+/// leaves behind.
+Package {
+    name: "ssh2pair"
+    caps: []
+    deps: [Dep { name: "ssh2", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+}

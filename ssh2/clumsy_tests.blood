@@ -1,0 +1,250 @@
+/// Both sides under calls in a random order: input in the middle of a decision, decisions nobody asked for, data looked at
+/// late, channels that are gone, odd messages. Calls may fail, but nothing may trap, and a model knows what the caller
+/// must see.
+namespace ssh2
+
+priv struct Model {
+    /// What the client sent last.
+    word: Vec<u8> = []
+    replies: Vec<Vec<u8>> = []
+    /// What `data` and `answer_at` must show now.
+    c_shown: Vec<u8> = []
+    s_shown: Vec<u8> = []
+    answers: Vec<Vec<u8>> = []
+    /// Whether the step on the table counts, how many the server called right, and whether it said yes to one.
+    proven: bool = false
+    steps: u64 = 0
+    allowed: bool = false
+    to_sign: Option<(keys.SigAlg, Vec<u8>)> = .None
+    logged_in: u64 = 0
+    looks: u64 = 0
+}
+
+priv fn rnd(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+/// Bytes that count up, so that a piece of something else shows.
+priv fn counting(from: u64, n: u64) -> Vec<u8> { [((from + i) % 251).to_u8() for i in 0..n] }
+priv fn is_counting(d: [u8]) -> bool {
+    for i in 1..d.len() { if d[i].to_u64() != (d[i - 1].to_u64() + 1) % 251 { return false } }
+    true
+}
+
+/// Input arrives, whether or not it is a good moment.
+priv fn arrive(mut from: Conn, mut to: Conn, chunk: u64, mut shown: Vec<u8>) needs { crypto.Sys, std.test.Asserts } {
+    let closed = to.over is .Some(_) || to.is_deciding()
+    let out = from.output()
+    let n = to.feed(out[0..std.num.min(out.len(), chunk)])
+    from.sent(n)
+    if closed { assert n == 0 } else { shown.clear() }
+}
+
+priv fn server_looks(mut d: Duo, mut m: Model, r: u64) needs { crypto.Sys, std.test.Asserts } {
+    let waits = d.s.is_deciding()
+    let got: Option<Event> = match move (try d.s.next()) { .Ok(e) => e, .Err(e) => { assert d.s.over == .Some(e); .None } }
+    if waits { assert got is .None; m.looks += 1; return }
+    m.s_shown = d.s.data().to_vec()
+    let .Some(e) = move got else { return }
+    match e {
+        .SignHost { alg, hash } => { m.to_sign = .Some((alg, hash)) }
+        .Key { proof, .. } => { m.proven = if proof is .Some(p) { p.valid } else { false } }
+        .Password { .. } => { assert std.bytes.eq(m.s_shown, m.word); m.proven = true }
+        .Dialog { .. } => { m.proven = true }
+        .Answers { count } => { assert count == m.replies.len(); m.answers = m.replies.clone(); m.proven = true }
+        .OpenSession { ch } | .OpenTcp { ch, .. } => { if r % 5 < 3 { let _ = try d.s.accept_channel(ch) } else if r % 5 == 3 { let _ = try d.s.refuse_channel(ch, 2) } }
+        .Pty { .. } | .Env { .. } | .Shell { .. } | .Exec { .. } | .Subsystem { .. } => { if r % 5 < 3 { let _ = try d.s.reply(r % 5 != 0) } }
+        .Data { ch, .. } => {
+            assert is_counting(m.s_shown)
+            if r % 5 < 4 { let _ = try d.s.consumed(ch, m.s_shown.len() + (if r % 5 == 3 { 1 } else { 0 })) }
+        }
+        _ => {}
+    }
+}
+priv fn client_looks(mut d: Duo, mut m: Model, r: u64) needs { crypto.Sys, std.test.Asserts } {
+    let waits = d.c.is_deciding()
+    let got: Option<Event> = match move (try d.c.next()) { .Ok(e) => e, .Err(e) => { assert d.c.over == .Some(e); .None } }
+    if waits { assert got is .None; m.looks += 1; return }
+    m.c_shown = d.c.data().to_vec()
+    let .Some(e) = move got else { return }
+    match e {
+        .Questions { prompts, .. } => {
+            let all = [counting(r >> i, (r >> (8 + i)) % 300) for i in 0..prompts.len() + (if r % 9 == 0 { 1u64 } else { 0 })]
+            if (try d.c.answer(all)) is .Ok(_) { m.replies = all }
+        }
+        .LoggedIn => { m.logged_in += 1; let _ = try d.c.open_session() }
+        .Opened { ch } => {
+            if r % 5 == 0 { let _ = try d.c.start_shell(ch) }
+            if r % 5 == 1 { let _ = try d.c.start_exec(ch, "run") }
+            if r % 5 == 2 { let _ = try d.c.request_pty(ch, "xterm", Size { cols: 80, rows: 24 }, "") }
+        }
+        .Data { ch, .. } => {
+            assert is_counting(m.c_shown)
+            if r % 5 < 4 { let _ = try d.c.consumed(ch, m.c_shown.len() + (if r % 5 == 3 { 7 } else { 0 })) }
+        }
+        _ => {}
+    }
+}
+
+priv fn client_asks(mut d: Duo, mut m: Model, r: u64) needs { crypto.Sys } fails { keys.Error } {
+    let blob = d.host_keys[0].public().blob().to_vec()
+    match r % 8 {
+        0 => { let _ = try d.c.login_none() }
+        1 => { let _ = try d.c.query_key(.Plain(.Ed25519), blob) }
+        2 | 3 => {
+            if move (try d.c.key_message(.Plain(.Ed25519), blob)) is .Ok(text) {
+                if r % 8 == 3 { text.push(0) }
+                let _ = try d.c.login_key(.Plain(.Ed25519), blob, d.host_keys[0].sign(.Ed25519, text)?)
+            }
+        }
+        4 | 5 => {
+            let word = counting(r >> 8, 1 + (r >> 16) % 200)
+            if (try d.c.login_password(word)) is .Ok(_) { m.word = word }
+        }
+        _ => { let _ = try d.c.login_interactive() }
+    }
+}
+
+/// The server's caller decides at last, or without having been asked.
+priv fn server_decides(mut d: Duo, mut m: Model, r: u64) needs { crypto.Sys, std.test.Asserts } fails { keys.Error } {
+    if m.to_sign is .Some((alg, hash)) {
+        let i = d.host_keys.find_index { k => k.public().kind() == alg.kind() } ?? 0
+        let _ = try d.s.host_signature(if r % 97 == 0 { b"garbage".to_vec() } else { d.host_keys[i].sign(alg, hash)? })
+        m.to_sign = .None
+        return
+    }
+    let asked = has_trial(d.s)
+    let how = r % 8
+    if how == 7 { let _ = try d.s.waive_touch(); return }
+    let done = match how {
+        0 | 1 => try d.s.refuse_login(),
+        2 | 3 => try d.s.partial_login(Methods { publickey: true, password: true, interactive: true }),
+        4 => try d.s.accept_login(),
+        _ => try d.s.ask("name", "", [Prompt { text: b"a", echo: false } for i in 0..r / 8 % 4]),
+    }
+    if !asked { assert done is .Err(.Misuse); return }
+    if done is .Err(_) { return }
+    if m.proven && (how == 2 || how == 3) { m.steps += 1 }
+    if m.proven && how == 4 { m.allowed = true }
+    m.s_shown.clear()
+    m.answers.clear()
+}
+
+/// Calls for channels that may be there.
+priv fn use_channels(mut d: Duo, r: u64) needs { crypto.Sys, std.test.Asserts } {
+    let ch = ((r >> 8) % 6).to_u32()
+    let n = (r >> 16) % 9000
+    let size = Size { cols: 1, rows: 1 }
+    match r % 16 {
+        0 => { let _ = try d.c.open_session() }
+        1 => { let _ = try d.c.open_tcp("host", 80, "from", 1) }
+        2 | 3 => { let room = d.c.room(ch); assert (try d.c.send_data(ch, false, counting(r % 251, n))) == .Ok(std.num.min(room, n)) }
+        4 | 5 => { let room = d.s.room(ch); assert (try d.s.send_data(ch, r & 1 == 0, counting(r % 251, 10 * n))) == .Ok(std.num.min(room, 10 * n)) }
+        6 => { let _ = if n % 2 == 0 { try d.c.send_eof(ch) } else { try d.s.send_eof(ch) } }
+        7 => { let _ = if n % 2 == 0 { try d.c.close_channel(ch) } else { try d.s.close_channel(ch) } }
+        8 => { let _ = try d.c.start_exec(ch, "x"); let _ = try d.c.set_env(ch, "A", "b"); let _ = try d.c.resize(ch, size); let _ = try d.c.signal(ch, "INT") }
+        9 => { let _ = try d.s.send_exit(ch, 1); let _ = try d.s.send_exit_signal(ch, "KILL", false) }
+        10 => { let _ = try d.c.consumed(ch, n); let _ = try d.s.consumed(ch, n) }
+        11 => { let _ = if n % 2 == 0 { try d.c.rekey() } else { try d.s.rekey() } }
+        12 => { let _ = try d.c.keepalive(); let _ = try d.s.keepalive() }
+        13 => { let _ = try d.s.accept_channel(ch); let _ = try d.s.reply(true) }
+        14 => { let _ = try d.s.refuse_channel(ch, 1); let _ = try d.s.reply(false) }
+        _ => { let _ = try d.s.banner("hello"); let _ = try d.c.answer([b"nobody asked"]) }
+    }
+}
+
+/// A message with fields that look right, for a channel that may be there.
+priv fn odd_message(r: u64) -> Vec<u8> {
+    let ch = n32(((r >> 8) % 6).to_u32())
+    let small = n32(((r >> 16) % 5).to_u32())
+    let big = n32(if (r >> 20) & 1 == 0 { 0xffffffff } else { ((r >> 24) % 70000).to_u32() })
+    let text = st(counting(r % 251, (r >> 32) % 300))
+    let kinds: [str; 10] = ["session", "direct-tcpip", "shell", "exec", "env", "pty-req", "window-change", "signal", "exit-status", "subsystem"]
+    let kind = st(kinds[(r >> 40) % 10])
+    match r % 16 {
+        0 | 1 => msg(CHANNEL_OPEN, [st("session"), ch, big, small]),
+        2 => msg(OPEN_CONFIRMATION, [ch.clone(), ch, big, small]),
+        3 => msg(OPEN_FAILURE, [ch, small, text.clone(), text]),
+        4 | 5 => msg(WINDOW_ADJUST, [ch, big]),
+        6 => msg(CHANNEL_DATA, [ch, text]),
+        7 => msg(EXTENDED_DATA, [ch, small, text]),
+        8 => msg(CHANNEL_EOF, [ch]),
+        9 => msg(CHANNEL_CLOSE, [ch]),
+        10 => msg(CHANNEL_REQUEST, [ch, kind, b"\x01", text]),
+        11 => msg(CHANNEL_REQUEST, [ch, kind, b"\x00", small.clone(), small.clone(), small.clone(), small]),
+        12 => msg(GLOBAL_REQUEST, [text, b"\x01"]),
+        13 => msg(USERAUTH_REQUEST, [st("ann"), st("ssh-connection"), kind, text]),
+        14 => msg(CHANNEL_SUCCESS, [ch]),
+        _ => msg(((r >> 44) % 110).to_u8(), [ch, small, text]),
+    }
+}
+
+priv fn check(d: Duo, mut m: Model) needs { std.test.Asserts } {
+    if d.c.over is .Some(_) { m.c_shown.clear() }
+    if d.s.over is .Some(_) { m.s_shown.clear(); m.answers.clear() }
+    assert std.bytes.eq(d.c.data(), m.c_shown) && std.bytes.eq(d.s.data(), m.s_shown)
+    for i in 0..m.answers.len() { assert std.bytes.eq(d.s.answer_at(i), m.answers[i]) }
+    assert d.s.answer_at(m.answers.len()).len() == 0
+    assert d.s.passed().len() == m.steps && (m.allowed || !d.s.login.done) && (m.allowed || !d.c.login.done)
+    // What a peer can make a side keep.
+    for x in [d.c.rx.buf.cap(), d.s.rx.buf.cap()] { assert x < 4 * MAX_PACKET }
+    for x in [d.c.held.len(), d.s.held.len()] { assert x <= FULL + 16 }
+    for x in [queued(d.c.tx), queued(d.s.tx)] { assert x <= STALL + 2 * MAX_DATA }
+    assert d.c.channels.len() <= 4 && d.s.channels.len() <= 4
+    for x in d.c.channels { assert x.room.to_u64() + x.used.to_u64() <= 6000 }
+    for x in d.s.channels { assert x.room.to_u64() + x.used.to_u64() <= 6000 }
+}
+
+/// One connection. With `odd` a peer that is logged in sends strange messages, too.
+priv fn clumsy(mut x: u64, odd: bool) -> Model needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let o = standard()
+    o.limits = Limits { window: 6000, channels: 4, rekey_bytes: 30000, attempts: 30, passwords: 30 }
+    let d = new_duo(move o)?
+    defer close_duo(move d)
+    let m = Model {}
+    let now: u64 = 1000
+    // For a while after the end, too: calls then fail and change nothing.
+    let after: u64 = 0
+    for step in 0u64..3000 {
+        if d.c.over is .Some(_) || d.s.over is .Some(_) { after += 1 }
+        if after > 100 { break }
+        let r = rnd(mut x)
+        let v = r >> 8
+        match r % 64 {
+            k if k < 12 => arrive(mut d.c, mut d.s, 1 + v % 3000, mut m.s_shown),
+            k if k < 24 => arrive(mut d.s, mut d.c, 1 + v % 3000, mut m.c_shown),
+            k if k < 34 => server_looks(mut d, mut m, v),
+            k if k < 44 => client_looks(mut d, mut m, v),
+            k if k < 48 => server_decides(mut d, mut m, v)?,
+            48 | 49 => { let _ = try d.c.accept_host_key() }
+            50 | 51 | 52 => client_asks(mut d, mut m, v)?,
+            53 => { now += v % 1500; let _ = try d.c.tick(now); let _ = try d.s.tick(now) }
+            54 if v % 100 == 0 => { d.s.disconnect(11, "bye") }
+            55 | 56 if odd && d.c.login.done && d.s.login.done => {
+                // Only between key exchanges: at any other time a peer ends the connection with it.
+                if r % 64 == 55 { if !d.c.kex.busy { inject(mut d.c, odd_message(v))? } } else if !d.s.kex.busy { inject(mut d.s, odd_message(v))? }
+            }
+            _ => { if d.c.login.done || v % 8 == 0 { use_channels(mut d, v) } }
+        }
+        check(d, mut m)
+    }
+    m
+}
+
+@tag("fuzz")
+test "callers in a muddle: no trap, no login without a yes, and every byte shown is the right one" (seed: u64) {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let x = seed.wrapping_mul(2654435761) ^ 88172645463325252
+        let logins: u64 = 0
+        let looks: u64 = 0
+        for i in 0u64..12 {
+            let m = clumsy(mut x, i % 2 == 1)?
+            logins += m.logged_in
+            looks += m.looks
+        }
+        // The calls do get somewhere.
+        assert logins > 0 && looks > 100
+    }
+}

@@ -1,0 +1,297 @@
+/// The binary packet protocol (RFC 4253 section 6) in both directions. Packets are built, encrypted, checked and
+/// decrypted in place; once the buffers have their size, nothing is allocated.
+namespace ssh2
+
+/// RFC 4253 section 6.1: everyone must take packets of 35000 bytes. Until the peer has logged in, that is all.
+priv const EARLY_PACKET: u64 = 35000
+/// What OpenSSH takes (PACKET_MAX_SIZE), for commands and environments longer than that.
+priv const MAX_PACKET: u64 = 262144
+/// Section 13 and RFC 4344 section 3.1: new keys long before a packet number repeats, which the ciphers must
+/// never see under one key.
+priv const REKEY_PACKETS: u64 = 1 << 31
+priv const LAST_PACKET: u64 = 1 << 32
+
+/// What protects one direction. `mac` counts only for AES-CTR.
+@derive(Copy, Eq, Show)
+priv struct Suite { cipher: Cipher, mac: Mac }
+
+/// The keys of one direction; at most one of the ciphers is there.
+priv linear struct Guard {
+    chacha: Option<crypto.SshChaCha> = .None
+    gcm: Option<crypto.Aead> = .None
+    nonce: [u8; 12] = [0u8; 12]
+    mac: Option<crypto.Hmac> = .None
+    /// None or one. A `Vec`, because an `Option` lends its content for reading only.
+    ctr: Vec<crypto.Ctr> = Vec.new_linear<crypto.Ctr>()
+    etm: bool = false
+    tag: u64 = 0
+    /// What packets are padded to. OpenSSH counts ChaCha20 as a cipher with blocks of 8.
+    block: u64 = 8
+    /// Bytes in front that the padding does not count, because the length is encrypted apart or not at all.
+    apart: u64 = 0
+}
+
+/// The key material of one direction, cut to length.
+@derive(Copy)
+priv struct Material { iv: [u8], key: [u8], mac: [u8] }
+
+priv fn new_guard(suite: Suite, m: Material, seal: bool) -> Guard needs { crypto.Sys } fails { Error } {
+    try {
+        match suite.cipher {
+            .ChaCha20Poly1305 => Guard { chacha: .Some(crypto.SshChaCha.new(m.key)?), tag: 16, apart: 4 },
+            .Aes256Gcm | .Aes128Gcm => {
+                let alg: crypto.Alg = if suite.cipher == .Aes256Gcm { .Aes256Gcm } else { .Aes128Gcm }
+                let nonce: [u8; 12] = [0u8; 12]
+                for i in 0u64..12 { nonce[i] = m.iv[i] }
+                let key = if seal { crypto.Aead.sealer(alg, m.key)? } else { crypto.Aead.opener(alg, m.key)? }
+                Guard { gcm: .Some(move key), nonce, tag: 16, block: 16, apart: 4 }
+            }
+            .Aes256Ctr | .Aes192Ctr | .Aes128Ctr => {
+                let mac = crypto.Hmac.new(mac_hash(suite.mac), m.mac)?
+                errdefer mac.close()
+                let key = crypto.Ctr.new(m.key, m.iv[0..16])?
+                let ctr: Vec<crypto.Ctr> = Vec.new_linear<crypto.Ctr>()
+                ctr.push_linear(move key)
+                let etm = is_etm(suite.mac)
+                Guard { mac: .Some(move mac), ctr: move ctr, etm, tag: mac_hash(suite.mac).len(), block: 16, apart: if etm { 4 } else { 0 } }
+            }
+        }
+    } catch { _ => fail Error.Backend }
+}
+priv fn close_guard(move g: Guard) needs { crypto.Sys } {
+    let Guard { chacha, gcm, mac, ctr, .. } = move g
+    if move chacha is .Some(k) { k.close() }
+    if move gcm is .Some(k) { k.close() }
+    if move mac is .Some(k) { k.close() }
+    std.Vec.drain_with(move ctr) { move k => k.close() }
+}
+
+/// Checks the tag at the end of `b` and decrypts the rest. For AES-CTR with the MAC inside, `head` bytes are
+/// decrypted already.
+priv fn open_packet(mut g: Guard, seq: u32, mut b: [u8], head: u64) needs { crypto.Sys } fails { crypto.Error } {
+    if g.chacha is .Some(k) { return k.open(seq.to_u64(), mut b)? }
+    if g.gcm is .Some(k) {
+        let aad: [u8; 4] = [0u8; 4]
+        put32(mut aad, 0, be32(b, 0))
+        k.open(g.nonce, aad, mut b[4..])?
+        return count_up(mut g.nonce)
+    }
+    let .Some(mac) = g.mac else { return }
+    let body = b.len() - g.tag
+    if !g.etm { g.ctr[0].apply(mut b[head..body])? }
+    let sum: [u8; 64] = [0u8; 64]
+    let number: [u8; 4] = [0u8; 4]
+    put32(mut number, 0, seq)
+    mac.sign(number, b[0..body], mut sum[0..g.tag])?
+    let good = crypto.ct_eq(sum[0..g.tag], b[body..])
+    // The right tag of a forged packet is nobody's business.
+    crypto.cleanse(mut sum)
+    if !good {
+        crypto.cleanse(mut b)
+        fail crypto.Error.Refused
+    }
+    if g.etm { g.ctr[0].apply(mut b[4..body])? }
+}
+/// Encrypts `b`, which ends with room for the tag.
+priv fn seal_packet(mut g: Guard, seq: u32, mut b: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    if g.chacha is .Some(k) { return k.seal(seq.to_u64(), mut b)? }
+    if g.gcm is .Some(k) {
+        let aad: [u8; 4] = [0u8; 4]
+        put32(mut aad, 0, be32(b, 0))
+        k.seal(g.nonce, aad, mut b[4..])?
+        return count_up(mut g.nonce)
+    }
+    let .Some(mac) = g.mac else { return }
+    let body = b.len() - g.tag
+    let sum: [u8; 64] = [0u8; 64]
+    let number: [u8; 4] = [0u8; 4]
+    put32(mut number, 0, seq)
+    if g.etm { g.ctr[0].apply(mut b[4..body])? }
+    mac.sign(number, b[0..body], mut sum[0..g.tag])?
+    if !g.etm { g.ctr[0].apply(mut b[0..body])? }
+    for i in 0u64..g.tag { b[body + i] = sum[i] }
+}
+
+/// RFC 5647 section 7.1: the last 8 bytes count packets.
+priv fn count_up(mut nonce: [u8; 12]) {
+    let i: u64 = 11
+    while i >= 4 {
+        nonce[i] = nonce[i].wrapping_add(1)
+        if nonce[i] != 0 { return }
+        i -= 1
+    }
+}
+priv fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+priv fn put32(mut b: [u8], at: u64, v: u32) {
+    b[at] = (v >> 24).to_u8()
+    b[at + 1] = (v >> 16).to_u8()
+    b[at + 2] = (v >> 8).to_u8()
+    b[at + 3] = v.to_u8()
+}
+
+/// Packet numbers of one direction. They run on through new keys, unless strict key exchange resets them.
+@derive(Copy)
+priv struct Count {
+    seq: u32 = 0
+    /// Under the present keys.
+    packets: u64 = 0
+    bytes: u64 = 0
+    /// During the first key exchange the number may not wrap (section 13, rule 3).
+    first: bool = true
+}
+priv fn count_packet(mut c: Count, bytes: u64) fails { Error } {
+    c.seq = c.seq.wrapping_add(1)
+    c.packets += 1
+    c.bytes += bytes
+    if (c.seq == 0 && c.first) || c.packets >= LAST_PACKET { fail Error.Protocol }
+}
+priv fn count_keys(mut c: Count, strict: bool) {
+    if strict { c.seq = 0 }
+    c.first = false
+    c.packets = 0
+    c.bytes = 0
+}
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+priv linear struct Reader {
+    buf: std.bytes.Bytes
+    /// Where the next packet starts.
+    at: u64
+    guard: Guard
+    count: Count
+    /// All bytes of the packet at `at`, once its length is known.
+    need: u64
+    /// Largest packet length accepted.
+    limit: u64
+    /// Payloads may hold passwords: wipe each before the next is read.
+    secret: bool
+    last: Span
+}
+
+priv fn new_reader() -> Reader {
+    Reader {
+        buf: std.bytes.Bytes.new(), at: 0, guard: Guard {}, count: Count {}, need: 0, limit: EARLY_PACKET, secret: true,
+        last: Span { from: 0, to: 0 },
+    }
+}
+priv fn close_reader(move r: Reader) needs { crypto.Sys } {
+    let Reader { buf, guard, .. } = move r
+    crypto.cleanse(mut buf.slice_mut(0, buf.len()))
+    close_guard(move guard)
+}
+/// Takes what fits and says how much that was. The buffer holds one largest packet and a little more, and grows
+/// only with bytes that have arrived.
+priv fn take_input(mut r: Reader, d: [u8]) -> u64 needs { crypto.Sys } {
+    forget(mut r)
+    let n = std.num.min(d.len(), r.limit + 4 + 64 - std.num.min(r.limit + 4 + 64, r.buf.len() - r.at))
+    if r.at == r.buf.len() { r.buf.clear(); r.at = 0 }
+    else if r.at > 0 && r.buf.cap() - r.buf.len() < n { r.buf.consume(r.at); r.at = 0 }
+    r.buf.push_bytes(d[0..n])
+    n
+}
+priv fn forget(mut r: Reader) needs { crypto.Sys } {
+    if r.secret && r.last.to > r.last.from { crypto.cleanse(mut r.buf.slice_mut(r.last.from, r.last.to)) }
+    r.last = Span { from: r.at, to: r.at }
+}
+
+/// The payload of the next packet that is complete and genuine. It stays in place until the next call.
+priv fn next_packet(mut r: Reader) -> Option<Span> needs { crypto.Sys } fails { Error } {
+    forget(mut r)
+    let have = r.buf.len() - r.at
+    let at = r.at
+    if r.need == 0 {
+        if have < 4 { return .None }
+        if r.guard.ctr.len_linear() > 0 && !r.guard.etm {
+            // The length is in the first block of the stream, so that block is decrypted ahead of the rest.
+            if have < 16 { return .None }
+            r.guard.ctr[0].apply(mut r.buf.slice_mut(at, at + 16)) catch { _ => fail Error.Backend }
+        }
+        let len = if r.guard.chacha is .Some(k) {
+            k.packet_len(r.count.seq.to_u64(), r.buf.view_range(at, at + 4)) catch { _ => fail Error.Backend }
+        } else { be32(r.buf, at) }
+        // Nothing vouches for the length yet, so only its bounds and its shape count.
+        let n = len.to_u64()
+        if n < 5 || n > r.limit || (n + 4 - r.guard.apart) % r.guard.block != 0 { fail Error.Corrupt }
+        r.need = 4 + n + r.guard.tag
+    }
+    if have < r.need { return .None }
+    let end = at + r.need
+    let body = end - r.guard.tag
+    open_packet(mut r.guard, r.count.seq, mut r.buf.slice_mut(at, end), 16) catch { crypto.Error.Refused => fail Error.Corrupt, _ => fail Error.Backend }
+    count_packet(mut r.count, r.need)?
+    r.at = end
+    r.need = 0
+    let pad = r.buf.byte(at + 4).to_u64()
+    // At least 4 bytes of padding and one of payload.
+    if pad < 4 || pad + 2 > body - at - 4 { fail Error.Protocol }
+    r.last = Span { from: at + 5, to: body - pad }
+    .Some(r.last)
+}
+
+priv linear struct Writer {
+    buf: std.bytes.Bytes
+    /// Everything before it has been handed to the network.
+    at: u64
+    guard: Guard
+    count: Count
+}
+
+priv fn new_writer() -> Writer { Writer { buf: std.bytes.Bytes.new(), at: 0, guard: Guard {}, count: Count {} } }
+priv fn close_writer(move w: Writer) needs { crypto.Sys } {
+    let Writer { guard, .. } = move w
+    close_guard(move guard)
+}
+priv fn queued(w: Writer) -> u64 { w.buf.len() - w.at }
+priv fn mark_sent(mut w: Writer, n: u64) {
+    w.at += std.num.min(n, queued(w))
+    if w.at == w.buf.len() { w.buf.clear(); w.at = 0 }
+}
+/// Makes room first, so that no plaintext is left behind in an old buffer.
+priv fn make_room(mut w: Writer, n: u64) {
+    if w.buf.cap() - w.buf.len() >= n { return }
+    if w.at > 0 { w.buf.consume(w.at); w.at = 0 }
+    w.buf.reserve(n)
+}
+
+/// How much padding goes behind `n` bytes of payload. `shape` as in [[push_packet]].
+priv fn padding(g: Guard, n: u64, shape: u64) -> u64 {
+    let block = std.num.max(shape, g.block)
+    let pad = block - (5 - g.apart + n) % block
+    if pad < 4 { pad + block } else { pad }
+}
+/// All bytes of a packet with `n` bytes of payload.
+priv fn packet_size(g: Guard, n: u64) -> u64 { 5 + n + padding(g, n, 0) + g.tag }
+
+/// Appends one packet with the payload `head` and `tail`. `shape` is what the encrypted part is padded to if that is
+/// more than the cipher asks for: 64 hides the length of a password (OpenSSH's sshpkt_add_padding).
+priv fn push_packet(mut w: Writer, head: [u8], tail: [u8], shape: u64) needs { crypto.Sys } fails { Error } {
+    let n = head.len() + tail.len()
+    let tag = w.guard.tag
+    let pad = padding(w.guard, n, shape)
+    let len = 1 + n + pad
+    make_room(mut w, 4 + len + tag)
+    let at = w.buf.len()
+    let body = at + 4 + len
+    let end = body + tag
+    w.buf.push_u32_be(len.to_u32())
+    w.buf.push_byte(pad.to_u8())
+    w.buf.push_bytes(head)
+    w.buf.push_bytes(tail)
+    w.buf.resize(end, 0)
+    try {
+        crypto.random(mut w.buf.slice_mut(body - pad, body))?
+        seal_packet(mut w.guard, w.count.seq, mut w.buf.slice_mut(at, end))?
+    } catch {
+        _ => {
+            // What is not encrypted must not go out.
+            crypto.cleanse(mut w.buf.slice_mut(at, end))
+            w.buf.truncate(at)
+            fail Error.Backend
+        }
+    }
+    count_packet(mut w.count, end - at)?
+}

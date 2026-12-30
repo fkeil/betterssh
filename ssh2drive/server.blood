@@ -1,0 +1,224 @@
+/// A server with fixed answers: the user keys in `authorized=FILE`, the password in `password=`, or a dialog with that password
+/// and then `code=`. Commands run as this user in `/bin/sh`; the subsystem `sftp` runs `sftp=PROGRAM`.
+/// `second=yes` wants a key and then the code. `alive=yes` asks a silent client twice a second whether it is there.
+namespace ssh2drive
+
+/// A channel with a process or a connection behind it.
+priv struct Task {
+    ch: u32
+    /// Zero for a connection.
+    pid: i32 = 0
+    /// Where data goes to, where it comes from, and stderr. -1 when that is over.
+    fds: [i32; 3] = [-1i32; 3]
+    size: ssh2.Size = ssh2.Size { cols: 80, rows: 24 }
+    terminal: bool = false
+    input: Queue
+    input_over: bool = false
+    said_eof: bool = false
+    done: bool = false
+}
+
+priv fn task_of(tasks: Vec<Task>, ch: u32) -> u64 fails { Wrong } {
+    let .Some(i) = tasks.find_index { t => t.ch == ch } else { fail Wrong.Lost }
+    i
+}
+priv fn end_task(t: Task) needs { Os } {
+    if t.pid > 0 { Os.kill(t.pid, 1) }
+    for fd in t.fds { Os.close(fd) }
+}
+
+priv fn end_all(tasks: Vec<Task>) needs { Os } { for t in tasks { end_task(t) } }
+
+/// One step of a dialog: password first, then the code.
+priv struct Login { authorized: Vec<u8>, password: str, code: str, round: u64 = 0, second: bool }
+
+priv fn decide(mut c: ssh2.Conn, mut l: Login, e: ssh2.Event) needs { crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error } {
+    // The order is the client's choice, so the steps behind it count and not what comes now.
+    let too_early = l.second && !c.passed().any { x => x is .Key(_) }
+    match e {
+        .Key { user, alg, key, proof } => {
+            let from = hostfiles.Login { address: .V4(std.sys.Ipv4Addr.from_bits(0x7f000001)), host: .None, now: 0, allow_environment: false }
+            let grant = try hostfiles.authorize(l.authorized, key, from)
+            if proof is .Some(p) { say("key of $user ${alg.name()} valid ${p.valid} known ${grant is .Ok(_)}") }
+            let .Ok(g) = move grant else { return c.refuse_login()? }
+            if proof is .Some(p) { if !g.accepts(p.presence) { return c.refuse_login()? } }
+            if !g.touch_required { c.waive_touch()? }
+            if l.second && proof is .Some(_) { return c.partial_login(ssh2.Methods { interactive: true })? }
+            c.accept_login()?
+        }
+        .Password { .. } | .Dialog { .. } if too_early => c.refuse_login()?,
+        .Password { .. } => { if std.bytes.eq(c.data(), l.password) { c.accept_login()? } else { c.refuse_login()? } }
+        .Dialog { .. } => {
+            l.round = if l.second { 1 } else { 0 }
+            c.ask("", "Test server", [ssh2.Prompt { text: std.bytes.of_str(if l.second { "Verification code: " } else { "Password: " }), echo: l.second }])?
+        }
+        .Answers { .. } => {
+            let right = std.bytes.eq(c.answer_at(0), if l.round == 0 { l.password } else { l.code })
+            if !right { return c.refuse_login()? }
+            if l.round == 1 || l.code.len() == 0 { return c.accept_login()? }
+            l.round = 1
+            c.ask("", "", [ssh2.Prompt { text: std.bytes.of_str("Verification code: "), echo: true }])?
+        }
+        _ => {}
+    }
+}
+
+priv fn begin(mut c: ssh2.Conn, mut t: Task, command: [u8]) needs { Os, crypto.Sys } fails { ssh2.Error } {
+    let fds: [i32; 3] = [-1i32; 3]
+    t.pid = Os.spawn(command, if t.terminal { 1 } else { 0 }, t.size.cols, t.size.rows, mut fds)
+    t.fds = fds
+    c.reply(t.pid > 0)?
+}
+
+priv fn on_event(mut c: ssh2.Conn, mut tasks: Vec<Task>, mut l: Login, hosts: Vec<keys.PrivateKey>, sftp: str, e: ssh2.Event)
+    needs { Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
+{
+    match e {
+        .SignHost { alg, hash } => {
+            for i in 0..hosts.len_linear() {
+                if hosts[i].public().kind() == alg.kind() { return c.host_signature(sign(hosts[i], alg, hash)?)? }
+            }
+            fail Wrong.Usage
+        }
+        .OpenSession { ch } => { tasks.push(Task { ch, input: new_queue() }); c.accept_channel(ch)? }
+        .OpenTcp { ch, port, .. } => {
+            let fd = Os.connect(port.to_u32())
+            if fd < 0 { return c.refuse_channel(ch, 2)? }
+            tasks.push(Task { ch, fds: [fd, Os.dup(fd), -1], input: new_queue() })
+            c.accept_channel(ch)?
+        }
+        .Pty { ch, size, .. } => {
+            let i = task_of(tasks, ch)?
+            tasks[i].terminal = true
+            tasks[i].size = size
+            c.reply(true)?
+        }
+        .Env { name, .. } => c.reply(name == "LANG")?,
+        .Shell { ch } => { let i = task_of(tasks, ch)?; begin(mut c, mut tasks[i], "")? }
+        .Exec { ch, command } => { let i = task_of(tasks, ch)?; begin(mut c, mut tasks[i], command)? }
+        .Subsystem { ch, name } => {
+            let i = task_of(tasks, ch)?
+            if name == "sftp" && sftp.len() > 0 { begin(mut c, mut tasks[i], sftp)? } else { c.reply(false)? }
+        }
+        .Resize { ch, size } => { let i = task_of(tasks, ch)?; Os.size(tasks[i].fds[0], size.cols, size.rows) }
+        .Signal { ch, name } => {
+            let i = task_of(tasks, ch)?
+            let sig: i32 = match name { "INT" => 2, "TERM" => 15, "KILL" => 9, "USR1" => 10, _ => 0 }
+            if tasks[i].pid > 0 && sig > 0 { Os.kill(tasks[i].pid, sig) }
+        }
+        .Data { ch, .. } => { let i = task_of(tasks, ch)?; tasks[i].input.b.push_bytes(c.data()) }
+        .Eof { ch } => { let i = task_of(tasks, ch)?; tasks[i].input_over = true }
+        .Closed { ch } => { let i = task_of(tasks, ch)?; end_task(tasks[i]); let _ = tasks.remove(i) catch { _ => fail Wrong.Lost } }
+        .Alive => say("the client is alive"),
+        _ => decide(mut c, mut l, e)?
+    }
+}
+
+/// Moves data between the channel and what is behind it.
+priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { Os, crypto.Sys } fails { ssh2.Error } {
+    let tcp = t.pid == 0
+    if t.fds[0] >= 0 {
+        let n: u64 = 0
+        let _ = push_out(mut t.input, t.fds[0], mut n)
+        c.consumed(t.ch, n)?
+        // A terminal has one descriptor for both ways; its end of input is a character, which clients send.
+        if t.input_over && left(t.input) == 0 && !t.terminal {
+            if tcp { Os.shut(t.fds[0]) }
+            Os.close(t.fds[0])
+            t.fds[0] = -1
+        }
+    } else {
+        c.consumed(t.ch, left(t.input))?
+        t.input = new_queue()
+    }
+    for which in 1u64..3 {
+        while t.fds[which] >= 0 && c.room(t.ch) > 0 {
+            let n = Os.read(t.fds[which], mut scratch.slice_mut(0, std.num.min(scratch.len(), c.room(t.ch))))
+            if n == -1 { break }
+            if n <= 0 { Os.close(t.fds[which]); t.fds[which] = -1; break }
+            let _ = c.send_data(t.ch, which == 2, scratch.view_range(0, n.to_u64()))?
+        }
+    }
+    if t.done || !started(t) || t.fds[1] >= 0 || t.fds[2] >= 0 { return }
+    if !t.said_eof { c.send_eof(t.ch)?; t.said_eof = true }
+    if tcp {
+        if t.input_over && t.fds[0] < 0 { c.close_channel(t.ch)?; t.done = true }
+        return
+    }
+    let st = Os.wait(t.pid)
+    if st < 0 { return }
+    t.pid = -1
+    t.done = true
+    if st < 256 { c.send_exit(t.ch, st.to_u32())? } else {
+        c.send_exit_signal(t.ch, match st - 256 { 1 => "HUP", 2 => "INT", 9 => "KILL", 10 => "USR1", 15 => "TERM", _ => "ABRT" }, false)?
+    }
+    c.close_channel(t.ch)?
+}
+/// A session without a command yet has nothing to end.
+priv fn started(t: Task) -> bool { t.pid != 0 || t.fds[0] >= 0 || t.input_over }
+
+priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, authorized: Vec<u8>)
+    needs { Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
+{
+    let public = [hosts[i].public().to_owned() for i in 0..hosts.len_linear()]
+    let l = Login { authorized: authorized.clone(), password: value(a, "password", ""), code: value(a, "code", ""), second: value(a, "second", "") == "yes" }
+    let c = ssh2.Conn.server(ssh2.ServerOptions {
+        version: "SSH-2.0-drive native=1", host_keys: public, algorithms: algorithms(a)?, limits: limits(a),
+        methods: ssh2.Methods { publickey: true, password: l.password.len() > 0 && l.code.len() == 0, interactive: l.password.len() > 0 },
+    }, Os.ms())?
+    defer c.close()
+    let tasks: Vec<Task> = []
+    defer end_all(tasks)
+    let input = new_queue()
+    let scratch = Vec.filled<u8>(65536, 0)
+    let sftp = value(a, "sftp", "")
+    let alive = value(a, "alive", "") == "yes"
+    defer { let _ = say_goodbye(mut c, fd) }
+    while true {
+        c.tick(Os.ms())?
+        let fresh = true
+        while fresh {
+            fresh = pull(mut c, fd, mut input)?
+            while c.next()? is .Some(e) { on_event(mut c, mut tasks, mut l, hosts, sftp, e)? }
+            flush(mut c, fd)?
+            if c.output().len() > 0 { break }
+        }
+        for i in 0..tasks.len() { work(mut c, mut tasks[i], mut scratch)? }
+        // Room in the output may let the engine go on with what it has.
+        while c.next()? is .Some(e) { on_event(mut c, mut tasks, mut l, hosts, sftp, e)? }
+        flush(mut c, fd)?
+        let fds: Vec<i32> = [fd]
+        let events: Vec<i32> = [if c.output().len() > 0 { 2 } else { 1 }]
+        let ending = false
+        for t in tasks {
+            if t.fds[0] >= 0 && left(t.input) > 0 { fds.push(t.fds[0]); events.push(2) }
+            for w in 1u64..3 { if t.fds[w] >= 0 && c.room(t.ch) > 0 { fds.push(t.fds[w]); events.push(1) } }
+            if t.pid > 0 && t.fds[1] < 0 { ending = true }
+        }
+        Os.poll(fds, mut events, wait_ms(c, if ending { 2 } else if alive { 500 } else { 10000 }))
+        if alive && tasks.len() > 0 && events.all({ x => x == 0 }) { c.keepalive()? }
+    }
+}
+
+priv fn server_main(a: Args) needs { Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { Wrong }
+{
+    let hosts = Vec.new_linear<keys.PrivateKey>()
+    defer std.Vec.drain_with(move hosts) { move k => k.close() }
+    for path in values(a, "hostkey") { hosts.push_linear(private_key(path)?) }
+    let authorized = std.sys.Fs.read(value(a, "authorized", "")) catch { _ => fail Wrong.Usage }
+    let s = Os.listen()
+    std.sys.write_text(value(a, "port", "port"), "${Os.port(s)}\n") catch { _ => fail Wrong.Usage }
+    while true {
+        let fd = Os.accept(s)
+        if fd < 0 { fail Wrong.Lost }
+        try { serve(fd, a, hosts, authorized)? } catch {
+            // Clients close the connection without a word when they are done.
+            Wrong.Lost => say("connection closed"),
+            ssh2.Error.Disconnected { reason } => { if reason != 11 { say("disconnected $reason") } }
+            Wrong.Usage | Wrong.Refused => say("wrong arguments"),
+            e => say("ended with $e"),
+        }
+        Os.close(fd)
+    }
+}

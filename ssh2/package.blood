@@ -1,0 +1,15 @@
+/// SSH-2, client and server side (docs/protocol.md section 13), without sockets, threads, clock or processes:
+/// bytes, decisions and the time go in; bytes, events and a deadline come out.
+///
+/// What the caller has to do itself:
+/// - Stop reading from the network while it owes a decision (`Conn.is_deciding`); `feed` takes nothing then.
+/// - Let go of everything it keeps for a channel while it handles `Event.Closed`: the number is used again at once.
+/// - Make raw bytes harmless before they reach a terminal or a log (see `Event`).
+/// - Ask `Conn.passed` in a login of several steps, check a key's proof with `hostfiles.Grant.accepts`, and take only
+///   environment variables it knows.
+Package {
+    name: "ssh2"
+    caps: []
+    test_caps: [.Fs, .Clock, .Random]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+}

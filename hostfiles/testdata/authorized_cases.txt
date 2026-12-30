@@ -31,7 +31,7 @@ no no restrict,cert-authority KEY
 no yes permitlisten="80" KEY
 no no principals="me" KEY
 no yes tunnel="1" KEY
-no yes no-touch-required KEY
+yes yes no-touch-required KEY
 no yes verify-required KEY
 no yes ,restrict KEY
 no yes restrict, KEY

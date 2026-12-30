@@ -1,0 +1,335 @@
+/// The connection object, its options, and the order of things.
+namespace ssh2
+
+/// Bounds and intervals; times are in milliseconds. The defaults are those of protocol.md section 13 and auth.md.
+@derive(Copy)
+pub struct Limits {
+    pub rekey_bytes: u64 = 1073741824
+    pub rekey_ms: u64 = 3600000
+    /// How long the peer may take for one key exchange.
+    pub kex_ms: u64 = 120000
+    /// Server: how long a login may take.
+    pub login_ms: u64 = 120000
+    /// Server: refused logins before the connection ends, `none` not counted.
+    pub attempts: u32 = 6
+    /// Server: how many of them may use a password or a dialog.
+    pub passwords: u32 = 3
+    pub channels: u64 = 64
+    /// What the peer may send on a channel ahead of [[Conn.consumed]].
+    pub window: u32 = 2097152
+}
+
+pub struct ClientOptions {
+    /// Like `SSH-2.0-name comment`, without the line end.
+    pub version: str
+    pub user: str
+    pub algorithms: Algorithms
+    /// Mode `auto`: a server whose version line offers the native protocol is not spoken to (section 3.3).
+    pub refuse_native: bool = false
+    pub limits: Limits = Limits {}
+}
+
+pub struct ServerOptions {
+    /// Exactly the line that goes out, without the line end: it is part of what the host key signs.
+    pub version: str
+    /// The listener has sent it already.
+    pub version_sent: bool = false
+    pub host_keys: Vec<keys.PublicKey>
+    pub algorithms: Algorithms
+    /// The same for every user name (section 13).
+    pub methods: Methods
+    pub limits: Limits = Limits {}
+}
+
+/// Output waiting for the network above which the peer's messages wait too, so that nobody can make this side
+/// queue replies without end.
+priv const STALL: u64 = 327680
+/// Channel data stops earlier.
+priv const FULL: u64 = 262144
+
+/// One SSH-2 connection. Feed it what arrives, call [[Conn.next]] until it answers `.None`, send what
+/// [[Conn.output]] holds, and call [[Conn.tick]] at [[Conn.deadline]].
+pub linear struct Conn {
+    priv server: bool
+    priv rx: Reader
+    priv tx: Writer
+    /// Messages that wait for the end of a key exchange, each behind its length and shape.
+    priv held: std.bytes.Bytes
+    priv now: u64
+    priv algs: Algorithms
+    priv limits: Limits
+    priv line: Vec<u8>
+    priv peer_line: Vec<u8>
+    priv refuse_native: bool
+    /// Lines and bytes in front of the server's version line.
+    priv early_lines: u64 = 0
+    priv early_bytes: u64 = 0
+    priv kex: Exchange
+    priv login: Login
+    priv channels: Vec<Channel>
+    /// The channel request that waits for [[Conn.reply]].
+    priv due: Option<Due> = .None
+    /// Own global requests without an answer.
+    priv alive: u32 = 0
+    /// What [[Conn.data]] shows, and where the present payload starts.
+    priv shown: Span = Span { from: 0, to: 0 }
+    priv base: u64 = 0
+    priv over: Option<Error> = .None
+    priv bye: Vec<u8> = []
+}
+
+/// Fails `NoCommon` if the lists leave nothing to offer, `Version` for a line that is not allowed.
+pub fn Conn.client(move o: ClientOptions, now: u64) -> Conn needs { crypto.Sys } fails { Error } {
+    let ClientOptions { version, user, algorithms, refuse_native, limits } = move o
+    let c = fresh(false, version, move algorithms, limits, now)?
+    c.refuse_native = refuse_native
+    c.login.user = move user
+    c
+}
+pub fn Conn.server(move o: ServerOptions, now: u64) -> Conn needs { crypto.Sys } fails { Error } {
+    let ServerOptions { version, version_sent, host_keys, algorithms, methods, limits } = move o
+    let usable = [a for a in algorithms.host_keys if host_keys.any { k => k.kind() == a.kind() }]
+    algorithms.host_keys = move usable
+    let c = fresh(true, version, move algorithms, limits, now)?
+    c.kex.host_keys = move host_keys
+    c.login.methods = methods
+    if !version_sent { send_line(mut c) }
+    c
+}
+priv fn fresh(server: bool, version: str, move algs: Algorithms, limits: Limits, now: u64) -> Conn needs { crypto.Sys } fails { Error } {
+    if !is_version(version) || !std.bytes.starts_with(version, "SSH-2.0-") { fail Error.Version }
+    algs.kex.retain { k => kex_group(k).is_supported() }
+    if algs.kex.len() == 0 { fail Error.NoCommon(.Kex) }
+    if algs.host_keys.len() == 0 { fail Error.NoCommon(.HostKey) }
+    if algs.ciphers.len() == 0 { fail Error.NoCommon(.Cipher) }
+    if algs.macs.len() == 0 && algs.ciphers.any({ x => uses_mac(x) }) { fail Error.NoCommon(.Mac) }
+    Conn {
+        server, rx: new_reader(), tx: new_writer(), held: std.bytes.Bytes.new(), now, algs: move algs, limits,
+        line: std.bytes.of_str(version), peer_line: [], refuse_native: false, kex: Exchange { started: now },
+        login: Login { since: now }, channels: [],
+    }
+}
+/// Wipes and frees everything. What [[Conn.output]] still held is lost.
+pub fn Conn.close(move c: Conn) needs { crypto.Sys } {
+    let Conn { rx, tx, held, kex, .. } = move c
+    crypto.cleanse(mut held.slice_mut(0, held.len()))
+    close_reader(move rx)
+    close_writer(move tx)
+    close_exchange(move kex)
+}
+
+/// Takes bytes from the network and says how many. The rest must be given again after [[Conn.next]] has
+/// answered `.None`.
+///
+/// It takes nothing while the caller owes a decision ([[Conn.is_deciding]]) or once the connection is over. A caller that
+/// decides later, because it asks a person or another process, must not wait for input from the network meanwhile, or
+/// it goes round in circles with a 0 each time.
+pub fn Conn.feed(mut c: Conn, bytes: [u8]) -> u64 needs { crypto.Sys } {
+    if c.over is .Some(_) || c.is_deciding() { return 0 }
+    drop_payload(mut c)
+    take_input(mut c.rx, bytes)
+}
+/// Whether the caller owes an answer to [[Event.HostKey]], [[Event.SignHost]], or one of the server's events about a login.
+/// Until then [[Conn.next]] has nothing to say, [[Conn.feed]] takes nothing, and [[Conn.data]] and [[Conn.answer_at]] stay.
+pub fn Conn.is_deciding(c: Conn) -> bool { c.over is .None && (c.kex.step == .Caller || c.login.phase == .Deciding) }
+
+/// Nothing may point into the buffer once the payload it shows is gone.
+priv fn drop_payload(mut c: Conn) needs { crypto.Sys } {
+    forget(mut c.rx)
+    c.shown = Span { from: 0, to: 0 }
+    c.login.answers.clear()
+}
+/// The connection is over. Passwords go at once, not only when the caller closes it: those the peer sent, and those that
+/// waited for the end of a key exchange.
+priv fn end(mut c: Conn, e: Error) needs { crypto.Sys } {
+    c.over = .Some(e)
+    drop_payload(mut c)
+    crypto.cleanse(mut c.rx.buf.slice_mut(0, c.rx.buf.len()))
+    crypto.cleanse(mut c.held.slice_mut(0, c.held.len()))
+    c.held.clear()
+}
+/// Bytes for the network. Report what went out with [[Conn.sent]].
+pub fn Conn.output(c: Conn) -> [u8] from { c } { c.tx.buf.view_range(c.tx.at, c.tx.buf.len()) }
+pub fn Conn.sent(mut c: Conn, n: u64) { mark_sent(mut c.tx, n) }
+/// The bytes that belong to the last event: channel data, a password, a banner. Gone at the next call of
+/// [[Conn.next]] or [[Conn.feed]]; a password only once it is decided on. Raw, whatever the peer sent.
+pub fn Conn.data(c: Conn) -> [u8] from { c } { c.rx.buf.view_range(c.shown.from, c.shown.to) }
+
+/// The next thing the caller must know or decide. `.None`: more input is needed, or a decision, or [[Conn.output]]
+/// must drain first. After a failure the connection is over; what is left in the output tells the peer why.
+pub fn Conn.next(mut c: Conn) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(e) { fail e }
+    advance(mut c) catch { e => fail stopped(mut c, e) }
+}
+
+priv fn advance(mut c: Conn) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    if c.due is .Some(d) { answer_request(mut c, d, false)? }
+    if c.is_deciding() { return .None }
+    drop_payload(mut c)
+    while !c.is_deciding() && queued(c.tx) + c.held.len() < STALL {
+        rekey_if_due(mut c)?
+        if c.peer_line.len() == 0 {
+            if !read_version(mut c)? { return .None }
+            continue
+        }
+        if c.login.done && c.rx.secret {
+            // After the login longer packets are welcome, and payloads are not secret any more.
+            forget(mut c.rx)
+            c.rx.secret = false
+            c.rx.limit = MAX_PACKET
+        }
+        let .Some(span) = next_packet(mut c.rx)? else { return .None }
+        if span.from == span.to { fail Error.Protocol }
+        // The handlers change the connection while they read the payload, so the buffer steps aside.
+        let buf = std.mem.replace(mut c.rx.buf, std.bytes.Bytes.new())
+        c.base = span.from
+        let got = try dispatch(mut c, buf.view_range(span.from, span.to))
+        c.rx.buf = move buf
+        match move got {
+            .Ok(.Some(e)) => { return .Some(move e) }
+            .Ok(.None) => {}
+            .Err(e) => { fail e }
+        }
+    }
+    .None
+}
+
+/// Lets [[Conn.data]] show the `len` bytes of the payload that end at `end`.
+priv fn show(mut c: Conn, end: u64, len: u64) { c.shown = Span { from: c.base + end - len, to: c.base + end } }
+
+/// The time, whenever the caller wakes up. Fails `Timeout` when the peer took too long.
+pub fn Conn.tick(mut c: Conn, now: u64) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(e) { fail e }
+    c.now = std.num.max(c.now, now)
+    if patience(c) is .Some(at) { if c.now >= at { fail stopped(mut c, Error.Timeout) } }
+    if c.kex.step == .Hold && c.now >= c.kex.started + HOLD_MS { begin_exchange(mut c) catch { e => fail stopped(mut c, e) } }
+    if c.peer_line.len() > 0 { rekey_if_due(mut c) catch { e => fail stopped(mut c, e) } }
+}
+/// When [[Conn.tick]] must be called next, on the caller's clock.
+pub fn Conn.deadline(c: Conn) -> Option<u64> {
+    if c.over is .Some(_) { return .None }
+    let end = patience(c)
+    if c.kex.step == .Hold { return .Some(std.num.min(end ?? c.kex.started + HOLD_MS, c.kex.started + HOLD_MS)) }
+    if !c.login.done || c.kex.step != .Idle { return end }
+    .Some(std.num.min(end ?? c.kex.since + c.limits.rekey_ms, c.kex.since + c.limits.rekey_ms))
+}
+/// When the peer has had enough time.
+priv fn patience(c: Conn) -> Option<u64> {
+    let kex: Option<u64> = if c.kex.step == .Caller || (c.kex.step == .Idle && !c.kex.first) { .None } else { .Some(c.kex.started + c.limits.kex_ms) }
+    if !c.server || c.login.done { return kex }
+    let login = c.login.since + c.limits.login_ms
+    .Some(std.num.min(kex ?? login, login))
+}
+
+/// Says goodbye with one of the reasons of RFC 4253 section 11.1 (11: the application ends the connection).
+pub fn Conn.disconnect(mut c: Conn, reason: u32, text: str) needs { crypto.Sys } {
+    if c.over is .Some(_) { return }
+    end(mut c, Error.Disconnected { reason })
+    push_disconnect(mut c, reason, text)
+}
+/// The text the peer said goodbye with: at most 1024 raw bytes. Empty if the goodbye came before the encryption, when anyone
+/// on the way can say anything.
+pub fn Conn.farewell(c: Conn) -> [u8] from { c } { c.bye }
+
+/// Ends the connection, except for a call that was merely made at the wrong time.
+priv fn stopped(mut c: Conn, e: Error) -> Error needs { crypto.Sys } {
+    if e == .Misuse || c.over is .Some(_) { return e }
+    end(mut c, e)
+    match e {
+        .Corrupt => push_disconnect(mut c, 5, "Packet corrupt"),
+        .NoCommon(_) => push_disconnect(mut c, 3, "No matching algorithm"),
+        .Terrapin => push_disconnect(mut c, 3, "Strict key exchange or AES-GCM required"),
+        .HostKey => push_disconnect(mut c, 9, "Host key verification failed"),
+        .TooMany => push_disconnect(mut c, 14, "Too many authentication failures"),
+        .Timeout => push_disconnect(mut c, 2, "Timeout"),
+        .Protocol => push_disconnect(mut c, 2, "Protocol error"),
+        .Backend => push_disconnect(mut c, 11, "Internal error"),
+        .Version | .Native | .Disconnected { .. } | .Misuse => {}
+    }
+    e
+}
+priv fn push_disconnect(mut c: Conn, reason: u32, text: str) needs { crypto.Sys } {
+    // A client that has not sent its version line yet has said nothing at all.
+    if c.peer_line.len() == 0 { return }
+    let m = message(DISCONNECT, text.len() + 12)
+    m.push_u32_be(reason)
+    keys.push_string(mut m, text)
+    keys.push_string(mut m, "")
+    push_packet(mut c.tx, m, "", 0) catch { e => c.over = .Some(e) }
+}
+
+/// Queues a message, or holds it back until the running key exchange is through. `shape` as in [[push_packet]].
+priv fn send(mut c: Conn, head: [u8], tail: [u8], shape: u64) needs { crypto.Sys } fails { Error } {
+    if !c.kex.busy { return push_packet(mut c.tx, head, tail, shape)? }
+    let n = head.len() + tail.len()
+    if c.held.len() + n > FULL { fail Error.Protocol }
+    reserve_wiped(mut c.held, n + 5)
+    c.held.push_u32_be(n.to_u32())
+    c.held.push_byte(shape.to_u8())
+    c.held.push_bytes(head)
+    c.held.push_bytes(tail)
+}
+priv fn release_held(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    let at: u64 = 0
+    while at < c.held.len() {
+        let n = be32(c.held.view_of(), at).to_u64()
+        push_packet(mut c.tx, c.held.view_range(at + 5, at + 5 + n), "", c.held.byte(at + 4).to_u64())?
+        at += 5 + n
+    }
+    crypto.cleanse(mut c.held.slice_mut(0, at))
+    c.held.clear()
+}
+
+priv const DISCONNECT: u8 = 1
+priv const IGNORE: u8 = 2
+priv const UNIMPLEMENTED: u8 = 3
+priv const DEBUG: u8 = 4
+priv const SERVICE_REQUEST: u8 = 5
+priv const SERVICE_ACCEPT: u8 = 6
+priv const EXT_INFO: u8 = 7
+priv const KEXINIT: u8 = 20
+priv const NEWKEYS: u8 = 21
+priv const KEX_FIRST: u8 = 30
+priv const KEX_REPLY: u8 = 31
+
+/// One message to the part that expects it. A message that has no business at this point ends the connection:
+/// both CVE-2018-10933 and CVE-2025-32433 were servers that acted on one.
+priv fn dispatch(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let t = p[0]
+    if t == DISCONNECT { read_goodbye(mut c, p)? }
+    if t == IGNORE || t == UNIMPLEMENTED || t == DEBUG {
+        // Strict key exchange, rule 1. Before the peer's KEXINIT nobody knows; its packet number tells then.
+        if c.kex.first && c.kex.strict { fail Error.Protocol }
+        return .None
+    }
+    if t == KEXINIT { on_init(mut c, p)?; return .None }
+    if c.kex.step != .Idle && !(c.kex.step == .Init && !c.kex.first) { return exchange(mut c, p)? }
+    if c.kex.first || (t > KEXINIT && t < 50) { fail Error.Protocol }
+    let known = (t >= 5 && t <= 8) || (t >= 50 && t <= 53) || (t >= 60 && t <= 61) || (t >= 80 && t <= 82) || (t >= 90 && t <= 100)
+    if !known {
+        let m: [u8; 5] = [0u8; 5]
+        m[0] = UNIMPLEMENTED
+        put32(mut m, 1, c.rx.count.seq.wrapping_sub(1))
+        send(mut c, m, "", 0)?
+        return .None
+    }
+    if c.login.done { on_connection(mut c, p)? } else if c.server { server_login(mut c, p)? } else { client_login(mut c, p)? }
+}
+priv fn read_goodbye(mut c: Conn, p: [u8]) fails { Error } {
+    let at: u64 = 1
+    let reason = take_u32(p, mut at)?
+    let text = take_string(p, mut at)?
+    // Keys count only once the caller has accepted the host key, because nothing is read before that.
+    if c.rx.guard.tag != 0 { c.bye = text[0..std.num.min(text.len(), 1024)].to_vec() }
+    fail Error.Disconnected { reason }
+}
+
+/// Asks whether the peer is still there. The answer, whatever it says, is [[Event.Alive]].
+pub fn Conn.keepalive(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(_) || !c.login.done { fail Error.Misuse }
+    let m = message(GLOBAL_REQUEST, 32)
+    keys.push_string(mut m, "keepalive@openssh.com")
+    push_bool(mut m, true)
+    send(mut c, m, "", 0) catch { e => fail stopped(mut c, e) }
+    c.alive += 1
+}

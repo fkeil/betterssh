@@ -41,6 +41,9 @@ pub struct Grant {
     /// The only targets to forward to. Empty: any.
     pub permit_open: Vec<OpenTarget>
     pub environment: Vec<EnvVar>
+    /// Security keys only (auth.md A11.2); neither restricts what the key may do. See [[Grant.accepts]].
+    pub touch_required: bool
+    pub verify_required: bool
     /// The options field exactly as written (protocol.md 8.8.5 hashes it).
     pub options: Vec<u8>
     pub comment: Vec<u8>
@@ -50,6 +53,10 @@ pub struct Grant {
 pub fn Grant.is_unrestricted(g: Grant) -> bool {
     g.command is .None && g.pty && g.port_forwarding && g.permit_open.len() == 0
 }
+
+/// Whether the signature that [[keys.UserKey.verify]] checked is enough for this line. If not, the login is refused; no
+/// later line is tried, as in OpenSSH.
+pub fn Grant.accepts(g: Grant, p: keys.Presence) -> bool { (p.touched || !g.touch_required) && (p.verified || !g.verify_required) }
 
 pub fn Grant.may_open(g: Grant, host: str, port: u16) -> bool {
     if !g.port_forwarding { return false }
@@ -64,7 +71,7 @@ pub fn Grant.may_open(g: Grant, host: str, port: u16) -> bool {
 
 /// The grant of the first line that lets `key` in. `text` is the file as [[keys.read_trusted_file]] returns
 /// it for [[MAX_AUTHORIZED_KEYS]]. A file cut off there is safe: options come before the key.
-pub fn authorize(text: [u8], key: keys.PublicKey, login: Login) -> Grant needs { std.sys.Clock } fails { Denied } {
+pub fn authorize(text: [u8], key: keys.UserKey, login: Login) -> Grant needs { std.sys.Clock } fails { Denied } {
     let at: u64 = 0
     let why: Denied = .NotListed
     let left = MAX_AUTHORIZED_LINES
@@ -84,7 +91,7 @@ pub fn authorize(text: [u8], key: keys.PublicKey, login: Login) -> Grant needs {
     fail why
 }
 
-priv struct Rule { key: keys.PublicKey, grant: Grant, from: Option<Vec<u8>>, expires: Option<i64> }
+priv struct Rule { key: keys.UserKey, grant: Grant, from: Option<Vec<u8>>, expires: Option<i64> }
 
 /// `.None` for a line that must not be used.
 priv fn parse_rule(line: [u8]) -> Option<Rule> needs { std.sys.Clock } {
@@ -93,18 +100,20 @@ priv fn parse_rule(line: [u8]) -> Option<Rule> needs { std.sys.Clock } {
     let o = Options {
         grant: Grant {
             command: .None, pty: true, port_forwarding: true, permit_open: Vec.new<OpenTarget>(),
-            environment: Vec.new<EnvVar>(), options: Vec.new<u8>(), comment: Vec.new<u8>(),
+            environment: Vec.new<EnvVar>(), touch_required: true, verify_required: false, options: Vec.new<u8>(), comment: Vec.new<u8>(),
         },
         from: .None, expires: .None,
     }
     let peek: u64 = 0
-    if keys.kind_from_name(field(line, mut peek)) is .None {
+    if !keys.is_key_type(field(line, mut peek)) {
         if !read_options(line, mut at, mut o) { return .None }
         o.grant.options = line[0..at].to_vec()
         skip_blanks(line, mut at)
     }
     let name = field(line, mut at)
-    let .Ok(key) = try keys.PublicKey.from_text(name, field(line, mut at)) else { return .None }
+    let .Ok(key) = try keys.UserKey.from_text(name, field(line, mut at)) else { return .None }
+    // An ordinary key can never do that. OpenSSH ignores the option there.
+    if o.grant.verify_required && !key.is_security() { return .None }
     o.grant.comment = line[at..].to_vec()
     let Options { grant, from, expires } = o
     .Some(Rule { key, grant, from, expires })
@@ -154,6 +163,8 @@ priv fn set_flag(mut g: Grant, name: [u8]) -> bool {
         g.port_forwarding = false
         return true
     }
+    if std.bytes.eq(name, "no-touch-required") { g.touch_required = false; return true }
+    if std.bytes.eq(name, "verify-required") { g.verify_required = true; return true }
     let no = std.bytes.starts_with(name, "no-")
     let what = if no { name[3..] } else { name }
     if std.bytes.eq(what, "pty") { g.pty = !no; return true }

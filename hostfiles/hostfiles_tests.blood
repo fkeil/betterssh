@@ -5,6 +5,15 @@ priv const HOST_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+
 priv const OTHER_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
 /// The public key of RFC 5903 section 8.1.
 priv const ECDSA_KEY: str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNrQtlOUIhzPmwUeH+ylenh9CY3+Y3/JC575RdDDdyWBGAUnGgRhzbglLWHxxFb6PlmrH0WzOsz19YOJ4Fd7iQs="
+/// OpenSSH's test keys in security keys, see keys/testdata/README.md.
+priv const SK_ED: str = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJsaDYXQYruc6bilCYDIK4YSOeG+zmrRO2M9t03//7LHAAAABHNzaDo="
+priv const SK_EC: str = "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBKDVa5jRcT5V7E6ysmwVi7HJWh7p5D+hebLPakQcpnD2ajJZ6G/4WzuhlYWnclWY63JspDp299Rlhq5AT86/g8AAAAAEc3NoOg=="
+
+priv fn user(text: str) -> keys.UserKey fails { keys.Error } {
+    let at: u64 = 0
+    let name = field(text, mut at)
+    keys.UserKey.from_text(name, field(text, mut at))?
+}
 
 priv fn key_of(text: str) -> keys.PublicKey fails { keys.Error } {
     let at: u64 = 0
@@ -12,7 +21,7 @@ priv fn key_of(text: str) -> keys.PublicKey fails { keys.Error } {
     keys.PublicKey.from_text(name, field(text, mut at))?
 }
 priv fn fill(line: str) -> str {
-    line.replace("KEY", HOST_KEY).replace("OTHER", OTHER_KEY).replace("ECDSA", ECDSA_KEY).replace(" ;; ", "\n")
+    line.replace("KEY", HOST_KEY).replace("OTHER", OTHER_KEY).replace("ECDSA", ECDSA_KEY).replace("SKED", SK_ED).replace("SKEC", SK_EC).replace(" ;; ", "\n")
 }
 
 /// 2026-01-01.
@@ -22,10 +31,10 @@ priv fn login_from(address: str) -> Login fails { std.Malformed } {
 }
 /// A line in front of the host key.
 priv fn grant(options: str, login: Login) -> Grant needs { std.sys.Clock } fails { Denied, keys.Error } {
-    authorize("$options $HOST_KEY", key_of(HOST_KEY)?, login)?
+    authorize("$options $HOST_KEY", user(HOST_KEY)?, login)?
 }
 priv fn denied(options: str, login: Login) -> Option<Denied> needs { std.sys.Clock } fails { keys.Error } {
-    let key = key_of(HOST_KEY)?
+    let key = user(HOST_KEY)?
     match try authorize("$options $HOST_KEY", key, login) { .Ok(_) => .None, .Err(d) => .Some(d) }
 }
 
@@ -49,7 +58,7 @@ test "known_hosts cases" {
 
 test "authorized_keys cases" {
     provide { std.sys.Host } {
-        let key = key_of(HOST_KEY)?
+        let key = user(HOST_KEY)?
         let count: u64 = 0
         for line in std.sys.Fs.read_text("hostfiles/testdata/authorized_cases.txt")?.split("\n") {
             if line.len() == 0 || line.starts_with("#") { continue }
@@ -63,10 +72,48 @@ test "authorized_keys cases" {
     }
 }
 
+test "authorized_keys cases with security keys" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("hostfiles/testdata/security_cases.txt")?.split("\n") {
+            if line.len() == 0 || line.starts_with("#") { continue }
+            let head = line.split(" ")
+            let flags = number(head[2], 5) ?? 0
+            let p = keys.Presence { touched: flags & 1 != 0, verified: flags & 4 != 0, counter: 1 }
+            let rest = line[head[0].len() + head[1].len() + head[2].len() + 3..].clone()
+            for (name, text) in [("SKED", SK_ED), ("SKEC", SK_EC)] {
+                let got = match try authorize(fill(rest.replace("SK", name)), user(text)?, login_from("127.0.0.1")?) { .Ok(g) => if g.accepts(p) { "yes" } else { "no" }, .Err(_) => "no" }
+                assert "$got $name $line" == "${head[0]} $name $line"
+            }
+            count += 1
+        }
+        assert count >= 25
+    }
+}
+
+test "the options of security keys restrict nothing, and mean nothing to other keys" {
+    provide { std.sys.Host } {
+        let from = login_from("192.0.2.7")?
+        let g = authorize(fill("no-touch-required,verify-required SKED me"), user(SK_ED)?, from)?
+        assert g.is_unrestricted() && !g.touch_required && g.verify_required && std.bytes.eq(g.options, "no-touch-required,verify-required") && std.bytes.eq(g.comment, "me")
+        assert !authorize(fill("restrict SKED"), user(SK_ED)?, from)?.is_unrestricted()
+        // Listed as itself, not as the ordinary key with the same number inside.
+        assert (try authorize(fill("SKED"), user(SK_EC)?, from)) is .Err(.NotListed) && (try authorize(fill("KEY"), user(SK_ED)?, from)) is .Err(.NotListed)
+        let plain = grant("no-touch-required", from)?
+        assert plain.accepts(keys.Presence {}) && grant("pty", from)?.accepts(keys.Presence {})
+        // No ordinary key could ever satisfy it.
+        assert denied("verify-required", from)? == .Some(.NotListed)
+        // Made for a web site.
+        let site = SK_ED.replace("AAAABHNzaDo=", "AAAABGh0dHA=")
+        assert site != SK_ED && (try user(site)) is .Err(.Unsupported)
+        assert (try authorize("$site\n$SK_ED", user(SK_ED)?, from)) is .Ok(_)
+    }
+}
+
 test "a grant says what the key may do" {
     provide { std.sys.Host } {
         let from = login_from("192.0.2.7")?
-        let free = authorize(fill("KEY bssh-new: laptop\r\n"), key_of(HOST_KEY)?, from)?
+        let free = authorize(fill("KEY bssh-new: laptop\r\n"), user(HOST_KEY)?, from)?
         assert free.is_unrestricted() && free.may_open("any.example", 1) && free.options.len() == 0
         assert std.bytes.eq(free.comment, "bssh-new: laptop")
 
@@ -95,7 +142,7 @@ test "a grant says what the key may do" {
 
 test "the first line that lets the key in counts" {
     provide { std.sys.Host } {
-        let key = key_of(HOST_KEY)?
+        let key = user(HOST_KEY)?
         let from = login_from("192.0.2.7")?
         let g = authorize(fill("OTHER\nfrom=\"10.0.0.1\" KEY\nexpiry-time=\"20200101\" KEY\nbroken KEY\nno-pty KEY third\nKEY\n"), key, from)?
         assert !g.pty && std.bytes.eq(g.comment, "third")
@@ -167,6 +214,9 @@ test "key types to ask for, and lines to warn about" {
         let p = k.kinds("port.org", 9)?
         assert p.len() == 1 && p[0] == .EcdsaP256 && k.kinds("port.org", 10)?[0] == .Ed25519
         assert (try k.add(Vec.filled<u8>(MAX_KNOWN_HOSTS + 1, ' '))) is .Err(.TooLarge)
+        // A security key is no host key here, but it tells that the host has one.
+        let sk = KnownHosts.new()
+        assert sk.add(fill("sk.org SKED\nsk.org SKEC"))?.len() == 0 && sk.kinds("sk.org", 22)?.len() == 0 && sk.check("sk.org", 22, key_of(HOST_KEY)?)? == .Changed
         // A second file adds to the first.
         let _ = k.add(fill("@revoked port.org OTHER"))?
         assert k.check("port.org", 22, key_of(OTHER_KEY)?)? == .Revoked
@@ -229,7 +279,7 @@ priv fn mutate(src: [u8], mut s: u64) -> Vec<u8> {
 test "mutated files never trap and never widen a grant" (seed: u64) {
     provide { crypto.Sys, std.sys.Host } {
         let s = seed * 0x9E37_79B9 + 1
-        let key = key_of(HOST_KEY)?
+        let key = user(HOST_KEY)?
         let from = login_from("192.0.2.7")?
         let entries = [
             fill("restrict,pty,command=\"a \\\"b\\\" c\",from=\"192.0.2.0/24,!192.0.2.9,*.org\" KEY me"),
@@ -255,7 +305,7 @@ test "mutated files never trap and never widen a grant" (seed: u64) {
             let known = mutate(hosts, mut s)
             let _ = k.add(known)?
             for name in ["a.org", "x.b.org", "e.org", "example.org"] {
-                if k.check(name, 22, key)? == .Known { assert contains(known, HOST_KEY[12..]) }
+                if k.check(name, 22, key_of(HOST_KEY)?)? == .Known { assert contains(known, HOST_KEY[12..]) }
                 let _ = k.kinds(name, 99)?
             }
         }

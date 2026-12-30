@@ -1,0 +1,169 @@
+/// The packet layer on its own: positions, damage, bounds and counters.
+namespace ssh2
+
+/// A cipher and MAC, or none.
+priv fn all_suites() -> Vec<Option<Suite>> {
+    let out: Vec<Option<Suite>> = [.None]
+    for cipher in Algorithms.standard().ciphers {
+        for mac in Algorithms.standard().macs { if uses_mac(cipher) || mac == .Sha256 { out.push(.Some(Suite { cipher, mac })) } }
+    }
+    out
+}
+priv fn test_guard(s: Option<Suite>, seal: bool) -> Guard needs { crypto.Sys } fails { Error } {
+    let .Some(suite) = s else { return Guard {} }
+    let b = Vec.from_fn(64) { i => (i * 3).to_u8() }
+    let v = b.view_of()
+    new_guard(suite, Material { iv: v[0..16], key: v[0..key_len(suite.cipher)], mac: v[0..mac_hash(suite.mac).len()] }, seal)?
+}
+priv linear struct Pipe { r: Reader, w: Writer }
+priv fn new_pipe(s: Option<Suite>) -> Pipe needs { crypto.Sys } fails { Error } {
+    let p = Pipe { r: new_reader(), w: new_writer() }
+    errdefer close_pipe(move p)
+    let a = std.mem.replace(mut p.r.guard, test_guard(s, false)?)
+    close_guard(move a)
+    let b = std.mem.replace(mut p.w.guard, test_guard(s, true)?)
+    close_guard(move b)
+    p.r.secret = false
+    p
+}
+priv fn close_pipe(move p: Pipe) needs { crypto.Sys } {
+    let Pipe { r, w } = move p
+    close_reader(move r)
+    close_writer(move w)
+}
+/// The next payload as text; `.None` if more input is needed.
+priv fn read_text(mut r: Reader) -> Option<str> needs { crypto.Sys } fails { Error } {
+    let .Some(s) = next_packet(mut r)? else { return .None }
+    .Some(std.text.from_utf8_lossy(r.buf.view_range(s.from, s.to)))
+}
+priv fn outcome(mut r: Reader) -> str needs { crypto.Sys } {
+    match move (try read_text(mut r)) { .Ok(.Some(s)) => s, .Ok(.None) => "more", .Err(e) => "$e" }
+}
+
+test "a stream may be cut anywhere" {
+    provide { crypto.Sys } {
+        for s in all_suites() {
+            let made = new_pipe(s)?
+            defer close_pipe(move made)
+            for n in 1u64..40 { push_packet(mut made.w, "x", Vec.filled<u8>(n, 'y'), 0)? }
+            let stream = made.w.buf.view_of().to_vec()
+            let first = stream.len() / 39
+            for cut in 0u64..first + 40 {
+                let p = new_pipe(s)?
+                defer close_pipe(move p)
+                assert take_input(mut p.r, stream.view_of()[0..cut]) == cut
+                let got: u64 = 0
+                while next_packet(mut p.r)? is .Some(x) { got += 1; assert x.to - x.from == got + 1 }
+                assert take_input(mut p.r, stream.view_of()[cut..]) == stream.len() - cut
+                while next_packet(mut p.r)? is .Some(x) { got += 1; assert x.to - x.from == got + 1 }
+                assert got == 39
+            }
+        }
+    }
+}
+
+test "every changed, lost, repeated or swapped byte is noticed" {
+    provide { crypto.Sys } {
+        for s in all_suites() {
+            if s is .None { continue }
+            let w = new_pipe(s)?
+            defer close_pipe(move w)
+            push_packet(mut w.w, "first payload", "", 0)?
+            let one = w.w.buf.len()
+            push_packet(mut w.w, "other payload", "", 0)?
+            let stream = w.w.buf.view_of().to_vec()
+            for i in 0u64..one {
+                for bit in [1u8, 0x80] {
+                    let bad = stream.clone()
+                    bad[i] = bad[i] ^ bit
+                    let p = new_pipe(s)?
+                    defer close_pipe(move p)
+                    let _ = take_input(mut p.r, bad)
+                    let got = outcome(mut p.r)
+                    // A length that grew may ask for more than there is. It never yields a payload.
+                    assert got == "Error.Corrupt" || (got == "more" && i < 4)
+                }
+            }
+            // The first packet missing, and the first one twice.
+            let twice = stream.view_of()[0..one].to_vec()
+            twice.push_bytes(stream.view_of()[0..one])
+            let p = new_pipe(s)?
+            defer close_pipe(move p)
+            let _ = take_input(mut p.r, stream.view_of()[one..])
+            assert outcome(mut p.r) != "other payload"
+            let q = new_pipe(s)?
+            defer close_pipe(move q)
+            let _ = take_input(mut q.r, twice)
+            assert outcome(mut q.r) == "first payload" && outcome(mut q.r) != "first payload"
+        }
+    }
+}
+
+test "lengths and paddings outside the rules end the connection before anything is kept" {
+    provide { crypto.Sys } {
+        let bad: Vec<Vec<u8>> = [
+            // Too short, not a multiple of 8, longer than 35000, and 4 GiB.
+            b"\x00\x00\x00\x04\x00\x00\x00\x00", b"\x00\x00\x00\x0d\x04\x01", b"\x00\x00\x88\xbc\x04\x01", b"\xff\xff\xff\xfc\x04\x01",
+            // Padding of 3, padding that leaves no payload, and more padding than packet.
+            b"\x00\x00\x00\x0c\x03aaaaaaaaaaa", b"\x00\x00\x00\x0c\x0baaaaaaaaaaa", b"\x00\x00\x00\x0c\xffaaaaaaaaaaa",
+        ]
+        for b in bad {
+            let r = new_reader()
+            defer close_reader(move r)
+            let _ = take_input(mut r, b)
+            let got = outcome(mut r)
+            assert got == "Error.Corrupt" || got == "Error.Protocol"
+        }
+        // What does not fit is not taken: at most one largest packet waits.
+        let r = new_reader()
+        defer close_reader(move r)
+        assert take_input(mut r, Vec.filled<u8>(1000000, 0)) == EARLY_PACKET + 68 && r.buf.cap() < 3 * EARLY_PACKET
+    }
+}
+
+test "packet numbers wrap after the first key exchange, not during it" {
+    provide { crypto.Sys } {
+        for s in all_suites() {
+            let p = new_pipe(s)?
+            defer close_pipe(move p)
+            p.w.count = Count { seq: 0xfffffffe, first: false }
+            p.r.count = Count { seq: 0xfffffffe, first: false }
+            for i in 0u64..5 { push_packet(mut p.w, "payload $i", "", 0)? }
+            let _ = take_input(mut p.r, p.w.buf.view_of())
+            for i in 0u64..5 { assert outcome(mut p.r) == "payload $i" }
+            assert p.r.count.seq == 3
+        }
+        // Section 13, rule 3, in both directions.
+        let p = new_pipe(.None)?
+        defer close_pipe(move p)
+        push_packet(mut p.w, "payload", "", 0)?
+        p.r.count.seq = 0xffffffff
+        p.w.count.seq = 0xffffffff
+        let _ = take_input(mut p.r, p.w.buf.view_of())
+        assert outcome(mut p.r) == "Error.Protocol" && (try push_packet(mut p.w, "payload", "", 0)) is .Err(.Protocol)
+        // And no key ever sees a number twice.
+        let q = new_pipe(all_suites()[1])?
+        defer close_pipe(move q)
+        q.w.count = Count { first: false, packets: LAST_PACKET - 2 }
+        push_packet(mut q.w, "payload", "", 0)?
+        assert (try push_packet(mut q.w, "payload", "", 0)) is .Err(.Protocol)
+    }
+}
+
+test "a password's packet has one size for all lengths up to 64" {
+    provide { crypto.Sys } {
+        for s in all_suites() {
+            let sizes: Vec<u64> = []
+            for n in 1u64..40 {
+                let p = new_pipe(s)?
+                defer close_pipe(move p)
+                push_packet(mut p.w, "p", Vec.filled<u8>(n, 'x'), HIDE)?
+                sizes.push(p.w.buf.len())
+                let _ = take_input(mut p.r, p.w.buf.view_of())
+                assert outcome(mut p.r).len() == n + 1
+            }
+            sizes.dedup()
+            assert sizes.len() == 1
+        }
+    }
+}

@@ -1,0 +1,105 @@
+/// What the engine tells its caller.
+///
+/// The peer wrote most of it. A `str` is safe to print: it is UTF-8 without control characters and without the characters
+/// that turn the direction of writing, and it is short. Every `Vec<u8>` is raw, and so are [[Conn.data]], [[Conn.answer_at]] and
+/// [[Conn.farewell]]: whoever shows such bytes on a terminal or writes them to a log has to make them harmless first.
+namespace ssh2
+
+pub enum Event {
+    /// Client: the server proved that it has this key. Call [[Conn.accept_host_key]] if it is the right one for the
+    /// host, else [[Conn.disconnect]]. Asked once per connection.
+    HostKey { alg: keys.SigAlg, key: keys.PublicKey },
+    /// Server: sign `hash` (it is the message, not a digest to sign as such) with the host key of this kind and call
+    /// [[Conn.host_signature]].
+    SignHost { alg: keys.SigAlg, hash: Vec<u8> },
+
+    /// Client: the server is ready for a login. The next step is one of the `login_*` calls.
+    LoginReady,
+    /// Client: a text to show before the login, raw, in [[Conn.data]].
+    Banner,
+    /// Client: the server would take the key of [[Conn.query_key]].
+    KeyWelcome,
+    /// Client: the questions of a dialog. Call [[Conn.answer]], also if there are none.
+    Questions { name: Vec<u8>, instruction: Vec<u8>, prompts: Vec<Prompt> },
+    /// Client: not logged in. `partial` means that this step was right and another one must follow.
+    LoginFailed { partial: bool, methods: Methods },
+    /// Client: the password was right but is too old. This program does not change it.
+    PasswordExpired,
+    LoggedIn,
+
+    /// Server: may `user` log in with this key? Answer with [[Conn.accept_login]], [[Conn.partial_login]] or
+    /// [[Conn.refuse_login]]; for a key whose line has `no-touch-required`, [[Conn.waive_touch]] comes first. Without `proof`
+    /// the client only asks whether it is worth signing. A server that wants two steps asks [[Conn.passed]], here and at
+    /// the events below, which steps are behind the client.
+    Key { user: str, alg: keys.UserAlg, key: keys.UserKey, proof: Option<Proof> },
+    /// Server: is the password in [[Conn.data]] the one of `user`? Answered like [[Event.Key]].
+    Password { user: str },
+    /// Server: the client wants a dialog. Answer with [[Conn.ask]] or like [[Event.Key]].
+    Dialog { user: str },
+    /// Server: the client's `count` answers, each in [[Conn.answer_at]]. Answered like [[Event.Dialog]].
+    Answers { count: u64 },
+
+    /// Server: the client wants a channel. Call [[Conn.accept_channel]] or [[Conn.refuse_channel]], now or later.
+    OpenSession { ch: u32 },
+    OpenTcp { ch: u32, host: str, port: u16, from: str, from_port: u16 },
+    /// Client: the server's answer to [[Conn.open_session]] or [[Conn.open_tcp]]. A refused channel is gone.
+    Opened { ch: u32 },
+    OpenRefused { ch: u32, reason: u32, text: Vec<u8> },
+
+    /// Server: requests to a session. Call [[Conn.reply]] before the next [[Conn.next]], or they are refused.
+    Pty { ch: u32, term: str, size: Size, modes: Vec<u8> },
+    ///
+    /// The engine passes on any name of a variable, up to 128 of them for each channel. Which names are harmless
+    /// (`LD_PRELOAD` is not) the caller decides, with a list of those it allows.
+    Env { ch: u32, name: str, value: Vec<u8> },
+    Shell { ch: u32 },
+    Exec { ch: u32, command: Vec<u8> },
+    Subsystem { ch: u32, name: str },
+    /// Server: these two need no answer. The signal's name has no `SIG` in front.
+    Resize { ch: u32, size: Size },
+    Signal { ch: u32, name: str },
+
+    /// Client: the server's answer to a request, in the order they were made.
+    Reply { ch: u32, to: Request, ok: bool },
+    Exited { ch: u32, code: u32 },
+    Killed { ch: u32, signal: str, core: bool, text: Vec<u8> },
+
+    /// Bytes in [[Conn.data]]. Call [[Conn.consumed]] once they are dealt with.
+    Data { ch: u32, stderr: bool },
+    /// The peer sends no more data on the channel.
+    Eof { ch: u32 },
+    /// The channel is gone. Its number is free at once: the very next event may be another channel with the same number. So
+    /// the caller lets go of everything it keeps under `ch` (process, descriptors, data not yet sent) while it handles
+    /// this event, or what is left of the old channel ends up in the new one. The same holds for [[Event.OpenRefused]] and
+    /// after [[Conn.refuse_channel]].
+    Closed { ch: u32 },
+    /// The peer answered [[Conn.keepalive]].
+    Alive,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Methods { pub publickey: bool = false, pub password: bool = false, pub interactive: bool = false }
+
+pub struct Prompt { pub text: Vec<u8>, pub echo: bool }
+
+/// A signature that came with a key. What it covers, with the session id in front, is there so that another process can
+/// check it again.
+pub struct Proof {
+    /// It is right. The engine never logs in anyone without this.
+    pub valid: bool
+    /// What it says about the person. The engine looks at `touched` only, because it does not know the key's line. `verified`
+    /// is the caller's duty: before it accepts, it checks this against the line with `hostfiles.Grant.accepts`, or a line
+    /// with `verify-required` has no effect.
+    pub presence: keys.Presence
+    pub message: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+/// A step of the login that was right, see [[Conn.passed]].
+pub enum Passed { Key(keys.UserKey), Password, Dialog }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub cols: u32, pub rows: u32, pub width: u32 = 0, pub height: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Request { Pty, Shell, Exec, Subsystem }

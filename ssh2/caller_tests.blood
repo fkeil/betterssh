@@ -1,0 +1,281 @@
+/// What a caller may do in between: clumsy orders of calls, and what is left in its hands.
+namespace ssh2
+
+/// Both sides up to the server's event about the login, which nobody has answered.
+priv fn at_password(mut d: Duo, password: [u8]) needs { crypto.Sys, std.test.Asserts } fails { Error, keys.Error } {
+    talk(mut d)?
+    d.c.login_password(password)?
+    while carry(mut d.c, mut d.s, 100000) {}
+    assert d.s.next()? is .Some(.Password { .. })
+}
+priv fn at_answers(mut d: Duo, answers: Vec<Vec<u8>>) needs { crypto.Sys, std.test.Asserts } fails { Error, keys.Error } {
+    talk(mut d)?
+    d.c.login_interactive()?
+    talk(mut d)?
+    d.s.ask("", "", [Prompt { text: b"Password: ", echo: false }, Prompt { text: b"Code: ", echo: true }])?
+    talk(mut d)?
+    d.c.answer(answers)?
+    while carry(mut d.c, mut d.s, 100000) {}
+    assert d.s.next()? is .Some(.Answers { count: 2 })
+}
+
+test "nothing is read while the caller owes an answer, and what it decides on stays" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        // A few bytes emptied the buffer, many filled it with something else.
+        for n in [2u64, 400, 100000] {
+            let junk = Vec.filled<u8>(n, 'J')
+            let d = new_duo(standard())?
+            defer close_duo(move d)
+            at_answers(mut d, [b"a secret answer", b"123456"])?
+            for i in 0u64..3 {
+                assert d.s.feed(junk) == 0 && d.s.next()? is .None
+                assert std.bytes.eq(d.s.answer_at(0), "a secret answer") && std.bytes.eq(d.s.answer_at(1), "123456") && d.s.answer_at(2).len() == 0
+            }
+            d.s.refuse_login()?
+            assert d.s.answer_at(0).len() == 0
+            let _ = heard(mut d)
+            talk(mut d)?
+            expect(mut d, "c LoginFailed false true true true")
+
+            d.c.login_password("right")?
+            while carry(mut d.c, mut d.s, 100000) {}
+            assert d.s.next()? is .Some(.Password { .. })
+            for i in 0u64..3 {
+                assert d.s.feed(junk) == 0 && d.s.next()? is .None
+                d.s.tick(2000)?
+                assert std.bytes.eq(d.s.data(), "right")
+            }
+            d.s.accept_login()?
+            assert d.s.data().len() == 0
+            talk(mut d)?
+            expect(mut d, "c LoggedIn")
+        }
+    }
+}
+
+test "nothing is read while a host key or its signature is open" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = at_kexinit(standard())?
+        defer close_duo(move d)
+        // By hand, so that both decisions stay open for a while.
+        let asked = false
+        let signed = false
+        while !asked {
+            let _ = carry(mut d.c, mut d.s, 100000)
+            while d.s.next()? is .Some(e) {
+                if e is .SignHost { alg, hash } {
+                    assert d.s.feed("junk") == 0 && d.s.next()? is .None && d.s.data().len() == 0
+                    d.s.host_signature(d.host_keys[0].sign(alg, hash)?)?
+                    signed = true
+                }
+            }
+            let _ = carry(mut d.s, mut d.c, 100000)
+            while d.c.next()? is .Some(e) { if e is .HostKey { .. } { asked = true } }
+        }
+        let before = d.c.output().len()
+        assert signed && d.c.feed("junk") == 0 && d.c.next()? is .None && d.c.data().len() == 0
+        // Nor can anything be said to a host that nobody has accepted.
+        assert (try d.c.login_password("secret")) is .Err(.Misuse) && (try d.c.login_none()) is .Err(.Misuse) && (try d.c.keepalive()) is .Err(.Misuse)
+        assert (try d.c.open_session()) is .Err(.Misuse) && (try d.c.key_message(.Plain(.Ed25519), "x")) is .Err(.Misuse) && d.c.output().len() == before
+        d.c.accept_host_key()?
+        talk(mut d)?
+        expect(mut d, "c LoginReady")
+    }
+}
+
+test "data and answers show nothing once their bytes are gone" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        let ch = session(mut d)?
+        assert d.c.send_data(ch, false, "typed")? == 5
+        while carry(mut d.c, mut d.s, 100000) {}
+        assert d.s.next()? is .Some(.Data { .. }) && std.bytes.eq(d.s.data(), "typed")
+        assert d.s.feed("\x00") == 1 && d.s.data().len() == 0
+        // After the end as well.
+        let e = new_duo(standard())?
+        defer close_duo(move e)
+        at_password(mut e, "right")?
+        e.s.disconnect(11, "bye")
+        assert e.s.data().len() == 0 && e.s.feed("more") == 0 && (try e.s.next()) is .Err(.Disconnected { reason: 11 })
+    }
+}
+
+test "a password is wiped on every way out" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let password = "a password that is long enough to find"
+        for how in 0u64..4 {
+            let o = standard()
+            o.limits.attempts = if how == 0 { 1 } else { 6 }
+            let d = new_duo(move o)?
+            defer close_duo(move d)
+            at_password(mut d, password)?
+            let place = d.s.shown
+            assert std.bytes.eq(d.s.rx.buf.view_range(place.from, place.to), password)
+            match how {
+                0 => { assert (try d.s.refuse_login()) is .Err(.TooMany) }
+                1 => d.s.disconnect(11, ""),
+                2 => { assert (try d.s.tick(1000000)) is .Err(.Timeout) }
+                _ => d.s.partial_login(Methods { publickey: true })?,
+            }
+            assert std.bytes.find(d.s.rx.buf.view_of(), 0, d.s.rx.buf.len(), password) == d.s.rx.buf.len() && d.s.data().len() == 0
+            // The client's side of it: held back by a key exchange that never ends.
+            let e = new_duo(standard())?
+            defer close_duo(move e)
+            talk(mut e)?
+            e.c.kex.busy = true
+            e.c.login_password(password)?
+            assert std.bytes.find(e.c.held.view_of(), 0, e.c.held.len(), password) < e.c.held.len()
+            e.c.disconnect(11, "")
+            assert std.bytes.find(e.c.held.view_of(), 0, e.c.held.len(), password) == e.c.held.len()
+        }
+    }
+}
+
+test "a peer that takes one byte at a time gets no more than the output holds" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for most in [1u32, 7, 1000, 32768, 0xffffffff] {
+            for stderr in [false, true] {
+                let d = new_duo(standard())?
+                defer close_duo(move d)
+                login(mut d)?
+                inject(mut d.c, msg(CHANNEL_OPEN, [st("session"), n32(0), n32(0xffffffff), n32(most)]))?
+                talk(mut d)?
+                d.s.accept_channel(0)?
+                let plenty = Vec.filled<u8>(1000000, 'x')
+                let queued = d.s.output().len()
+                let room = d.s.room(0)
+                let took = d.s.send_data(0, stderr, plenty)?
+                let out = d.s.output().len()
+                // One packet may reach over the limit.
+                assert took == room && took > 0 && out <= FULL + MAX_DATA + 100 && out > FULL / 2
+                // Whatever the caller tries, it stays that way.
+                for i in 0u64..20 { let _ = d.s.send_data(0, stderr, plenty)? }
+                assert d.s.output().len() <= FULL + MAX_DATA + 100 && d.s.room(0) == 0
+                // Part of it goes out, and there is room again.
+                d.s.sent(queued + 5000)
+                let more = d.s.room(0)
+                assert d.s.send_data(0, stderr, plenty)? == more && d.s.output().len() <= FULL + MAX_DATA + 100
+            }
+        }
+    }
+}
+
+test "a goodbye in clear has no text" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        // Somebody on the way, without any key.
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        let bye = msg(DISCONNECT, [n32(2), st("Your password has expired. Renew it at http://example.invalid"), st("")])
+        let forged = new_writer()
+        defer close_writer(move forged)
+        push_packet(mut forged, bye, "", 0)?
+        assert carry(mut d.s, mut d.c, 100000) && d.c.feed(forged.buf.view_of()) == forged.buf.len()
+        assert (try d.c.next()) is .Err(.Disconnected { reason: 2 }) && d.c.farewell().len() == 0
+        // The server itself.
+        let e = new_duo(standard())?
+        defer close_duo(move e)
+        talk(mut e)?
+        e.s.disconnect(2, "Too many users")
+        talk(mut e)?
+        assert c_failed(e, .Disconnected { reason: 2 }) && std.bytes.eq(e.c.farewell(), "Too many users")
+    }
+}
+
+test "text from the peer cannot steer a terminal" {
+    for (text, fine) in [
+        ("ann", true), ("josé", true), ("ユーザー", true), ("\u{a0}", true), ("\u{2029}\u{202f}\u{2065}\u{206a}", true), ("", true),
+        ("a\nb", false), ("a\x1b[2J", false), ("a\x7f", false), ("ann\u{80}", false), ("ann\u{9b}2J", false), ("\u{9f}", false),
+        ("ann\u{202a}", false), ("ann\u{202e}x", false), ("\u{2066}ann", false), ("ann\u{2069}", false),
+    ] {
+        let at: u64 = 0
+        let taken = (try take_text(st(text), mut at, 64)) is .Ok(_)
+        if taken != fine { let _ = dbg(std.enc.hex_str(std.bytes.of_str(text))) }
+        assert taken == fine
+    }
+}
+
+test "the server knows which steps of the login are behind it" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let blob = d.host_keys[0].public().blob().to_vec()
+        let more = Methods { publickey: true, password: true, interactive: true }
+        // A question about a key and a wrong signature are no steps, whatever the caller says.
+        d.c.query_key(.Plain(.Ed25519), blob)?
+        talk(mut d)?
+        d.s.partial_login(more)?
+        talk(mut d)?
+        d.c.login_key(.Plain(.Ed25519), blob, d.host_keys[0].sign(.Ed25519, "something else")?)?
+        talk(mut d)?
+        d.s.partial_login(more)?
+        talk(mut d)?
+        assert d.s.passed().len() == 0
+        d.c.login_key(.Plain(.Ed25519), blob, d.host_keys[0].sign(.Ed25519, d.c.key_message(.Plain(.Ed25519), blob)?)?)?
+        talk(mut d)?
+        assert d.s.passed().len() == 0
+        d.s.partial_login(more)?
+        talk(mut d)?
+        assert d.s.passed().len() == 1 && d.s.passed()[0] is .Key(k) && std.bytes.eq(k.blob(), blob)
+        d.c.login_password("wrong")?
+        talk(mut d)?
+        d.s.refuse_login()?
+        talk(mut d)?
+        assert d.s.passed().len() == 1
+        d.c.login_password("right")?
+        talk(mut d)?
+        d.s.partial_login(more)?
+        talk(mut d)?
+        d.c.login_interactive()?
+        talk(mut d)?
+        d.s.partial_login(more)?
+        assert d.s.passed().len() == 3 && d.s.passed()[1] is .Password && d.s.passed()[2] is .Dialog
+        assert d.c_error is .None && d.s_error is .None
+    }
+}
+
+test "a session takes 128 environment variables" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        let _ = d.c.open_session()?
+        talk(mut d)?
+        d.s.accept_channel(0)?
+        talk(mut d)?
+        let _ = heard(mut d)
+        for i in 0u64..130 {
+            inject(mut d.c, msg(CHANNEL_REQUEST, [n32(0), st("env"), b"\x00", st("A"), st("b")]))?
+            talk(mut d)?
+            let got = heard(mut d)
+            assert got == (if i < 128 { "s Env 0 A=b" } else { "" })
+            // Granted or not makes no difference.
+            if i < 128 { d.s.reply(i % 2 == 0)? }
+        }
+        // The session still starts, and the next one counts for itself.
+        d.c.start_exec(0, "run")?
+        talk(mut d)?
+        expect(mut d, "s Exec 0 run")
+        d.s.reply(true)?
+        let _ = d.c.open_session()?
+        talk(mut d)?
+        d.s.accept_channel(1)?
+        talk(mut d)?
+        d.c.set_env(1, "A", "b")?
+        talk(mut d)?
+        assert std.text.contains(heard(mut d), "s Env 1")
+    }
+}
+
+test "numbers with zeros in front or the top bit set" {
+    provide { crypto.Sys } {
+        // A shared secret whose first bytes are zero, as one in 256 is.
+        assert std.bytes.eq(shared(.Group14, [0u8, 0, 0x91, 5])?, [0u8, 0, 0, 3, 0, 0x91, 5]) && std.bytes.eq(shared(.Group14, [0u8, 0x7f])?, [0u8, 0, 0, 1, 0x7f])
+        for bad in [[0u8, 0, 0, 2, 0, 0x7f].to_vec(), [0u8, 0, 0, 1, 0x80].to_vec(), [0u8, 0, 0, 0].to_vec(), [0u8, 0, 0, 1, 0].to_vec()] {
+            let at: u64 = 0
+            assert (try take_mpint(bad, mut at, 256)) is .Err(.Protocol)
+        }
+    }
+}

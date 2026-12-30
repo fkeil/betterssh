@@ -1,0 +1,221 @@
+/// State of the login on both sides, and the client's half of it (RFC 4252, 4256).
+namespace ssh2
+
+priv const USERAUTH_REQUEST: u8 = 50
+priv const USERAUTH_FAILURE: u8 = 51
+priv const USERAUTH_SUCCESS: u8 = 52
+priv const USERAUTH_BANNER: u8 = 53
+/// PK_OK, PASSWD_CHANGEREQ and INFO_REQUEST share a number.
+priv const USERAUTH_60: u8 = 60
+priv const INFO_RESPONSE: u8 = 61
+
+/// Hides the length of what a person types (section 13): padding to 64 bytes.
+priv const HIDE: u64 = 64
+
+/// The client's request that has no answer yet.
+@derive(Copy, Eq, Show)
+priv enum Asked { Nothing, Service, None_, Query, Key, Password, Dialog }
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Service, Request, Deciding, Answers }
+
+/// What the server's caller decides on.
+@derive(Copy, Eq, Show)
+priv enum Trial { Query, Key { valid: bool, touched: bool }, Password, Dialog }
+
+priv struct Login {
+    since: u64
+    done: bool = false
+    user: str = ""
+    /// EXT_INFO messages so far.
+    extensions: u32 = 0
+
+    asked: Asked = .Nothing
+    /// Questions without an answer.
+    questions: Option<u32> = .None
+    /// The key in a query, on both sides.
+    alg: Vec<u8> = []
+    blob: Vec<u8> = []
+    server_algs: Option<Vec<u8>> = .None
+    host_bound: bool = false
+
+    phase: Phase = .Service
+    trial: Trial = .Dialog
+    methods: Methods = Methods {}
+    /// The user name is fixed.
+    named: bool = false
+    asked_none: bool = false
+    requests: u32 = 0
+    failures: u32 = 0
+    passwords: u32 = 0
+    answers: Vec<Span> = []
+    /// The step on the table, and those that [[Conn.partial_login]] called right.
+    step: Passed = .Dialog
+    passed: Vec<Passed> = []
+}
+
+priv fn ask_service(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    let m = message(SERVICE_REQUEST, 16)
+    keys.push_string(mut m, "ssh-userauth")
+    send(mut c, m, "", 0)?
+    c.login.asked = .Service
+}
+
+/// The start of every login request, with room for `n` more bytes.
+priv fn login_request(c: Conn, method: str, n: u64) -> Vec<u8> {
+    let m = message(USERAUTH_REQUEST, c.login.user.len() + method.len() + n + 32)
+    keys.push_string(mut m, c.login.user)
+    keys.push_string(mut m, "ssh-connection")
+    keys.push_string(mut m, method)
+    m
+}
+priv fn ask(mut c: Conn, m: [u8], tail: [u8], shape: u64, what: Asked) needs { crypto.Sys } fails { Error } {
+    if !may_ask(c) { fail Error.Misuse }
+    send(mut c, m, tail, shape) catch { e => fail stopped(mut c, e) }
+    c.login.asked = what
+}
+priv fn may_ask(c: Conn) -> bool { c.over is .None && !c.server && !c.login.done && !c.kex.first && c.login.asked == .Nothing }
+
+/// Asks which methods there are. The answer is [[Event.LoginFailed]], or a login without any proof.
+pub fn Conn.login_none(mut c: Conn) needs { crypto.Sys } fails { Error } { ask(mut c, login_request(c, "none", 0), "", 0, .None_)? }
+/// Whether the server says it knows this algorithm. `.None` if it says nothing about them.
+pub fn Conn.server_takes(c: Conn, alg: keys.UserAlg) -> Option<bool> {
+    let .Some(list) = c.login.server_algs else { return .None }
+    .Some(has_name(list, alg.name()))
+}
+
+priv fn key_request(c: Conn, alg: keys.UserAlg, blob: [u8], signed: bool) -> Vec<u8> {
+    let bound = c.login.host_bound
+    let m = login_request(c, if bound { "publickey-hostbound-v00@openssh.com" } else { "publickey" }, 2 * blob.len() + keys.MAX_BLOB + 64)
+    push_bool(mut m, signed)
+    keys.push_string(mut m, alg.name())
+    keys.push_string(mut m, blob)
+    if bound { if c.kex.host is .Some(h) { keys.push_string(mut m, h.blob()) } }
+    m
+}
+/// Asks whether a signature with this key is worth the trouble.
+pub fn Conn.query_key(mut c: Conn, alg: keys.UserAlg, blob: [u8]) needs { crypto.Sys } fails { Error } {
+    ask(mut c, key_request(c, alg, blob, false), "", 0, .Query)?
+    c.login.alg = std.bytes.of_str(alg.name())
+    c.login.blob = blob.to_vec()
+}
+/// What the key must sign for [[Conn.login_key]].
+pub fn Conn.key_message(c: Conn, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> fails { Error } {
+    if !may_ask(c) { fail Error.Misuse }
+    let request = key_request(c, alg, blob, true)
+    let m = Vec.with_capacity<u8>(request.len() + 68)
+    keys.push_string(mut m, c.kex.session)
+    m.push_bytes(request)
+    m
+}
+/// `signature` is the signature blob over [[Conn.key_message]], as `keys.PrivateKey.sign` and agents make it.
+pub fn Conn.login_key(mut c: Conn, alg: keys.UserAlg, blob: [u8], signature: [u8]) needs { crypto.Sys } fails { Error } {
+    let m = key_request(c, alg, blob, true)
+    keys.push_string(mut m, signature)
+    ask(mut c, m, "", 0, .Key)?
+}
+/// The caller wipes `password`.
+pub fn Conn.login_password(mut c: Conn, password: [u8]) needs { crypto.Sys } fails { Error } {
+    let m = login_request(c, "password", 8)
+    push_bool(mut m, false)
+    m.push_u32_be(password.len().to_u32())
+    ask(mut c, m, password, HIDE, .Password)?
+}
+/// Asks for a dialog. The server's questions come as [[Event.Questions]].
+pub fn Conn.login_interactive(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    let m = login_request(c, "keyboard-interactive", 8)
+    keys.push_string(mut m, "")
+    keys.push_string(mut m, "")
+    ask(mut c, m, "", 0, .Dialog)?
+}
+/// One answer for each question. The caller wipes them.
+pub fn Conn.answer(mut c: Conn, answers: Vec<Vec<u8>>) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(_) || c.server || c.login.questions != .Some(answers.len().to_u32()) { fail Error.Misuse }
+    let n: u64 = 4
+    for a in answers { n += a.len() + 4 }
+    let m = message(INFO_RESPONSE, n)
+    defer crypto.cleanse(mut m)
+    m.push_u32_be(answers.len().to_u32())
+    for a in answers { keys.push_string(mut m, a) }
+    send(mut c, m, "", HIDE) catch { e => fail stopped(mut c, e) }
+    c.login.questions = .None
+}
+
+/// Client: messages before the login is through.
+priv fn client_login(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let at: u64 = 1
+    let asked = c.login.asked
+    let t = p[0]
+    if t == EXT_INFO { on_extensions(mut c, p)?; return .None }
+    if t == SERVICE_ACCEPT && asked == .Service {
+        if !std.bytes.eq(take_string(p, mut at)?, "ssh-userauth") { fail Error.Protocol }
+        finish(p, at)?
+        c.login.asked = .Nothing
+        return .Some(Event.LoginReady)
+    }
+    if t == USERAUTH_BANNER && asked != .Service {
+        let text = take_string(p, mut at)?
+        show(mut c, at, text.len())
+        let _ = take_string(p, mut at)?
+        finish(p, at)?
+        return .Some(Event.Banner)
+    }
+    if asked == .Nothing || asked == .Service { fail Error.Protocol }
+    if t == USERAUTH_FAILURE {
+        let list = take_string(p, mut at)?
+        let partial = take_bool(p, mut at)?
+        finish(p, at)?
+        if !is_name_list(list) { fail Error.Protocol }
+        c.login.asked = .Nothing
+        c.login.questions = .None
+        let methods = Methods {
+            publickey: has_name(list, "publickey"), password: has_name(list, "password"), interactive: has_name(list, "keyboard-interactive"),
+        }
+        return .Some(Event.LoginFailed { partial, methods })
+    }
+    // A mere question about a key cannot log anyone in.
+    if t == USERAUTH_SUCCESS && asked != .Query {
+        finish(p, at)?
+        c.login.done = true
+        c.login.asked = .Nothing
+        return .Some(Event.LoggedIn)
+    }
+    if t != USERAUTH_60 { fail Error.Protocol }
+    match asked {
+        .Query => {
+            let alg = take_string(p, mut at)?
+            let blob = take_string(p, mut at)?
+            finish(p, at)?
+            if !std.bytes.eq(alg, c.login.alg) || !std.bytes.eq(blob, c.login.blob) { fail Error.Protocol }
+            c.login.asked = .Nothing
+            .Some(Event.KeyWelcome)
+        }
+        .Password => {
+            let _ = take_string(p, mut at)?
+            let _ = take_string(p, mut at)?
+            finish(p, at)?
+            c.login.asked = .Nothing
+            .Some(Event.PasswordExpired)
+        }
+        .Dialog if c.login.questions is .None => .Some(on_questions(mut c, p)?),
+        _ => fail Error.Protocol
+    }
+}
+priv fn on_questions(mut c: Conn, p: [u8]) -> Event fails { Error } {
+    let at: u64 = 1
+    let name = take_string(p, mut at)?
+    let instruction = take_string(p, mut at)?
+    let _ = take_string(p, mut at)?
+    let n = take_u32(p, mut at)?
+    if n > MAX_QUESTIONS { fail Error.Protocol }
+    let prompts: Vec<Prompt> = []
+    for i in 0u32..n {
+        let text = take_string(p, mut at)?.to_vec()
+        prompts.push(Prompt { text, echo: take_bool(p, mut at)? })
+    }
+    finish(p, at)?
+    c.login.questions = .Some(n)
+    Event.Questions { name: name.to_vec(), instruction: instruction.to_vec(), prompts }
+}
+/// OpenSSH's bound, too.
+priv const MAX_QUESTIONS: u32 = 100
