@@ -26,6 +26,13 @@ pub linear struct Reply {
     pub body: Secret
     /// The server wants to be left alone for so many seconds.
     pub retry: Option<u64> = .None
+    /// What it is an answer to, without the query: see [[not_from]].
+    pub path: str = ""
+}
+/// The same as the answer to a request for `path`.
+pub fn Reply.to(move r: Reply, path: str) -> Reply {
+    let Reply { status, body, retry, .. } = move r
+    Reply { status, body: move body, retry, path: std.text.split(path, "?")[0].clone() }
 }
 pub fn Reply.new(status: u32, move body: Secret, retry: Option<u64>) -> Reply { Reply { status, body: move body, retry } }
 pub fn Reply.close(move r: Reply) needs { crypto.Sys } { let Reply { body, .. } = move r; body.close() }
@@ -42,7 +49,7 @@ pub fn refused(r: Reply, doing: str, hidden: [u8], quiet: bool) -> Error {
     let end = if said.len() > 0 { ". It says: $said" } else { "" }
     // Both programs explain a no in JSON. One without that says nothing about the login or what it may do.
     if r.status is 401 | 403 && field(r.body.bytes(), "message") is .None && field(r.body.bytes(), "error") is .None && field(r.body.bytes(), "errorModel") is .None {
-        return trouble(.Protocol, "$doing: the answer (HTTP ${r.status}) is not one of the vault itself. $IN_FRONT")
+        return trouble(.Protocol, "$doing: the answer (${where_from(r)}) is not one of the vault itself. $IN_FRONT")
     }
     match r.status {
         401 => trouble(.AuthenticationFailed, "$doing: the server does not accept the login any more$end"),
@@ -54,11 +61,13 @@ pub fn refused(r: Reply, doing: str, hidden: [u8], quiet: bool) -> Error {
         s => if s >= 500 { trouble(.ServerError, "$doing: the server has a problem (HTTP $s)$end") } else { trouble(.Protocol, "$doing: the server does not want that (HTTP $s)$end") }
     }
 }
-priv const IN_FRONT: str = "Is there something in front of it that lets only browsers or people who are logged in through, such as Cloudflare or a login page? Then it has to let bssh through to the API"
-/// An answer to a login that `program` would not give. The client secret may well be right, so nobody is asked for it again.
-pub fn not_from(program: str, shown: str, status: u32) -> Error {
-    trouble(.Protocol, "The answer of $shown (HTTP $status) is not one of $program. $IN_FRONT")
+priv const IN_FRONT: str = "Something in front of it, such as nginx or Cloudflare, refuses this path. It has to let this computer through to it"
+/// An answer to a login that `program` would not give. The client secret may well be right, so nobody is asked for it again. The path is there for
+/// whoever looks after the proxy: it may be the only one that is refused.
+pub fn not_from(program: str, shown: str, r: Reply) -> Error {
+    trouble(.Protocol, "The answer of $shown (${where_from(r)}) is not one of $program. $IN_FRONT")
 }
+priv fn where_from(r: Reply) -> str { "HTTP ${r.status}${if r.path.len() > 0 { " for ${harmless(r.path, 200)}" } else { "" }}" }
 /// The message in an error of Infisical or Vaultwarden.
 pub fn words_of(json: [u8], hidden: [u8]) -> str {
     let m = text_of(json, "message", 2000) ?? ""

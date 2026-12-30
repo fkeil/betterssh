@@ -27,7 +27,7 @@ test "what can be saved" {
 }
 
 priv fn answer(status: u32, body: str, hidden: str, quiet: bool) -> Error needs { crypto.Sys } {
-    let r = Reply { status, body: Secret.of(body) }
+    let r = Reply.new(status, Secret.of(body), .None).to("/api/x?name=y")
     let e = refused(r, "Reading", hidden, quiet)
     r.close()
     e
@@ -39,6 +39,6 @@ test "why a server says no" {
         assert !answer(403, "{\"message\":\"bad value hunter2!\"}", "hunter2", false).text.contains("says") && !answer(400, "{\"message\":\"x\"}", "", true).text.contains("says")
         for (s, w) in [(400u32, Why.Protocol), (401u32, Why.Protocol), (403u32, Why.Protocol), (404u32, Why.NotFound), (409u32, Why.AlreadyExists), (429u32, Why.RateLimited), (500u32, Why.ServerError), (302u32, Why.Protocol)] { assert answer(s, "<html>", "", false).why == w }
         // A page of something in front of the vault says nothing about the login.
-        assert answer(401, "{\"error\":{\"code\":401}}", "", false).why == .AuthenticationFailed && answer(403, "", "", true).text.contains("through to the API") && answer(403, "{\"message\":7}", "", true).why == .AccessDenied
+        assert answer(401, "{\"error\":{\"code\":401}}", "", false).why == .AuthenticationFailed && answer(403, "", "", true).text.starts_with("Reading: the answer (HTTP 403 for /api/x) is not one of the vault itself. Something in front of it") && answer(403, "{\"message\":7}", "", true).why == .AccessDenied
     }
 }

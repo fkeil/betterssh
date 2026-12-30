@@ -7,7 +7,7 @@ priv fn answer(mut s: Script, a: vault.base.Ask, token: [u8], body: [u8]) -> Res
     s.asked.push("${a.method} ${a.path} ${std.text.from_utf8_lossy(token)} ${std.text.from_utf8_lossy(body)}")
     if s.at == s.answers.len() { return .Err(vault.base.trouble(.Network, "one request too many")) }
     s.at += 1
-    .Ok(vault.base.Reply.new(s.answers[s.at - 1].0, vault.base.Secret.of(s.answers[s.at - 1].1), .None))
+    .Ok(vault.base.Reply.new(s.answers[s.at - 1].0, vault.base.Secret.of(s.answers[s.at - 1].1), .None).to(a.path))
 }
 priv const USER: str = "0b7c1f3e-0000-4000-8000-000000000001"
 priv const ITEM: str = "0b7c1f3e-0000-4000-8000-0000000000aa"
@@ -104,7 +104,7 @@ test "a login that does not work" {
     provide { crypto.Sys } {
         let good = login_answer(false)?
         for (status, body, start) in [(400u32, "{\"message\":\"Incorrect client_secret\"}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\". It says: Incorrect client_secret"),
-            (400u32, "{\"errorModel\":{\"message\":\"no: hunter 2\"}}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\""), (403u32, "<html>Just a moment...</html>", "Why.Protocol"), (401u32, "", "Why.Protocol"), (400u32, "{\"error\":\"invalid_grant\"}", "Why.AuthenticationFailed"), (404u32, "", "Why.NotFound"), (200u32, "{}", "Why.Protocol"), (200u32, "<html>", "Why.Protocol"),
+            (400u32, "{\"errorModel\":{\"message\":\"no: hunter 2\"}}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\""), (403u32, "<html>Just a moment...</html>", "Why.Protocol: The answer of https://v (HTTP 403 for /identity/connect/token) is not one of Vaultwarden. Something in front of it"), (401u32, "", "Why.Protocol"), (400u32, "{\"error\":\"invalid_grant\"}", "Why.AuthenticationFailed"), (404u32, "", "Why.NotFound"), (200u32, "{}", "Why.Protocol"), (200u32, "<html>", "Why.Protocol"),
             (200u32, std.text.replace(good, "\"Kdf\":0", "\"Kdf\":2"), "Why.UnsupportedEncryption"), (200u32, std.text.replace(good, "5000", "100"), "Why.LimitExceeded"), (200u32, std.text.replace(good, "5000", "2000000000"), "Why.LimitExceeded"),
             (200u32, std.text.replace(good, "\"Key\"", "\"NoKey\""), "Why.Protocol")] {
             let s = Script { answers: [(status, body.clone())] }

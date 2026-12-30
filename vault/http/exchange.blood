@@ -32,7 +32,7 @@ pub fn exchange(s: Server, a: vault.base.Ask, token: [u8], body: [u8], wait: (i3
     let r = try send_and_receive(s, a, out, wait)
     out.close()
     match move r {
-        .Ok(r) => move r,
+        .Ok(r) => r.to("${s.url.prefix}${a.path}"),
         // It says which server it was. Several vaults can be involved.
         .Err(e) => fail vault.base.trouble(e.why, "${s.url.place()}: ${e.text}"),
     }

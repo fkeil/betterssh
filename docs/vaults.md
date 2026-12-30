@@ -452,7 +452,7 @@ need an enterprise licence when self-hosted.
 **Built.** Every reading also sends `viewSecretValue=true`, `type=shared`, `expandSecretReferences=false` and `includeImports=false`: by default the server replaces
 `${...}` in a value by other secrets, and looks into other folders. If the answer says `secretValueHidden`, the login may see the name but not the value, and
 bssh says that. If the server knows no `/api/v4/secrets` ("Route ... not found"), bssh uses `/api/v3/secrets/raw` with `workspaceId` and `include_imports` instead, and
-`vault test` says that the server is an older one. Both ways were written from the source; which one a server needs is **unconfirmed**.
+`vault test` says that the server is an older one. Both ways were written from the source. If a server has both routes, bssh uses version 4.
 
 There is no SSH-key secret type for this: the key is a **multiline string secret** by convention. (Infisical's
 separate SSH product deals in certificates and was not researched.) Whether the web UI preserves line endings
@@ -1856,8 +1856,8 @@ No variant carries secret bytes, response bodies or tokens. Write-related varian
 **Built** (`vault/base/error.blood`): `Why` with the variants that are needed so far, and a sentence for people beside it. Not there: `HelperFailed`, `HostKeyRequired` (there is
 always a host key before a login, and bssh asks, 10.1), and the errors of sections 7.8 and 11 that belong to what is not built.
 
-An answer 401 or 403 that is not the vault's own JSON comes from something in front of it, such as a proxy with a login page. It is `Protocol`, with a sentence about that, and
-nobody is asked for a secret again or told that a permission is missing.
+An answer 401 or 403 that is not the vault's own JSON comes from something in front of it, such as a proxy with a login page. It is `Protocol`, and nobody is asked for a secret
+again or told that a permission is missing. The sentence names the path that was refused, without the query, because a proxy may refuse only one of them.
 
 | Variant | Meaning |
 | --- | --- |
