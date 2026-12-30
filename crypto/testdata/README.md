@@ -10,3 +10,4 @@ One vector per line: a name, then `|`-separated hex fields.
   (HMAC-SHA-2), RFC 2202 (HMAC-SHA-1), FIPS 180-4 (SHA-2), NIST SP 800-38A F.5 (AES-CTR),
   draft-ietf-sshm-chacha20-poly1305-02 appendix A, and OpenBSD's
   `regress/lib/libutil/bcrypt_pbkdf/bcrypt_pbkdf_test.c`.
+- `modp.txt`: written by `gen_modp.py`, which uses nothing but Python's integers and the formulas of RFC 3526.

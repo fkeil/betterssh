@@ -88,9 +88,41 @@ test "ml-kem-768 wycheproof, through the hybrid group" {
     }
 }
 
+test "modp groups 14 and 16, and the range of a share" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("modp.txt", "modp")? {
+            let g: Group = if r[1] == "14" { .Modp14 } else { .Modp16 }
+            let n = g.secret_len()
+            let p = hx(r[7])?
+            let out = zeros(n)
+            for (own, public, peer) in [(r[2].clone(), r[3].clone(), r[5].clone()), (r[4].clone(), r[5].clone(), r[3].clone())] {
+                let e = Ephemeral.from_private(g, hx(own)?)?
+                defer e.close()
+                e.public(mut out)?
+                assert hex(out) == public
+                e.agree(hx(peer)?, mut out)?
+                assert hex(out) == r[6] && out[0] == 0
+            }
+            // RFC 8268 section 4: 1 < y < p-1. 7 is in range but has only three bits set.
+            let share = zeros(n)
+            for last in [0u8, 1u8, 2u8, 7u8] {
+                let y = zeros(n)
+                y[n - 1] = last
+                assert error_of(try respond(g, y, mut share, mut out)) == .Some(.Backend) && hex(out) == hex(zeros(n))
+            }
+            // p, p-1 and something above p.
+            for (at, value) in [(n - 1, 0xffu8), (n - 1, 0xfeu8), (n - 9, 0xffu8)] {
+                let y = p.clone()
+                y[at] = value
+                assert error_of(try respond(g, y, mut share, mut out)) == .Some(.Backend)
+            }
+        }
+    }
+}
+
 test "both sides of every group agree, and bad shares are refused" {
     provide { Sys } {
-        let groups: [Group; 5] = [.X25519, .X25519MlKem768, .P256, .P384, .P521]
+        let groups: [Group; 7] = [.X25519, .X25519MlKem768, .P256, .P384, .P521, .Modp14, .Modp16]
         for g in groups {
             if !g.is_supported() {
                 let refused = try { Ephemeral.generate(g)?.close(); false } catch { e => e == Error.Unsupported }
