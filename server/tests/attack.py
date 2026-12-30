@@ -334,6 +334,8 @@ def kills():
     """Any of the processes ends without a word."""
     s = Server(EXE, "PerSourcePenalties no\n").start()
     c = s.connect()
+    # Who says nothing at all is closed after 10 s, which would come first on a busy machine.
+    c.sendall(b"SSH-2.0-x\r\n")
     eventually(lambda: s.role("=net"))
     os.kill(s.role("=net")[0], signal.SIGKILL)
     check("without its net process a connection is over", is_closed(c, 3) and eventually(s.is_at_rest))
@@ -350,6 +352,7 @@ def kills():
         s = Server(EXE, "PerSourcePenalties no\n").start()
         p, session = shell(s, options=["-o", "RekeyLimit=100K"])
         c = s.connect()
+        c.sendall(b"SSH-2.0-x\r\n")
         eventually(lambda: s.role("=net"))
         everybody = s.processes()
         os.kill(s.role(role)[0], signal.SIGKILL)

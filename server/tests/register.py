@@ -68,7 +68,7 @@ def life():
         s.client = "ssh"
         r = s.ssh("echo in", key=b)
         check("life: a login with SSH-2 proves one, too", r[1] == b"in\n" and eventually(lambda: content(s) == line_a + " bssh-key:me@laptop\n" + line_b + " bssh-key:\n"), (r, content(s)))
-        check("life: each is proven once", s.log().count("First login of ") == 2 and os.stat(s.file).st_ino == before, s.log())
+        check("life: each is proven once", eventually(lambda: s.log().count("First login of ") >= 2) and s.log().count("First login of ") == 2 and os.stat(s.file).st_ino == before, s.log())
         d.quit()
 
         # Taken back: the last line goes, another becomes a comment.
@@ -229,9 +229,20 @@ def at_once():
             return f
 
         def busy():
-            found = []
-            eventually(lambda: found.extend(s.role("=keys")) or found)
-            return found
+            """The process that does it. Only the children of `sessions` are looked at, because there are 3 s for what comes then."""
+            def found():
+                for parent in sessions:
+                    try:
+                        for p in open("/proc/%d/task/%d/children" % (parent, parent)).read().split():
+                            if b"\0=keys" in open("/proc/%s/cmdline" % p, "rb").read():
+                                pids.append(int(p))
+                    except OSError:
+                        pass
+                return pids
+
+            pids = []
+            eventually(found)
+            return pids
 
         def idle():
             return eventually(lambda: not s.role("=keys"), 20)
@@ -242,7 +253,8 @@ def at_once():
         with open(s.file + ".new", "w") as new:
             new.write("# edited\n")
         os.chmod(s.file + ".new", 0o600)
-        d, f = login(s), hold()
+        d = login(s)
+        sessions, f = s.role("=session"), hold()
         d.do("register %s/%s x" % (s.dir, a))
         # From now on there are 3 s.
         busy()
@@ -265,14 +277,21 @@ def at_once():
             e.do("register %s/%s x" % (s.dir, b), second)
             check("at once: %s before the answer" % second.split()[0], e.wait("ended .*ProtocolError.*"), e.said)
             e.quit()
-        e = login(s)
-        e.do("register %s/%s x" % (s.dir, b), "list")
-        check("at once: a list goes", e.wait("list 0"), e.said)
-        e.run("echo out")
-        check("at once: and so does everything else", e.has(1, b"out\n"), e.said)
-        e.do("cut")
-        e.wait("resumed")
-        f.close()
+        for tries in range(5):  # A busy machine may need more than the 3 s that somebody else may have the file.
+            e, began = login(s), time.monotonic()
+            e.do("register %s/%s x" % (s.dir, b), "list")
+            check("at once: a list goes", e.wait("list 0"), e.said)
+            e.run("echo out")
+            check("at once: and so does everything else", e.has(1, b"out\n"), e.said)
+            e.do("cut")
+            e.wait("resumed")
+            f.close()
+            if time.monotonic() - began < 2.5 or tries == 4:
+                break
+            e.quit()
+            idle()
+            open(s.file, "w").write(old)
+            f = hold()
         check("at once: the connection breaks before the answer, and the key is there", idle() and content(s).count(" bssh-new:") == 2, content(s))
         e.type(1, "x")
         e.do("list")
