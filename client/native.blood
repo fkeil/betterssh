@@ -134,7 +134,8 @@ fn nobody_knows(name: str) -> str { "Connection to $name was lost, and nobody ca
 priv fn closed(code: native.Code, name: str, more: str) -> bssh.plan.Wrong {
     match code {
         .Normal => passing("Connection closed by $name$more"),
-        .Busy => passing("$name is busy: try again later$more"),
+        // This one comes after the login, and whoever logs in again by themselves only makes it worse (protocol.md 11.3).
+        .Busy => wrong("$name has too many connections of this account that do nothing: try again later$more"),
         .AuthLimit => wrong("Received disconnect from $name: Too many authentication failures"),
         .ServerShutdown => passing("$name was shut down, and the session with it$more"),
         .TakenOver => wrong("The session on $name goes on in another client$more"),

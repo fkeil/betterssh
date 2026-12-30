@@ -876,6 +876,25 @@ def detach():
 
 
 @case
+def no_room_for_the_login():
+    """The server says so after a good login. bssh does not log in again by itself, not even at a jump host (protocol.md 11.3)."""
+    busy = server("bad=busy")
+    net = Net(busy)
+    out, err, code = run(home_for(net.port), "-p", net.port, "127.0.0.1", "echo in")
+    equal((out, code, len(net.count)), ("", 255, 1), err)
+    has(err, "too many connections of this account")
+    net = Net(good)
+    p = begin(home_for(net.port, good), "-J", f"127.0.0.1:{net.port}", "-p", good, "127.0.0.1", "echo go; sleep 60")
+    equal(p.stdout.readline(), b"go\n")
+    net.target = busy  # The jump host was started again, and is full now.
+    net.cut()
+    out, err, code = finish(p)
+    equal((out, code), (b"", 255), err)
+    has(err, "too many connections of this account")
+    equal(len(net.count) <= 3, True, f"{len(net.count)} connections")
+
+
+@case
 def only_forwards_and_a_cut():
     """With -N there is a session only as long as something is open."""
 
