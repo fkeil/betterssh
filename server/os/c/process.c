@@ -26,7 +26,7 @@ void bssh_os_keep_limits(void) {
 }
 void bssh_old_limits(void) { for (int i = 0; kept && i < OWN; i++) setrlimit(own[i], &old[i]); }
 
-/* First of all. SIGCHLD arrives only inside bssh_os_poll, which it ends, so none is missed. */
+/* First of all, but Blood's own start has already opened /dev/null for what was closed of 0 to 2. SIGCHLD arrives only inside bssh_os_poll, which it ends, so none is missed. */
 void bssh_os_begin(void) {
     bssh_os_keep_limits();
     /* As sshd: whatever starts it, nobody else writes to the files it makes. */

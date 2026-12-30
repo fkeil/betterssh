@@ -213,6 +213,12 @@ def files():
     check("without standard files", s.ssh("cat", input=b"in")[1] == b"in", s.log())
     pid = s.process.pid
     limit = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+    mute = Server(EXE)
+    mute.write()
+    mute.process = subprocess.Popen([mute.exe, "-f", mute.dir + "/conf"], stdin=subprocess.DEVNULL, preexec_fn=lambda: os.close(2))
+    check("without stderr", eventually(lambda: mute.ssh("echo in")[1] == b"in\n") and mute.process.poll() is None and mute.ssh("cat", input=b"x" * 1000000)[1] == b"x" * 1000000, mute.process.poll())
+    check("no other file is its stderr then", os.readlink("/proc/%d/fd/2" % mute.process.pid) == "/dev/null")
+    end(mute)
     resource.prlimit(pid, resource.RLIMIT_NOFILE, (s.descriptors(pid), limit[1]))
     c = s.connect()
     before = cpu(pid)
