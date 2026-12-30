@@ -1,12 +1,12 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import grp, os, pwd, re, signal, socket, subprocess, sys, time
+import os, pwd, re, subprocess, sys, threading, time
 import common
 from common import *
 import daily
 
 # Throwaway passwords of a machine that lives for a minute.
-OLD, NEW = "correct horse 7", "battery staple 8"
-PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate"]
+OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
+PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate", "lena"]
 
 
 def write(path, text, owner=0, mode=0o644):
@@ -18,6 +18,7 @@ def write(path, text, owner=0, mode=0o644):
 
 def accounts():
     crypted = run(["openssl", "passwd", "-6", OLD])[1].decode().strip()
+    lena = run(["openssl", "passwd", "-6", LONG])[1].decode().strip()
     today = int(time.time()) // 86400
     users, shadow, groups = ["root:x:0:0:root:/root:/bin/bash", "bssh:x:900:900::/nonexistent:/bin/false"], ["root:%s:%d:0:99999:7:::" % (crypted, today), "bssh:!:%d::::::" % today], ["root:x:0:", "bssh:x:900:", "extra:x:2000:ben,anna", "tty:x:5:", "shadow:x:42:"]
     for i, name in enumerate(PEOPLE):
@@ -25,7 +26,7 @@ def accounts():
         users.append("%s:x:%d:%d::/home/%s:%s" % (name, uid, uid, name, "/bin/none" if name == "frank" else "/bin/bash"))
         groups.append("%s:x:%d:" % (name, uid))
         changed, ends = (0 if name in ("carl", "jack") else today), (str(today - 5) if name in ("dora", "kate") else "")
-        shadow.append("%s:%s%s:%d:0:99999:7::%s:" % (name, "!" if name == "eve" else "", crypted, changed, ends))
+        shadow.append("%s:%s%s:%d:0:99999:7::%s:" % (name, "!" if name == "eve" else "", lena if name == "lena" else crypted, changed, ends))
         os.mkdir("/home/" + name, 0o700)
         os.chown("/home/" + name, uid, uid)
     write("/etc/passwd", "\n".join(users) + "\n")
@@ -52,12 +53,14 @@ session required pam_exec.so quiet /etc/record
 """)
     write("/etc/pam.d/other", "auth required pam_deny.so\naccount required pam_deny.so\nsession required pam_deny.so\npassword required pam_deny.so\n")
     write("/test/askpass", """#!/usr/bin/python3 -I
-import os, sys
-# The answers, one after the other; the questions go into a file.
+import os, sys, time
+# The answers, one after the other, each after 6 s if it begins with `slowly:`; the questions go into a file.
 d = os.environ["ANSWERS"]
 open(d + ".asked", "a").write(sys.argv[1] + "\\n")
 lines = open(d).read().split("\\n")
-print(lines[0])
+if lines[0].startswith("slowly:"):
+    time.sleep(6)
+print(lines[0].removeprefix("slowly:"))
 open(d, "w").write("\\n".join(lines[1:]))
 """, mode=0o755)
     write("/etc/security/pam_env.conf", "")
@@ -213,6 +216,47 @@ def pam_sessions(s):
     check("every session is closed", eventually(lambda: open("/var/log/pam").read().count("open_session") == open("/var/log/pam").read().count("close_session"), 10), log)
 
 
+def finds(pid, secret):
+    """How often a process has it in its memory."""
+    found = 0
+    with open("/proc/%d/mem" % pid, "rb", 0) as mem:
+        for line in open("/proc/%d/maps" % pid):
+            a, b = [int(x, 16) for x in line.split()[0].split("-")]
+            if "r" not in line.split()[1] or "[v" in line:
+                continue
+            try:
+                mem.seek(a)
+                found += mem.read(b - a).count(secret)
+            except OSError:
+                pass
+    return found
+
+
+def secrets(s):
+    """What was typed is in no process of the server once it has been checked, right or wrong."""
+    for method in ("password", "keyboard-interactive"):
+        done = []
+        t = threading.Thread(target=lambda: done.append(with_password(s, "lena", LONG, method=method, words=("echo here; sleep 4",))))
+        t.start()
+        check("a session to look at", eventually(lambda: s.role("=session"), 10))
+        time.sleep(1)
+        seen = {r: finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
+        check("no password in memory after " + method, len(seen) == 5 and not any(seen.values()), seen)
+        # The search itself must work: every process has the server's own version in it.
+        check("the search finds what is there", finds(s.role("=session")[0], b"SSH-2.0-bssh_") > 0)
+        t.join()
+        check("that session was right", done and done[0][1] == b"here\n", done)
+    done = []
+    t = threading.Thread(target=lambda: done.append(with_password(s, "lena", "no" + LONG, "slowly:" + LONG, method="keyboard-interactive")))
+    t.start()
+    # The no comes up to 2.5 s after the try, and until then the engine keeps the packet.
+    check("a wrong password", eventually(lambda: "Failed keyboard-interactive/pam for lena" in s.log(), 10))
+    time.sleep(3)
+    seen = {r: finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
+    check("no wrong password in memory", len(seen) == 4 and "=net" in seen and not any(seen.values()), seen)
+    t.join()
+
+
 def other_settings():
     s = Server("/usr/sbin/bssh-server", QUIET + "PermitRootLogin forced-commands-only\nPasswordLogin always\nPasswordChange no\n", "/srv")
     prepare(s, "root", "anna")
@@ -269,7 +313,7 @@ def main():
     os.unlink("/home/ivan/.ssh/authorized_keys")
     os.symlink("/etc/shadow", "/home/ivan/.ssh/authorized_keys")
     s.start()
-    for f in (passwords, keys_of_accounts, owners, pam_sessions):
+    for f in (secrets, passwords, keys_of_accounts, owners, pam_sessions):
         if not parts or f.__name__ in parts:
             began = time.monotonic()
             f(s)

@@ -176,7 +176,8 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         7 => .No { text: text_at(b, mut at, true)? },
         ASK => {
             let name = text_at(b, mut at, false)?
-            let instruction = text_at(b, mut at, true)?
+            // PAM's modules wrote this, and they may write anything.
+            let instruction = printable(bytes_at(b, mut at)?, true)
             let n = number_at(b, mut at)?
             if n > 32 { fail Bad.Message }
             let questions: Vec<Question> = []

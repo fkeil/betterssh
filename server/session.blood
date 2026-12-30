@@ -29,7 +29,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     crypto.cleanse(mut p)
     let .Ok(c) = move opened else { return 1 }
     let x = Session { s: s.settings, u, signer: FIRST + 3, wire: new_wire(FIRST + 1), tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
-    let broken = (try x.run(mut c)) is .Err(_)
+    let broken = (try run(mut x, mut c)) is .Err(_)
     // What is left tells the client why.
     let _ = x.wire.push(mut c)
     c.close()
@@ -101,62 +101,63 @@ pub struct Task {
     tries: u32 = 0
 }
 
-priv fn Task.stop(t: Task) needs { server.os.Os } {
+pub fn Task.stop(t: Task) needs { server.os.Os } {
     if t.pid > 0 && t.ended is .None { server.os.Os.kill_group(t.pid, HUP) }
     server.os.close_all(t.fds)
     if t.terminal is .Some(x) { if !t.started { server.os.Os.close(x.fd) } }
 }
 
-priv fn Session.run(mut x: Session, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+priv fn run(mut x: Session, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } { while turn(mut x, mut c, 3600000)? {} }
+/// Everything that can be done now, and then a wait of at most `most` ms for more. False once the connection is over.
+priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     let none: [i32; 0] = []
+    let now = server.os.Os.ms()
+    c.tick(now)?
     loop {
-        let now = server.os.Os.ms()
-        c.tick(now)?
-        loop {
-            while c.next()? is .Some(e) { x.on(mut c, move e)? }
-            if !x.wire.push(mut c) { return }
-            // The engine stops while its output is full. If the network has taken that, there may be more in what it has read.
-            if x.wire.at == x.wire.end || c.is_deciding() { break }
-            if x.wire.pull(mut c) <= 0 { break }
-        }
-        for i in 0u64..x.tasks.len() { work(mut x.tasks[i], mut c, mut x.scratch, now)? }
-        x.tasks.retain { t => !t.refused }
-        if !x.wire.push(mut c) { return }
-
-        x.fds.clear()
-        x.ready.clear()
-        x.watch(x.wire.fd, x.wire.events(c))
-        x.watch(x.signer, 1)
-        let soon: u64 = 3600000
-        for i in 0u64..x.tasks.len() {
-            let t: view Task = x.tasks[i]
-            let writes = t.dialing || t.at < t.input.len()
-            let room = !t.dialing && c.room(t.ch) > 0
-            let (a, b, d) = (t.fds[0], t.fds[1], t.fds[2])
-            if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done { soon = 50 }
-            x.watch(a, if writes { 2 } else { 0 })
-            x.watch(b, if room { 1 } else { 0 })
-            x.watch(d, if room { 1 } else { 0 })
-        }
-        if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return }
-
-        let how: i32 = 0
-        loop {
-            let pid = server.os.Os.reap(-1, mut how)
-            if pid <= 0 { break }
-            if x.tasks.find_index({ t => t.pid == pid && t.ended is .None }) is .Some(i) { report(mut c, mut x.tasks[i], how)? }
-        }
-        if x.ready[1] != 0 {
-            match move hear(x.signer, mut none) {
-                .Msg(.Signature { bytes }) if c.is_deciding() => c.host_signature(bytes)?,
-                .Nothing => {}
-                // Without the signer the connection lasts until its keys have to change.
-                .Gone => { server.os.Os.close(x.signer); x.signer = -1 }
-                _ => return
-            }
-        }
-        if x.ready[0] & 1 != 0 { if x.wire.pull(mut c) < 0 { return } }
+        while c.next()? is .Some(e) { x.on(mut c, move e)? }
+        if !x.wire.push(mut c) { return false }
+        // The engine stops while its output is full. If the network has taken that, there may be more in what it has read.
+        if x.wire.at == x.wire.end || c.is_deciding() { break }
+        if x.wire.pull(mut c) <= 0 { break }
     }
+    for i in 0u64..x.tasks.len() { work(mut x.tasks[i], mut c, mut x.scratch, now)? }
+    x.tasks.retain { t => !t.refused }
+    if !x.wire.push(mut c) { return false }
+
+    x.fds.clear()
+    x.ready.clear()
+    x.watch(x.wire.fd, x.wire.events(c))
+    x.watch(x.signer, 1)
+    let soon = most
+    for i in 0u64..x.tasks.len() {
+        let t: view Task = x.tasks[i]
+        let writes = t.dialing || t.at < t.input.len()
+        let room = !t.dialing && c.room(t.ch) > 0
+        let (a, b, d) = (t.fds[0], t.fds[1], t.fds[2])
+        if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done { soon = std.num.min(most, 50) }
+        x.watch(a, if writes { 2 } else { 0 })
+        x.watch(b, if room { 1 } else { 0 })
+        x.watch(d, if room { 1 } else { 0 })
+    }
+    if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return false }
+
+    let how: i32 = 0
+    loop {
+        let pid = server.os.Os.reap(-1, mut how)
+        if pid <= 0 { break }
+        if x.tasks.find_index({ t => t.pid == pid && t.ended is .None }) is .Some(i) { report(mut c, mut x.tasks[i], how)? }
+    }
+    if x.ready[1] != 0 {
+        match move hear(x.signer, mut none) {
+            .Msg(.Signature { bytes }) if c.is_deciding() => c.host_signature(bytes)?,
+            .Nothing => {}
+            // Without the signer the connection lasts until its keys have to change.
+            .Gone => { server.os.Os.close(x.signer); x.signer = -1 }
+            _ => return false
+        }
+    }
+    if x.ready[0] & 1 != 0 { if x.wire.pull(mut c) < 0 { return false } }
+    true
 }
 priv fn Session.watch(mut x: Session, fd: i32, what: i32) { x.fds.push(fd); x.ready.push(what) }
 
