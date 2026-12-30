@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Every check: ./test.sh   Needs blood, clang, gcc, python3, openssl, OpenSSH with its sshd, git, rsync and
+# Every check: ./test.sh   Needs blood, clang, gcc, objdump, python3, openssl, OpenSSH with its sshd, git, rsync and
 # setsid. Logs stay in out/.
 cd "$(dirname "$0")" || exit 1
 export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_NO_RELR=1 # Otherwise a release build needs glibc 2.36.
 mkdir -p out && rm -rf out/*.log
 keys=$(mktemp -d) # Throwaway private keys: not in the repository's folder.
 trap 'rm -rf "$keys"' EXIT
@@ -37,6 +38,7 @@ server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it 
     server/tests/daily.py out/bssh-server --client out/bssh-for-server & all+=($!)
     server/tests/daily.py out/bssh-server --client out/bssh-for-server --ssh2 & all+=($!)
     blood build nativedrive.main -o out/nativedrive || bad=1
+    for_older out/bssh-server && for_older out/bssh-for-server || bad=1
     server/tests/native.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/liar.py out/bssh-server & all+=($!)
     server/tests/attack.py out/bssh-server cuts crowds files waiting memory kills & all+=($!) # `strangers` and `stuck` wait for time limits
@@ -47,10 +49,16 @@ windows() { # ARCH: compiles, but does not link or run
     rm -rf "out/windows-$1" && mkdir "out/windows-$1" && blood build smoke.main --target "windows-$1" --emit ir -o "out/windows-$1/smoke.ll" &&
         blood build bssh.main --target "windows-$1" --emit ir -o "out/windows-$1/bssh.ll"
 }
+for_older() { # PROGRAM: it needs nothing newer than glibc 2.34, so it starts on Ubuntu 22.04 and Debian 12
+    local names
+    names=$(objdump -p -T "$1") && [[ $names == *GLIBC_2.* ]] || return 1
+    ! grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|ABI)' <<<"$names" || { echo "$1 does not start with an older glibc"; return 1; }
+}
 client() { # against sshd, against a small server with bssh's own protocol, and `-G` against that of `ssh`
     blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver &&
         blood build ssh2drive.main --release -o out/ssh2drive || return 1
     local all=() bad=0 p
+    for_older out/bssh || bad=1
     export BUILT=yes
     client/against_openssh.py & all+=($!)
     client/native.py & all+=($!)

@@ -341,27 +341,32 @@ void bssh_os_suspend(void) {
 #else
 #define OFF_CHAR 0
 #endif
-static uint32_t speed_of(speed_t s) {
-    static const struct { speed_t code; uint32_t baud; } all[] = {
-        {B50, 50}, {B110, 110}, {B300, 300}, {B1200, 1200}, {B2400, 2400}, {B4800, 4800}, {B9600, 9600}, {B19200, 19200}, {B38400, 38400},
-        {B57600, 57600}, {B115200, 115200}, {B230400, 230400},
-#ifdef B460800
-        {B460800, 460800}, {B921600, 921600},
+/* In and out, in baud. cfgetispeed and cfgetospeed are other functions from glibc 2.42 on, and a program built there does not start with
+   an older one. So the kernel is asked, which also knows speeds without a name. */
+static void speeds_of(int fd, const struct termios *t, uint32_t *speeds) {
+#ifdef __linux__
+    struct { uint32_t flags[4]; uint8_t line, keys[19]; uint32_t speeds[2]; } k; /* struct termios2; its header does not go with termios.h */
+    int known = ioctl(fd, _IOR('T', 0x2A, k), &k) == 0; /* TCGETS2 */
+    (void)t;
+    for (int i = 0; i < 2; i++) speeds[i] = known ? k.speeds[i] : 38400;
+#else
+    (void)fd;
+    speeds[0] = (uint32_t)cfgetispeed(t);
+    speeds[1] = (uint32_t)cfgetospeed(t);
 #endif
-    };
-    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (all[i].code == s) return all[i].baud;
-    return 38400;
 }
 int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) {
     struct termios t;
+    uint32_t speeds[2];
     size_t at = 0;
     if (tcgetattr(fd, &t) != 0 || n < 512) return FAILED;
 #define PUT(op, value) do { uint32_t v = (uint32_t)(value); out[at++] = (op); out[at++] = (uint8_t)(v >> 24); out[at++] = (uint8_t)(v >> 16); \
         out[at++] = (uint8_t)(v >> 8); out[at++] = (uint8_t)v; } while (0)
 #define KEY(op, name) PUT(op, t.c_cc[name] == OFF_CHAR ? 255 : t.c_cc[name])
 #define FLAG(op, field, name) PUT(op, (t.field & (name)) != 0)
-    PUT(128, speed_of(cfgetispeed(&t)));
-    PUT(129, speed_of(cfgetospeed(&t)));
+    speeds_of(fd, &t, speeds);
+    PUT(128, speeds[0]);
+    PUT(129, speeds[1]);
     KEY(1, VINTR); KEY(2, VQUIT); KEY(3, VERASE); KEY(4, VKILL); KEY(5, VEOF); KEY(6, VEOL); KEY(7, VEOL2);
     KEY(8, VSTART); KEY(9, VSTOP); KEY(10, VSUSP);
 #ifdef VDSUSP
