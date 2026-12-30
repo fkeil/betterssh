@@ -380,7 +380,8 @@ class Terminal:
 
 
 # What bssh itself writes for the title of the window (docs/cli.md section 15): at the start of a session at a terminal, and at its end.
-OWN_TITLE = re.compile(r"\x1b\[22;2t\x1b\]2;[^\x1b\x07]* - bssh[^\x1b\x07]*\x1b\\|\x1b\]2;\x1b\\\x1b\[23;2t")
+# The console of Windows passes a title on in its own way of writing it.
+OWN_TITLE = re.compile(r"\x1b\[2[23];2t|\x1b\][02];([^\x1b\x07]* - bssh[^\x1b\x07]*)?(\x1b\\|\x07)")
 
 
 def clean(text):
