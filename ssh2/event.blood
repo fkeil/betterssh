@@ -1,4 +1,8 @@
 /// What the engine tells its caller.
+///
+/// The peer wrote most of it. A `str` is safe to print: it is UTF-8 without control characters and without the characters
+/// that turn the direction of writing, and it is short. Every `Vec<u8>` is raw, and so are [[Conn.data]], [[Conn.answer_at]] and
+/// [[Conn.farewell]]: whoever shows such bytes on a terminal or writes them to a log has to make them harmless first.
 namespace ssh2
 
 pub enum Event {
@@ -11,7 +15,7 @@ pub enum Event {
 
     /// Client: the server is ready for a login. The next step is one of the `login_*` calls.
     LoginReady,
-    /// Client: a text to show before the login, in [[Conn.data]]. Nobody checked it.
+    /// Client: a text to show before the login, raw, in [[Conn.data]].
     Banner,
     /// Client: the server would take the key of [[Conn.query_key]].
     KeyWelcome,
@@ -24,7 +28,9 @@ pub enum Event {
     LoggedIn,
 
     /// Server: may `user` log in with this key? Answer with [[Conn.accept_login]], [[Conn.partial_login]] or
-    /// [[Conn.refuse_login]]; for a key whose line has `no-touch-required`, [[Conn.waive_touch]] comes first. Without `proof` the client only asks whether it is worth signing.
+    /// [[Conn.refuse_login]]; for a key whose line has `no-touch-required`, [[Conn.waive_touch]] comes first. Without `proof`
+    /// the client only asks whether it is worth signing. A server that wants two steps asks [[Conn.passed]], here and at
+    /// the events below, which steps are behind the client.
     Key { user: str, alg: keys.UserAlg, key: keys.UserKey, proof: Option<Proof> },
     /// Server: is the password in [[Conn.data]] the one of `user`? Answered like [[Event.Key]].
     Password { user: str },
@@ -42,6 +48,9 @@ pub enum Event {
 
     /// Server: requests to a session. Call [[Conn.reply]] before the next [[Conn.next]], or they are refused.
     Pty { ch: u32, term: str, size: Size, modes: Vec<u8> },
+    ///
+    /// The engine passes on any name of a variable, up to 128 of them for each channel. Which names are harmless
+    /// (`LD_PRELOAD` is not) the caller decides, with a list of those it allows.
     Env { ch: u32, name: str, value: Vec<u8> },
     Shell { ch: u32 },
     Exec { ch: u32, command: Vec<u8> },
@@ -59,7 +68,10 @@ pub enum Event {
     Data { ch: u32, stderr: bool },
     /// The peer sends no more data on the channel.
     Eof { ch: u32 },
-    /// The channel is gone, and its number may be used again.
+    /// The channel is gone. Its number is free at once: the very next event may be another channel with the same number. So
+    /// the caller lets go of everything it keeps under `ch` (process, descriptors, data not yet sent) while it handles
+    /// this event, or what is left of the old channel ends up in the new one. The same holds for [[Event.OpenRefused]] and
+    /// after [[Conn.refuse_channel]].
     Closed { ch: u32 },
     /// The peer answered [[Conn.keepalive]].
     Alive,
@@ -75,11 +87,16 @@ pub struct Prompt { pub text: Vec<u8>, pub echo: bool }
 pub struct Proof {
     /// It is right. The engine never logs in anyone without this.
     pub valid: bool
-    /// What it says about the person. A line with `verify-required` needs a look at this.
+    /// What it says about the person. The engine looks at `touched` only, because it does not know the key's line. `verified`
+    /// is the caller's duty: before it accepts, it checks this against the line with `hostfiles.Grant.accepts`, or a line
+    /// with `verify-required` has no effect.
     pub presence: keys.Presence
     pub message: Vec<u8>
     pub signature: Vec<u8>
 }
+
+/// A step of the login that was right, see [[Conn.passed]].
+pub enum Passed { Key(keys.UserKey), Password, Dialog }
 
 @derive(Copy, Eq, Show)
 pub struct Size { pub cols: u32, pub rows: u32, pub width: u32 = 0, pub height: u32 = 0 }

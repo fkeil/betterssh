@@ -49,6 +49,9 @@ priv struct Login {
     failures: u32 = 0
     passwords: u32 = 0
     answers: Vec<Span> = []
+    /// The step on the table, and those that [[Conn.partial_login]] called right.
+    step: Passed = .Dialog
+    passed: Vec<Passed> = []
 }
 
 priv fn ask_service(mut c: Conn) needs { crypto.Sys } fails { Error } {

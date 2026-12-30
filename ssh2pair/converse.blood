@@ -68,3 +68,36 @@ pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { 
     look()
     right && back == 10
 }
+
+/// A server that takes no second try refuses `password`. `look` gets false while the server has it, and true when everything
+/// is over and `password` wiped, but both sides are still open. True if it got that far.
+pub fn refuse(mut password: [u8], look: |bool| -> ()) -> bool needs { crypto.Sys } fails { ssh2.Error, keys.Error } {
+    let host = keys.PrivateKey.parse(HOST_KEY, .None)?
+    defer host.close()
+    let s = ssh2.Conn.server(ssh2.ServerOptions {
+        version: "SSH-2.0-server", host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(),
+        methods: ssh2.Methods { password: true }, limits: ssh2.Limits { attempts: 1 },
+    }, 0)?
+    defer s.close()
+    let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: ssh2.Algorithms.standard() }, 0)?
+    defer c.close()
+    let refused = false
+    while !refused && (carry(mut s, mut c) || carry(mut c, mut s)) {
+        while c.next()? is .Some(e) {
+            if e is .HostKey { .. } { c.accept_host_key()? }
+            if e is .LoginReady { c.login_password(password)? }
+        }
+        let _ = carry(mut c, mut s)
+        while !refused {
+            let .Some(e) = s.next()? else { break }
+            if e is .SignHost { alg, hash } { s.host_signature(host.sign(alg, hash)?)? }
+            if e is .Password { .. } {
+                look(false)
+                refused = (try s.refuse_login()) is .Err(.TooMany)
+            }
+        }
+    }
+    crypto.cleanse(mut password)
+    look(true)
+    refused
+}

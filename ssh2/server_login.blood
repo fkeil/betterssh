@@ -52,15 +52,16 @@ priv fn on_request(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } f
         let _ = take_string(p, mut at)?
         finish(p, at)?
         count_password(mut c)?
-        decide(mut c, .Dialog)
+        decide(mut c, .Dialog, .Dialog)
         return .Some(Event.Dialog { user })
     }
     deny(mut c)?
     .None
 }
-priv fn decide(mut c: Conn, trial: Trial) {
+priv fn decide(mut c: Conn, trial: Trial, move step: Passed) {
     c.login.phase = .Deciding
     c.login.trial = trial
+    c.login.step = move step
 }
 priv fn count_password(mut c: Conn) fails { Error } {
     c.login.passwords += 1
@@ -97,7 +98,7 @@ priv fn on_password(mut c: Conn, p: [u8], start: u64, move user: str) -> Option<
     // Section 13: no changes here, and no empty passwords.
     if change || password.len() == 0 { deny(mut c)?; return .None }
     show(mut c, end, password.len())
-    decide(mut c, .Password)
+    decide(mut c, .Password, .Password)
     .Some(Event.Password { user })
 }
 
@@ -121,7 +122,7 @@ priv fn on_key(mut c: Conn, p: [u8], start: u64, bound: bool, move user: str) ->
     if !signed {
         c.login.alg = name.to_vec()
         c.login.blob = blob.to_vec()
-        decide(mut c, .Query)
+        decide(mut c, .Query, .Key(key.clone()))
         return .Some(Event.Key { user, alg, key, proof: .None })
     }
     let m = Vec.with_capacity<u8>(covered + 68)
@@ -130,7 +131,7 @@ priv fn on_key(mut c: Conn, p: [u8], start: u64, bound: bool, move user: str) ->
     // Any failure means no: libcrypto reports a point off its curve only now, and not as a wrong signature.
     let checked: Option<keys.Presence> = try key.verify(alg, m, signature)
     let presence = checked ?? keys.Presence { touched: false }
-    decide(mut c, .Key { valid: checked is .Some(_), touched: presence.touched })
+    decide(mut c, .Key { valid: checked is .Some(_), touched: presence.touched }, .Key(key.clone()))
     .Some(Event.Key { user, alg, key, proof: .Some(Proof { valid: checked is .Some(_), presence, message: m, signature: signature.to_vec() }) })
 }
 
@@ -145,16 +146,17 @@ priv fn on_answers(mut c: Conn, p: [u8]) -> Event fails { Error } {
     }
     finish(p, at)?
     c.login.questions = .None
-    decide(mut c, .Dialog)
+    decide(mut c, .Dialog, .Dialog)
     Event.Answers { count: n.to_u64() }
 }
-/// One of the answers of [[Event.Answers]], gone at the next [[Conn.next]].
+/// One of the answers of [[Event.Answers]], raw. It stays until [[Conn.ask]] or the decision; after that, and for an answer
+/// that does not exist, this is empty.
 pub fn Conn.answer_at(c: Conn, i: u64) -> [u8] from { c } {
-    let s = if c.login.phase == .Deciding && i < c.login.answers.len() { c.login.answers[i] } else { Span { from: 0, to: 0 } }
+    let s = if i < c.login.answers.len() { c.login.answers[i] } else { Span { from: 0, to: 0 } }
     c.rx.buf.view_range(s.from, s.to)
 }
 
-priv fn is_deciding(c: Conn) -> bool { c.over is .None && c.login.phase == .Deciding }
+priv fn has_trial(c: Conn) -> bool { c.over is .None && c.login.phase == .Deciding }
 /// Whether the proof on the table can log anyone in.
 priv fn is_proven(c: Conn) -> bool {
     match c.login.trial { .Query => false, .Key { valid, touched } => valid && touched, .Password | .Dialog => true }
@@ -165,24 +167,27 @@ priv fn is_proven(c: Conn) -> bool {
 pub fn Conn.accept_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .Yes)? }
 /// The key's line has `no-touch-required`: the decision that follows does not ask for a touch.
 pub fn Conn.waive_touch(mut c: Conn) fails { Error } {
-    if !is_deciding(c) { fail Error.Misuse }
+    if !has_trial(c) { fail Error.Misuse }
     if c.login.trial is .Key { valid, .. } { c.login.trial = .Key { valid, touched: true } }
 }
-/// This step was right, but one of `next` must follow.
+/// This step was right, but one of `next` must follow. Then [[Conn.passed]] tells about it.
 pub fn Conn.partial_login(mut c: Conn, next: Methods) needs { crypto.Sys } fails { Error } { decided(mut c, .More(next))? }
+/// Server: the steps of this login that are behind the client, each of them proven and followed by [[Conn.partial_login]],
+/// the oldest first. A server that asks for two steps must look here and not at the kind of the next event: a client may
+/// begin with whatever step it likes, and repeat it.
+pub fn Conn.passed(c: Conn) -> [Passed] from { c } { c.login.passed }
 pub fn Conn.refuse_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .No)? }
 
 @derive(Copy)
 priv enum Verdict { Yes, More(Methods), No }
 
 priv fn decided(mut c: Conn, v: Verdict) needs { crypto.Sys } fails { Error } {
-    if !is_deciding(c) { fail Error.Misuse }
+    if !has_trial(c) { fail Error.Misuse }
     settle(mut c, v) catch { e => fail stopped(mut c, e) }
     // A password is not needed any longer.
-    forget(mut c.rx)
+    drop_payload(mut c)
 }
 priv fn settle(mut c: Conn, v: Verdict) needs { crypto.Sys } fails { Error } {
-    c.login.answers.clear()
     if c.login.trial == .Query {
         if v is .No { return deny(mut c)? }
         let m = message(USERAUTH_60, c.login.alg.len() + c.login.blob.len() + 8)
@@ -195,7 +200,11 @@ priv fn settle(mut c: Conn, v: Verdict) needs { crypto.Sys } fails { Error } {
     if !is_proven(c) { return deny(mut c)? }
     match v {
         .No => deny(mut c)?,
-        .More(next) => { c.login.methods = next; push_failure(mut c, true)? }
+        .More(next) => {
+            c.login.passed.push(c.login.step.clone())
+            c.login.methods = next
+            push_failure(mut c, true)?
+        }
         .Yes => {
             send(mut c, [USERAUTH_SUCCESS], "", 0)?
             c.login.phase = .Request
@@ -206,7 +215,7 @@ priv fn settle(mut c: Conn, v: Verdict) needs { crypto.Sys } fails { Error } {
 
 /// Puts questions into a dialog. Their answers come as [[Event.Answers]].
 pub fn Conn.ask(mut c: Conn, name: str, instruction: str, prompts: Vec<Prompt>) needs { crypto.Sys } fails { Error } {
-    if !is_deciding(c) || c.login.trial != .Dialog || prompts.len() > MAX_QUESTIONS.to_u64() { fail Error.Misuse }
+    if !has_trial(c) || c.login.trial != .Dialog || prompts.len() > MAX_QUESTIONS.to_u64() { fail Error.Misuse }
     let m = message(USERAUTH_60, 256)
     keys.push_string(mut m, name)
     keys.push_string(mut m, instruction)
@@ -214,8 +223,7 @@ pub fn Conn.ask(mut c: Conn, name: str, instruction: str, prompts: Vec<Prompt>) 
     m.push_u32_be(prompts.len().to_u32())
     for q in prompts { keys.push_string(mut m, q.text); push_bool(mut m, q.echo) }
     send(mut c, m, "", 0) catch { e => fail stopped(mut c, e) }
-    forget(mut c.rx)
-    c.login.answers.clear()
+    drop_payload(mut c)
     c.login.questions = .Some(prompts.len().to_u32())
     c.login.phase = .Answers
 }

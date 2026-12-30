@@ -19,6 +19,9 @@ priv const CHANNEL_FAILURE: u8 = 100
 /// The most data in one message, both ways. OpenSSH uses the same.
 pub const MAX_DATA: u64 = 32768
 
+/// `env` requests of one channel. OpenSSH has the same bound (session_env_req), but counts only those it accepts.
+priv const MAX_ENVS: u32 = 128
+
 /// RFC 4254 section 5.1.
 priv const PROHIBITED: u32 = 1
 priv const UNKNOWN_TYPE: u32 = 3
@@ -47,6 +50,8 @@ priv struct Channel {
     used: u32 = 0
     /// A session does one thing.
     started: bool = false
+    /// Server: `env` requests so far.
+    envs: u32 = 0
     eof_sent: bool = false
     eof_got: bool = false
     close_sent: bool = false
@@ -277,9 +282,14 @@ pub fn Conn.room(c: Conn, ch: u32) -> u64 {
     if c.over is .Some(_) || c.kex.busy || !is_open(c, i) || c.channels[i].eof_sent || c.channels[i].close_sent || c.channels[i].most == 0 { return 0 }
     let queued = queued(c.tx)
     if queued >= FULL { return 0 }
-    std.num.min(c.channels[i].credit.to_u64(), FULL - queued)
+    // In packets, because a peer may ask for so small ones that they are mostly padding and tag. The last one may
+    // reach over the limit.
+    let part = most_in_one(c, i)
+    let size = packet_size(c.tx.guard, part + 13)
+    std.num.min(c.channels[i].credit.to_u64(), (FULL - queued + size - 1) / size * part)
 }
-/// Sends data and returns how much was taken. `stderr` is for servers.
+priv fn most_in_one(c: Conn, i: u64) -> u64 { std.num.min(c.channels[i].most.to_u64(), MAX_DATA) }
+/// Sends data and returns how much was taken, which is what [[Conn.room]] said at most. `stderr` is for servers.
 pub fn Conn.send_data(mut c: Conn, ch: u32, stderr: bool, d: [u8]) -> u64 needs { crypto.Sys } fails { Error } {
     if stderr && !c.server { fail Error.Misuse }
     let n = std.num.min(d.len(), c.room(ch))
@@ -290,7 +300,7 @@ pub fn Conn.send_data(mut c: Conn, ch: u32, stderr: bool, d: [u8]) -> u64 needs 
     if stderr { head[8] = 1 }
     let at: u64 = 0
     while at < n {
-        let part = std.num.min(n - at, std.num.min(c.channels[i].most.to_u64(), MAX_DATA))
+        let part = std.num.min(n - at, most_in_one(c, i))
         put32(mut head, 1, c.channels[i].peer)
         put32(mut head, size - 4, part.to_u32())
         push_packet(mut c.tx, head[0..size], d[at..at + part], 0) catch { e => fail stopped(mut c, e) }
@@ -326,6 +336,9 @@ priv fn on_channel_request(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto
     if c.channels[ch].close_sent { return .None }
     let e: Option<Event> = if !c.channels[ch].session { .None } else if c.server { read_request(p, at, ch.to_u32(), kind)? } else { read_exit(p, at, ch.to_u32(), kind)? }
     let started = c.channels[ch].started
+    if e is .Some(.Env { .. }) {
+        if c.channels[ch].envs == MAX_ENVS { e = .None } else { c.channels[ch].envs += 1 }
+    }
     let allowed = match e {
         .None => false,
         .Some(.Shell { .. }) | .Some(.Exec { .. }) | .Some(.Subsystem { .. }) | .Some(.Pty { .. }) | .Some(.Env { .. }) => {

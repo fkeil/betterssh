@@ -183,6 +183,7 @@ server_dialogs() {
     theirs "server dialog" $'in\n=0' password -o PreferredAuthentications=keyboard-interactive 127.0.0.1 'echo in'
     theirs "server dialog with code" $'in\n=0' code -o PreferredAuthentications=keyboard-interactive 127.0.0.1 'echo in'
     theirs "server key and code" $'in\n=0' second 127.0.0.1 'echo in'
+    theirs "server code without the key" $'me@127.0.0.1: Permission denied (publickey,keyboard-interactive).\n=255' second -o PreferredAuthentications=keyboard-interactive me@127.0.0.1 'echo in'
     echo 'wrong answer' >"$dir/word"
     theirs "server wrong password" $'me@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\n=255' password -o PreferredAuthentications=password me@127.0.0.1 'echo in'
     theirs "server wrong dialog" $'me@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\n=255' password -o PreferredAuthentications=keyboard-interactive me@127.0.0.1 'echo in'

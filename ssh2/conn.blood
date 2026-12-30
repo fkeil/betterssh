@@ -120,15 +120,39 @@ pub fn Conn.close(move c: Conn) needs { crypto.Sys } {
 
 /// Takes bytes from the network and says how many. The rest must be given again after [[Conn.next]] has
 /// answered `.None`.
+///
+/// It takes nothing while the caller owes a decision ([[Conn.is_deciding]]) or once the connection is over. A caller that
+/// decides later, because it asks a person or another process, must not wait for input from the network meanwhile, or
+/// it goes round in circles with a 0 each time.
 pub fn Conn.feed(mut c: Conn, bytes: [u8]) -> u64 needs { crypto.Sys } {
-    c.shown = Span { from: 0, to: 0 }
+    if c.over is .Some(_) || c.is_deciding() { return 0 }
+    drop_payload(mut c)
     take_input(mut c.rx, bytes)
+}
+/// Whether the caller owes an answer to [[Event.HostKey]], [[Event.SignHost]], or one of the server's events about a login.
+/// Until then [[Conn.next]] has nothing to say, [[Conn.feed]] takes nothing, and [[Conn.data]] and [[Conn.answer_at]] stay.
+pub fn Conn.is_deciding(c: Conn) -> bool { c.over is .None && (c.kex.step == .Caller || c.login.phase == .Deciding) }
+
+/// Nothing may point into the buffer once the payload it shows is gone.
+priv fn drop_payload(mut c: Conn) needs { crypto.Sys } {
+    forget(mut c.rx)
+    c.shown = Span { from: 0, to: 0 }
+    c.login.answers.clear()
+}
+/// The connection is over. Passwords go at once, not only when the caller closes it: those the peer sent, and those that
+/// waited for the end of a key exchange.
+priv fn end(mut c: Conn, e: Error) needs { crypto.Sys } {
+    c.over = .Some(e)
+    drop_payload(mut c)
+    crypto.cleanse(mut c.rx.buf.slice_mut(0, c.rx.buf.len()))
+    crypto.cleanse(mut c.held.slice_mut(0, c.held.len()))
+    c.held.clear()
 }
 /// Bytes for the network. Report what went out with [[Conn.sent]].
 pub fn Conn.output(c: Conn) -> [u8] from { c } { c.tx.buf.view_range(c.tx.at, c.tx.buf.len()) }
 pub fn Conn.sent(mut c: Conn, n: u64) { mark_sent(mut c.tx, n) }
 /// The bytes that belong to the last event: channel data, a password, a banner. Gone at the next call of
-/// [[Conn.next]] or [[Conn.feed]].
+/// [[Conn.next]] or [[Conn.feed]]; a password only once it is decided on. Raw, whatever the peer sent.
 pub fn Conn.data(c: Conn) -> [u8] from { c } { c.rx.buf.view_range(c.shown.from, c.shown.to) }
 
 /// The next thing the caller must know or decide. `.None`: more input is needed, or a decision, or [[Conn.output]]
@@ -139,9 +163,10 @@ pub fn Conn.next(mut c: Conn) -> Option<Event> needs { crypto.Sys } fails { Erro
 }
 
 priv fn advance(mut c: Conn) -> Option<Event> needs { crypto.Sys } fails { Error } {
-    c.shown = Span { from: 0, to: 0 }
     if c.due is .Some(d) { answer_request(mut c, d, false)? }
-    while !is_waiting(c) && queued(c.tx) + c.held.len() < STALL {
+    if c.is_deciding() { return .None }
+    drop_payload(mut c)
+    while !c.is_deciding() && queued(c.tx) + c.held.len() < STALL {
         rekey_if_due(mut c)?
         if c.peer_line.len() == 0 {
             if !read_version(mut c)? { return .None }
@@ -168,8 +193,6 @@ priv fn advance(mut c: Conn) -> Option<Event> needs { crypto.Sys } fails { Error
     }
     .None
 }
-/// Nothing is read while the caller owes a decision.
-priv fn is_waiting(c: Conn) -> bool { c.kex.step == .Caller || c.login.phase == .Deciding }
 
 /// Lets [[Conn.data]] show the `len` bytes of the payload that end at `end`.
 priv fn show(mut c: Conn, end: u64, len: u64) { c.shown = Span { from: c.base + end - len, to: c.base + end } }
@@ -201,16 +224,17 @@ priv fn patience(c: Conn) -> Option<u64> {
 /// Says goodbye with one of the reasons of RFC 4253 section 11.1 (11: the application ends the connection).
 pub fn Conn.disconnect(mut c: Conn, reason: u32, text: str) needs { crypto.Sys } {
     if c.over is .Some(_) { return }
-    c.over = .Some(Error.Disconnected { reason })
+    end(mut c, Error.Disconnected { reason })
     push_disconnect(mut c, reason, text)
 }
-/// The text the peer said goodbye with: at most 1024 bytes that nobody checked.
+/// The text the peer said goodbye with: at most 1024 raw bytes. Empty if the goodbye came before the encryption, when anyone
+/// on the way can say anything.
 pub fn Conn.farewell(c: Conn) -> [u8] from { c } { c.bye }
 
 /// Ends the connection, except for a call that was merely made at the wrong time.
 priv fn stopped(mut c: Conn, e: Error) -> Error needs { crypto.Sys } {
     if e == .Misuse || c.over is .Some(_) { return e }
-    c.over = .Some(e)
+    end(mut c, e)
     match e {
         .Corrupt => push_disconnect(mut c, 5, "Packet corrupt"),
         .NoCommon(_) => push_disconnect(mut c, 3, "No matching algorithm"),
@@ -295,7 +319,8 @@ priv fn read_goodbye(mut c: Conn, p: [u8]) fails { Error } {
     let at: u64 = 1
     let reason = take_u32(p, mut at)?
     let text = take_string(p, mut at)?
-    c.bye = text[0..std.num.min(text.len(), 1024)].to_vec()
+    // Keys count only once the caller has accepted the host key, because nothing is read before that.
+    if c.rx.guard.tag != 0 { c.bye = text[0..std.num.min(text.len(), 1024)].to_vec() }
     fail Error.Disconnected { reason }
 }
 

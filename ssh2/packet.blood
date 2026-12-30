@@ -257,14 +257,21 @@ priv fn make_room(mut w: Writer, n: u64) {
     w.buf.reserve(n)
 }
 
+/// How much padding goes behind `n` bytes of payload. `shape` as in [[push_packet]].
+priv fn padding(g: Guard, n: u64, shape: u64) -> u64 {
+    let block = std.num.max(shape, g.block)
+    let pad = block - (5 - g.apart + n) % block
+    if pad < 4 { pad + block } else { pad }
+}
+/// All bytes of a packet with `n` bytes of payload.
+priv fn packet_size(g: Guard, n: u64) -> u64 { 5 + n + padding(g, n, 0) + g.tag }
+
 /// Appends one packet with the payload `head` and `tail`. `shape` is what the encrypted part is padded to if that is
 /// more than the cipher asks for: 64 hides the length of a password (OpenSSH's sshpkt_add_padding).
 priv fn push_packet(mut w: Writer, head: [u8], tail: [u8], shape: u64) needs { crypto.Sys } fails { Error } {
     let n = head.len() + tail.len()
-    let block = std.num.max(shape, w.guard.block)
     let tag = w.guard.tag
-    let pad = block - (5 - w.guard.apart + n) % block
-    if pad < 4 { pad += block }
+    let pad = padding(w.guard, n, shape)
     let len = 1 + n + pad
     make_room(mut w, 4 + len + tag)
     let at = w.buf.len()

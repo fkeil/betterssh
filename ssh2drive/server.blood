@@ -1,6 +1,6 @@
 /// A server with fixed answers: the user keys in `authorized=FILE`, the password in `password=`, or a dialog with that password
 /// and then `code=`. Commands run as this user in `/bin/sh`; the subsystem `sftp` runs `sftp=PROGRAM`.
-/// `alive=yes` asks a silent client twice a second whether it is there.
+/// `second=yes` wants a key and then the code. `alive=yes` asks a silent client twice a second whether it is there.
 namespace ssh2drive
 
 /// A channel with a process or a connection behind it.
@@ -33,6 +33,8 @@ priv fn end_all(tasks: Vec<Task>) needs { Os } { for t in tasks { end_task(t) } 
 priv struct Login { authorized: Vec<u8>, password: str, code: str, round: u64 = 0, second: bool }
 
 priv fn decide(mut c: ssh2.Conn, mut l: Login, e: ssh2.Event) needs { crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error } {
+    // The order is the client's choice, so the steps behind it count and not what comes now.
+    let too_early = l.second && !c.passed().any { x => x is .Key(_) }
     match e {
         .Key { user, alg, key, proof } => {
             let from = hostfiles.Login { address: .V4(std.sys.Ipv4Addr.from_bits(0x7f000001)), host: .None, now: 0, allow_environment: false }
@@ -44,6 +46,7 @@ priv fn decide(mut c: ssh2.Conn, mut l: Login, e: ssh2.Event) needs { crypto.Sys
             if l.second && proof is .Some(_) { return c.partial_login(ssh2.Methods { interactive: true })? }
             c.accept_login()?
         }
+        .Password { .. } | .Dialog { .. } if too_early => c.refuse_login()?,
         .Password { .. } => { if std.bytes.eq(c.data(), l.password) { c.accept_login()? } else { c.refuse_login()? } }
         .Dialog { .. } => {
             l.round = if l.second { 1 } else { 0 }

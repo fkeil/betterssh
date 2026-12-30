@@ -173,7 +173,7 @@ priv fn attempts(what: str) -> u64 needs { crypto.Sys, std.sys.Fs, std.test.Asse
         if what == "password" { d.c.login_password("wrong")? } else if what == "empty" { d.c.login_password("")? } else if what == "dialog" { d.c.login_interactive()? }
         else if what == "none" { d.c.login_none()? } else { d.c.query_key(.Plain(.Ed25519), blob)? }
         talk(mut d)?
-        if is_deciding(d.s) { if what == "welcome" { d.s.accept_login()? } else { let _ = try d.s.refuse_login() } }
+        if has_trial(d.s) { if what == "welcome" { d.s.accept_login()? } else { let _ = try d.s.refuse_login() } }
         // The refusal that was one too many shows at the next call.
         talk(mut d)?
         if s_failed(d, .TooMany) { assert d.c_error == .Some(.Disconnected { reason: 14 }); return n }
