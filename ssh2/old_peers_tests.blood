@@ -65,6 +65,29 @@ test "a client that waits for the server's lists gets all of them after a second
     }
 }
 
+test "openssh 9.6 and later does not have to wait, and gains nothing from a false claim" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for (line, new) in [
+            ("OpenSSH_9.6", true), ("OpenSSH_9.6p1 Ubuntu-3ubuntu13", true), ("OpenSSH_9.10", true), ("OpenSSH_10.2p1", true), ("OpenSSH_10.0", true),
+            ("OpenSSH_9.5p1", false), ("OpenSSH_8.9p1", false), ("OpenSSH_7.10", false), ("OpenSSH_", false), ("OpenSSH_10", false), ("OpenSSH_10.", false),
+            ("OpenSSH_.6", false), ("OpenSSH_99999.9", false), ("OpenSSH_x9.6", false), ("openssh_9.6", false), ("other OpenSSH_9.6", false),
+        ] {
+            if is_new_openssh("SSH-2.0-$line") != new { let _ = dbg(line.clone()); assert false }
+        }
+        for old in [false, true] {
+            let o = standard()
+            o.client_line = "SSH-2.0-OpenSSH_9.6p1"
+            let d = at_kexinit(move o)?
+            defer close_duo(move d)
+            if old { make_old(mut d.c, OLD_CIPHERS)? }
+            assert carry(mut d.c, mut d.s, d.c.line.len() + 2)
+            assert d.s.next()? is .None && d.s.kex.step == .Init && offers(d.s, "chacha20")
+            talk(mut d)?
+            if old { assert s_failed(d, .Terrapin) } else { assert d.s.kex.strict && std.text.contains(heard(mut d), "LoginReady") }
+        }
+    }
+}
+
 test "the marker removed on the way: the host's signature does not fit" {
     provide { crypto.Sys, std.sys.SystemFs } {
         for x in Algorithms.standard().ciphers {
