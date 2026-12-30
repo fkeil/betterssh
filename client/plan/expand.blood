@@ -37,11 +37,14 @@ priv fn fill_env(s: str) -> str needs { Place } fails { Wrong } {
     out
 }
 
+/// On Windows a path may also start with a drive or a `\`.
+pub fn is_absolute(path: str) -> bool { path.starts_with("/") || (std.os.windows() && (path.starts_with("\\") || (path.len() > 1 && std.bytes.of_str(path)[1] == ':'))) }
+
 /// `~` and `~/x`. Another person's home (`~name/x`) is refused: who that is, only the system knows.
 priv fn home_path(s: str, local: Local) -> str fails { Wrong } {
     if !s.starts_with("~") { return s.clone() }
     if s == "~" { return local.home.clone() }
-    if !s.starts_with("~/") { fail wrong("bssh cannot expand \"$s\": write the whole path") }
+    if !s.starts_with("~/") && !(std.os.windows() && s.starts_with("~\\")) { fail wrong("bssh cannot expand \"$s\": write the whole path") }
     "${local.home}/${s[2..s.len()]}"
 }
 

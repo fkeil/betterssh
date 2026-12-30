@@ -214,3 +214,27 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
   bssh ends, as `ssh` does.
 
 With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveInterval` decides how soon that is noticed.
+
+## 9. Windows
+
+`bssh.exe` reads the same files as Microsoft's `ssh`, and is used the same way.
+
+| | On Windows |
+| --- | --- |
+| `~` | `%USERPROFILE%`, so `%USERPROFILE%\.ssh\config`, `known_hosts` and the keys. `/` and `\` both work in paths |
+| The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
+| Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
+| Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
+| Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
+| `TERM` | `xterm-256color`, unless the variable is set |
+
+**The window.** bssh does not clear the screen, has no screen of its own, and leaves the mouse to the terminal: selecting, copying, pasting,
+the wheel and scrolling back work as with `ssh`. A remote program that asks for the mouse gets it. If the connection dies while such a
+program runs, bssh switches off what the program had switched on.
+
+**Different from Microsoft's `ssh`**
+
+- No `ProxyCommand` and no `-f`, as on Linux. `ProxyJump` works, and starts no second program.
+- `~^Z` does nothing but say so: Windows cannot suspend a program.
+- At a question, Ctrl-D ends the input as Ctrl-Z does.
+- Ctrl-Break and a closed window end bssh at once, and the session on the server with it. Detach with `~d` first to keep it.

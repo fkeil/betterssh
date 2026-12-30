@@ -212,11 +212,14 @@ priv fn methods(o: Options) -> Vec<Method> {
     out
 }
 
+/// Only the agent of Windows is always in the same place.
+priv const USUAL_AGENT: str = if std.os.windows() { "//./pipe/openssh-ssh-agent" } else { "" }
+
 /// `IdentityAgent` is a path, `none`, `SSH_AUTH_SOCK`, or `$NAME` for another variable that has the path.
 priv fn agent_path(o: Options, tokens: Vec<(str, str)>, local: Local) -> Option<str> needs { Place } fails { Wrong } {
     let written = word_of(o, "identityagent") ?? "SSH_AUTH_SOCK"
     if same(written, "none") { return .None }
-    let path = if written == "SSH_AUTH_SOCK" { Place.env("SSH_AUTH_SOCK") }
+    let path = if written == "SSH_AUTH_SOCK" { .Some(Place.env("SSH_AUTH_SOCK") ?? USUAL_AGENT) }
         else if written.starts_with("$$") && !written.starts_with("$${") { Place.env(written[1..written.len()].clone()) }
         else { .Some(expand(written, tokens, local)?) }
     if (path ?? "").len() == 0 { return .None }

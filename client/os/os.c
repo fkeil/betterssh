@@ -1,50 +1,8 @@
-/* The operating system for the client: see os.blood. Nothing here knows about SSH, except for the table of terminal modes. */
+/* The operating system for the client: see os.blood. Nothing here knows about SSH, except for the table of terminal modes. For Windows
+   there is windows.c. */
 #define _GNU_SOURCE
-#include <stddef.h>
-#include <stdint.h>
-
-#define AGAIN (-1)
-#define FAILED (-2)
-#define MISSING (-3)
-#define INSECURE (-4)
-#define GONE (-5)
-
-#ifdef _WIN32
-#include <windows.h>
-void bssh_os_start(void) {}
-void bssh_os_catch(void) {}
-int32_t bssh_os_ended(void) { return 0; }
-int32_t bssh_os_resized(void) { return 0; }
-uint32_t bssh_os_uid(void) { return 0; }
-int64_t bssh_os_account(int32_t what, uint8_t *out, size_t n) { (void)what; (void)out; (void)n; return FAILED; }
-int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8_t *out, size_t n) {
-    (void)path; (void)pn; (void)checked; (void)out; (void)n; return FAILED;
-}
-int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) { (void)path; (void)pn; (void)out; (void)n; return FAILED; }
-int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n, int32_t own) { (void)path; (void)pn; (void)line; (void)n; (void)own; return FAILED; }
-int32_t bssh_os_is_terminal(int32_t fd) { (void)fd; return 0; }
-int32_t bssh_os_open_terminal(void) { return -1; }
-int32_t bssh_os_output(int32_t fd) { return fd; }
-int32_t bssh_os_size(int32_t fd, uint32_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
-int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
-int32_t bssh_os_raw(int32_t fd) { (void)fd; return FAILED; }
-int32_t bssh_os_quiet(int32_t fd) { (void)fd; return FAILED; }
-void bssh_os_forget_typed(int32_t fd) { (void)fd; }
-void bssh_os_restore(void) {}
-void bssh_os_suspend(void) {}
-int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
-int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) { (void)fd; (void)b; (void)n; return FAILED; }
-void bssh_os_shut(int32_t fd) { (void)fd; }
-void bssh_os_end_output(int32_t fd) { (void)fd; }
-void bssh_os_close(int32_t fd) { (void)fd; }
-void bssh_os_cut(int32_t fd) { (void)fd; }
-void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) { (void)fds; (void)n; (void)events; (void)ne; (void)ms; }
-uint64_t bssh_os_now(void) { return GetTickCount64(); }
-void bssh_os_tune(int32_t fd) { (void)fd; }
-int32_t bssh_os_look_up(const uint8_t *host, size_t n) { (void)host; (void)n; return FAILED; }
-int32_t bssh_os_watch_network(void) { return -1; }
-int32_t bssh_os_network_changed(int32_t fd, int32_t s) { (void)fd; (void)s; return 0; }
-#else
+#include "os.h"
+#ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -63,6 +21,7 @@ int32_t bssh_os_network_changed(int32_t fd, int32_t s) { (void)fd; (void)s; retu
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -265,6 +224,11 @@ int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size
     return close(fd) == 0 && good ? 0 : FAILED;
 }
 
+int32_t bssh_os_open_log(const uint8_t *path, size_t pn) {
+    char p[PATH_MAX];
+    return c_path(p, path, pn) ? open(p, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOCTTY, 0644) : -1;
+}
+
 int32_t bssh_os_is_terminal(int32_t fd) { return isatty(fd) == 1; }
 int32_t bssh_os_open_terminal(void) { return open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY); }
 int32_t bssh_os_output(int32_t fd) {
@@ -442,6 +406,19 @@ void bssh_os_cut(int32_t fd) {
     if (fd < 0) return;
     setsockopt(fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
     close(fd);
+}
+
+void bssh_os_finish(void) {}
+int32_t bssh_os_agent(const uint8_t *path, size_t n) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (n == 0 || n >= sizeof a.sun_path || memchr(path, 0, n)) return MISSING;
+    memcpy(a.sun_path, path, n);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return FAILED;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return MISSING; }
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    return fd;
 }
 
 uint64_t bssh_os_now(void) {

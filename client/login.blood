@@ -3,7 +3,7 @@ namespace bssh
 
 /// Connects to the servers one after the other, each through the one before.
 priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     for s in route {
         meet(mut w, s, home)?
@@ -15,7 +15,7 @@ priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str)
 /// Connects to a server and makes sure that it is the right one. No connection stays open while a person thinks about its key;
 /// the next one must show the same key.
 priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
-    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     let known = read_known(s)?
     let algorithms = s.algorithms.clone()
@@ -71,7 +71,7 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
 }
 /// Starts a connection behind the last one, and returns the address if this computer knows it already.
 priv fn connect(mut w: Way, s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Option<str>
-    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let address: Option<str> = .None
     let line = Line { id: 1, up: true, inbox: new_queue() }
@@ -104,14 +104,14 @@ priv fn connect(mut w: Way, s: bssh.plan.Settings, algorithms: ssh2.Algorithms, 
 }
 
 /// Shows what the server has to say meanwhile, and lets everything else go on.
-fn Way.idle(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+fn Way.idle(mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     while w.hops.len_linear() > 0 {
         let .Some(e) = w.next()? else { return }
         if e is .Banner(text) { show_banner(text) }
     }
 }
 /// The answer to the last step of the login.
-fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     while true {
         let e = w.event(.None)?
         if e is .Banner(text) { show_banner(text); continue }
@@ -121,7 +121,7 @@ fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Net, s
 }
 
 priv fn log_in(mut w: Way, s: bssh.plan.Settings)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Unix, std.sys.Net, std.sys.Dns, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let who = "${s.user}@${match s.alias { .Some(a) => a.clone(), .None => s.host.clone() }}"
@@ -149,7 +149,7 @@ priv fn log_in(mut w: Way, s: bssh.plan.Settings)
 }
 /// Takes the next step that sends anything, and returns what the server says to it.
 priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, s: bssh.plan.Settings, who: str, offered: ssh2.Methods, partial: bool) -> Event
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let step = login.next(offered, partial)
     while step is .Key(k) {
@@ -173,7 +173,7 @@ priv fn denied(who: str, offered: ssh2.Methods) -> bssh.plan.Wrong { wrong("$who
 
 /// Questions of the server.
 priv fn answer(mut w: Way, who: str, d: Dialog, offered: ssh2.Methods) -> Event
-    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     for text in [std.text.trim_end(d.name), std.text.trim_end(d.instruction)] { if text.len() > 0 { info(bssh.plan.signed(who, text)) } }
     let answers: Vec<Vec<u8>> = []

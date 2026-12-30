@@ -1,0 +1,12 @@
+/// Checks on a Windows computer what the tests in the VM cannot: whether the client works on its processor. No server is needed, and nothing
+/// is left behind. `check.cmd` starts it.
+Package {
+    name: "bssh.check"
+    entry: "bssh.check.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    ffi: Ffi {
+        symbols: ["bssh_check_*"]
+        windows: Link { c_sources: ["check.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"], libs: ["ws2_32", "wer", "user32"] }
+    }
+    deps: [Dep { name: "bssh.os", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "ssh2", allow_ffi: true }, Dep { name: "smoke.both", allow_ffi: true }]
+}

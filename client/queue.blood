@@ -1,14 +1,21 @@
 /// Bytes on their way from one place to another.
 namespace bssh
 
-struct Queue { b: std.bytes.Bytes, at: u64 }
+struct Queue {
+    b: std.bytes.Bytes
+    at: u64
+    /// It goes to a terminal, so `traces` reads along.
+    shown: bool = false
+    traces: bssh.plan.Traces
+}
 
-priv fn new_queue() -> Queue { Queue { b: std.bytes.Bytes.new(), at: 0 } }
+priv fn new_queue() -> Queue { Queue { b: std.bytes.Bytes.new(), at: 0, traces: bssh.plan.Traces.new() } }
 fn Queue.len(q: Queue) -> u64 { q.b.len() - q.at }
 fn Queue.bytes(q: Queue) -> [u8] from { q } { q.b.view_range(q.at, q.b.len()) }
 fn Queue.push(mut q: Queue, bytes: [u8]) { q.b.push_bytes(bytes) }
 /// The first `n` bytes are dealt with.
 fn Queue.drop(mut q: Queue, n: u64) {
+    if q.shown { q.traces.read(q.b.view_range(q.at, q.at + n)) }
     q.at += n
     if q.at == q.b.len() { q.b.clear(); q.at = 0 } else if q.at >= 65536 && q.at >= q.len() { q.b.consume(q.at); q.at = 0 }
 }

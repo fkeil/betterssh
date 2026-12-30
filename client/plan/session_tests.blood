@@ -63,3 +63,25 @@ test "the status line fits on the screen and says the way out only where there i
     assert silence_line("h", 1, true, .Some('~'), 20) == "bssh: no answer from"
     assert silence_line("h", 1, true, .Some('~'), 0) == ""
 }
+
+/// What is to be put back after this output, in one piece and byte by byte.
+priv fn undone(out: str) -> str {
+    let (whole, parts) = (Traces {}, Traces {})
+    whole.read(out)
+    for b in std.bytes.of_str(out) { parts.read([b]) }
+    assert whole.undo() == parts.undo()
+    std.text.replace(whole.undo(), "\x1b", "^")
+}
+test "what a dead connection leaves in the terminal" {
+    for tidy in ["", "text", "\x1b[31mred\x1b[0m", "\x1b[?1049h\x1b[?1000;1006h\x1b[?1000;1006l\x1b[?1049l", "\x1b[?25l\x1b[?25h", "\x1b[>1u\x1b[<u", "\x1b[?1003h\x1bc",
+        "\x1b]0;title [?1000h\x07", "\x1b]52;c;QUJD\x1b\\", "\x1b[?12h\x1b[2J", "\x1b[5;10r\x1b[r", "\x1b[?7l\x1b[!p", "\x1b(0qqq\x1b(B", "\x1b[>4;2m\x1b[>4;0m"] {
+        assert undone(tidy) == ""
+    }
+    assert undone("\x1b[?1000h\x1b[?1002;1006hx") == "^[?1000l^[?1002l^[?1006l"
+    assert undone("\x1b[?2004h$$ ") == "^[?2004l"
+    assert undone("\x1b[?1049h\x1b[1;20r\x1b[?25l\x1b=\x1b[1;32m") == "^[r^[?1049l^[?25h^>^[0m"
+    assert undone("\x1b[1;20r") == "^7^[r^8"
+    assert undone("\x1b[>1u\x1b[?1049h\x1b[>1u\x1b[>5u\x1b[<u") == "^[<1u^[?1049l^[<1u"
+    assert undone("\x1b]52;c;QUJ") == "\x18"
+    assert undone("\x1b[?1000h\x1b[3") == "\x18^[?1000l"
+}

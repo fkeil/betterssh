@@ -361,7 +361,8 @@ def every_byte_once_through_many_cuts():
 
     def one(n):
         net = Net(server())
-        p = begin(home_for(net.port), "-p", net.port, "127.0.0.1", f"python3 -c '{slow}'; echo end >&2; exit 5", input=sent)
+        p = begin(home_for(net.port), "-p", net.port, "127.0.0.1", f"echo up >&2; python3 -c '{slow}'; echo end >&2; exit 5", input=sent)
+        equal(p.stderr.read(3), b"up\n")
         cuts = 0
         for wait in (0.3, 0.5, 0.2, 0.4):
             time.sleep(wait + 0.037 * n)
@@ -380,13 +381,10 @@ def every_byte_once_through_many_cuts():
 @case
 def a_cut_at_any_moment():
     """The exit status, the end of the output and a short command are not lost when they fall into a cut."""
-    net = Net(good)
-    home = home_for(net.port)
 
     def one(ms):
         net = Net(good)
-        (home / ".ssh/known_hosts").open("a").write(line_for(net.port))
-        p = begin(home, "-p", net.port, "127.0.0.1", "echo first; sleep 0.3; echo last; exit 6")
+        p = begin(home_for(net.port), "-p", net.port, "127.0.0.1", "echo first; sleep 0.3; echo last; exit 6")
         equal(p.stdout.read(6), b"first\n")
         time.sleep(ms / 1000)
         net.cut()
@@ -542,6 +540,8 @@ def lost_without_resume():
         if which == "runs":
             equal(p.stdout.readline(), b"go\n")
         elif which == "silent":
+            while (line := p.stderr.readline()) and b"Authenticated" not in line:
+                pass
             time.sleep(1)
         else:
             wait_for(lambda: listens(own), "the listener")
