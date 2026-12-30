@@ -324,6 +324,23 @@ test "server: nothing comes before SessionOpened" {
     }
 }
 
+test "server: not even new keys come before a SessionOpened that waits for room" {
+    provide { crypto.Sys } {
+        let h = at(.Select)?
+        defer h.close()
+        // Room for a Rekey, but not for a Session message.
+        while h.s.link.put_session(0, .KeyRemove { pubkey: Vec.filled<u8>(3000, 1) })? {}
+        assert h.send(0, .Data, 0, std.bytes.of_str(OPEN))? == .Some(.Created) && h.s.link.has_room(100)
+        h.s.rekey(0, true)
+        let all = h.drain(0)?
+        let .Some(opened) = all.find_index({ f => f.0 == .Session && f.1[0] == 7 }) else { assert false; return }
+        for i in 0u64..opened { assert all[i].0 == .Session }
+        // Afterwards they come when asked for.
+        h.s.rekey(0, true)
+        assert h.drain(0)?.any({ f => f.0 == .Rekey })
+    }
+}
+
 test "server: a client that reads nothing and asks without end: what is owed waits, and the newest answer goes out" {
     provide { crypto.Sys } {
         for state in [In.EnrolOnly, .Select, .Open] {
