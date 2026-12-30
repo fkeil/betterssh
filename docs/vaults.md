@@ -1095,10 +1095,8 @@ password each time).
    for that exact target to find the credential.
 3. Command-line options override both.
 
-v1 reads `Host`, `Include`, `HostName`, `Port`, `User`, `IdentityFile`, `IdentitiesOnly`,
-`UserKnownHostsFile`. Other options that change routing or security (`ProxyJump`, `ProxyCommand`, `Match`)
-make bssh stop with an explanation for that host instead of connecting differently than `ssh` would.
-(The exact supported list is a proposal to agree with the protocol work.) Other SSH clients do not know
+Which ssh_config options count, and when bssh stops instead of connecting differently than `ssh` would, is in
+[cli.md](cli.md) section 4. Other SSH clients do not know
 about vault keys: bssh can print a suggested ssh_config block, but does not write it.
 
 ## 10. Password login and switching to a key

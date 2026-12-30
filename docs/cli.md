@@ -1,0 +1,112 @@
+# Better SSH: the command line
+
+**The rule: whoever knows `ssh` already knows `bssh`.** Replace `ssh` with `bssh` and the command means the same.
+If bssh cannot do what an option asks, it says so and stops. It never quietly does something else.
+
+```
+bssh user@server                      a shell, as with ssh
+bssh server                           user, port and key from ~/.ssh/config
+bssh -p 2222 user@server uptime       one command, exit status passed on
+bssh                                  no arguments, in a terminal: the host list
+```
+
+## 1. Servers you already use
+
+Nothing to import, register or convert. For `bssh user@server`, bssh uses what `ssh` uses:
+
+| | Source |
+| --- | --- |
+| Known servers | `~/.ssh/known_hosts` and the system file (protocol.md 4.9). A server `ssh` knows gives no question. |
+| Host aliases | `~/.ssh/config`, then `/etc/ssh/ssh_config` (section 4) |
+| Keys | the ssh-agent, then `IdentityFile` or the usual files (`~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`) |
+| Port | 22, or what the config or `-p` says |
+
+- The server decides the rest: a bssh server gets the bssh protocol with resume, any other server ordinary SSH
+  (protocol.md 3). The user types the same command for both.
+- A first connection to an unknown server shows the fingerprint and asks, like `ssh`; the answer is written to
+  `~/.ssh/known_hosts`, so `ssh` knows the server afterwards too.
+- Vaults, hosts.toml and offers to save a login are additions. Without them everything above works. An offer comes
+  only in an interactive session and can be turned off for good.
+- The other direction works as well: an ordinary `ssh user@server` connects to a bssh server.
+
+## 2. Host or subcommand
+
+bssh has commands of its own: `attach`, `sessions`, `vault`, `mfa`, `scp`, `sftp`, `help`, `version`.
+
+- They count only as the **very first** argument. After any option, or with `user@`, a word is a host:
+  `bssh me@vault` and `bssh -- vault` connect to a host named `vault`.
+- If such a word is also a host alias in ssh_config or hosts.toml, the subcommand still runs, and one line on
+  stderr says how to reach the host.
+- **Called as `ssh`** (alias, link or copy of the program with that name), bssh has no subcommands and no host
+  list. Every word means what it means to `ssh`, and no arguments prints the usage text. For an alias, which
+  the program cannot see, use `alias ssh='bssh --as-ssh'`.
+- bssh never replaces the system's `ssh` by itself. Doing that is the user's choice.
+
+## 3. Options
+
+Short options have OpenSSH's meaning or none. bssh's own options are always long (`--password`, `--as-ssh`).
+Options can be joined and can carry their value as in OpenSSH (`-tt`, `-p2222`, `-oPort=2222`), and are also
+read after the host name, up to the command.
+
+| Options | v1 |
+| --- | --- |
+| `-p` `-l` `-i` `-F` `-o` `-L` `-N` `-n` `-t` `-tt` `-T` `-s` `-e` `-E` `-q` `-v` `-4` `-6` `-b` `-G` `-V` | As in OpenSSH. `-V` prints bssh's own version. |
+| `ssh://user@host:port` | Accepted |
+| `-a` `-x` `-k` | Accepted. They switch off things bssh does not have. |
+| `-C` | Accepted, one line with `-v`: v1 does not compress (protocol.md Q1) |
+| `-J` | **Open question**, see section 6 |
+| `-A` `-X` `-Y` `-R` `-D` `-W` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
+
+Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
+`~d` detaches and leaves the session running.
+
+## 4. ssh_config
+
+A `ProxyCommand` or `Match` somewhere in the file is no reason to stop.
+Many systems ship such lines for other hosts: Ubuntu's own files do. bssh reads the files as OpenSSH does (first
+value wins, `Include`, patterns) and then looks only at what **applies to this host**:
+
+| Option that applies to the host | bssh |
+| --- | --- |
+| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` | Honoured |
+| `Match` with `all`, `host`, `originalhost`, `user`, `localuser` | Evaluated |
+| `Match` with anything else | Stop, name the line: bssh cannot know whether it applies |
+| `ProxyCommand` or `ProxyJump` other than `none` | Stop: connecting directly would take another route than the user set up |
+| `StrictHostKeyChecking no` or `off` | An unknown key is accepted as in OpenSSH. A **changed** key still stops, which is stricter. |
+| Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Not applied, one line with `-v`. bssh's own lists are at least as strict (protocol.md 13). |
+| Options for something bssh lacks (`ForwardAgent`, `ForwardX11`, `RemoteForward`, `DynamicForward`, `Tunnel`) | The connection is made without it, with one line on stderr |
+| Everything else OpenSSH knows (`GSSAPI*`, `Control*`, `ServerAlive*`, `Compression`, ...) | No effect on where or how safely the connection goes: ignored, one line with `-v` |
+| An option OpenSSH does not know | Error with file and line, unless `IgnoreUnknown` covers it |
+
+An option given with `-o` follows the same table. A setting that switches a missing feature **off** is always
+accepted silently.
+
+hosts.toml keeps its place: command line first, then hosts.toml, then ssh_config.
+
+## 5. Scripts and other programs
+
+- With a command, or when input or output is not a terminal, there is no interface of bssh's own: no colours, no
+  status line, no offers. Only the remote program's bytes go to stdout.
+- Questions go to the terminal device, messages to stderr. With `BatchMode=yes` or without a terminal nothing is
+  asked: bssh fails with a message.
+- Exit status: that of the remote command, or 255 if bssh itself failed.
+
+These calls were recorded from the real programs on 2026-12-30 and must work unchanged:
+
+| Program | Set up with | How it calls bssh |
+| --- | --- | --- |
+| git 2.53 | `GIT_SSH_COMMAND=bssh` | First `-G -o SendEnv=GIT_PROTOCOL -p 2222 git@host` to see whether options work, then the same without `-G` plus `git-upload-pack '/x.git'` |
+| rsync 3.5 | `rsync -e bssh` | `-l user host rsync --server ...` |
+| OpenSSH scp | `scp -S bssh` | `-x -oPermitLocalCommand=no -oClearAllForwardings=yes -oRemoteCommand=none -oRequestTTY=no -oControlMaster=no -oForwardAgent=no -p 22 -l user -s -- host sftp` |
+
+## 6. Tests and open question
+
+- A table of command lines and config files is resolved by both `ssh -G` and `bssh -G`; host, user, port, key
+  files, known_hosts files and forwards must agree. No network is needed.
+- The three calls above run against a bssh server and an OpenSSH server.
+- Subcommand words as host names, and the program called as `ssh`.
+
+**Open:** `-J` / `ProxyJump` (reaching a server through another one). It was not in the agreed v1 list, but people
+who use it cannot switch without it. It needs no new protocol: the first connection opens a forwarded channel
+to the second server, and the second connection runs inside it, with its own host key check. Recommendation:
+add it to v1.
