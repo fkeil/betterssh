@@ -7,7 +7,7 @@ import concurrent.futures, glob, os, re, shutil, subprocess, sys, sysconfig, tem
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ["bash", "python3", "ssh", "scp", "sftp", "ssh-keygen", "git", "rsync", "openssl", "diff"]
 MODULES = ["unix", "permit", "deny", "env", "limits", "exec", "motd", "nologin", "faildelay", "group"]
-SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets sshd", "names daily"]
+SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets sshd", "names daily native"]
 KERNELS = [os.environ.get("BSSH_TEST_KERNEL", ""), "/boot/vmlinuz", *glob.glob(os.path.expanduser("~/go/pkg/mod/github.com/u-root/u-root@*/pkg/boot/bzimage/testdata/bzImage-debian-signed-*"))]
 
 INIT = """#!/bin/busybox sh
@@ -79,8 +79,13 @@ def pack(root, exe):
     shutil.copy(exe, root + "/usr/sbin/bssh-server")
     for lib in re.findall(r"(/\S+) \(0x", subprocess.run(["ldd", exe], capture_output=True, text=True).stdout):
         copy(lib, root)
-    for f in ("common.py", "daily.py", "liar.py", "whole.py"):
+    for f in ("common.py", "daily.py", "drive.py", "liar.py", "whole.py"):
         shutil.copy(HERE + "/" + f, root + "/test")
+    for f in ("bssh", "nativedrive"):
+        path = os.path.join(os.path.dirname(exe), "bssh-for-server" if f == "bssh" else f)
+        shutil.copy(path, root + "/test/" + f)
+        for lib in re.findall(r"(/\S+) \(0x", subprocess.run(["ldd", path], capture_output=True, text=True).stdout):
+            copy(lib, root)
     open(root + "/init", "w").write(INIT)
     os.chmod(root + "/init", 0o755)
 

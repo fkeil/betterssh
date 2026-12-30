@@ -2,7 +2,7 @@
 import os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
-import daily, liar
+import daily, drive, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
@@ -416,6 +416,137 @@ def rules_of_sshd():
     s.stop()
 
 
+def native_protocol():
+    """Logins, resumes and who does what in bssh's own protocol."""
+    drive.PROGRAM = "/test/nativedrive"
+    s = Server("/usr/sbin/bssh-server", QUIET, "/srv", client="/test/bssh")
+    prepare(s, "root", "anna", "eve")
+    s.start(root_with_groups)
+    r = s.ssh("id; cat /etc/shadow", user="anna")
+    check("our own client", b"uid=1001(anna) gid=1001(anna) groups=1001(anna),2000(extra)" in r[1] and b"Permission denied" in r[2] and " bssh: " in s.log(), r)
+    check("root with our own client", b"uid=0(root)" in s.ssh("id", user="root")[1])
+    text = lambda x: x.encode().hex()
+
+    def begin(user, port=None, password=None, command="cat"):
+        d = drive.Drive(s, port, user=user)
+        if password:
+            d.wait("ready 0")
+            d.do("password " + text(password))
+            check("%s: a password" % user, d.wait("success .*"), d.said)
+        else:
+            check("%s: a key" % user, d.login().startswith("success"), d.said)
+        d.run(command)
+        d.wait("open 1")
+        return d
+
+    def goes_on(d, name):
+        d.do("cut")
+        check("%s: comes back" % name, d.wait("resumed"), (d.said, s.log()[-1500:]))
+        d.type(1, "back")
+        check("%s: and has the session" % name, d.has(1, b"back"), d.said)
+
+    def lena():
+        d = drive.Drive(s, user="lena")
+        d.wait("ready 0")
+        began = time.monotonic()
+        d.do("password " + text("wrong"))
+        check("native: a wrong password", d.wait("failure 5 3 .*") and time.monotonic() - began >= 2, d.said)
+        d.do("password " + text(LONG))
+        check("native: then the right one", d.wait("success .*"), d.said)
+        d.run("cat")
+        d.wait("open 1")
+        goes_on(d, "native, with a password")
+        seen = {(r, p): finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
+        check("native: no password in memory", len(seen) >= 6 and not any(seen.values()), seen)
+        return d
+
+    def unknown():
+        d = drive.Drive(s, user="nobody-here")
+        d.wait("ready 0")
+        for left in (5, 4):
+            d.do("password " + text(OLD))
+            check("native: an unknown account is a wrong password", d.wait("failure %d 3 .*" % left), d.said)
+        d.do("password " + text(OLD))
+        check("native: three passwords and no more", d.wait("ended .*AuthLimit.*"), d.said)
+
+    def carl():
+        d = drive.Drive(s, user="carl")
+        d.wait("ready 0")
+        d.do("password " + text(OLD))
+        asked = []
+        for answer in (OLD, NEW, NEW):
+            q = d.wait("prompt .*|failure .*|ended .*|success .*") or ""
+            asked.append(" ".join(bytes.fromhex(x).decode() for x in q.split()[1:] if x != "-") if q.startswith("prompt") else q)
+            d.do("answer " + text(answer))
+        check("native: a new password for an expired one", d.wait("success .*") and "New password" in asked[1], (asked, d.said, s.log()[-1000:]))
+        d.quit()
+
+    # Alone, because it looks at all processes.
+    lena().quit()
+    all_at_once([unknown, carl])
+
+    def account_closed():
+        d = begin("ben", password=OLD)
+        goes_on(d, "native, ben")
+        d.at = len(d.said)
+        d.do("offline", "cut")
+        d.wait("reconnecting .*")
+        shadow = open("/etc/shadow").read()
+        today = int(time.time()) // 86400
+        write("/etc/shadow", re.sub(r"(?m)^(ben:.*:)([^:]*):$", r"\g<1>%d:" % (today - 3), shadow), mode=0o640)
+        d.do("online", "wake")
+        check("native: an account that expired meanwhile: its session ends", d.wait("ended .*AccessRevoked.*") and "ends: User account has expired" in s.log(), (d.said, s.log()[-1500:]))
+        write("/etc/shadow", shadow, mode=0o640)
+        d.quit()
+
+    def password_changed():
+        d = begin("ben", password=OLD)
+        d.do("offline", "cut")
+        d.wait("reconnecting .*")
+        shadow = open("/etc/shadow").read()
+        other = run(["openssl", "passwd", "-6", NEW])[1].decode().strip()
+        write("/etc/shadow", re.sub(r"(?m)^ben:[^:]*:", lambda _: "ben:%s:" % other, shadow), mode=0o640)
+        d.do("online", "wake")
+        check("native: a password that changed meanwhile: its session ends", d.wait("ended .*AccessRevoked.*") and "the password has changed" in s.log(), (d.said, s.log()[-1500:]))
+        write("/etc/shadow", shadow, mode=0o640)
+        d.quit()
+
+    account_closed()
+    password_changed()
+    check("native: nothing is left", eventually(s.is_at_rest, 10), (s.at_rest, {(p, r): [os.readlink("/proc/%d/fd/%s" % (p, f)) for f in os.listdir("/proc/%d/fd" % p)] for p, r in s.processes().items()}))
+    opened = lambda what: len(re.findall(what + "_session", open("/var/log/pam").read()))
+    check("native: PAM's sessions are closed", eventually(lambda: opened("open") == opened("close"), 10), open("/var/log/pam").read())
+    s.stop()
+
+    # Who is who, when the ordinary places are taken.
+    s = Server("/usr/sbin/bssh-server", QUIET.replace("MaxStartups 200", "MaxStartups 2"), "/srv", client="/test/bssh")
+    prepare(s, "anna")
+    s.start(root_with_groups)
+    way = drive.Way(s.port, source="127.0.0.9")
+    d = begin("anna", way.port)
+    crowd = [s.connect() for _ in range(2)]
+    check("native: all places are taken", eventually(lambda: len(s.role("=net")) == 2), s.processes())
+    # The client stops in the middle of its resume, so that there is time for a look.
+    way.stalls, way.budgets = True, [2100]
+    way.cut()
+    d.do("wake")
+    check("native: a process for a client from the reserve", eventually(lambda: s.role("=late")), (s.processes(), d.said))
+    for role in ("=reserve", "=late"):
+        pid = s.role(role)[0]
+        x = {l.split(":")[0]: l.split(":")[1].split() for l in open("/proc/%d/status" % pid).read().splitlines()}
+        check("%s is nobody, confined, and locked in memory" % role, set(x["Uid"]) == {"900"} and x["Groups"] == [] and x["NoNewPrivs"] == ["1"] and x["Seccomp"] == ["2"] and int(x["CapEff"][0], 16) == 0 and int(x["VmLck"][0]) > 1000, x)
+        check("no way from %s into the log" % role, os.readlink("/proc/%d/fd/2" % pid) == "/dev/null")
+    way.cut()
+    d.do("wake")
+    d.type(1, "back")
+    check("native: it gets in then", d.has(1, b"back"), (d.said, s.log()[-1500:]))
+    d.quit()
+    for c in crowd:
+        c.close()
+    check("native: nothing is left of the crowd", eventually(s.is_at_rest, 10), s.processes())
+    s.stop()
+
+
 def prepare(s, *users):
     for user in users:
         give_key(user, s.key)
@@ -454,6 +585,8 @@ def main():
         rules_of_sshd()
     if not parts or "slow" in parts:
         slow_pam()
+    if not parts or "native" in parts:
+        native_protocol()
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")

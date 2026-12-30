@@ -2,6 +2,7 @@
 namespace server
 
 /// The client's end: its number for the connection, the socket, and what came back on channel 1.
+@derive(Copy)
 struct Mate { id: u32 = 0, fd: i32, back: u64 = 0, logged_in: bool = false }
 
 /// What the client has to do now, except for events of the login, which it gets back.

@@ -230,9 +230,7 @@ def files():
     c.close()
     # The same for a session: a forwarded connection needs two descriptors.
     door = socket.create_server(("127.0.0.1", 0))
-    free = socket.create_server(("127.0.0.1", 0))
-    near = free.getsockname()[1]
-    free.close()
+    place, near = reserved()
     p = subprocess.Popen(["ssh", *s.options("key", "-N", "-L", "127.0.0.1:%d:127.0.0.1:%d" % (near, door.getsockname()[1])), "-p", str(s.port), "127.0.0.1"], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
     eventually(lambda: s.role("=session"))
     time.sleep(0.5)

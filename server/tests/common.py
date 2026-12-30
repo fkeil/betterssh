@@ -54,6 +54,15 @@ def keygen(path, *more):
     return open(path + ".pub").read().strip()
 
 
+def reserved():
+    """A port for somebody else to listen on, which nobody else gets for as long as the socket is there: it does not listen itself,
+    and with SO_REUSEADDR on both sides Linux lets the other one in."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    return s, s.getsockname()[1]
+
+
 def eventually(f, seconds=5):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -83,10 +92,7 @@ class Server:
         self.key = keygen(self.dir + "/key")
         # Only for the look at the home, whatever the test makes of the others.
         self.lines = [self.key, keygen(self.dir + "/first")]
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        self.port = s.getsockname()[1]
-        s.close()
+        self.place, self.port = reserved()
         self.settings = settings
         self.write_known(self.host)
 
@@ -120,7 +126,11 @@ class Server:
             if r[1].decode() != self.home + "\n":
                 self.stop()
                 sys.exit("a shell of this test would see the real home: %r" % (r,))
-        self.at_rest = {p: self.descriptors(p) for p in self.processes()}
+        # Its processes start in their own time.
+        self.at_rest = None
+        while self.at_rest is None or not self.is_at_rest():
+            self.at_rest = {p: self.descriptors(p) for p in self.processes()}
+            time.sleep(0.1)
         return self
 
     def log(self):
@@ -190,6 +200,7 @@ class Server:
         """At the end of the test, whatever became of it."""
         if hasattr(self, "process") and self.process.poll() is None:
             self.stop()
+        self.place.close()
         if os.environ.get("KEEP"):
             print("kept:", self.dir)
         else:

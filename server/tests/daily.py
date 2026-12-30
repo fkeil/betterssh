@@ -266,7 +266,7 @@ class Daily:
         if self.s.client == "ssh":
             self.one_forward(a, b)
         # Many at once through one connection, and a name instead of an address.
-        s = socket.socket(); s.bind(("127.0.0.1", 0)); local = s.getsockname()[1]; s.close()
+        place, local = reserved()
         p = subprocess.Popen(self.client("-N", options=["-L", "127.0.0.1:%d:localhost:%d" % (local, a)]), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def one(n, out):
             for _ in range(100):
