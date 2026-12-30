@@ -1,0 +1,26 @@
+/// All of Better SSH's cryptography: a C shim over OpenSSL 3 libcrypto, and OpenSSH's bcrypt_pbkdf,
+/// which libcrypto lacks. macOS links Homebrew's openssl@3. Windows links the import library of
+/// libcrypto-3-x64.dll; set INCLUDE and LIB to an OpenSSL 3 install.
+Package {
+    name: "crypto"
+    caps: []
+    test_caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["bssh_*"]
+        common: Link {
+            c_sources: [
+                "c/core.c", "c/record.c", "c/kex.c", "c/sign.c", "c/keyfile.c",
+                "vendor/openssh/bcrypt_pbkdf.c", "vendor/openssh/blowfish.c",
+            ]
+            include_dirs: ["c", "vendor/compat", "vendor/openssh"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        linux: Link { libs: ["crypto"] }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+            libs: ["crypto"]
+        }
+        windows: Link { libs: ["libcrypto"] }
+    }
+}

@@ -1,0 +1,53 @@
+/// SSH's wire encoding (RFC 4251 section 5) over borrowed bytes. Reads start at `at` and move it past what
+/// they return; one that does not fit answers `.None` and leaves `at` alone.
+namespace keys
+
+pub fn read_bytes(src: [u8], mut at: u64, n: u64) -> Option<[u8]> from { src } {
+    if at > src.len() || n > src.len() - at { return .None }
+    let start = at
+    at += n
+    .Some(src[start..start + n])
+}
+
+pub fn read_u32(src: [u8], mut at: u64) -> Option<u32> {
+    let .Some(b) = read_bytes(src, mut at, 4) else { return .None }
+    .Some((b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32())
+}
+
+/// Four length bytes, then the content.
+pub fn read_string(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
+    let next = at
+    let .Some(n) = read_u32(src, mut next) else { return .None }
+    let .Some(b) = read_bytes(src, mut next, n.to_u64()) else { return .None }
+    at = next
+    .Some(b)
+}
+
+/// A non-negative `mpint` as its magnitude, without leading zeros. Negative numbers answer `.None`.
+pub fn read_mpint(src: [u8], mut at: u64) -> Option<[u8]> from { src } {
+    let next = at
+    let .Some(b) = read_string(src, mut next) else { return .None }
+    if b.len() > 0 && b[0] >= 0x80 { return .None }
+    at = next
+    .Some(magnitude(b))
+}
+
+priv fn magnitude(b: [u8]) -> [u8] from { b } {
+    let at: u64 = 0
+    while at < b.len() && b[at] == 0 { at += 1 }
+    b[at..]
+}
+
+pub fn push_string(mut out: Vec<u8>, b: [u8]) {
+    out.push_u32_be(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+/// Writes a big-endian magnitude as an `mpint`: no spare zeros, but one if the top bit is set.
+pub fn push_mpint(mut out: Vec<u8>, b: [u8]) {
+    let m = magnitude(b)
+    let pad = m.len() > 0 && m[0] >= 0x80
+    out.push_u32_be((m.len() + (if pad { 1 } else { 0 })).to_u32())
+    if pad { out.push(0) }
+    out.push_bytes(m)
+}

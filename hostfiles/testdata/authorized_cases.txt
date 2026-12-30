@@ -1,0 +1,87 @@
+# BSSH OPENSSH line. KEY is the key that logs in, from 127.0.0.1. Checked by the tests and, with
+# against_openssh.sh, by the real sshd. Where the two differ bssh is the stricter one.
+yes yes KEY
+yes yes KEY a comment
+yes yes 	 KEY
+yes yes restrict KEY
+yes yes RESTRICT,PTY KEY
+yes yes restrict	KEY
+yes yes no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc KEY
+yes yes pty,port-forwarding,agent-forwarding,X11-forwarding,user-rc KEY
+no no # KEY
+no no restrict
+no no restrict,unknown KEY
+no no unknown KEY
+no no restrictpty KEY
+no no restrict pty KEY
+no no restrict="yes" KEY
+no no no-restrict KEY
+no no no-no-pty KEY
+no no pty= KEY
+no no command KEY
+no no command=id KEY
+no no command="id KEY
+no no command="id"x KEY
+no no command="id",command="id" KEY
+yes yes command="echo \"a, b\" 'c'" KEY
+no no command="echo \\" KEY
+no no command="echo \" KEY
+no no cert-authority KEY
+no no restrict,cert-authority KEY
+no yes permitlisten="80" KEY
+no no principals="me" KEY
+no yes tunnel="1" KEY
+no yes no-touch-required KEY
+no yes verify-required KEY
+no yes ,restrict KEY
+no yes restrict, KEY
+yes yes from="127.0.0.1" KEY
+yes yes from="127.0.0.0/8" KEY
+yes yes from="10.0.0.0/8,127.0.0.1" KEY
+yes yes from="127.0.*" KEY
+yes yes from="127.0.0.?" KEY
+yes yes from="*" KEY
+yes yes from="*,!10.0.0.0/8" KEY
+yes yes from="::1,127.0.0.1" KEY
+no no from="10.0.0.0/8" KEY
+no no from="::1" KEY
+no no from="::/0" KEY
+no no from="host.example" KEY
+no no from="!127.0.0.1,*" KEY
+no no from="*,!127.0.0.1" KEY
+no no from="*,!127.0.0.0/8" KEY
+no no from="*,!127.*" KEY
+no no from="!10.0.0.1" KEY
+no no from="" KEY
+no no from="127.0.0.1,,*" KEY
+no no from="127.0.0.1," KEY
+no no from="127.0.0.1/8" KEY
+no no from="127.0.0.0/33,*" KEY
+no yes from="!127.0.0.0/x,*" KEY
+no no from="!127.0.0/24,*" KEY
+no no from="*",from="*" KEY
+yes yes expiry-time="20990101" KEY
+yes yes expiry-time="209901012359Z" KEY
+yes yes expiry-time="20990101235959utc" KEY
+no no expiry-time="19990101" KEY
+no no expiry-time="20990101",expiry-time="19990101" KEY
+no no expiry-time="2099" KEY
+no no expiry-time="20991301" KEY
+no no expiry-time="209901012460" KEY
+no no expiry-time="2099010112" KEY
+no no expiry-time="2099-1-1" KEY
+no no expiry-time="" KEY
+yes yes permitopen="localhost:80",permitopen="*:443",permitopen="[::1]:*" KEY
+no no permitopen="localhost" KEY
+no no permitopen="80" KEY
+no no permitopen="localhost:0" KEY
+no no permitopen="localhost:65536" KEY
+no no permitopen="localhost:-1" KEY
+no yes permitopen=":80" KEY
+no yes permitopen="localhost/80" KEY
+yes yes environment="A_1=x y",environment="A_1=z" KEY
+no no environment="A" KEY
+no no environment="=x" KEY
+no no environment="A-B=x" KEY
+no no ssh-ed25519 AAAA
+no no ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea

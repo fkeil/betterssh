@@ -1,0 +1,59 @@
+/// Ephemeral key agreement. Private halves never leave libcrypto.
+namespace crypto
+
+@derive(Copy, Eq, Show)
+pub enum Group {
+    X25519,
+    /// ML-KEM-768 and X25519 together, laid out as TLS does: the ML-KEM part first in both shares and in
+    /// the secret. Needs OpenSSL 3.5; ask [[Group.is_supported]].
+    X25519MlKem768,
+    P256,
+    P384,
+    P521,
+}
+
+priv fn group_id(g: Group) -> u32 {
+    match g { .X25519 => 0x1D, .X25519MlKem768 => 0x11EC, .P256 => 0x17, .P384 => 0x18, .P521 => 0x19 }
+}
+pub fn Group.is_supported(g: Group) -> bool needs { Sys } { g != .X25519MlKem768 || Sys.mlkem_supported() == 1 }
+pub fn Group.client_share_len(g: Group) -> u64 {
+    match g { .X25519 => 32, .X25519MlKem768 => 1216, .P256 => 65, .P384 => 97, .P521 => 133 }
+}
+pub fn Group.server_share_len(g: Group) -> u64 { if g == .X25519MlKem768 { 1120 } else { g.client_share_len() } }
+/// For the NIST curves the secret is the x coordinate at full width.
+pub fn Group.secret_len(g: Group) -> u64 {
+    match g { .X25519 | .P256 => 32, .X25519MlKem768 => 64, .P384 => 48, .P521 => 66 }
+}
+
+/// The client's key pair for one handshake.
+pub linear struct Ephemeral { priv key: Handle }
+
+pub fn Ephemeral.generate(g: Group) -> Ephemeral needs { Sys } fails { Error } {
+    if !g.is_supported() { fail Error.Unsupported }
+    let .Some(key) = Sys.eph_generate(group_id(g)) else { fail Error.Backend }
+    Ephemeral { key }
+}
+/// For known-answer tests. The hybrid takes the 64-byte FIPS 203 seed, then the X25519 key; the NIST
+/// curves take the scalar and then have no public half to give.
+pub fn Ephemeral.from_private(g: Group, private: [u8]) -> Ephemeral needs { Sys } fails { Error } {
+    if !g.is_supported() { fail Error.Unsupported }
+    let .Some(key) = Sys.eph_fixed(group_id(g), private) else { fail Error.Backend }
+    Ephemeral { key }
+}
+/// Writes the client share, `client_share_len` bytes.
+pub fn Ephemeral.public(e: Ephemeral, mut out: [u8]) needs { Sys } fails { Error } { check(Sys.eph_public(e.key, mut out))? }
+/// The shared secret from the server's share. A share that is malformed, off the curve or of small order
+/// fails, and `secret` is zeroed.
+pub fn Ephemeral.agree(e: Ephemeral, server_share: [u8], mut secret: [u8]) needs { Sys } fails { Error } {
+    check(Sys.eph_agree(e.key, server_share, mut secret))?
+}
+pub fn Ephemeral.close(move e: Ephemeral) needs { Sys } {
+    let Ephemeral { key } = move e
+    Sys.eph_free(key)
+}
+
+/// The server's side: makes a key pair, answers the client's share, and forgets the pair.
+pub fn respond(g: Group, client_share: [u8], mut server_share: [u8], mut secret: [u8]) needs { Sys } fails { Error } {
+    if !g.is_supported() { fail Error.Unsupported }
+    check(Sys.respond(group_id(g), client_share, mut server_share, mut secret))?
+}

@@ -1,0 +1,186 @@
+/// Public keys, signatures and fingerprints.
+namespace keys
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a key, or a damaged one.
+    Malformed,
+    /// A key type, cipher or format bssh does not handle, or an RSA key outside 2048 to 16384 bits.
+    Unsupported,
+    /// The file is encrypted and no passphrase was given.
+    NeedPassphrase,
+    /// Wrong, or the encrypted part is damaged: older formats cannot tell the two apart.
+    WrongPassphrase,
+    /// The file asks for more key derivation work than [[MAX_BCRYPT_ROUNDS]].
+    TooExpensive,
+    /// The signature does not match.
+    BadSignature,
+    /// libcrypto failed.
+    Backend,
+}
+
+/// The longest public key blob read: RSA with 16384 bits.
+pub const MAX_BLOB: u64 = 2100
+
+/// An SSH signature algorithm. RSA has two, and a signature must use the one that was agreed.
+@derive(Copy, Eq, Show)
+pub enum SigAlg { Ed25519, EcdsaP256, EcdsaP384, EcdsaP521, RsaSha256, RsaSha512 }
+
+pub fn SigAlg.name(a: SigAlg) -> str {
+    match a {
+        .Ed25519 => "ssh-ed25519",
+        .EcdsaP256 => "ecdsa-sha2-nistp256",
+        .EcdsaP384 => "ecdsa-sha2-nistp384",
+        .EcdsaP521 => "ecdsa-sha2-nistp521",
+        .RsaSha256 => "rsa-sha2-256",
+        .RsaSha512 => "rsa-sha2-512",
+    }
+}
+/// `.None` for everything else, `ssh-rsa` (SHA-1) and `ssh-dss` included.
+pub fn SigAlg.from_name(name: [u8]) -> Option<SigAlg> {
+    let all: [SigAlg; 6] = [.Ed25519, .EcdsaP256, .EcdsaP384, .EcdsaP521, .RsaSha256, .RsaSha512]
+    for a in all { if std.bytes.eq(name, a.name()) { return .Some(a) } }
+    .None
+}
+pub fn SigAlg.kind(a: SigAlg) -> crypto.KeyKind {
+    match a {
+        .Ed25519 => .Ed25519, .EcdsaP256 => .EcdsaP256, .EcdsaP384 => .EcdsaP384, .EcdsaP521 => .EcdsaP521,
+        .RsaSha256 | .RsaSha512 => .Rsa,
+    }
+}
+priv fn sig_hash(a: SigAlg) -> crypto.Hash { if a == .RsaSha512 { .Sha512 } else { .Sha256 } }
+
+/// The key type's name in blobs and text files.
+pub fn kind_name(k: crypto.KeyKind) -> str {
+    match k {
+        .Ed25519 => "ssh-ed25519",
+        .EcdsaP256 => "ecdsa-sha2-nistp256",
+        .EcdsaP384 => "ecdsa-sha2-nistp384",
+        .EcdsaP521 => "ecdsa-sha2-nistp521",
+        .Rsa => "ssh-rsa",
+    }
+}
+pub fn kind_from_name(name: [u8]) -> Option<crypto.KeyKind> {
+    let all: [crypto.KeyKind; 5] = [.Ed25519, .EcdsaP256, .EcdsaP384, .EcdsaP521, .Rsa]
+    for k in all { if std.bytes.eq(name, kind_name(k)) { return .Some(k) } }
+    .None
+}
+priv fn curve_name(k: crypto.KeyKind) -> str { match k { .EcdsaP256 => "nistp256", .EcdsaP384 => "nistp384", _ => "nistp521" } }
+
+/// A public key in SSH wire format. Its encoding is always the canonical one, so equal blobs mean equal
+/// keys. Whether an ECDSA point is on its curve shows only when a signature is checked.
+@derive(Eq)
+pub struct PublicKey { priv kind: crypto.KeyKind, priv blob: Vec<u8> }
+
+pub fn PublicKey.kind(k: PublicKey) -> crypto.KeyKind { k.kind }
+pub fn PublicKey.blob(k: PublicKey) -> [u8] from { k } { k.blob }
+
+/// Views into a blob: the key or point, or RSA's e and n.
+@derive(Copy)
+priv struct Parts { kind: crypto.KeyKind, a: [u8], b: [u8] }
+
+priv fn split(blob: [u8]) -> Parts from { blob } fails { Error } {
+    let at: u64 = 0
+    let .Some(name) = read_string(blob, mut at) else { fail Error.Malformed }
+    let .Some(kind) = kind_from_name(name) else { fail Error.Unsupported }
+    match kind {
+        .Ed25519 => {
+            let .Some(a) = read_string(blob, mut at) else { fail Error.Malformed }
+            if a.len() != 32 { fail Error.Malformed }
+            Parts { kind, a, b: blob[0..0] }
+        }
+        .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => {
+            let .Some(curve) = read_string(blob, mut at) else { fail Error.Malformed }
+            let .Some(a) = read_string(blob, mut at) else { fail Error.Malformed }
+            if !std.bytes.eq(curve, curve_name(kind)) || a.len() != 1 + 2 * kind.field_len() || a[0] != 4 { fail Error.Malformed }
+            Parts { kind, a, b: blob[0..0] }
+        }
+        .Rsa => {
+            let .Some(a) = read_mpint(blob, mut at) else { fail Error.Malformed }
+            let .Some(b) = read_mpint(blob, mut at) else { fail Error.Malformed }
+            if b.len() < 256 || b.len() > 2048 || (b.len() == 256 && b[0] < 0x80) { fail Error.Unsupported }
+            if a.len() == 0 || a.len() > 8 { fail Error.Unsupported }
+            if a[a.len() - 1] & 1 == 0 || b[b.len() - 1] & 1 == 0 || (a.len() == 1 && a[0] == 1) { fail Error.Malformed }
+            Parts { kind, a, b }
+        }
+    }
+}
+priv fn join(kind: crypto.KeyKind, a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len() + b.len() + 64)
+    push_string(mut out, kind_name(kind))
+    match kind {
+        .Ed25519 => push_string(mut out, a),
+        .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => { push_string(mut out, curve_name(kind)); push_string(mut out, a) }
+        .Rsa => { push_mpint(mut out, a); push_mpint(mut out, b) }
+    }
+    out
+}
+
+pub fn PublicKey.from_blob(blob: [u8]) -> PublicKey fails { Error } {
+    if blob.len() > MAX_BLOB { fail Error.Unsupported }
+    let p = split(blob)?
+    // Writing it again catches trailing bytes and padded numbers at once.
+    let same = join(p.kind, p.a, p.b)
+    if !std.bytes.eq(same, blob) { fail Error.Malformed }
+    PublicKey { kind: p.kind, blob: same }
+}
+
+/// The two fields of a `.pub`, `known_hosts` or `authorized_keys` entry: type name and base64.
+pub fn PublicKey.from_text(name: [u8], base64: [u8]) -> PublicKey fails { Error } {
+    let .Some(kind) = kind_from_name(name) else { fail Error.Unsupported }
+    if base64.len() > MAX_BLOB / 3 * 4 { fail Error.Unsupported }
+    let blob = std.enc.base64_decode_vec(base64, .Standard) catch { std.Malformed { .. } => fail Error.Malformed }
+    let k = PublicKey.from_blob(blob)?
+    if k.kind != kind { fail Error.Malformed }
+    k
+}
+/// `ssh-ed25519 AAAA...`, without a comment.
+pub fn PublicKey.to_text(k: PublicKey) -> str { "${kind_name(k.kind)} ${std.enc.base64_str(k.blob, .Standard)}" }
+
+/// `SHA256:` and unpadded base64, as `ssh-keygen -l` prints it.
+pub fn PublicKey.fingerprint(k: PublicKey) -> str needs { crypto.Sys } fails { Error } {
+    let sum: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, k.blob, mut sum) catch { _ => fail Error.Backend }
+    "SHA256:${std.enc.base64_str(sum, .StandardNoPad)}"
+}
+
+/// Checks an SSH signature blob that must use exactly `alg`.
+pub fn PublicKey.verify(k: PublicKey, alg: SigAlg, message: [u8], signature: [u8]) needs { crypto.Sys } fails { Error } {
+    if alg.kind() != k.kind { fail Error.BadSignature }
+    let at: u64 = 0
+    let .Some(name) = read_string(signature, mut at) else { fail Error.BadSignature }
+    let .Some(body) = read_string(signature, mut at) else { fail Error.BadSignature }
+    if at != signature.len() || !std.bytes.eq(name, alg.name()) { fail Error.BadSignature }
+    let p = split(k.blob)?
+    let sig: [u8; 2048] = [0u8; 2048]
+    try {
+        match k.kind {
+            .Ed25519 => crypto.ed25519_verify(p.a, message, body)?,
+            .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => {
+                let field = k.kind.field_len()
+                let inner: u64 = 0
+                let .Some(x) = read_mpint(body, mut inner) else { fail Error.BadSignature }
+                let .Some(y) = read_mpint(body, mut inner) else { fail Error.BadSignature }
+                if inner != body.len() || x.len() > field || y.len() > field { fail Error.BadSignature }
+                put_right(x, mut sig[0..field])
+                put_right(y, mut sig[field..2 * field])
+                crypto.ecdsa_verify(k.kind, p.a, message, sig[0..2 * field])?
+            }
+            .Rsa => {
+                // Some signers drop leading zeros; OpenSSH puts them back, too.
+                if body.len() > p.b.len() { fail Error.BadSignature }
+                put_right(body, mut sig[0..p.b.len()])
+                crypto.rsa_verify(sig_hash(alg), p.b, p.a, message, sig[0..p.b.len()])?
+            }
+        }
+    } catch {
+        crypto.Error.Refused => fail Error.BadSignature,
+        crypto.Error.Backend | crypto.Error.Unsupported => fail Error.Backend,
+        _ => ?
+    }
+}
+/// Copies `b` to the end of the zeroed `out`.
+priv fn put_right(b: [u8], mut out: [u8]) {
+    let skip = out.len() - b.len()
+    for i in 0..b.len() { out[skip + i] = b[i] }
+}

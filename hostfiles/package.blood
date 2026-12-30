@@ -1,0 +1,7 @@
+/// Whom to trust: the client's known_hosts and the server's authorized_keys, in OpenSSH's formats.
+Package {
+    name: "hostfiles"
+    caps: [.Clock]
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+}

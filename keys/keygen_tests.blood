@@ -1,0 +1,111 @@
+/// Against the real ssh-keygen and openssl, in both directions, in a temporary folder.
+namespace keys
+
+@tag("keygen") @target(os: "linux", os: "macos")
+test "key files, public keys and signatures agree with ssh-keygen" {
+    provide { crypto.Sys, Files, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bssh-keys")?
+        defer dir.close()?
+        let _ = sh("keys/testdata/make_fixtures.sh '${dir.path()}'")?
+        let files: u64 = 0
+        for e in std.sys.Fs.list(dir.path())? {
+            if !e.name.ends_with(".pub") { continue }
+            let name = e.name[0..e.name.len() - 4].clone()
+            check_fixture(dir.path(), name)?
+            // Damaged numbers of every kind reach libcrypto's arithmetic.
+            if !name.contains("enc") { damage(std.sys.Fs.read("${dir.path()}/$name")?, files + 1)? }
+            files += 1
+        }
+        for e in std.sys.Fs.list("${dir.path()}/refused")? {
+            let got = parse_error(std.sys.Fs.read("${dir.path()}/refused/${e.name}")?, .Some("correct horse"))
+            assert got == .Some(.Unsupported)
+        }
+        assert files >= 35
+    }
+}
+
+@derive(Show)
+priv struct ShellFailed { said: str }
+
+priv fn sh(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError, ShellFailed } {
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = ["-c", script.clone()]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail ShellFailed { said: "${output.stdout}${output.stderr}" },
+        _ => ?
+    }
+    out.stdout
+}
+
+priv fn check_fixture(dir: str, name: str) needs { crypto.Sys, Files, std.sys.Fs, std.sys.Process } fails { Error, FileError, std.sys.IoError, ShellFailed, std.Malformed } {
+    let path = "$dir/$name"
+    let encrypted = name.contains("enc")
+    let pass: [u8] = "correct horse"
+    if encrypted {
+        let file = std.sys.Fs.read(path)?
+        assert parse_error(file, .None) == .Some(.NeedPassphrase)
+        assert parse_error(file, .Some("wrong")) == .Some(.WrongPassphrase)
+    }
+    let k = PrivateKey.load(path, if encrypted { .Some(pass) } else { .None })?
+    defer k.close()
+    let public = std.sys.Fs.read_text("$path.pub")?.trim().split(" ")
+    assert k.public().to_text() == "${public[0]} ${public[1]}"
+    assert PublicKey.from_text(public[0], public[1])? == k.public()
+    if k.comment().len() > 0 { assert std.bytes.eq(k.comment(), "user@host") }
+    assert sh("ssh-keygen -lf '$path.pub'")?.contains(" ${k.public().fingerprint()?} ")
+    if peek_public(std.sys.Fs.read(path)?)? is .Some(p) { assert p == k.public() }
+
+    std.sys.write_text("$path.msg", "hello $name")?
+    let algs: [SigAlg; 6] = [.Ed25519, .EcdsaP256, .EcdsaP384, .EcdsaP521, .RsaSha256, .RsaSha512]
+    for alg in algs {
+        if alg.kind() != k.public().kind() { continue }
+        // Ours, checked by ssh-keygen. It writes and reads signatures in the SSHSIG envelope.
+        let digest = Vec.filled<u8>(64, 0)
+        crypto.digest(.Sha512, "hello $name", mut digest) catch { _ => fail Error.Backend }
+        let input: Vec<u8> = b"SSHSIG"
+        push_string(mut input, "bssh")
+        push_string(mut input, "")
+        push_string(mut input, "sha512")
+        push_string(mut input, digest)
+        let sig = k.sign(alg, input)?
+        let file: Vec<u8> = b"SSHSIG\0\0\0\x01"
+        push_string(mut file, k.public().blob())
+        push_string(mut file, "bssh")
+        push_string(mut file, "")
+        push_string(mut file, "sha512")
+        push_string(mut file, sig)
+        std.sys.write_text("$path.sig", "-----BEGIN SSH SIGNATURE-----\n${std.enc.base64_str(file, .Standard)}\n-----END SSH SIGNATURE-----\n")?
+        std.sys.write_text("$path.allowed", "me ${k.public().to_text()}\n")?
+        let said = sh("ssh-keygen -Y verify -f '$path.allowed' -I me -n bssh -s '$path.sig' <'$path.msg'")?
+        assert said.contains("Good \"bssh\" signature")
+        k.public().verify(alg, input, sig)?
+        if encrypted || alg == .RsaSha256 { continue }
+
+        // Theirs, checked by us.
+        let _ = sh("rm '$path.sig' && ssh-keygen -q -Y sign -f '$path' -n bssh '$path.msg'")?
+        let armour = std.sys.Fs.read_text("$path.msg.sig")?.trim().lines()
+        let b64 = std.text.join(armour.slice(1, armour.len() - 1), "")
+        let d = std.enc.base64_decode_vec(b64, .Standard)?
+        let at: u64 = 10
+        let .Some(blob) = read_string(d, mut at) else { fail Error.Malformed }
+        assert std.bytes.eq(blob, k.public().blob())
+        // Namespace, reserved, hash name, then the signature.
+        for _skip in 0u64..3 { let _ = read_string(d, mut at) }
+        let .Some(theirs) = read_string(d, mut at) else { fail Error.Malformed }
+        assert at == d.len()
+        k.public().verify(alg, input, theirs)?
+        input.push(0)
+        assert (try k.public().verify(alg, input, theirs)) is .Err(.BadSignature)
+    }
+}
+
+priv fn damage(file: [u8], seed: u64) needs { crypto.Sys } fails { Error } {
+    let pem = find_pem(file)?
+    let d = Vec.filled<u8>(pem.body.len(), 0)
+    let n = decode_body(pem.body, mut d)?
+    d.truncate(n)
+    let label = match pem.form { .OpenSsh => "OPENSSH PRIVATE KEY", .Pkcs1 => "RSA PRIVATE KEY", .Sec1 => "EC PRIVATE KEY", _ => "PRIVATE KEY" }
+    let s = seed
+    for _round in 0u64..100 { let _ = parse_error(armour(label, mutate(d, mut s)), .None) }
+    for cut in 0u64..60 { assert parse_error(armour(label, d.view_of()[0..n * cut / 60]), .None) == .Some(.Malformed) }
+}

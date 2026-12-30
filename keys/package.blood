@@ -1,0 +1,12 @@
+/// SSH keys: public keys and signatures in wire format, private key files, and the checks on who may read
+/// or write them.
+Package {
+    name: "keys"
+    caps: []
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [Dep { name: "crypto", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bssh_file_*"]
+        common: Link { c_sources: ["c/files.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+}

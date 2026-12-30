@@ -1,0 +1,7 @@
+/// Calls the public functions of every package once: a quick check on a new machine or libcrypto, and the
+/// entry that test.sh compiles for Windows.
+Package {
+    name: "smoke"
+    caps: [.Clock, .Stdio]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", caps: [.Clock], allow_ffi: true }]
+}

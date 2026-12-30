@@ -1,0 +1,301 @@
+/// Hostile and damaged input. Test keys are RFC 8032 and RFC 5903 values.
+namespace keys
+
+priv const SEED: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+priv const PUBLIC: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+priv const P256_D: str = "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"
+priv const P256_Q: str = "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
+
+priv fn hx(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? Vec.new<u8>() }
+
+priv fn ed_blob() -> Vec<u8> { join(.Ed25519, hx(PUBLIC), "") }
+priv fn p256_blob() -> Vec<u8> { join(.EcdsaP256, hx(P256_Q), "") }
+
+priv fn section(kind: crypto.KeyKind) -> Vec<u8> {
+    let s: Vec<u8> = b"\x01\x02\x03\x04\x01\x02\x03\x04"
+    push_string(mut s, kind_name(kind))
+    if kind == .Ed25519 {
+        push_string(mut s, hx(PUBLIC))
+        push_string(mut s, hx("$SEED$PUBLIC"))
+    } else {
+        push_string(mut s, "nistp256")
+        push_string(mut s, hx(P256_Q))
+        push_mpint(mut s, hx(P256_D))
+    }
+    push_string(mut s, "comment")
+    let pad: u8 = 1
+    while s.len() % 8 != 0 { s.push(pad); pad += 1 }
+    s
+}
+priv fn envelope(public: [u8], secret: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = b"openssh-key-v1\0"
+    push_string(mut d, "none")
+    push_string(mut d, "none")
+    push_string(mut d, "")
+    d.push_u32_be(1)
+    push_string(mut d, public)
+    push_string(mut d, secret)
+    d
+}
+priv fn armour(label: str, d: [u8]) -> Vec<u8> {
+    std.bytes.of_str("-----BEGIN $label-----\n${std.enc.base64_str(d, .Standard)}\n-----END $label-----\n")
+}
+priv fn openssh(d: [u8]) -> Vec<u8> { armour("OPENSSH PRIVATE KEY", d) }
+
+/// `.None` when it loads.
+priv fn parse_error(file: [u8], pass: Option<[u8]>) -> Option<Error> needs { crypto.Sys } {
+    match try PrivateKey.parse(file, pass) {
+        .Ok(k) => { k.close(); .None }
+        .Err(e) => .Some(e)
+    }
+}
+priv fn blob_error(b: [u8]) -> Option<Error> { match try PublicKey.from_blob(b) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+test "hand-built files load, and the signature is the rfc8032 one" {
+    provide { crypto.Sys } {
+        let k = PrivateKey.parse(openssh(envelope(ed_blob(), section(.Ed25519))), .None)?
+        defer k.close()
+        assert std.bytes.eq(k.public().blob(), ed_blob()) && std.bytes.eq(k.comment(), "comment")
+        let want: Vec<u8> = Vec.new<u8>()
+        push_string(mut want, "ssh-ed25519")
+        push_string(mut want, hx("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))
+        assert std.bytes.eq(k.sign(.Ed25519, "")?, want)
+        assert (try k.sign(.RsaSha512, "")) is .Err(.Unsupported)
+
+        let e = PrivateKey.parse(openssh(envelope(p256_blob(), section(.EcdsaP256))), .None)?
+        defer e.close()
+        let sig = e.sign(.EcdsaP256, "m")?
+        e.public().verify(.EcdsaP256, "m", sig)?
+        assert (try e.public().verify(.EcdsaP384, "m", sig)) is .Err(.BadSignature)
+        assert (try k.public().verify(.Ed25519, "m", sig)) is .Err(.BadSignature)
+    }
+}
+
+test "a private key that does not belong to its public key is refused" {
+    provide { crypto.Sys } {
+        // The envelope names another key.
+        assert parse_error(openssh(envelope(p256_blob(), section(.Ed25519))), .None) == .Some(.Malformed)
+        // The scalar or the point inside is changed.
+        for at in [60u64, 130, 140] {
+            let s = section(.EcdsaP256)
+            s[at] = s[at] ^ 1
+            assert parse_error(openssh(envelope(p256_blob(), s)), .None) == .Some(.Malformed)
+        }
+    }
+}
+
+test "damaged key files" {
+    provide { crypto.Sys } {
+        let good = envelope(ed_blob(), section(.Ed25519))
+        assert parse_error(openssh(good), .None) == .None
+        for n in 0u64..good.len() { assert parse_error(openssh(good.view_of()[0..n]), .None) == .Some(.Malformed) }
+        let long = good.clone()
+        long.push(0)
+        assert parse_error(openssh(long), .None) == .Some(.Malformed)
+        let text = openssh(good)
+        for n in 0u64..text.len() - 2 { assert parse_error(text.view_of()[0..n], .None) == .Some(.Malformed) }
+
+        let labels: [str; 5] = ["PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY"]
+        for l in labels {
+            assert parse_error(armour(l, ""), .Some("x")) == .Some(.Malformed)
+            assert parse_error(armour(l, "garbage"), .Some("x")) == .Some(.Malformed)
+        }
+        assert parse_error(armour("DSA PRIVATE KEY", good), .None) == .Some(.Unsupported)
+        assert parse_error("", .None) == .Some(.Malformed)
+        assert parse_error(Vec.filled<u8>(MAX_KEY_FILE + 1, '-'), .None) == .Some(.Malformed)
+        // Marked as encrypted, but without the parameters: must not be read as a plain key.
+        assert parse_error("-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nAAAA\n-----END EC PRIVATE KEY-----\n", .None) == .Some(.Malformed)
+        assert parse_error("-----BEGIN EC PRIVATE KEY-----\nDEK-Info: RC2-CBC,00\n\nAAAA\n-----END EC PRIVATE KEY-----\n", .Some("x")) == .Some(.Unsupported)
+    }
+}
+
+/// One DER item of less than 128 bytes, in hex.
+priv fn item(tag: u8, body: str) -> str { "${std.enc.hex_str([tag, (body.len() / 2).to_u8()])}$body" }
+priv fn sec1(body: str) -> Option<Error> needs { crypto.Sys } { parse_error(armour("EC PRIVATE KEY", hx(item(0x30, body))), .None) }
+priv fn pkcs8(body: str) -> Option<Error> needs { crypto.Sys } { parse_error(armour("PRIVATE KEY", hx(item(0x30, body))), .None) }
+
+test "optional and contradicting parts of DER keys" {
+    provide { crypto.Sys } {
+        let one = "020101"
+        let d = item(0x04, P256_D)
+        let p256 = item(0x06, "2a8648ce3d030107")
+        let named = item(0xa0, p256)
+        let named384 = item(0xa0, item(0x06, "2b81040022"))
+        let secp256k1 = item(0xa0, item(0x06, "2b8104000a"))
+        let point = item(0xa1, item(0x03, "00$P256_Q"))
+        assert sec1("$one$d$named$point") == .None && sec1("$one$d$named") == .None
+        assert sec1("$one$d$point") == .Some(.Malformed) && sec1("$one$d$named384") == .Some(.Malformed)
+        assert sec1("$one$d$secp256k1") == .Some(.Unsupported)
+        assert sec1("$one$d$named${point}0500") == .Some(.Malformed) && sec1("$one$d$point$named") == .Some(.Malformed)
+        assert sec1("020102$d$named") == .Some(.Unsupported) && sec1("0201ff$d$named") == .Some(.Malformed)
+        // Another point, a zero scalar, one above the order, a short one.
+        let wrong = item(0xa1, item(0x03, "00${P256_Q[0..128]}ff"))
+        assert sec1("$one$d$named$wrong") == .Some(.Malformed)
+        for scalar in ["00".repeat(32), "ff".repeat(32), P256_D[0..62].clone()] {
+            assert sec1("$one${item(0x04, scalar)}$named") == .Some(.Malformed)
+        }
+
+        let ec = item(0x30, "${item(0x06, "2a8648ce3d0201")}$p256")
+        assert pkcs8("020100$ec${item(0x04, item(0x30, "$one$d"))}") == .None
+        assert pkcs8("020100$ec${item(0x04, item(0x30, "$one$d$named384"))}") == .Some(.Malformed)
+        let ed = item(0x30, item(0x06, "2b6570"))
+        let seed = item(0x04, item(0x04, SEED))
+        assert pkcs8("020100$ed$seed") == .None && pkcs8("$one$ed$seed${item(0x81, "00$PUBLIC")}") == .None
+        assert pkcs8("020100$ed${item(0x04, SEED)}") == .Some(.Malformed) && pkcs8("020102$ed$seed") == .Some(.Unsupported)
+        // Lengths that DER does not allow: indefinite, and longer than needed.
+        let body = "020100$ed$seed"
+        assert body.len() == 2 * 0x2e
+        assert parse_error(armour("PRIVATE KEY", hx("302e$body")), .None) == .None
+        assert parse_error(armour("PRIVATE KEY", hx("3080${body}0000")), .None) == .Some(.Malformed)
+        assert parse_error(armour("PRIVATE KEY", hx("30812e$body")), .None) == .Some(.Malformed)
+    }
+}
+
+priv fn encrypted(cipher: str, salt: [u8], rounds: u32, len: u64) -> Vec<u8> {
+    let kdf: Vec<u8> = Vec.new<u8>()
+    push_string(mut kdf, salt)
+    kdf.push_u32_be(rounds)
+    let d: Vec<u8> = b"openssh-key-v1\0"
+    push_string(mut d, cipher)
+    push_string(mut d, "bcrypt")
+    push_string(mut d, kdf)
+    d.push_u32_be(1)
+    push_string(mut d, ed_blob())
+    push_string(mut d, Vec.filled<u8>(len, 7))
+    openssh(d)
+}
+
+test "an encrypted file cannot ask for unbounded work" {
+    provide { crypto.Sys } {
+        let pass: Option<[u8]> = .Some("x")
+        assert parse_error(encrypted("aes256-ctr", "salt", 1, 160), pass) == .Some(.WrongPassphrase)
+        assert parse_error(encrypted("aes256-ctr", "salt", 1, 160), .None) == .Some(.NeedPassphrase)
+        assert parse_error(encrypted("aes256-ctr", "salt", 1, 160), .Some("")) == .Some(.NeedPassphrase)
+        assert parse_error(encrypted("aes256-ctr", "salt", 0xffff_ffff, 160), pass) == .Some(.TooExpensive)
+        assert parse_error(encrypted("aes256-ctr", "salt", 0, 160), pass) == .Some(.Malformed)
+        assert parse_error(encrypted("aes256-ctr", "", 1, 160), pass) == .Some(.Malformed)
+        assert parse_error(encrypted("aes256-ctr", "salt", 1, 161), pass) == .Some(.Malformed)
+        assert parse_error(encrypted("aes256-gcm@openssh.com", "salt", 1, 160), pass) == .Some(.Malformed)
+        assert parse_error(encrypted("3des-cbc", "salt", 1, 160), pass) == .Some(.Unsupported)
+        // PKCS#8, PBES2, PBKDF2 with 2^31 - 1 rounds, AES-256-CBC.
+        let costly = hx("3081a5306106092a864886f70d01050d3054303306092a864886f70d01050c30260410f9af3feecee3a6dca7f9676388e8cfed02047fffffff300c06082a864886f70d02090500301d060960864801650304012a0410ae23aeb52d0b9798fcd9fcab2cabe01004402d5087224b08fee6d952d2868f1fdd46bfd69e38a967b5a9107869319b44318b898f2358ff394a0a073e72e9acbe78c90a00d66fccfdc2af4a39cb11dfe5612e")
+        assert costly.len() > 0 && parse_error(armour("ENCRYPTED PRIVATE KEY", costly), pass) == .Some(.Unsupported)
+    }
+}
+
+test "public key blobs are strict" {
+    let good = ed_blob()
+    assert blob_error(good) == .None && blob_error(p256_blob()) == .None
+    for n in 0u64..good.len() { assert blob_error(good.view_of()[0..n]) == .Some(.Malformed) }
+    good.push(0)
+    assert blob_error(good) == .Some(.Malformed)
+    // RSA: too small, even, spare zeros, negative.
+    let n = Vec.filled<u8>(256, 0xff)
+    assert blob_error(join(.Rsa, b"\x01\x00\x01", n)) == .None
+    assert blob_error(join(.Rsa, b"\x01\x00\x01", n.view_of()[0..255])) == .Some(.Unsupported)
+    assert blob_error(join(.Rsa, b"\x01", n)) == .Some(.Malformed)
+    assert blob_error(join(.Rsa, b"\x01\x02\x03\x04\x05\x06\x07\x08\x09", n)) == .Some(.Unsupported)
+    for e in [b"\x00\x01\x00\x01", b"\x81\x00\x00\x01"] {
+        let b: Vec<u8> = Vec.new<u8>()
+        push_string(mut b, "ssh-rsa")
+        push_string(mut b, e)
+        push_mpint(mut b, n)
+        assert blob_error(b) == .Some(.Malformed)
+    }
+    // A compressed point, the wrong curve name, an unknown type.
+    let q = hx(P256_Q)
+    q[0] = 2
+    assert blob_error(join(.EcdsaP256, q, "")) == .Some(.Malformed)
+    let dss: Vec<u8> = Vec.new<u8>()
+    push_string(mut dss, "ssh-dss")
+    assert blob_error(dss) == .Some(.Unsupported)
+    // The text form: type name and blob must agree.
+    let b64 = std.enc.base64_str(ed_blob(), .Standard)
+    assert (try PublicKey.from_text("ssh-ed25519", b64)).is_ok()
+    assert (try PublicKey.from_text("ssh-rsa", b64)) is .Err(.Malformed)
+    assert (try PublicKey.from_text("ssh-ed25519", b64[1..])) is .Err(.Malformed)
+}
+
+test "signature blobs are strict" {
+    provide { crypto.Sys } {
+        let k = PrivateKey.parse(openssh(envelope(p256_blob(), section(.EcdsaP256))), .None)?
+        defer k.close()
+        let sig = k.sign(.EcdsaP256, "m")?
+        for n in 0u64..sig.len() { assert (try k.public().verify(.EcdsaP256, "m", sig.view_of()[0..n])) is .Err(.BadSignature) }
+        let long = sig.clone()
+        long.push(0)
+        assert (try k.public().verify(.EcdsaP256, "m", long)) is .Err(.BadSignature)
+        // r as wide as the wire allows, and r = s = 0.
+        for part in [Vec.filled<u8>(5000, 1), Vec.new<u8>()] {
+            let body: Vec<u8> = Vec.new<u8>()
+            push_mpint(mut body, part)
+            push_mpint(mut body, part)
+            let s: Vec<u8> = Vec.new<u8>()
+            push_string(mut s, "ecdsa-sha2-nistp256")
+            push_string(mut s, body)
+            assert (try k.public().verify(.EcdsaP256, "m", s)) is .Err(.BadSignature)
+        }
+    }
+}
+
+test "wire numbers round trip" {
+    let cases: [(str, str); 6] = [("", "00000000"), ("00", "00000000"), ("7f", "000000017f"), ("80", "000000020080"), ("0001", "0000000101"), ("ff00", "0000000300ff00")]
+    for (n, wire) in cases {
+        let out: Vec<u8> = Vec.new<u8>()
+        push_mpint(mut out, hx(n))
+        assert std.enc.hex_str(out) == wire
+        let at: u64 = 0
+        let .Some(back) = read_mpint(out, mut at) else { assert false; return }
+        assert std.bytes.eq(back, magnitude(hx(n))) && at == out.len()
+    }
+}
+
+/// xorshift, so a failing seed can be run again.
+priv fn next(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+/// One to three edits: flip, overwrite with an extreme value, cut out, or double a stretch.
+priv fn mutate(src: [u8], mut s: u64) -> Vec<u8> {
+    let d = src.to_vec()
+    for _edit in 0u64..1 + next(mut s) % 3 {
+        if d.is_empty() { return d }
+        let at = next(mut s) % d.len()
+        let n = std.num.min(1 + next(mut s) % 8, d.len() - at)
+        match next(mut s) % 5 {
+            0 => d[at] = d[at] ^ (1u8 << (next(mut s) % 8).to_u8()),
+            1 => { for i in at..at + n { d[i] = 0xff } }
+            2 => { for i in at..at + n { d[i] = 0 } }
+            3 => { let tail = d.view_of()[at + n..].to_vec(); d.truncate(at); d.push_bytes(tail) }
+            _ => { let tail = d.view_of()[at..].to_vec(); d.truncate(at + n); d.push_bytes(tail) }
+        }
+    }
+    d
+}
+
+@tag("fuzz")
+test "mutated keys never trap, and what loads is consistent" (seed: u64) {
+    provide { crypto.Sys } {
+        let s = seed * 0x9E37_79B9 + 1
+        let files = [envelope(ed_blob(), section(.Ed25519)), envelope(p256_blob(), section(.EcdsaP256))]
+        let loaded: u64 = 0
+        for round in 0u64..1500 {
+            let d = mutate(files[round % 2], mut s)
+            if (try PrivateKey.parse(openssh(d), .Some("x"))) is .Ok(k) {
+                let alg: SigAlg = if k.public().kind() == .Ed25519 { .Ed25519 } else { .EcdsaP256 }
+                let sig = k.sign(alg, "m") ?? Vec.new<u8>()
+                assert (try k.public().verify(alg, "m", sig)).is_ok()
+                k.close()
+                loaded += 1
+            }
+            let text = mutate(openssh(files[round % 2]), mut s)
+            let _ = parse_error(text, .Some("x"))
+            let blob = mutate(if round % 2 == 0 { ed_blob() } else { p256_blob() }, mut s)
+            if (try PublicKey.from_blob(blob)) is .Ok(p) { assert std.bytes.eq(p.blob(), blob) }
+        }
+        // An edit of the comment is harmless; most others are not.
+        assert loaded > 0 && loaded < 750
+    }
+}

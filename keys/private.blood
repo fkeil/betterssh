@@ -1,0 +1,310 @@
+/// Private keys: reading the file formats of docs/vaults.md section 5, and signing.
+namespace keys
+
+/// Private key files are a few kilobytes; RSA with 16384 bits needs about 13.
+pub const MAX_KEY_FILE: u64 = 65536
+/// About half a minute of bcrypt. `ssh-keygen` writes 24.
+pub const MAX_BCRYPT_ROUNDS: u32 = 2048
+
+/// Heap room for key material. It never grows, so the bytes stay in one place, and the compiler refuses
+/// to forget [[Scratch.close]], which wipes them.
+priv linear struct Scratch { priv bytes: Vec<u8> }
+
+priv fn scratch(len: u64) -> Scratch { Scratch { bytes: Vec.filled<u8>(len, 0) } }
+priv fn wipe(move s: Scratch) needs { crypto.Sys } {
+    let Scratch { bytes } = move s
+    crypto.cleanse(mut bytes)
+}
+
+/// A private key ready to sign. The secret half lives inside libcrypto and is wiped by
+/// [[PrivateKey.close]].
+pub linear struct PrivateKey { priv key: crypto.Key, priv public: PublicKey, priv comment: Vec<u8> }
+
+pub fn PrivateKey.public(k: PrivateKey) -> view PublicKey { k.public }
+/// Free text from the file, any bytes. Empty for formats without one.
+pub fn PrivateKey.comment(k: PrivateKey) -> [u8] from { k } { k.comment }
+
+/// An SSH signature blob over `message`.
+pub fn PrivateKey.sign(k: PrivateKey, alg: SigAlg, message: [u8]) -> Vec<u8> needs { crypto.Sys } fails { Error } {
+    if alg.kind() != k.key.kind() { fail Error.Unsupported }
+    let raw: [u8; 2048] = [0u8; 2048]
+    let n = k.key.sign(sig_hash(alg), message, mut raw) catch { _ => fail Error.Backend }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n + 48)
+    push_string(mut out, alg.name())
+    let field = k.key.kind().field_len()
+    if field == 0 {
+        push_string(mut out, raw[0..n])
+    } else {
+        let body: Vec<u8> = Vec.with_capacity<u8>(n + 10)
+        push_mpint(mut body, raw[0..field])
+        push_mpint(mut body, raw[field..n])
+        push_string(mut out, body)
+    }
+    out
+}
+
+pub fn PrivateKey.close(move k: PrivateKey) needs { crypto.Sys } {
+    let PrivateKey { key, .. } = move k
+    key.close()
+}
+
+/// Reads and decrypts the key file at `path`, refusing one that others can read (see
+/// [[FileError]]). The file's bytes are wiped before this returns.
+pub fn PrivateKey.load(path: str, passphrase: Option<[u8]>) -> PrivateKey needs { crypto.Sys, Files } fails { Error, FileError } {
+    let file = scratch(MAX_KEY_FILE + 1)
+    defer wipe(move file)
+    let n = read_private_file(path, mut file.bytes)?
+    PrivateKey.parse(file.bytes.view_of()[0..n], passphrase)?
+}
+
+/// Reads a private key from memory, for example from a vault: `openssh-key-v1`, PKCS#8, PKCS#1 or SEC1,
+/// each plain or encrypted. The caller wipes `file`.
+pub fn PrivateKey.parse(file: [u8], passphrase: Option<[u8]>) -> PrivateKey needs { crypto.Sys } fails { Error } {
+    let pem = find_pem(file)?
+    let der = scratch(pem.body.len())
+    defer wipe(move der)
+    let n = decode_body(pem.body, mut der.bytes)?
+    match pem.form {
+        .OpenSsh => parse_openssh(mut der.bytes, n, passphrase)?,
+        .Pkcs8 => from_der(.Pkcs8, der.bytes.view_of()[0..n])?,
+        .Pkcs8Encrypted => {
+            let .Some(pass) = passphrase else { fail Error.NeedPassphrase }
+            let plain = scratch(n)
+            defer wipe(move plain)
+            let len = crypto.decrypt_pkcs8(der.bytes.view_of()[0..n], pass, mut plain.bytes) catch {
+                crypto.Error.Refused => fail Error.WrongPassphrase,
+                e => fail key_error(e),
+            }
+            from_decrypted(.Pkcs8, plain.bytes.view_of()[0..len])?
+        }
+        .Pkcs1 | .Sec1 => {
+            let .Some(dek) = pem.dek else { return from_der(pem.form, der.bytes.view_of()[0..n])? }
+            let .Some(pass) = passphrase else { fail Error.NeedPassphrase }
+            let (cipher, iv) = read_dek(dek)?
+            if n == 0 { fail Error.Malformed }
+            let len = crypto.decrypt_pem(cipher, pass, iv, mut der.bytes.slice_mut(0, n)) catch { _ => fail Error.WrongPassphrase }
+            from_decrypted(pem.form, der.bytes.view_of()[0..len])?
+        }
+    }
+}
+
+/// The public key in the clear part of an OpenSSH private key file, so that a server can be asked about it
+/// before the user types a passphrase. `.None` for other formats. Only decrypting proves that the private
+/// half fits.
+pub fn peek_public(file: [u8]) -> Option<PublicKey> needs { crypto.Sys } fails { Error } {
+    let pem = find_pem(file)?
+    if pem.form != .OpenSsh { return .None }
+    let der = scratch(pem.body.len())
+    defer wipe(move der)
+    let n = decode_body(pem.body, mut der.bytes)?
+    .Some(PublicKey.from_blob(read_envelope(der.bytes.view_of()[0..n])?.public)?)
+}
+
+/// One wrong passphrase in 256 leaves valid padding and garbage behind it.
+priv fn from_decrypted(form: Form, der: [u8]) -> PrivateKey needs { crypto.Sys } fails { Error } {
+    from_der(form, der) catch { Error.Malformed => fail Error.WrongPassphrase, _ => ? }
+}
+priv fn from_der(form: Form, der: [u8]) -> PrivateKey needs { crypto.Sys } fails { Error } {
+    finish(match form { .Pkcs1 => read_pkcs1(der)?, .Sec1 => read_sec1(der, .None)?, _ => read_pkcs8(der)? }, "")?
+}
+priv fn key_error(e: crypto.Error) -> Error { if e == .Unsupported { .Unsupported } else { .Malformed } }
+priv fn finish(move key: crypto.Key, comment: [u8]) -> PrivateKey needs { crypto.Sys } fails { Error } {
+    let public = try public_of(key)
+    match move public {
+        .Ok(p) => PrivateKey { key: move key, public: move p, comment: comment.to_vec() },
+        .Err(e) => { key.close(); fail e }
+    }
+}
+priv fn public_of(key: crypto.Key) -> PublicKey needs { crypto.Sys } fails { Error } {
+    let blob: Vec<u8> = if key.kind() == .Rsa {
+        let (n, e) = key.rsa_public() catch { _ => fail Error.Backend }
+        join(.Rsa, e, n)
+    } else {
+        join(key.kind(), key.public_point() catch { _ => fail Error.Backend }, "")
+    }
+    PublicKey.from_blob(blob)?
+}
+
+@derive(Copy, Eq)
+priv enum Form { OpenSsh, Pkcs8, Pkcs8Encrypted, Pkcs1, Sec1 }
+@derive(Copy)
+priv struct Pem { form: Form, dek: Option<[u8]>, body: [u8] }
+
+/// The first PEM block. Text before it is skipped, as OpenSSL does.
+priv fn find_pem(file: [u8]) -> Pem from { file } fails { Error } {
+    if file.len() > MAX_KEY_FILE { fail Error.Malformed }
+    let at: u64 = 0
+    let label = file[0..0]
+    while label.len() == 0 {
+        if at >= file.len() { fail Error.Malformed }
+        let start = at
+        let end = std.bytes.next_line(file, mut at)
+        let line = std.bytes.trim_ascii_end(file[start..end])
+        if std.bytes.starts_with(line, "-----BEGIN ") && std.bytes.ends_with(line, "-----") && line.len() > 16 {
+            label = line[11..line.len() - 5]
+        }
+    }
+    let form: Form = if std.bytes.eq(label, "OPENSSH PRIVATE KEY") { .OpenSsh }
+        else if std.bytes.eq(label, "PRIVATE KEY") { .Pkcs8 }
+        else if std.bytes.eq(label, "ENCRYPTED PRIVATE KEY") { .Pkcs8Encrypted }
+        else if std.bytes.eq(label, "RSA PRIVATE KEY") { .Pkcs1 }
+        else if std.bytes.eq(label, "EC PRIVATE KEY") { .Sec1 }
+        else { fail Error.Unsupported }
+    let dek: Option<[u8]> = .None
+    let encrypted = false
+    let body = at
+    while at < file.len() {
+        let start = at
+        let end = std.bytes.next_line(file, mut at)
+        let line = std.bytes.trim_ascii(file[start..end])
+        if std.bytes.starts_with(line, "-----END ") {
+            if line.len() != label.len() + 14 || !std.bytes.eq(line[9..line.len() - 5], label) { fail Error.Malformed }
+            // "Encrypted" without its parameters must not be read as plain.
+            if encrypted && dek.is_none() { fail Error.Malformed }
+            return Pem { form, dek, body: file[body..start] }
+        }
+        if std.bytes.find_byte(line, 0, line.len(), ':') < line.len() {
+            if form != .Pkcs1 && form != .Sec1 { fail Error.Malformed }
+            if std.bytes.starts_with(line, "Proc-Type:") { encrypted = true }
+            if std.bytes.starts_with(line, "DEK-Info:") { dek = .Some(std.bytes.trim_ascii(line[9..])) }
+            body = at
+        }
+    }
+    fail Error.Malformed
+}
+
+/// Base64 without its line breaks.
+priv fn decode_body(body: [u8], mut out: [u8]) -> u64 needs { crypto.Sys } fails { Error } {
+    let packed = scratch(body.len())
+    defer wipe(move packed)
+    let n: u64 = 0
+    for b in body {
+        if b != '\n' && b != '\r' && b != ' ' && b != '\t' { packed.bytes[n] = b; n += 1 }
+    }
+    std.enc.base64_decode_into(packed.bytes.view_of()[0..n], .Standard, mut out) catch { std.Malformed { .. } => fail Error.Malformed }
+}
+
+/// `AES-128-CBC,<iv in hex>`.
+priv fn read_dek(dek: [u8]) -> (crypto.PemCipher, Vec<u8>) fails { Error } {
+    let comma = std.bytes.find_byte(dek, 0, dek.len(), ',')
+    if comma == dek.len() { fail Error.Malformed }
+    let name = dek[0..comma]
+    let cipher: crypto.PemCipher = if std.bytes.eq(name, "AES-128-CBC") { .Aes128Cbc }
+        else if std.bytes.eq(name, "AES-192-CBC") { .Aes192Cbc }
+        else if std.bytes.eq(name, "AES-256-CBC") { .Aes256Cbc }
+        else if std.bytes.eq(name, "DES-EDE3-CBC") { .DesEde3Cbc }
+        else { fail Error.Unsupported }
+    let hex = std.bytes.to_str(dek[comma + 1..]) catch { _ => fail Error.Malformed }
+    let iv = std.enc.hex_decode_vec(hex) catch { _ => fail Error.Malformed }
+    if iv.len() != (if cipher == .DesEde3Cbc { 8 } else { 16 }) { fail Error.Malformed }
+    (cipher, move iv)
+}
+
+/// The clear part of an `openssh-key-v1` file (OpenSSH PROTOCOL.key). `secret_at` is where the private
+/// section starts; a cipher's tag follows `secret_len`.
+@derive(Copy)
+priv struct Envelope { cipher: Option<crypto.FileCipher>, salt: [u8], rounds: u32, public: [u8], secret_at: u64, secret_len: u64 }
+
+priv fn read_envelope(d: [u8]) -> Envelope from { d } fails { Error } {
+    if !std.bytes.starts_with(d, b"openssh-key-v1\0") { fail Error.Malformed }
+    let at: u64 = 15
+    let .Some(cipher_name) = read_string(d, mut at) else { fail Error.Malformed }
+    let .Some(kdf_name) = read_string(d, mut at) else { fail Error.Malformed }
+    let .Some(kdf) = read_string(d, mut at) else { fail Error.Malformed }
+    let .Some(count) = read_u32(d, mut at) else { fail Error.Malformed }
+    if count != 1 { fail Error.Unsupported }
+    let .Some(public) = read_string(d, mut at) else { fail Error.Malformed }
+    let .Some(len) = read_u32(d, mut at) else { fail Error.Malformed }
+    let secret_len = len.to_u64()
+    let plain = std.bytes.eq(cipher_name, "none")
+    if plain != std.bytes.eq(kdf_name, "none") { fail Error.Malformed }
+    if plain {
+        if d.len() - at != secret_len || secret_len % 8 != 0 { fail Error.Malformed }
+        return Envelope { cipher: .None, salt: d[0..0], rounds: 0, public, secret_at: at, secret_len }
+    }
+    if !std.bytes.eq(kdf_name, "bcrypt") { fail Error.Unsupported }
+    let .Some(cipher) = file_cipher(cipher_name) else { fail Error.Unsupported }
+    let (block, tag): (u64, u64) = match cipher { .SshChaCha => (8, 16), .Aes128Gcm | .Aes256Gcm => (16, 16), _ => (16, 0) }
+    if secret_len == 0 || secret_len % block != 0 || d.len() - at != secret_len + tag { fail Error.Malformed }
+    let k: u64 = 0
+    let .Some(salt) = read_string(kdf, mut k) else { fail Error.Malformed }
+    let .Some(rounds) = read_u32(kdf, mut k) else { fail Error.Malformed }
+    if k != kdf.len() || salt.len() == 0 || salt.len() > 1024 || rounds == 0 { fail Error.Malformed }
+    Envelope { cipher: .Some(cipher), salt, rounds, public, secret_at: at, secret_len }
+}
+
+priv fn file_cipher(name: [u8]) -> Option<crypto.FileCipher> {
+    let names: [str; 9] = [
+        "aes256-ctr", "aes192-ctr", "aes128-ctr", "aes256-cbc", "aes192-cbc", "aes128-cbc",
+        "aes256-gcm@openssh.com", "aes128-gcm@openssh.com", "chacha20-poly1305@openssh.com",
+    ]
+    let ciphers: [crypto.FileCipher; 9] = [
+        .Aes256Ctr, .Aes192Ctr, .Aes128Ctr, .Aes256Cbc, .Aes192Cbc, .Aes128Cbc, .Aes256Gcm, .Aes128Gcm, .SshChaCha,
+    ]
+    for i in 0u64..9 { if std.bytes.eq(name, names[i]) { return .Some(ciphers[i]) } }
+    .None
+}
+
+/// `d[0..n]` is the decoded file; its private section is decrypted in place.
+priv fn parse_openssh(mut d: [u8], n: u64, passphrase: Option<[u8]>) -> PrivateKey needs { crypto.Sys } fails { Error } {
+    let env = read_envelope(d[0..n])?
+    let expected = PublicKey.from_blob(env.public)?
+    let (start, len) = (env.secret_at, env.secret_len)
+    let encrypted = env.cipher.is_some()
+    if env.cipher is .Some(cipher) {
+        let .Some(pass) = passphrase else { fail Error.NeedPassphrase }
+        if pass.len() == 0 { fail Error.NeedPassphrase }
+        if env.rounds > MAX_BCRYPT_ROUNDS { fail Error.TooExpensive }
+        let (salt, rounds) = (env.salt.to_vec(), env.rounds)
+        crypto.decrypt_openssh(cipher, pass, salt, rounds, mut d[start..n]) catch {
+            crypto.Error.Refused => fail Error.WrongPassphrase,
+            _ => fail Error.Backend,
+        }
+    }
+    let s = d[start..start + len]
+    let at: u64 = 0
+    // Two equal numbers show that the section was decrypted with the right key.
+    let .Some(check1) = read_u32(s, mut at) else { fail Error.Malformed }
+    let .Some(check2) = read_u32(s, mut at) else { fail Error.Malformed }
+    if check1 != check2 { fail (if encrypted { Error.WrongPassphrase } else { Error.Malformed }) }
+    let key = read_private(s, mut at)?
+    let .Some(comment) = read_string(s, mut at) else { key.close(); fail Error.Malformed }
+    let padding = s[at..]
+    let clean = true
+    for i in 0u64..padding.len() { if padding[i] != ((i + 1) % 256).to_u8() { clean = false } }
+    if !clean { key.close(); fail Error.Malformed }
+    let k = finish(move key, comment)?
+    if k.public != expected { k.close(); fail Error.Malformed }
+    k
+}
+
+priv fn read_private(s: [u8], mut at: u64) -> crypto.Key needs { crypto.Sys } fails { Error } {
+    let .Some(name) = read_string(s, mut at) else { fail Error.Malformed }
+    let .Some(kind) = kind_from_name(name) else { fail Error.Unsupported }
+    let made = match kind {
+        .Ed25519 => {
+            let .Some(public) = read_string(s, mut at) else { fail Error.Malformed }
+            // The seed, then the public key once more.
+            let .Some(both) = read_string(s, mut at) else { fail Error.Malformed }
+            if both.len() != 64 || !std.bytes.eq(both[32..], public) { fail Error.Malformed }
+            try crypto.Key.ed25519(both[0..32], public)
+        }
+        .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => {
+            let .Some(curve) = read_string(s, mut at) else { fail Error.Malformed }
+            let .Some(point) = read_string(s, mut at) else { fail Error.Malformed }
+            let .Some(d) = read_mpint(s, mut at) else { fail Error.Malformed }
+            if !std.bytes.eq(curve, curve_name(kind)) { fail Error.Malformed }
+            try crypto.Key.ecdsa(kind, d, point)
+        }
+        .Rsa => {
+            let .Some(n) = read_mpint(s, mut at) else { fail Error.Malformed }
+            let .Some(e) = read_mpint(s, mut at) else { fail Error.Malformed }
+            let .Some(d) = read_mpint(s, mut at) else { fail Error.Malformed }
+            let .Some(qi) = read_mpint(s, mut at) else { fail Error.Malformed }
+            let .Some(p) = read_mpint(s, mut at) else { fail Error.Malformed }
+            let .Some(q) = read_mpint(s, mut at) else { fail Error.Malformed }
+            try crypto.Key.rsa(n, e, d, p, q, qi)
+        }
+    }
+    match move made { .Ok(k) => k, .Err(e) => fail key_error(e) }
+}

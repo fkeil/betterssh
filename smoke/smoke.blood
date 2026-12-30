@@ -1,0 +1,117 @@
+/// The seed and public key are RFC 8032 section 7.1, test 1.
+namespace smoke
+
+priv const PRIVATE: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+priv const PUBLIC: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+
+/// `what` shows in a debugger only.
+priv struct Broken { what: str }
+priv fn want(ok: bool, what: str) fails { Broken } { if !ok { fail Broken { what: what.clone() } } }
+
+priv fn records() needs { crypto.Sys } fails { crypto.Error, Broken } {
+    let key: [u8; 64] = [0u8; 64]
+    let nonce: [u8; 12] = [0u8; 12]
+    let iv: [u8; 16] = [0u8; 16]
+    crypto.random(mut key)?
+    for alg in [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm, crypto.Alg.Aes128Gcm] {
+        let s = crypto.Aead.sealer(alg, key[0..alg.key_len()])?
+        defer s.close()
+        let o = crypto.Aead.opener(alg, key[0..alg.key_len()])?
+        defer o.close()
+        let b = Vec.filled<u8>(100, 5)
+        s.seal(nonce, "aad", mut b)?
+        o.open(nonce, "aad", mut b)?
+        want(b[0] == 5 && b[83] == 5, "$alg")?
+    }
+    let c = crypto.SshChaCha.new(key)?
+    defer c.close()
+    let p = Vec.filled<u8>(4 + 32 + 16, 0)
+    p[3] = 32
+    c.seal(1, mut p)?
+    want(c.packet_len(1, p.view_of()[0..4])? == 32, "packet length")?
+    c.open(1, mut p)?
+    let ctr = crypto.Ctr.new(key[0..32], iv)?
+    defer ctr.close()
+    ctr.apply(mut p)?
+}
+
+priv fn hashes() needs { crypto.Sys } fails { crypto.Error, Broken } {
+    let a: [u8; 64] = [0u8; 64]
+    let b: [u8; 64] = [0u8; 64]
+    let h = crypto.Hasher.new(.Sha256)?
+    defer h.close()
+    h.update("abc")?
+    h.peek(mut a[0..32])?
+    crypto.digest(.Sha256, "abc", mut b[0..32])?
+    want(crypto.ct_eq(a, b), "hash")?
+    let m = crypto.Hmac.new(.Sha512, "key")?
+    defer m.close()
+    m.sign("ab", "c", mut a)?
+    crypto.hmac(.Sha512, "key", "abc", mut b)?
+    want(crypto.ct_eq(a, b), "hmac")?
+    crypto.hkdf_extract("salt", a, mut b[0..32])?
+    crypto.hkdf_expand(b[0..32], "info", mut a)?
+    crypto.bcrypt_pbkdf("pass", "salt", 1, mut a[0..48])?
+    crypto.cleanse(mut a)
+}
+
+priv fn exchanges() needs { crypto.Sys, std.sys.Stdio } fails { crypto.Error, Broken } {
+    for g in [crypto.Group.X25519, crypto.Group.X25519MlKem768, crypto.Group.P256, crypto.Group.P384, crypto.Group.P521] {
+        let client = Vec.filled<u8>(g.client_share_len(), 0)
+        let server = Vec.filled<u8>(g.server_share_len(), 0)
+        let a = Vec.filled<u8>(g.secret_len(), 0)
+        let b = Vec.filled<u8>(g.secret_len(), 0)
+        if !g.is_supported() {
+            want((try crypto.respond(g, client, mut server, mut a)) is .Err(.Unsupported), "respond without $g")?
+            match try crypto.Ephemeral.generate(g) {
+                .Ok(e) => { e.close(); fail Broken { what: "generate without $g" } }
+                .Err(e) => want(e == .Unsupported, "generate without $g")?,
+            }
+            std.sys.Stdio.eprintln("info $g: not in this libcrypto")
+            continue
+        }
+        let e = crypto.Ephemeral.generate(g)?
+        defer e.close()
+        e.public(mut client)?
+        crypto.respond(g, client, mut server, mut b)?
+        e.agree(server, mut a)?
+        want(crypto.ct_eq(a, b), "$g")?
+    }
+}
+
+priv fn trust() needs { crypto.Sys, keys.Files, std.sys.Clock } fails { keys.Error, hostfiles.KnownError, hostfiles.Denied, Broken } {
+    let k = keys.PrivateKey.parse(PRIVATE, .None)?
+    defer k.close()
+    want(k.public().to_text() == PUBLIC, "public key")?
+    want(k.public().fingerprint()? == "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8", "fingerprint")?
+    let sig = k.sign(.Ed25519, "message")?
+    k.public().verify(.Ed25519, "message", sig)?
+    let _ = keys.peek_public(PRIVATE)?
+
+    let hosts = hostfiles.KnownHosts.new()
+    let _ = hosts.add("example.org $PUBLIC\n")?
+    want(hosts.check("example.org", 22, k.public())? == .Known && hosts.kinds("example.org", 22)?.len() == 1, "known_hosts")?
+    let login = hostfiles.Login { address: .V4(std.sys.Ipv4Addr.LOCALHOST), host: .None, now: 0, allow_environment: false }
+    let grant = hostfiles.authorize("from=\"127.0.0.0/8\",expiry-time=\"20990101\" $PUBLIC\n", k.public(), login)?
+    want(grant.is_unrestricted() && grant.may_open("localhost", 80), "authorized_keys")?
+
+    let out: [u8; 8] = [0u8; 8]
+    want((try keys.read_private_file("/nonexistent", mut out)).is_err(), "missing file")?
+    want((try keys.read_trusted_file("/nonexistent", "/", 0, 8)).is_err(), "missing file")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    provide { crypto.Sys, keys.Files } {
+        std.sys.Stdio.eprintln("info ${crypto.harden()}")
+        // What exactly failed is for the packages' own tests to say.
+        let a: Option<()> = try records()
+        let b: Option<()> = try hashes()
+        let c: Option<()> = try exchanges()
+        let d: Option<()> = try trust()
+        for r in [("records", a.is_some()), ("hashes", b.is_some()), ("key exchange", c.is_some()), ("keys and host files", d.is_some())] {
+            let (name, ok) = r
+            std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $name")
+        }
+        if a.is_some() && b.is_some() && c.is_some() && d.is_some() { 0 } else { 1 }
+    }
+}

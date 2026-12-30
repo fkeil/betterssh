@@ -1,0 +1,124 @@
+/// Private keys in DER: PKCS#8 (RFC 5958), PKCS#1 (RFC 8017) and SEC1 (RFC 5915). Read here and not by
+/// libcrypto, whose decoders free their copies of the private key without wiping them (OpenSSL 3.5; memtest
+/// finds them). Everything read is a view into the caller's buffer.
+namespace keys
+
+priv const INTEGER: u8 = 0x02
+priv const BIT_STRING: u8 = 0x03
+priv const OCTET_STRING: u8 = 0x04
+priv const OID: u8 = 0x06
+priv const SEQUENCE: u8 = 0x30
+/// Context tags. SEC1 has the curve in [0] and the point in [1]; PKCS#8 has attributes and the public key,
+/// which repeats what the other formats have inside.
+priv const TAG0: u8 = 0xa0
+priv const TAG1: u8 = 0xa1
+
+/// The content of the item at `at`, if it has this tag and DER's only possible length form.
+priv fn der_item(src: [u8], mut at: u64, tag: u8) -> Option<[u8]> from { src } {
+    let next = at
+    let .Some(head) = read_bytes(src, mut next, 2) else { return .None }
+    if head[0] != tag { return .None }
+    let len = head[1].to_u64()
+    if len >= 0x80 {
+        let count = len - 0x80
+        // A key file is shorter than three length bytes can say.
+        if count == 0 || count > 3 { return .None }
+        let .Some(bytes) = read_bytes(src, mut next, count) else { return .None }
+        len = 0
+        for b in bytes { len = (len << 8) | b.to_u64() }
+        if bytes[0] == 0 || len < 0x80 { return .None }
+    }
+    let .Some(content) = read_bytes(src, mut next, len) else { return .None }
+    at = next
+    .Some(content)
+}
+priv fn der_need(src: [u8], mut at: u64, tag: u8) -> [u8] from { src } fails { Error } {
+    let .Some(content) = der_item(src, mut at, tag) else { fail Error.Malformed }
+    content
+}
+/// The only item of `src`.
+priv fn der_whole(src: [u8], tag: u8) -> [u8] from { src } fails { Error } {
+    let at: u64 = 0
+    let content = der_need(src, mut at, tag)?
+    if at != src.len() { fail Error.Malformed }
+    content
+}
+/// A non-negative number as its magnitude.
+priv fn der_number(src: [u8], mut at: u64) -> [u8] from { src } fails { Error } {
+    let b = der_need(src, mut at, INTEGER)?
+    if b.len() == 0 || b[0] >= 0x80 || (b.len() > 1 && b[0] == 0 && b[1] < 0x80) { fail Error.Malformed }
+    magnitude(b)
+}
+priv fn der_version(src: [u8], mut at: u64, max: u8) fails { Error } {
+    let v = der_number(src, mut at)?
+    if v.len() > 1 { fail Error.Unsupported }
+    if v.len() == 1 && v[0] > max { fail Error.Unsupported }
+}
+
+priv fn curve_from_oid(oid: [u8]) -> crypto.KeyKind fails { Error } {
+    if std.bytes.eq(oid, b"\x2a\x86\x48\xce\x3d\x03\x01\x07") { return .EcdsaP256 }
+    if std.bytes.eq(oid, b"\x2b\x81\x04\x00\x22") { return .EcdsaP384 }
+    if std.bytes.eq(oid, b"\x2b\x81\x04\x00\x23") { return .EcdsaP521 }
+    fail Error.Unsupported
+}
+
+priv fn read_pkcs8(der: [u8]) -> crypto.Key needs { crypto.Sys } fails { Error } {
+    let s = der_whole(der, SEQUENCE)?
+    let at: u64 = 0
+    der_version(s, mut at, 1)?
+    let algorithm = der_need(s, mut at, SEQUENCE)?
+    let key = der_need(s, mut at, OCTET_STRING)?
+    let _ = der_item(s, mut at, TAG0)
+    // The public key, as an implicitly tagged bit string.
+    let _ = der_item(s, mut at, 0x81)
+    if at != s.len() { fail Error.Malformed }
+
+    let inner: u64 = 0
+    let oid = der_need(algorithm, mut inner, OID)?
+    if std.bytes.eq(oid, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01") { return read_pkcs1(key)? }
+    if std.bytes.eq(oid, b"\x2a\x86\x48\xce\x3d\x02\x01") { return read_sec1(key, .Some(curve_from_oid(der_whole(algorithm[inner..], OID)?)?))? }
+    if std.bytes.eq(oid, b"\x2b\x65\x70") {
+        let seed = der_whole(key, OCTET_STRING)?
+        return crypto.Key.ed25519(seed, "") catch { e => fail key_error(e) }
+    }
+    fail Error.Unsupported
+}
+
+priv fn read_pkcs1(der: [u8]) -> crypto.Key needs { crypto.Sys } fails { Error } {
+    let s = der_whole(der, SEQUENCE)?
+    let at: u64 = 0
+    // Version 1 has more than two primes.
+    der_version(s, mut at, 0)?
+    let n = der_number(s, mut at)?
+    let e = der_number(s, mut at)?
+    let d = der_number(s, mut at)?
+    let p = der_number(s, mut at)?
+    let q = der_number(s, mut at)?
+    // d modulo p-1 and q-1, which the shim works out itself.
+    let _ = der_number(s, mut at)?
+    let _ = der_number(s, mut at)?
+    let qi = der_number(s, mut at)?
+    if at != s.len() { fail Error.Malformed }
+    crypto.Key.rsa(n, e, d, p, q, qi) catch { e => fail key_error(e) }
+}
+
+/// `curve` is what PKCS#8 says around it; the key's own field may be missing then, but not disagree.
+priv fn read_sec1(der: [u8], curve: Option<crypto.KeyKind>) -> crypto.Key needs { crypto.Sys } fails { Error } {
+    let s = der_whole(der, SEQUENCE)?
+    let at: u64 = 0
+    der_version(s, mut at, 1)?
+    let d = der_need(s, mut at, OCTET_STRING)?
+    let own = curve
+    if der_item(s, mut at, TAG0) is .Some(field) { own = .Some(curve_from_oid(der_whole(field, OID)?)?) }
+    let .Some(kind) = own else { fail Error.Malformed }
+    if curve is .Some(outer) { if outer != kind { fail Error.Malformed } }
+    let point = s[0..0]
+    if der_item(s, mut at, TAG1) is .Some(field) {
+        let bits = der_whole(field, BIT_STRING)?
+        // One byte says how many bits at the end are unused.
+        if bits.len() < 2 || bits[0] != 0 { fail Error.Malformed }
+        point = bits[1..]
+    }
+    if at != s.len() || d.len() != kind.field_len() { fail Error.Malformed }
+    crypto.Key.ecdsa(kind, d, point) catch { e => fail key_error(e) }
+}

@@ -1,0 +1,50 @@
+/// Reading files that only the right people may touch. Checks and reading use one open descriptor.
+namespace keys
+
+pub shareable extern service Files {
+    priv fn private_file(path: [u8], mut out: [u8]) -> i64 = "bssh_file_private"
+    priv fn trusted_file(path: [u8], home: [u8], uid: u32, mut out: [u8]) -> i64 = "bssh_file_trusted"
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileError {
+    NotFound,
+    /// Opening or reading failed.
+    Io,
+    NotRegular,
+    /// The file, or a directory above it, belongs to someone who should not be able to change it.
+    BadOwner,
+    /// Others may read the private key, or write to the file or a directory above it.
+    BadMode,
+    TooLarge,
+    /// Windows, until the ACL check exists. No file is read there.
+    Unsupported,
+}
+
+priv fn length(rc: i64) -> u64 fails { FileError } {
+    match rc {
+        -1 => fail FileError.NotFound,
+        -3 => fail FileError.NotRegular,
+        -4 => fail FileError.BadOwner,
+        -5 => fail FileError.BadMode,
+        -6 => fail FileError.TooLarge,
+        -7 => fail FileError.Unsupported,
+        _ => if rc < 0 { fail FileError.Io } else { rc.to_u64() },
+    }
+}
+
+/// A private key file: owned by this user and closed to everyone else (`mode & 077 == 0`), or owned by
+/// root. A macOS extended ACL is not seen. Fails `TooLarge` when the file fills `out`.
+pub fn read_private_file(path: str, mut out: [u8]) -> u64 needs { Files } fails { FileError } {
+    length(Files.private_file(path, mut out))?
+}
+
+/// A file that decides who may log in as `uid`, checked as sshd's `StrictModes`: the file and every
+/// directory above it, up to `home` or the root, belong to `uid` or root and are not writable by group or
+/// others. Reads at most `max` bytes.
+pub fn read_trusted_file(path: str, home: str, uid: u32, max: u64) -> Vec<u8> needs { Files } fails { FileError } {
+    let out = Vec.filled<u8>(max, 0)
+    let n = length(Files.trusted_file(path, home, uid, mut out))?
+    out.truncate(n)
+    out
+}

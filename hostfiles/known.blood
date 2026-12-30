@@ -1,0 +1,153 @@
+/// The client's `known_hosts` (protocol.md 4.9; `sshd(8)`, SSH_KNOWN_HOSTS FILE FORMAT).
+namespace hostfiles
+
+@derive(Copy, Eq, Show)
+pub enum HostStatus {
+    Known,
+    /// Nothing is recorded for this host: ask the user.
+    Unknown,
+    /// The host is recorded with other keys only, of whatever type. Never continue.
+    Changed,
+    /// An `@revoked` line names this key. Never continue.
+    Revoked,
+}
+
+@derive(Copy, Eq, Show)
+pub enum KnownError { TooLarge, Backend }
+
+pub const MAX_KNOWN_HOSTS: u64 = 16777216
+
+priv enum Hosts { Patterns(Vec<u8>), Hashed { salt: Vec<u8>, hash: Vec<u8> } }
+
+priv struct HostLine {
+    revoked: bool
+    hosts: Hosts
+    /// `.None` for a key OpenSSH accepts and bssh does not. It still means that the host has a key.
+    key: Option<keys.PublicKey>
+}
+
+/// The entries of all `known_hosts` files that apply.
+pub struct KnownHosts { priv lines: Vec<HostLine> }
+
+pub fn KnownHosts.new() -> KnownHosts { KnownHosts { lines: Vec.new<HostLine>() } }
+
+/// Adds the entries of one file and returns the numbers of the lines that cannot be read, to warn about: one
+/// of them may have been meant to revoke a key.
+pub fn KnownHosts.add(mut k: KnownHosts, text: [u8]) -> Vec<u64> fails { KnownError } {
+    if text.len() > MAX_KNOWN_HOSTS { fail KnownError.TooLarge }
+    let bad: Vec<u64> = Vec.new<u64>()
+    let at: u64 = 0
+    let number: u64 = 0
+    while next_line(text, mut at) is .Some(line) {
+        number += 1
+        // No certificates in version 1, so an authority vouches for nothing.
+        if says_nothing(line) || is_authority(line) { continue }
+        match host_line(line) {
+            .Some(l) => k.lines.push(l),
+            .None => bad.push(number),
+        }
+    }
+    bad
+}
+
+priv const AUTHORITY: str = "@cert-authority"
+priv fn is_authority(line: [u8]) -> bool {
+    let at: u64 = 0
+    std.bytes.eq(field(line, mut at), AUTHORITY)
+}
+
+priv fn host_line(line: [u8]) -> Option<HostLine> {
+    let at: u64 = 0
+    let revoked = line[0] == '@'
+    if revoked && !std.bytes.eq(field(line, mut at), "@revoked") { return .None }
+    let .Some(hosts) = parse_hosts(field(line, mut at)) else { return .None }
+    let name = field(line, mut at)
+    let key: Option<keys.PublicKey> = match try keys.PublicKey.from_text(name, field(line, mut at)) {
+        .Ok(k) => .Some(k),
+        .Err(e) => {
+            if e != .Unsupported || !openssh_reads(name) { return .None }
+            .None
+        }
+    }
+    .Some(HostLine { revoked, hosts, key })
+}
+
+/// Host key types of OpenSSH: ours, with an RSA size we refuse, and security keys.
+priv fn openssh_reads(name: [u8]) -> bool {
+    keys.kind_from_name(name) is .Some(_)
+        || std.bytes.eq(name, "sk-ssh-ed25519@openssh.com")
+        || std.bytes.eq(name, "sk-ecdsa-sha2-nistp256@openssh.com")
+}
+
+/// `|1|salt|hash`, both base64 of 20 bytes, or a pattern list.
+priv fn parse_hosts(s: [u8]) -> Option<Hosts> {
+    if s.len() == 0 || has(s, 0) { return .None }
+    if s[0] != '|' { return .Some(.Patterns(s.to_vec())) }
+    // 28 characters of base64 each.
+    if s.len() != 60 || !std.bytes.eq(s[0..3], "|1|") || s[31] != '|' { return .None }
+    let .Some(salt) = decode20(s[3..31]) else { return .None }
+    let .Some(hash) = decode20(s[32..60]) else { return .None }
+    .Some(.Hashed { salt, hash })
+}
+priv fn decode20(s: [u8]) -> Option<Vec<u8>> {
+    match try std.enc.base64_decode_vec(s, .Standard) {
+        .Ok(b) => if b.len() == 20 { .Some(b) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn HostLine.covers(l: HostLine, name: [u8]) -> bool needs { crypto.Sys } fails { KnownError } {
+    match l.hosts {
+        .Patterns(list) => match_list(name, list) == .Yes,
+        .Hashed { salt, hash } => {
+            let sum: [u8; 20] = [0u8; 20]
+            crypto.known_hosts_hash(salt, name, mut sum) catch { _ => fail KnownError.Backend }
+            std.bytes.eq(sum, hash)
+        }
+    }
+}
+
+/// The name a host is recorded under: `host`, or `[host]:port` away from port 22.
+pub fn known_name(host: str, port: u16) -> str {
+    let h = std.text.ascii_lower_str(host)
+    if port == 22 { h } else { "[$h]:$port" }
+}
+
+/// What the files say about `key` for the host the user asked for.
+pub fn KnownHosts.check(k: KnownHosts, host: str, port: u16, key: keys.PublicKey) -> HostStatus needs { crypto.Sys } fails { KnownError } {
+    let s = k.lookup(known_name(host, port), key)?
+    if s != .Unknown || port == 22 { return s }
+    // As OpenSSH: a key recorded without a port counts for every port, but a different one there does not
+    // mean that this server's key changed.
+    let plain = k.lookup(known_name(host, 22), key)?
+    if plain == .Changed { .Unknown } else { plain }
+}
+
+priv fn KnownHosts.lookup(k: KnownHosts, name: [u8], key: keys.PublicKey) -> HostStatus needs { crypto.Sys } fails { KnownError } {
+    let status: HostStatus = .Unknown
+    for l in k.lines {
+        let same = match l.key { .Some(other) => other == key, .None => false }
+        // Nothing left to learn from the line, which saves hashing.
+        if (l.revoked && !same) || (status == .Known && !l.revoked) { continue }
+        if !l.covers(name)? { continue }
+        if l.revoked { return .Revoked }
+        status = if same { .Known } else { .Changed }
+    }
+    status
+}
+
+/// The key types recorded for the host, in file order: the client asks the server for one of these. Empty for
+/// an unknown host.
+pub fn KnownHosts.kinds(k: KnownHosts, host: str, port: u16) -> Vec<crypto.KeyKind> needs { crypto.Sys } fails { KnownError } {
+    let found = k.kinds_of(known_name(host, port))?
+    if found.len() > 0 || port == 22 { return found }
+    k.kinds_of(known_name(host, 22))?
+}
+priv fn KnownHosts.kinds_of(k: KnownHosts, name: [u8]) -> Vec<crypto.KeyKind> needs { crypto.Sys } fails { KnownError } {
+    let found: Vec<crypto.KeyKind> = Vec.new<crypto.KeyKind>()
+    for l in k.lines {
+        let .Some(key) = l.key else { continue }
+        if !l.revoked && !found.contains(key.kind()) && l.covers(name)? { found.push(key.kind()) }
+    }
+    found
+}

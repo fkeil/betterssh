@@ -1,0 +1,241 @@
+/// Every case puts known secrets through the packages, closes everything and then searches the process's
+/// heap, stacks and data for them. A case also has to find its secret while it is in use, or it proves nothing.
+/// Files come from `keys/testdata/make_fixtures.sh` and `pieces.py` in the directory `$MEMTEST_DIR`.
+namespace memtest
+
+pub extern service Probe {
+    fn reset() = "probe_reset"
+    fn add(piece: [u8]) = "probe_add"
+    fn learn(secret: [u8]) = "probe_learn"
+    fn fresh(seed: u64, mut out: [u8]) = "probe_fresh"
+    fn restore(inverted: [u8], mut out: [u8]) = "probe_restore"
+    fn prepare() = "probe_prepare"
+    fn copies() -> u64 = "probe_copies"
+    fn last_piece() -> u32 = "probe_last_piece"
+    fn last_place() -> u32 = "probe_last_place"
+    fn unscrubbed_chacha(key: [u8]) = "probe_unscrubbed_chacha"
+}
+
+priv fn place() -> str needs { Probe } { match Probe.last_place() { 1 => "stack", 2 => "heap", _ => "another mapping" } }
+
+@derive(Copy)
+priv struct Tally { cases: u64, bad: u64 }
+
+/// `during`: copies seen while the secret was in use.
+priv fn judge(mut t: Tally, name: str, piece: str, during: u64) needs { std.sys.Stdio, Probe } {
+    let left = Probe.copies()
+    t.cases += 1
+    if left > 0 { std.sys.Stdio.eprintln("FAIL $name: $left copies left, the last one of $piece in the ${place()}") }
+    if during == 0 { std.sys.Stdio.eprintln("FAIL $name: the secret was never seen in use") }
+    if left > 0 || during == 0 { t.bad += 1 }
+}
+
+@inline(never)
+priv fn use_file(path: str, inverted_pass: [u8]) -> Option<u64> needs { crypto.Sys, keys.Files, Probe } {
+    let pass = Vec.filled<u8>(inverted_pass.len(), 0)
+    Probe.restore(inverted_pass, mut pass)
+    let loaded: Option<keys.PrivateKey> = try keys.PrivateKey.load(path, .Some(pass))
+    crypto.cleanse(mut pass)
+    let .Some(k) = move loaded else { return .None }
+    let alg: keys.SigAlg = match k.public().kind() {
+        .Ed25519 => .Ed25519, .EcdsaP256 => .EcdsaP256, .EcdsaP384 => .EcdsaP384, .EcdsaP521 => .EcdsaP521, .Rsa => .RsaSha256,
+    }
+    let signed: Option<Vec<u8>> = try k.sign(alg, "message")
+    let seen = Probe.copies()
+    k.close()
+    if signed is .None { .None } else { .Some(seen) }
+}
+
+@inline(never)
+priv fn use_aead(alg: crypto.Alg, len: u64, seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let key: [u8; 32] = [0u8; 32]
+    let n = alg.key_len()
+    Probe.fresh(seed, mut key[0..n])
+    let s = crypto.Aead.sealer(alg, key[0..n])?
+    defer s.close()
+    let o = crypto.Aead.opener(alg, key[0..n])?
+    defer o.close()
+    crypto.cleanse(mut key)
+    let nonce: [u8; 12] = [0u8; 12]
+    let b = Vec.filled<u8>(len + 16, 0)
+    s.seal(nonce, "", mut b)?
+    let seen = Probe.copies()
+    o.open(nonce, "", mut b)?
+    // A refused record goes another way through libcrypto. The one just opened is plaintext now.
+    let refused = (try o.open(nonce, "", mut b)) is .Err(.Refused)
+    if refused { seen } else { fail crypto.Error.Backend }
+}
+
+@inline(never)
+priv fn use_sshchacha(len: u64, seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let key: [u8; 64] = [0u8; 64]
+    Probe.fresh(seed, mut key)
+    let c = crypto.SshChaCha.new(key)?
+    defer c.close()
+    crypto.cleanse(mut key)
+    let b = Vec.filled<u8>(4 + len + 16, 0)
+    c.seal(7, mut b)?
+    let seen = Probe.copies()
+    let _ = c.packet_len(7, b.view_of()[0..4])?
+    c.open(7, mut b)?
+    seen
+}
+
+@inline(never)
+priv fn use_ctr_and_macs(seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let key: [u8; 32] = [0u8; 32]
+    let iv: [u8; 16] = [0u8; 16]
+    let sum: [u8; 64] = [0u8; 64]
+    let b = Vec.filled<u8>(100, 0)
+    Probe.fresh(seed, mut key)
+    let c = crypto.Ctr.new(key, iv)?
+    defer c.close()
+    c.apply(mut b)?
+    let seen = Probe.copies()
+    for h in [crypto.Hash.Sha256, crypto.Hash.Sha512] {
+        let m = crypto.Hmac.new(h, key)?
+        defer m.close()
+        m.sign("a", "b", mut sum[0..h.len()])?
+        crypto.hmac(h, key, "message", mut sum[0..h.len()])?
+        crypto.digest(h, key, mut sum[0..h.len()])?
+    }
+    crypto.cleanse(mut key)
+    seen
+}
+
+@inline(never)
+priv fn use_kdf(seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let ikm: [u8; 64] = [0u8; 64]
+    let prk: [u8; 32] = [0u8; 32]
+    let key: [u8; 48] = [0u8; 48]
+    Probe.fresh(seed, mut ikm)
+    crypto.hkdf_extract("salt", ikm, mut prk)?
+    Probe.learn(prk)
+    crypto.hkdf_expand(prk, "info", mut key)?
+    Probe.learn(key)
+    let seen = Probe.copies()
+    crypto.cleanse(mut key)
+    crypto.cleanse(mut prk)
+    // The same derivation as encrypted OpenSSH files, with their own buffer for the key.
+    crypto.bcrypt_pbkdf(ikm, "0123456789abcdef", 2, mut key)?
+    Probe.learn(key)
+    crypto.cleanse(mut key)
+    let b = Vec.filled<u8>(160, 0)
+    crypto.decrypt_openssh(.Aes256Ctr, ikm, "0123456789abcdef", 2, mut b)?
+    crypto.cleanse(mut ikm)
+    seen
+}
+
+@inline(never)
+priv fn use_kex(g: crypto.Group, seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let secret = Vec.filled<u8>(g.secret_len(), 0)
+    let other = Vec.filled<u8>(g.secret_len(), 0)
+    let client = Vec.filled<u8>(g.client_share_len(), 0)
+    let server = Vec.filled<u8>(g.server_share_len(), 0)
+    let e = if g == .X25519MlKem768 { crypto.Ephemeral.generate(g)? } else {
+        let private = Vec.filled<u8>(g.secret_len(), 0)
+        Probe.fresh(seed, mut private)
+        // Below the order of every curve.
+        private[0] = 0
+        let made = try crypto.Ephemeral.from_private(g, private)
+        crypto.cleanse(mut private)
+        made?
+    }
+    defer e.close()
+    e.public(mut client)?
+    crypto.respond(g, client, mut server, mut secret)?
+    Probe.learn(secret)
+    e.agree(server, mut other)?
+    let seen = Probe.copies()
+    crypto.cleanse(mut secret)
+    crypto.cleanse(mut other)
+    seen
+}
+
+/// A secret that is only dropped.
+@inline(never)
+priv fn forget(seed: u64) needs { Probe } {
+    let v = Vec.filled<u8>(200, 0)
+    Probe.fresh(seed, mut v)
+}
+
+@inline(never)
+priv fn use_chacha_alone(seed: u64) needs { crypto.Sys, Probe } {
+    let key: [u8; 32] = [0u8; 32]
+    Probe.fresh(seed, mut key)
+    Probe.unscrubbed_chacha(key)
+    crypto.cleanse(mut key)
+}
+
+/// Runs `body` twice: the first run makes the heap grow, so that the list of mappings is complete.
+priv fn case(mut t: Tally, name: str, body: || -> Result<u64, crypto.Error>) needs { std.sys.Stdio, Probe } {
+    Probe.reset()
+    let _ = body()
+    Probe.prepare()
+    match body() {
+        .Ok(seen) => judge(mut t, name, "the key", seen),
+        .Err(e) => { t.bad += 1; std.sys.Stdio.eprintln("FAIL $name: $e") }
+    }
+}
+
+priv fn files(mut t: Tally, dir: str) needs { std.sys.Stdio, std.sys.Fs, Probe, crypto.Sys, keys.Files } fails { std.sys.IoError, std.Malformed } {
+    let inverted_pass = std.enc.hex_decode_vec(std.sys.Fs.read_text("$dir/passphrase.inverted")?.trim())?
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.ends_with(".pieces") { continue }
+        let name = entry.name[0..entry.name.len() - 7].clone()
+        Probe.reset()
+        let labels: Vec<str> = Vec.new<str>()
+        for line in std.sys.Fs.read_text("$dir/${entry.name}")?.lines() {
+            let parts = line.split(" ")
+            Probe.add(std.enc.hex_decode_vec(parts[1])?)
+            labels.push(parts[0].clone())
+        }
+        // An unencrypted file never uses the passphrase, which is not what this looks for.
+        let pass = inverted_pass.view_of()[0..if name.contains("enc") { inverted_pass.len() } else { 0 }]
+        let _ = use_file("$dir/$name", pass)
+        Probe.prepare()
+        match use_file("$dir/$name", pass) {
+            .Some(seen) => {
+                let _ = Probe.copies()
+                let i = Probe.last_piece().to_u64()
+                judge(mut t, name, if i < labels.len() { labels[i] } else { "" }, seen)
+            }
+            .None => { t.bad += 1; std.sys.Stdio.eprintln("FAIL $name does not load") }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    provide { crypto.Sys, keys.Files, Probe } {
+        let hard = std.sys.Env.var("MEMTEST_HARDEN") is .Some(_)
+        if hard { std.sys.Stdio.eprintln("info ${crypto.harden()}") }
+        let t = Tally { cases: 0, bad: 0 }
+
+        Probe.reset()
+        forget(1)
+        Probe.prepare()
+        forget(1)
+        if Probe.copies() == 0 { t.bad += 1; std.sys.Stdio.eprintln("FAIL the probe misses a secret that is only dropped") }
+        Probe.reset()
+        use_chacha_alone(2)
+        Probe.prepare()
+        use_chacha_alone(2)
+        std.sys.Stdio.eprintln("info libcrypto's ChaCha20 without the shim: ${Probe.copies()} copies left")
+
+        for alg in [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm, crypto.Alg.Aes128Gcm] {
+            for len in [1u64, 16, 64, 200, 4000] { case(mut t, "$alg, $len bytes", || try use_aead(alg, len, 10 + len)) }
+        }
+        for len in [8u64, 64, 200, 4000] { case(mut t, "chacha20-poly1305@openssh.com, $len bytes", || try use_sshchacha(len, 20 + len)) }
+        case(mut t, "AES-CTR, HMAC and SHA-2", || try use_ctr_and_macs(30))
+        case(mut t, "HKDF and bcrypt_pbkdf", || try use_kdf(31))
+        for g in [crypto.Group.X25519, crypto.Group.X25519MlKem768, crypto.Group.P256, crypto.Group.P384, crypto.Group.P521] {
+            if g.is_supported() { case(mut t, "key exchange $g", || try use_kex(g, 40)) }
+        }
+        match std.sys.Env.var("MEMTEST_DIR") {
+            .Some(dir) => files(mut t, dir)?,
+            .None => { t.bad += 1; std.sys.Stdio.eprintln("FAIL set MEMTEST_DIR") }
+        }
+        std.sys.Stdio.eprintln("${if t.bad == 0 { "ok  " } else { "FAIL" }} memory: ${t.cases} cases, ${t.bad} bad")
+        if t.bad == 0 { 0 } else { 1 }
+    }
+}

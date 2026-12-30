@@ -1,0 +1,77 @@
+/// Record protection, in place and without allocating.
+namespace crypto
+
+pub const TAG_LEN: u64 = 16
+pub const NONCE_LEN: u64 = 12
+
+@derive(Copy, Eq, Show)
+pub enum Alg { ChaCha20Poly1305, Aes256Gcm, Aes128Gcm }
+
+pub fn Alg.key_len(a: Alg) -> u64 { match a { .Aes128Gcm => 16, .ChaCha20Poly1305 | .Aes256Gcm => 32 } }
+
+/// One keyed direction. The caller must never use a nonce twice with the same key.
+pub linear struct Aead { priv ctx: Handle }
+
+pub fn Aead.sealer(alg: Alg, key: [u8]) -> Aead needs { Sys } fails { Error } { open_aead(alg, key, 1)? }
+pub fn Aead.opener(alg: Alg, key: [u8]) -> Aead needs { Sys } fails { Error } { open_aead(alg, key, 0)? }
+
+priv fn open_aead(alg: Alg, key: [u8], seal: i32) -> Aead needs { Sys } fails { Error } {
+    let id: u32 = match alg { .ChaCha20Poly1305 => 1, .Aes256Gcm => 2, .Aes128Gcm => 3 }
+    let .Some(ctx) = Sys.aead_new(id, key, seal) else { fail Error.Backend }
+    Aead { ctx }
+}
+
+/// `b` is plaintext followed by `TAG_LEN` spare bytes.
+pub fn Aead.seal(a: Aead, nonce: [u8], aad: [u8], mut b: [u8]) needs { Sys } fails { Error } {
+    check(Sys.aead_seal(a.ctx, nonce, aad, mut b))?
+}
+/// `b` is ciphertext followed by its tag. On any failure `b` is zeroed.
+pub fn Aead.open(a: Aead, nonce: [u8], aad: [u8], mut b: [u8]) needs { Sys } fails { Error } {
+    check(Sys.aead_open(a.ctx, nonce, aad, mut b))?
+}
+pub fn Aead.close(move a: Aead) needs { Sys } {
+    let Aead { ctx } = move a
+    Sys.cipher_free(ctx)
+}
+
+/// AES-CTR with a 16, 24 or 32-byte key. The keystream runs on from call to call, and the same calls
+/// encrypt and decrypt.
+pub linear struct Ctr { priv ctx: Handle }
+
+pub fn Ctr.new(key: [u8], iv: [u8]) -> Ctr needs { Sys } fails { Error } {
+    let .Some(ctx) = Sys.ctr_new(key, iv) else { fail Error.Backend }
+    Ctr { ctx }
+}
+pub fn Ctr.apply(mut c: Ctr, mut b: [u8]) needs { Sys } fails { Error } { check(Sys.ctr_apply(c.ctx, mut b))? }
+pub fn Ctr.close(move c: Ctr) needs { Sys } {
+    let Ctr { ctx } = move c
+    Sys.cipher_free(ctx)
+}
+
+/// `chacha20-poly1305@openssh.com`, which is not RFC 8439: a 64-byte key, the packet number as nonce, and
+/// the 4-byte length encrypted on its own. A record is length, packet, tag.
+pub linear struct SshChaCha { priv ctx: Handle }
+
+pub fn SshChaCha.new(key: [u8]) -> SshChaCha needs { Sys } fails { Error } {
+    let .Some(ctx) = Sys.sshchacha_new(key) else { fail Error.Backend }
+    SshChaCha { ctx }
+}
+/// `b` is the length, the packet and `TAG_LEN` spare bytes.
+pub fn SshChaCha.seal(c: SshChaCha, seq: u64, mut b: [u8]) needs { Sys } fails { Error } {
+    check(Sys.sshchacha_seal(c.ctx, seq, mut b))?
+}
+/// The length field from the first 4 bytes of a record. Nothing vouches for it before
+/// [[SshChaCha.open]], so check it against the packet limit.
+pub fn SshChaCha.packet_len(c: SshChaCha, seq: u64, head: [u8]) -> u32 needs { Sys } fails { Error } {
+    let n: [u8; 4] = [0u8; 4]
+    check(Sys.sshchacha_length(c.ctx, seq, head, mut n))?
+    (n[0].to_u32() << 24) | (n[1].to_u32() << 16) | (n[2].to_u32() << 8) | n[3].to_u32()
+}
+/// Checks the tag, then decrypts length and packet in place. On any failure `b` is zeroed.
+pub fn SshChaCha.open(c: SshChaCha, seq: u64, mut b: [u8]) needs { Sys } fails { Error } {
+    check(Sys.sshchacha_open(c.ctx, seq, mut b))?
+}
+pub fn SshChaCha.close(move c: SshChaCha) needs { Sys } {
+    let SshChaCha { ctx } = move c
+    Sys.sshchacha_free(ctx)
+}

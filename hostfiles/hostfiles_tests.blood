@@ -1,0 +1,260 @@
+/// The two tables in testdata hold for OpenSSH too (testdata/against_openssh.sh).
+namespace hostfiles
+
+priv const HOST_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+priv const OTHER_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+/// The public key of RFC 5903 section 8.1.
+priv const ECDSA_KEY: str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNrQtlOUIhzPmwUeH+ylenh9CY3+Y3/JC575RdDDdyWBGAUnGgRhzbglLWHxxFb6PlmrH0WzOsz19YOJ4Fd7iQs="
+
+priv fn key_of(text: str) -> keys.PublicKey fails { keys.Error } {
+    let at: u64 = 0
+    let name = field(text, mut at)
+    keys.PublicKey.from_text(name, field(text, mut at))?
+}
+priv fn fill(line: str) -> str {
+    line.replace("KEY", HOST_KEY).replace("OTHER", OTHER_KEY).replace("ECDSA", ECDSA_KEY).replace(" ;; ", "\n")
+}
+
+/// 2026-01-01.
+priv const NOW: i64 = 1767225600
+priv fn login_from(address: str) -> Login fails { std.Malformed } {
+    Login { address: std.sys.IpAddr.parse(address)?, host: .None, now: NOW, allow_environment: true }
+}
+/// A line in front of the host key.
+priv fn grant(options: str, login: Login) -> Grant needs { std.sys.Clock } fails { Denied, keys.Error } {
+    authorize("$options $HOST_KEY", key_of(HOST_KEY)?, login)?
+}
+priv fn denied(options: str, login: Login) -> Option<Denied> needs { std.sys.Clock } fails { keys.Error } {
+    let key = key_of(HOST_KEY)?
+    match try authorize("$options $HOST_KEY", key, login) { .Ok(_) => .None, .Err(d) => .Some(d) }
+}
+
+test "known_hosts cases" {
+    provide { crypto.Sys, std.sys.Host } {
+        let key = key_of(HOST_KEY)?
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("hostfiles/testdata/known_cases.txt")?.split("\n") {
+            if line.len() == 0 || line.starts_with("#") { continue }
+            let head = line.split(" ")
+            let hosts = KnownHosts.new()
+            let cut = std.text.find(line, " => ") ?? 0
+            let _ = hosts.add(fill(line[cut + 4..].clone()))?
+            let port: u16 = (number(head[2], 65535) ?? 0).to_u16()
+            assert "${hosts.check(head[1], port, key)?} $line" == "HostStatus.${head[0]} $line"
+            count += 1
+        }
+        assert count >= 60
+    }
+}
+
+test "authorized_keys cases" {
+    provide { std.sys.Host } {
+        let key = key_of(HOST_KEY)?
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("hostfiles/testdata/authorized_cases.txt")?.split("\n") {
+            if line.len() == 0 || line.starts_with("#") { continue }
+            let head = line.split(" ")
+            let text = fill(line[head[0].len() + head[1].len() + 2..].clone())
+            let got = if (try authorize(text, key, login_from("127.0.0.1")?)) is .Ok(_) { "yes" } else { "no" }
+            assert "$got $line" == "${head[0]} $line"
+            count += 1
+        }
+        assert count >= 80
+    }
+}
+
+test "a grant says what the key may do" {
+    provide { std.sys.Host } {
+        let from = login_from("192.0.2.7")?
+        let free = authorize(fill("KEY bssh-new: laptop\r\n"), key_of(HOST_KEY)?, from)?
+        assert free.is_unrestricted() && free.may_open("any.example", 1) && free.options.len() == 0
+        assert std.bytes.eq(free.comment, "bssh-new: laptop")
+
+        let g = grant("restrict,pty,Command=\"say \\\"hi\\\" \\n\"", from)?
+        assert g.pty && !g.port_forwarding && !g.is_unrestricted() && !g.may_open("localhost", 80)
+        assert g.command.map(|move c| std.bytes.eq(c, "say \"hi\" \\n")) == .Some(true)
+        assert std.bytes.eq(g.options, "restrict,pty,Command=\"say \\\"hi\\\" \\n\"")
+
+        // Each of the four on its own.
+        for o in ["command=\"\"", "no-pty", "no-port-forwarding", "permitopen=\"*:*\""] { assert !grant(o, from)?.is_unrestricted() }
+        for o in ["from=\"*\"", "expiry-time=\"20990101\"", "environment=\"A=b\"", "no-user-rc", "restrict,pty,port-forwarding"] { assert grant(o, from)?.is_unrestricted() }
+        // The last word counts.
+        assert !grant("pty,restrict", from)?.pty && grant("no-pty,pty", from)?.pty
+
+        let p = grant("permitopen=\"db.example:5432\",permitopen=\"*:443\",permitopen=\"[::1]:*\"", from)?
+        assert p.may_open("DB.example", 5432) && p.may_open("x", 443) && p.may_open("::1", 9)
+        assert !p.may_open("db.example", 5433) && !p.may_open("x", 80) && !p.may_open("::2", 9)
+        // Listing targets does not give back what `restrict` took.
+        assert !grant("restrict,permitopen=\"*:*\"", from)?.may_open("x", 443)
+
+        let e = grant("environment=\"A=1\",environment=\"B=x=y\",environment=\"A=2\"", from)?.environment
+        assert e.len() == 2 && std.bytes.eq(e[0].value, "1") && e[1].name == "B" && std.bytes.eq(e[1].value, "x=y")
+        assert grant("environment=\"A=1\"", Login { allow_environment: false, ..from })?.environment.len() == 0
+    }
+}
+
+test "the first line that lets the key in counts" {
+    provide { std.sys.Host } {
+        let key = key_of(HOST_KEY)?
+        let from = login_from("192.0.2.7")?
+        let g = authorize(fill("OTHER\nfrom=\"10.0.0.1\" KEY\nexpiry-time=\"20200101\" KEY\nbroken KEY\nno-pty KEY third\nKEY\n"), key, from)?
+        assert !g.pty && std.bytes.eq(g.comment, "third")
+        assert denied("from=\"10.0.0.1\"", from)? == .Some(.WrongAddress)
+        assert denied("expiry-time=\"20200101\"", from)? == .Some(.Expired)
+        assert denied("broken", from)? == .Some(.NotListed)
+        assert (try authorize("", key, from)) is .Err(.NotListed)
+        assert (try authorize(fill("OTHER\n"), key, from)) is .Err(.NotListed)
+        assert (try authorize(fill("KEY\0\n"), key, from)) is .Err(.NotListed)
+
+        // Limits.
+        assert (try authorize(fill("${"#\n".repeat(999)}KEY"), key, from)).is_ok()
+        assert (try authorize(fill("${"\n".repeat(1000)}KEY"), key, from)) is .Err(.NotListed)
+        assert (try authorize(fill("#${"x".repeat(1048576)}\nKEY"), key, from)) is .Err(.NotListed)
+        assert denied("${"environment=\"A=1\",".repeat(1024)}pty", from)? == .None
+    }
+}
+
+test "from= with IPv6, mapped addresses and names" {
+    provide { std.sys.Host } {
+        let six = login_from("2001:db8::7")?
+        for ok in ["2001:db8::/32", "2001:DB8:0::7", "2001:db8::7/128", "2001:db8::/64,!2001:db8::8", "2001:db8:*", "::/0"] { assert "$ok ${denied("from=\"$ok\"", six)?}" == "$ok Option.None" }
+        for no in ["2001:db8:1::/48", "2001:db8::7/32", "2001:db8::/129", "*,!2001:db8::/33", "*,!2001:db8::%eth0", "0.0.0.0/0", "2001:db8::8"] { assert "$no ${denied("from=\"$no\"", six)? ?? .NotListed}" == "$no Denied.WrongAddress" }
+
+        let mapped = login_from("::ffff:192.0.2.7")?
+        assert denied("from=\"192.0.2.0/24\"", mapped)? == .None && denied("from=\"*,!192.0.2.7\"", mapped)? == .Some(.WrongAddress)
+
+        let named = Login { host: .Some("Laptop.Example.org"), ..login_from("192.0.2.7")? }
+        assert denied("from=\"*.example.org\"", named)? == .None && denied("from=\"192.0.2.7\"", named)? == .None
+        assert denied("from=\"!laptop.*,192.0.2.7\"", named)? == .Some(.WrongAddress)
+        assert denied("from=\"*.example.org,!192.0.2.0/24\"", named)? == .Some(.WrongAddress)
+        assert denied("from=\"*.example.com\"", named)? == .Some(.WrongAddress)
+    }
+}
+
+/// UTC+1 until 2026-03-29 01:00 UTC, then UTC+2.
+priv layer Berlin: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_d: std.time.Duration) { () }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { if t.ns < 1774746000 * 1000000000 { 3600 } else { 7200 } }
+}
+test "expiry-time in the server's zone and in UTC" {
+    provide { Berlin } {
+        assert parse_time("20260101") == .Some(NOW - 3600) && parse_time("20260101Z") == .Some(NOW)
+        assert parse_time("20260101000001UTC") == .Some(NOW + 1) && parse_time("202601010001z") == .Some(NOW + 60)
+        // Either side of the clock change.
+        assert parse_time("202603290159") == .Some(1774746000 - 60) && parse_time("202603290300") == .Some(1774746000)
+        assert parse_time("20240229Z") == .Some(1709164800)
+        for bad in ["", "Z", "UTC", "20260229", "20260001", "20260100", "2026010124", "202601012400", "20260101000060", "+2260101", "2026 101", "19691231", "22620101", "20260101X", "20260101ZZ"] {
+            assert parse_time(bad) is .None
+        }
+        // The last second still counts, as in OpenSSH.
+        let at = Login { now: NOW, ..login_from("192.0.2.7")? }
+        assert denied("expiry-time=\"20260101Z\"", at)? == .None
+        assert denied("expiry-time=\"20260101Z\"", Login { now: NOW + 1, ..at })? == .Some(.Expired)
+    }
+}
+
+test "key types to ask for, and lines to warn about" {
+    provide { crypto.Sys } {
+        let k = KnownHosts.new()
+        let bad = k.add(fill("a.org KEY\r\n\n  # note\n@revoked b.org\na.org OTHER\na.org ECDSA\n@revoked a.org KEY\n@cert-authority a.org KEY\na.org ssh-dss AAAA\nport.org KEY\n[port.org]:9 ECDSA"))?
+        assert bad.len() == 2 && bad[0] == 4 && bad[1] == 9
+        let a = k.kinds("A.org", 22)?
+        assert a.len() == 2 && a[0] == .Ed25519 && a[1] == .EcdsaP256
+        assert k.kinds("none.org", 22)?.len() == 0
+        // The entry for the port comes before the one without.
+        let p = k.kinds("port.org", 9)?
+        assert p.len() == 1 && p[0] == .EcdsaP256 && k.kinds("port.org", 10)?[0] == .Ed25519
+        assert (try k.add(Vec.filled<u8>(MAX_KNOWN_HOSTS + 1, ' '))) is .Err(.TooLarge)
+        // A second file adds to the first.
+        let _ = k.add(fill("@revoked port.org OTHER"))?
+        assert k.check("port.org", 22, key_of(OTHER_KEY)?)? == .Revoked
+    }
+}
+
+priv fn contains(text: [u8], part: [u8]) -> bool { std.bytes.find(text, 0, text.len(), part) < text.len() }
+
+priv struct ShellFailed { said: str }
+test "files hashed by ssh-keygen" {
+    provide { crypto.Sys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bssh-hosts")?
+        defer dir.close()?
+        let file = "${dir.path()}/known"
+        std.sys.Fs.write(file, std.bytes.of_str(fill("one.org,192.0.2.1 KEY\n[two.org]:2222 OTHER\n@revoked three.org ECDSA\n")))?
+        let cmd = std.sys.command("ssh-keygen")
+        cmd.args = ["-H", "-f", file.clone()]
+        let _ = std.sys.Process.run(cmd) catch { std.sys.Nonzero { output } => fail ShellFailed { said: output.stderr }, _ => ? }
+        let text = std.sys.Fs.read(file)?
+        let k = KnownHosts.new()
+        assert k.add(text)?.len() == 0 && !contains(text, "one.org") && !contains(text, "two.org")
+        assert k.check("One.org", 22, key_of(HOST_KEY)?)? == .Known && k.check("192.0.2.1", 22, key_of(HOST_KEY)?)? == .Known
+        assert k.check("one.org", 22, key_of(OTHER_KEY)?)? == .Changed && k.check("two.org", 2222, key_of(OTHER_KEY)?)? == .Known
+        assert k.check("two.org", 22, key_of(OTHER_KEY)?)? == .Unknown
+    }
+}
+
+priv fn next(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+/// Replaces, removes or doubles a few stretches, with characters that mean something to the parsers.
+priv fn mutate(src: [u8], mut s: u64) -> Vec<u8> {
+    let special = "\"\\,=!*?|@#[]:/ \t\n\r\0-Z09"
+    let d = src.to_vec()
+    for _edit in 0u64..1 + next(mut s) % 4 {
+        if d.is_empty() { return d }
+        let at = next(mut s) % d.len()
+        let n = std.num.min(1 + next(mut s) % 12, d.len() - at)
+        let tail = d.view_of()[at + n..].to_vec()
+        let piece = d.view_of()[at..at + n].to_vec()
+        d.truncate(at)
+        match next(mut s) % 4 {
+            0 => (),
+            1 => { d.push_bytes(piece); d.push_bytes(piece) }
+            2 => { d.push_bytes(piece); d.push(special.byte(next(mut s) % special.len())) }
+            _ => d.push(special.byte(next(mut s) % special.len())),
+        }
+        d.push_bytes(tail)
+    }
+    d
+}
+
+@tag("fuzz")
+test "mutated files never trap and never widen a grant" (seed: u64) {
+    provide { crypto.Sys, std.sys.Host } {
+        let s = seed * 0x9E37_79B9 + 1
+        let key = key_of(HOST_KEY)?
+        let from = login_from("192.0.2.7")?
+        let entries = [
+            fill("restrict,pty,command=\"a \\\"b\\\" c\",from=\"192.0.2.0/24,!192.0.2.9,*.org\" KEY me"),
+            fill("permitopen=\"[::1]:80\",permitopen=\"h:*\",environment=\"A=b\",expiry-time=\"20990101\",no-pty KEY"),
+            fill("from=\"!10.0.0.0/8,2001:db8::/32,192.0.*\",no-port-forwarding KEY x\nOTHER"),
+        ]
+        let hosts = fill("a.org,*.b.org,!c.b.org,[d.org]:99 KEY\n@revoked e.org OTHER\n|1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= ECDSA x\n")
+        for round in 0u64..1500 {
+            let text = mutate(entries[round % 3], mut s)
+            if (try authorize(text, key, from)) is .Ok(g) {
+                // The options as recorded mean the same again, and end where one more can be added.
+                if g.options.len() > 0 {
+                    let line = g.options.clone()
+                    line.push_bytes(fill(" KEY"))
+                    let again = authorize(line, key, from)?
+                    assert again == Grant { comment: Vec.new<u8>(), ..g }
+                    let more = again.options.clone()
+                    more.push_bytes(fill(",unknown KEY"))
+                    assert (try authorize(more, key, from)) is .Err(.NotListed)
+                } else { assert g.is_unrestricted() }
+            }
+            let k = KnownHosts.new()
+            let known = mutate(hosts, mut s)
+            let _ = k.add(known)?
+            for name in ["a.org", "x.b.org", "e.org", "example.org"] {
+                if k.check(name, 22, key)? == .Known { assert contains(known, HOST_KEY[12..]) }
+                let _ = k.kinds(name, 99)?
+            }
+        }
+    }
+}

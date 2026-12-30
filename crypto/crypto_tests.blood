@@ -1,0 +1,408 @@
+/// The shim against published vectors (testdata/README.md names the sources) and against misuse.
+/// Run from the workspace root.
+namespace crypto
+
+priv fn hx(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+priv fn zeros(n: u64) -> Vec<u8> { Vec.filled<u8>(n, 0) }
+priv fn num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+priv fn hash_of(s: str) -> Hash { match s { "256" => .Sha256, "384" => .Sha384, _ => .Sha512 } }
+
+priv fn rows(file: str, kind: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Vec<str>> = []
+    for line in std.sys.Fs.read_text("crypto/testdata/$file")?.lines() {
+        let f = line.split("|")
+        if f[0] == kind { out.push(move f) }
+    }
+    assert !out.is_empty()
+    out
+}
+
+/// What an operation answered: `.None` when it worked.
+priv fn error_of(r: Result<(), Error>) -> Option<Error> { match r { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+test "x25519 rfc7748" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("standards.txt", "x25519")? {
+            let e = Ephemeral.from_private(.X25519, hx(r[1])?)?
+            defer e.close()
+            let out = zeros(32)
+            e.agree(hx(r[2])?, mut out)?
+            assert hex(out) == r[3]
+        }
+        for r in rows("standards.txt", "dh")? {
+            let a = Ephemeral.from_private(.X25519, hx(r[1])?)?
+            defer a.close()
+            let b = Ephemeral.from_private(.X25519, hx(r[3])?)?
+            defer b.close()
+            let out = zeros(32)
+            a.public(mut out)?
+            assert hex(out) == r[2]
+            b.public(mut out)?
+            assert hex(out) == r[4]
+            b.agree(hx(r[2])?, mut out)?
+            assert hex(out) == r[5]
+        }
+    }
+}
+
+test "ecdh wycheproof" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("wycheproof.txt", "ecdh")? {
+            let g: Group = match r[3] { "x25519" => .X25519, "p256" => .P256, "p384" => .P384, _ => .P521 }
+            let out = zeros(g.secret_len())
+            let e = Ephemeral.from_private(g, hx(r[5])?)?
+            defer e.close()
+            let got = error_of(try e.agree(hx(r[4])?, mut out))
+            if r[2] == "invalid" { assert got == .Some(.Backend) }
+            if r[2] == "valid" { assert got == .None }
+            if got == .None { assert hex(out) == r[6] } else { assert hex(out) == hex(zeros(out.len())) }
+        }
+    }
+}
+
+test "ml-kem-768 wycheproof, through the hybrid group" {
+    provide { Sys, std.sys.SystemFs } {
+        if !Group.X25519MlKem768.is_supported() { return }
+        // RFC 7748 section 6.1 supplies the X25519 half.
+        let dh = rows("standards.txt", "dh")?
+        let n: u64 = 0
+        for r in rows("wycheproof.txt", "mlkem")? {
+            let e = Ephemeral.from_private(.X25519MlKem768, hx("${r[3]}${dh[0][1]}")?)?
+            defer e.close()
+            let share = zeros(1216)
+            e.public(mut share)?
+            if r[4] != "" { assert hex(share) == "${r[4]}${dh[0][2]}" }
+            let secret = zeros(64)
+            let got = error_of(try e.agree(hx("${r[5]}${dh[0][4]}")?, mut secret))
+            if r[2] == "valid" { assert got == .None && hex(secret) == "${r[6]}${dh[0][5]}" } else { assert got == .Some(.Backend) }
+            n += 1
+        }
+        assert n > 5
+        for r in rows("wycheproof.txt", "mlkem_ek")? {
+            let share = zeros(1120)
+            let secret = zeros(64)
+            assert error_of(try respond(.X25519MlKem768, hx("${r[3]}${dh[0][2]}")?, mut share, mut secret)) == .Some(.Backend)
+            assert hex(secret) == hex(zeros(64))
+        }
+    }
+}
+
+test "both sides of every group agree, and bad shares are refused" {
+    provide { Sys } {
+        let groups: [Group; 5] = [.X25519, .X25519MlKem768, .P256, .P384, .P521]
+        for g in groups {
+            if !g.is_supported() {
+                let refused = try { Ephemeral.generate(g)?.close(); false } catch { e => e == Error.Unsupported }
+                assert refused
+                continue
+            }
+            let c = Ephemeral.generate(g)?
+            defer c.close()
+            let cs = zeros(g.client_share_len())
+            let ss = zeros(g.server_share_len())
+            let (a, b) = (zeros(g.secret_len()), zeros(g.secret_len()))
+            c.public(mut cs)?
+            respond(g, cs, mut ss, mut b)?
+            c.agree(ss, mut a)?
+            assert hex(a) == hex(b) && hex(a) != hex(zeros(a.len()))
+            // Every wrong length, and an all-zero share: a small-order or invalid point everywhere.
+            let short = ss.view_of()[0..ss.len() - 1]
+            assert error_of(try c.agree(short, mut a)) == .Some(.Backend)
+            assert error_of(try c.agree("", mut a)) == .Some(.Backend)
+            assert error_of(try c.agree(zeros(ss.len()), mut a)) == .Some(.Backend)
+            assert hex(a) == hex(zeros(a.len()))
+            assert error_of(try respond(g, cs.view_of()[1..], mut ss, mut b)) == .Some(.Backend)
+            assert error_of(try respond(g, zeros(cs.len()), mut ss, mut b)) == .Some(.Backend)
+            let small = zeros(b.len() - 1)
+            assert error_of(try respond(g, cs, mut ss, mut small)) == .Some(.Backend)
+        }
+    }
+}
+
+test "ed25519 rfc8032 and wycheproof" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("standards.txt", "ed25519")? {
+            let k = Key.ed25519(hx(r[1])?, hx(r[2])?)?
+            defer k.close()
+            let sig = zeros(64)
+            assert k.kind() == .Ed25519 && hex(k.public_point()?) == r[2]
+            assert k.sign(.Sha256, hx(r[3])?, mut sig)? == 64 && hex(sig) == r[4]
+            assert error_of(try ed25519_verify(hx(r[2])?, hx(r[3])?, sig)) == .None
+            sig[0] = sig[0] ^ 1
+            assert error_of(try ed25519_verify(hx(r[2])?, hx(r[3])?, sig)) == .Some(.Refused)
+        }
+        for r in rows("wycheproof.txt", "ed25519")? {
+            let got = error_of(try ed25519_verify(hx(r[3])?, hx(r[4])?, hx(r[5])?))
+            if r[2] == "valid" { assert got == .None }
+            if r[2] == "invalid" { assert got == .Some(.Refused) }
+        }
+        // Signing with a foreign public half would leak the private key.
+        let bad = try { Key.ed25519(zeros(32), zeros(32))?.close(); false } catch { e => e == Error.Backend }
+        assert bad
+    }
+}
+
+test "ecdsa wycheproof" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("wycheproof.txt", "ecdsa")? {
+            let kind: KeyKind = match r[3] { "p256" => .EcdsaP256, "p384" => .EcdsaP384, _ => .EcdsaP521 }
+            let got = error_of(try ecdsa_verify(kind, hx(r[4])?, hx(r[5])?, hx(r[6])?))
+            if r[2] == "valid" { assert got == .None } else { assert got == .Some(.Refused) }
+        }
+        assert error_of(try ecdsa_verify(.EcdsaP256, zeros(65), "m", zeros(64))) == .Some(.Backend)
+        assert error_of(try ecdsa_verify(.Rsa, zeros(65), "m", zeros(64))) == .Some(.Backend)
+    }
+}
+
+test "rsa wycheproof" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("wycheproof.txt", "rsa")? {
+            let got = error_of(try rsa_verify(hash_of(r[3]), hx(r[4])?, hx(r[5])?, hx(r[6])?, hx(r[7])?))
+            if r[2] == "valid" { assert got == .None }
+            if r[2] == "invalid" { assert got == .Some(.Refused) }
+        }
+        // A 1024-bit modulus, e = 1 and an even e are refused before any arithmetic.
+        let n = Vec.filled<u8>(128, 0xff)
+        assert error_of(try rsa_verify(.Sha256, n, b"\x01\x00\x01", "m", n)) == .Some(.Backend)
+        let big = Vec.filled<u8>(256, 0xff)
+        assert error_of(try rsa_verify(.Sha256, big, b"\x01", "m", big)) == .Some(.Backend)
+        assert error_of(try rsa_verify(.Sha256, big, b"\x02", "m", big)) == .Some(.Backend)
+        assert error_of(try rsa_verify(.Sha384, big, b"\x03", "m", big)) == .Some(.Backend)
+    }
+}
+
+priv fn check_aead(alg: Alg, r: Vec<str>, at: u64) needs { Sys } fails { Error, std.Malformed } {
+    let (key, nonce, aad) = (hx(r[at])?, hx(r[at + 1])?, hx(r[at + 2])?)
+    let sealer = Aead.sealer(alg, key)?
+    defer sealer.close()
+    let opener = Aead.opener(alg, key)?
+    defer opener.close()
+    let good = hx("${r[at + 4]}${r[at + 5]}")?
+    // The same context twice: the key schedule must survive a nonce change.
+    for _round in 0u64..2u64 {
+        let b = hx(r[at + 3])?
+        let len = b.len()
+        b.append_copy(zeros(16))
+        sealer.seal(nonce, aad, mut b)?
+        assert hex(b) == hex(good)
+        opener.open(nonce, aad, mut b)?
+        assert hex(b.view_of()[0..len]) == r[at + 3]
+    }
+    // One flipped bit anywhere is refused, and nothing leaks.
+    let flips: [u64; 3] = [good.len() - 1, good.len() - 16, 0]
+    for i in flips {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 0x80
+        assert error_of(try opener.open(nonce, aad, mut bad)) == .Some(.Refused)
+        assert hex(bad) == hex(zeros(bad.len()))
+    }
+    let more = aad.clone()
+    more.push(0)
+    let b = good.clone()
+    assert error_of(try opener.open(nonce, more, mut b)) == .Some(.Refused)
+    let c = good.clone()
+    assert error_of(try opener.open(nonce, aad, mut c)) == .None
+}
+
+test "aead rfc8439 and wycheproof, in place, with tampering" {
+    provide { Sys, std.sys.SystemFs } {
+        // This file lists nonce before key.
+        for r in rows("standards.txt", "chacha")? {
+            let s: Vec<str> = [r[2].clone(), r[1].clone(), r[3].clone(), r[4].clone(), r[5].clone(), r[6].clone()]
+            check_aead(.ChaCha20Poly1305, s, 0)?
+        }
+        for r in rows("wycheproof.txt", "aead")? {
+            let alg: Alg = match r[3] { "chacha256" => .ChaCha20Poly1305, "gcm256" => .Aes256Gcm, _ => .Aes128Gcm }
+            if r[2] == "valid" { check_aead(alg, r, 4)?; continue }
+            let o = Aead.opener(alg, hx(r[4])?)?
+            defer o.close()
+            let b = hx("${r[8]}${r[9]}")?
+            assert error_of(try o.open(hx(r[5])?, hx(r[6])?, mut b)) == .Some(.Refused)
+        }
+    }
+}
+
+test "aead refuses wrong sizes" {
+    provide { Sys } {
+        let algs: [Alg; 3] = [.ChaCha20Poly1305, .Aes256Gcm, .Aes128Gcm]
+        for alg in algs {
+            let short = try { Aead.sealer(alg, zeros(alg.key_len() - 1))?.close(); false } catch { e => e == Error.Backend }
+            assert short
+            let a = Aead.opener(alg, zeros(alg.key_len()))?
+            defer a.close()
+            let tiny = zeros(15)
+            assert error_of(try a.open(zeros(12), "", mut tiny)) == .Some(.Backend)
+            let b = zeros(32)
+            assert error_of(try a.open(zeros(8), "", mut b)) == .Some(.Backend)
+        }
+    }
+}
+
+test "chacha20-poly1305@openssh.com worked example" {
+    provide { Sys, std.sys.SystemFs } {
+        let n: u64 = 0
+        for r in rows("standards.txt", "sshchacha")? {
+            let c = SshChaCha.new(hx(r[2])?)?
+            defer c.close()
+            let seq = num(r[1])
+            let b = hx(r[3])?
+            b.append_copy(zeros(16))
+            c.seal(seq, mut b)?
+            assert hex(b) == r[4]
+            assert c.packet_len(seq, b.view_of()[0..4])? == 72
+            let good = b.clone()
+            c.open(seq, mut b)?
+            assert hex(b.view_of()[0..76]) == r[3]
+            for i in 0u64..good.len() {
+                let bad = good.clone()
+                bad[i] = bad[i] ^ 1
+                assert error_of(try c.open(seq, mut bad)) == .Some(.Refused)
+                assert hex(bad) == hex(zeros(bad.len()))
+            }
+            assert error_of(try c.open(seq + 1, mut good)) == .Some(.Refused)
+            let tiny = zeros(19)
+            assert error_of(try c.open(seq, mut tiny)) == .Some(.Backend)
+            n += 1
+        }
+        assert n == 1
+        let short = try { SshChaCha.new(zeros(32))?.close(); false } catch { e => e == Error.Backend }
+        assert short
+    }
+}
+
+test "aes-ctr sp800-38a, whole and in pieces" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("standards.txt", "ctr")? {
+            let whole = Ctr.new(hx(r[1])?, hx(r[2])?)?
+            defer whole.close()
+            let b = hx(r[3])?
+            whole.apply(mut b)?
+            assert hex(b) == r[4]
+            let pieces = Ctr.new(hx(r[1])?, hx(r[2])?)?
+            defer pieces.close()
+            pieces.apply(mut b.slice_mut(0, 7))?
+            pieces.apply(mut b.slice_mut(7, 7))?
+            pieces.apply(mut b.slice_mut(7, 64))?
+            assert hex(b) == r[3]
+        }
+        let short = try { Ctr.new(zeros(20), zeros(16))?.close(); false } catch { e => e == Error.Backend }
+        assert short
+    }
+}
+
+test "sha-2 fips 180-4, one-shot and running" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("standards.txt", "sha")? {
+            let h = hash_of(r[1])
+            let msg = hx(r[2])?
+            let out = zeros(h.len())
+            digest(h, msg, mut out)?
+            assert hex(out) == r[3]
+            let x = Hasher.new(h)?
+            defer x.close()
+            let early = zeros(h.len())
+            x.update(msg.view_of()[0..1])?
+            x.peek(mut early)?
+            x.update(msg.view_of()[1..])?
+            x.peek(mut out)?
+            assert hex(out) == r[3] && hex(early) != r[3]
+        }
+        let short = zeros(31)
+        assert error_of(try digest(.Sha256, "", mut short)) == .Some(.Backend)
+    }
+}
+
+test "hmac rfc4231, rfc2202 and wycheproof" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("standards.txt", "hmac")? { check_hmac(r[1], r[2], r[3], r[4], true)? }
+        for r in rows("wycheproof.txt", "hmac")? { check_hmac(r[3], r[4], r[5], r[6], r[2] == "valid")? }
+    }
+}
+priv fn check_hmac(h: str, key: str, msg: str, want: str, good: bool) needs { Sys } fails { Error, std.Malformed } {
+    let m = hx(msg)?
+    if h == "1" {
+        let out = zeros(20)
+        known_hosts_hash(hx(key)?, m, mut out)?
+        assert (hex(out) == want) == good
+        return
+    }
+    let out = zeros(hash_of(h).len())
+    hmac(hash_of(h), hx(key)?, m, mut out)?
+    assert (hex(out) == want) == good
+    let x = Hmac.new(hash_of(h), hx(key)?)?
+    defer x.close()
+    let cut = m.len() / 2
+    for _again in 0u64..2u64 {
+        x.sign(m.view_of()[0..cut], m.view_of()[cut..], mut out)?
+        assert (hex(out) == want) == good
+    }
+}
+
+test "hkdf rfc5869 and wycheproof" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("standards.txt", "hkdf")? {
+            let prk = zeros(32)
+            let out = zeros(r[4].len() / 2)
+            hkdf_extract(hx(r[2])?, hx(r[1])?, mut prk)?
+            hkdf_expand(prk, hx(r[3])?, mut out)?
+            assert hex(out) == r[4]
+        }
+        for r in rows("wycheproof.txt", "hkdf")? {
+            let prk = zeros(32)
+            let out = zeros(num(r[6]))
+            hkdf_extract(hx(r[4])?, hx(r[3])?, mut prk)?
+            let got = error_of(try hkdf_expand(prk, hx(r[5])?, mut out))
+            if r[2] == "valid" { assert got == .None && hex(out) == r[7] } else { assert got == .Some(.Backend) }
+        }
+    }
+}
+
+test "bcrypt_pbkdf openbsd" {
+    provide { Sys, std.sys.SystemFs } {
+        for r in rows("standards.txt", "bcrypt")? {
+            let out = zeros(r[4].len() / 2)
+            bcrypt_pbkdf(hx(r[2])?, hx(r[3])?, num(r[1]).to_u32(), mut out)?
+            assert hex(out) == r[4]
+        }
+        let out = zeros(32)
+        assert error_of(try bcrypt_pbkdf("", "salt", 4, mut out)) == .Some(.Backend)
+        assert error_of(try bcrypt_pbkdf("p", "salt", 0, mut out)) == .Some(.Backend)
+    }
+}
+
+test "random, compare, cleanse" {
+    provide { Sys } {
+        let (a, b) = (zeros(32), zeros(32))
+        random(mut a)?
+        random(mut b)?
+        assert hex(a) != hex(b)
+        assert ct_eq(a, a) && !ct_eq(a, b) && !ct_eq(a, a.view_of()[0..31]) && ct_eq("", "")
+        cleanse(mut a)
+        assert hex(a) == hex(zeros(32))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot(s: Aead, o: Aead, m: Hmac, mut b: [u8], mut tag: [u8], rounds: u64) needs { Sys } fails { Error } {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0u64..rounds {
+        n[11] = i.to_u8()
+        s.seal(n, "header", mut b)?
+        o.open(n, "header", mut b)?
+        m.sign("seq", b, mut tag)?
+    }
+}
+
+test "the record path allocates nothing in Blood" {
+    provide { Sys } {
+        let s = Aead.sealer(.ChaCha20Poly1305, zeros(32))?
+        defer s.close()
+        let o = Aead.opener(.ChaCha20Poly1305, zeros(32))?
+        defer o.close()
+        let m = Hmac.new(.Sha256, zeros(32))?
+        defer m.close()
+        let (b, tag) = (zeros(16400), zeros(32))
+        hot(s, o, m, mut b, mut tag, 200)?
+    }
+}

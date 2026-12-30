@@ -1,0 +1,160 @@
+/// Better SSH's cryptography over libcrypto. Raw calls stay private; callers get typed handles that the
+/// compiler makes them close, and `fails { crypto.Error }`.
+namespace crypto
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// libcrypto refused the input or failed.
+    Backend,
+    /// A tag, signature or passphrase did not check out.
+    Refused,
+    /// This libcrypto does not have the algorithm, or a key is of a type or size bssh does not accept.
+    Unsupported,
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+pub shareable extern service Sys {
+    priv fn harden() -> i32 = "bssh_harden"
+    priv fn random(mut out: [u8]) -> i32 = "bssh_random"
+    priv fn cleanse(mut b: [u8]) = "bssh_cleanse"
+    priv fn ct_eq(a: [u8], b: [u8]) -> i32 = "bssh_ct_eq"
+
+    priv fn digest(h: u32, d: [u8], mut out: [u8]) -> i32 = "bssh_digest"
+    priv fn hash_new(h: u32) -> Option<Handle> = "bssh_hash_new"
+    priv fn hash_update(c: Handle, d: [u8]) -> i32 = "bssh_hash_update"
+    priv fn hash_peek(c: Handle, mut out: [u8]) -> i32 = "bssh_hash_peek"
+    priv fn hash_free(c: Handle) = "bssh_hash_free"
+    priv fn hmac_new(h: u32, key: [u8]) -> Option<Handle> = "bssh_hmac_new"
+    priv fn hmac(c: Handle, a: [u8], b: [u8], mut out: [u8]) -> i32 = "bssh_hmac"
+    priv fn hmac_free(c: Handle) = "bssh_hmac_free"
+    priv fn hkdf_extract(salt: [u8], ikm: [u8], mut prk: [u8]) -> i32 = "bssh_hkdf_extract"
+    priv fn hkdf_expand(prk: [u8], info: [u8], mut out: [u8]) -> i32 = "bssh_hkdf_expand"
+    priv fn bcrypt(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) -> i32 = "bssh_bcrypt_pbkdf"
+
+    priv fn aead_new(alg: u32, key: [u8], seal: i32) -> Option<Handle> = "bssh_aead_new"
+    priv fn aead_seal(c: Handle, nonce: [u8], aad: [u8], mut b: [u8]) -> i32 = "bssh_aead_seal"
+    priv fn aead_open(c: Handle, nonce: [u8], aad: [u8], mut b: [u8]) -> i32 = "bssh_aead_open"
+    priv fn ctr_new(key: [u8], iv: [u8]) -> Option<Handle> = "bssh_ctr_new"
+    priv fn ctr_apply(c: Handle, mut b: [u8]) -> i32 = "bssh_ctr_apply"
+    priv fn cipher_free(c: Handle) = "bssh_cipher_free"
+    priv fn sshchacha_new(key: [u8]) -> Option<Handle> = "bssh_sshchacha_new"
+    priv fn sshchacha_seal(c: Handle, seq: u64, mut b: [u8]) -> i32 = "bssh_sshchacha_seal"
+    priv fn sshchacha_open(c: Handle, seq: u64, mut b: [u8]) -> i32 = "bssh_sshchacha_open"
+    priv fn sshchacha_length(c: Handle, seq: u64, head: [u8], mut out: [u8]) -> i32 = "bssh_sshchacha_length"
+    priv fn sshchacha_free(c: Handle) = "bssh_sshchacha_free"
+
+    priv fn mlkem_supported() -> i32 = "bssh_mlkem_supported"
+    priv fn eph_generate(g: u32) -> Option<Handle> = "bssh_eph_generate"
+    priv fn eph_fixed(g: u32, key: [u8]) -> Option<Handle> = "bssh_eph_fixed"
+    priv fn eph_public(e: Handle, mut out: [u8]) -> i32 = "bssh_eph_public"
+    priv fn eph_agree(e: Handle, peer: [u8], mut out: [u8]) -> i32 = "bssh_eph_agree"
+    priv fn eph_free(e: Handle) = "bssh_eph_free"
+    priv fn respond(g: u32, peer: [u8], mut share: [u8], mut out: [u8]) -> i32 = "bssh_respond"
+
+    priv fn key_ed25519(seed: [u8], public: [u8], mut why: i32) -> Option<Handle> = "bssh_key_ed25519"
+    priv fn key_ecdsa(kind: u32, d: [u8], point: [u8], mut why: i32) -> Option<Handle> = "bssh_key_ecdsa"
+    priv fn key_rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], qi: [u8], mut why: i32) -> Option<Handle> = "bssh_key_rsa"
+    priv fn key_kind(k: Handle) -> i32 = "bssh_key_kind"
+    priv fn key_public(k: Handle, part: u32, mut out: [u8]) -> i64 = "bssh_key_public"
+    priv fn key_sign(k: Handle, hash: u32, m: [u8], mut out: [u8]) -> i64 = "bssh_key_sign"
+    priv fn key_free(k: Handle) = "bssh_key_free"
+    priv fn ed25519_verify(public: [u8], m: [u8], sig: [u8]) -> i32 = "bssh_ed25519_verify"
+    priv fn ecdsa_verify(kind: u32, point: [u8], m: [u8], sig: [u8]) -> i32 = "bssh_ecdsa_verify"
+    priv fn rsa_verify(hash: u32, n: [u8], e: [u8], m: [u8], sig: [u8]) -> i32 = "bssh_rsa_verify"
+
+    priv fn openssh_decrypt(cipher: u32, pass: [u8], salt: [u8], rounds: u32, mut b: [u8]) -> i32 = "bssh_openssh_decrypt"
+    priv fn pkcs8_decrypt(der: [u8], pass: [u8], mut out: [u8]) -> i64 = "bssh_pkcs8_decrypt"
+    priv fn pem_decrypt(cipher: u32, pass: [u8], iv: [u8], mut b: [u8]) -> i64 = "bssh_pem_decrypt"
+}
+
+@inline
+priv fn check(rc: i32) fails { Error } {
+    match rc { 0 => (), -2 => fail Error.Refused, -3 => fail Error.Unsupported, _ => fail Error.Backend }
+}
+
+/// What [[harden]] managed to switch on.
+@derive(Copy, Eq, Show)
+pub struct Hardened {
+    /// libcrypto keeps private key numbers in locked memory that core dumps leave out.
+    pub locked: bool,
+    /// The process writes no core dump and other processes of this user cannot read its memory.
+    pub undumpable: bool,
+}
+
+/// Call once, first thing in `main`. Best effort: a small memlock limit can refuse the locked part.
+/// Secrets in Blood's own memory are not locked either way.
+pub fn harden() -> Hardened needs { Sys } {
+    let got = Sys.harden()
+    Hardened { locked: got & 1 != 0, undumpable: got & 2 != 0 }
+}
+
+pub fn random(mut out: [u8]) needs { Sys } fails { Error } { check(Sys.random(mut out))? }
+
+/// Overwrites `b` in a way the optimiser keeps.
+pub fn cleanse(mut b: [u8]) needs { Sys } { Sys.cleanse(mut b) }
+
+/// Equal in length and content. The time taken depends only on the lengths.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool needs { Sys } { Sys.ct_eq(a, b) == 1 }
+
+@derive(Copy, Eq, Show)
+pub enum Hash { Sha256, Sha384, Sha512 }
+
+pub fn Hash.len(h: Hash) -> u64 { match h { .Sha256 => 32, .Sha384 => 48, .Sha512 => 64 } }
+priv fn hash_id(h: Hash) -> u32 { match h { .Sha256 => 256, .Sha384 => 384, .Sha512 => 512 } }
+
+/// `out` is exactly `h.len()` bytes.
+pub fn digest(h: Hash, d: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.digest(hash_id(h), d, mut out))? }
+
+/// A running hash, for transcripts.
+pub linear struct Hasher { priv ctx: Handle }
+
+pub fn Hasher.new(h: Hash) -> Hasher needs { Sys } fails { Error } {
+    let .Some(ctx) = Sys.hash_new(hash_id(h)) else { fail Error.Backend }
+    Hasher { ctx }
+}
+pub fn Hasher.update(mut x: Hasher, d: [u8]) needs { Sys } fails { Error } { check(Sys.hash_update(x.ctx, d))? }
+/// The hash of everything so far. More can follow.
+pub fn Hasher.peek(x: Hasher, mut out: [u8]) needs { Sys } fails { Error } { check(Sys.hash_peek(x.ctx, mut out))? }
+pub fn Hasher.close(move x: Hasher) needs { Sys } {
+    let Hasher { ctx } = move x
+    Sys.hash_free(ctx)
+}
+
+/// One HMAC key, scheduled once.
+pub linear struct Hmac { priv ctx: Handle }
+
+pub fn Hmac.new(h: Hash, key: [u8]) -> Hmac needs { Sys } fails { Error } {
+    let .Some(ctx) = Sys.hmac_new(hash_id(h), key) else { fail Error.Backend }
+    Hmac { ctx }
+}
+/// The MAC of `a` followed by `b`. SSH-2 puts the packet's sequence number in `a`.
+pub fn Hmac.sign(x: Hmac, a: [u8], b: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.hmac(x.ctx, a, b, mut out))? }
+pub fn Hmac.close(move x: Hmac) needs { Sys } {
+    let Hmac { ctx } = move x
+    Sys.hmac_free(ctx)
+}
+
+pub fn hmac(h: Hash, key: [u8], d: [u8], mut out: [u8]) needs { Sys } fails { Error } {
+    let x = Hmac.new(h, key)?
+    defer x.close()
+    x.sign(d, "", mut out)?
+}
+
+/// HMAC-SHA1 of a host name, as hashed `known_hosts` lines store it. SHA-1 has no other use here.
+pub fn known_hosts_hash(salt: [u8], host: [u8], mut out: [u8]) needs { Sys } fails { Error } {
+    let .Some(ctx) = Sys.hmac_new(1, salt) else { fail Error.Backend }
+    defer Sys.hmac_free(ctx)
+    check(Sys.hmac(ctx, host, "", mut out))?
+}
+
+/// RFC 5869 with SHA-256. `prk` is 32 bytes.
+pub fn hkdf_extract(salt: [u8], ikm: [u8], mut prk: [u8]) needs { Sys } fails { Error } { check(Sys.hkdf_extract(salt, ikm, mut prk))? }
+pub fn hkdf_expand(prk: [u8], info: [u8], mut out: [u8]) needs { Sys } fails { Error } { check(Sys.hkdf_expand(prk, info, mut out))? }
+
+/// The key derivation of encrypted OpenSSH key files. The time grows with `rounds`, so cap it first.
+pub fn bcrypt_pbkdf(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) needs { Sys } fails { Error } {
+    check(Sys.bcrypt(pass, salt, rounds, mut out))?
+}

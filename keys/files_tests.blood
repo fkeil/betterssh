@@ -1,0 +1,68 @@
+/// Permission checks on real files.
+namespace keys
+
+priv fn sh_ok(script: str) needs { std.sys.Process } fails { std.sys.IoError, ShellFailed } { let _ = sh(script)? }
+
+priv fn private_error(path: str) -> Option<FileError> needs { Files } {
+    let out = Vec.filled<u8>(100, 0)
+    match try read_private_file(path, mut out) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+priv fn trusted_error(path: str, home: str, uid: u32) -> Option<FileError> needs { Files } {
+    match try read_trusted_file(path, home, uid, 100) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+@target(os: "linux", os: "macos")
+test "private key files must be closed to others" {
+    provide { Files, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bssh-files")?
+        defer dir.close()?
+        let d = dir.path().clone()
+        sh_ok("cd '$d'; echo secret >k; chmod 600 k; ln -s k link; mkfifo -m 600 pipe; mkdir sub; head -c 99 /dev/zero >fits; head -c 100 /dev/zero >big; chmod 600 fits big")?
+        assert private_error("$d/k") == .None && private_error("$d/link") == .None
+        for mode in ["640", "604", "620", "610", "644", "666"] {
+            sh_ok("chmod $mode '$d/k'")?
+            assert private_error("$d/k") == .Some(.BadMode) && private_error("$d/link") == .Some(.BadMode)
+        }
+        assert private_error("$d/none") == .Some(.NotFound) && private_error("") == .Some(.NotFound)
+        assert private_error("$d/k\0") == .Some(.NotFound)
+        // Returns at once instead of waiting for a writer.
+        assert private_error("$d/pipe") == .Some(.NotRegular)
+        assert private_error("$d/sub") == .Some(.NotRegular)
+        assert private_error("$d/fits") == .None && private_error("$d/big") == .Some(.TooLarge)
+        // Root may own the key.
+        assert private_error("/etc/hostname") == .None
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "authorized_keys and every directory above it must be closed to other writers" {
+    provide { Files, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bssh-files")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let uid = std.os.current_euid() ?? 0
+        let file = "$home/.ssh/authorized_keys"
+        sh_ok("cd '$home'; mkdir .ssh; printf 'line\\n' >.ssh/authorized_keys; chmod 700 . .ssh; chmod 644 .ssh/authorized_keys")?
+        assert std.bytes.eq(read_trusted_file(file, home, uid, 100)?, "line\n")
+        assert std.bytes.eq(read_trusted_file(file, home, uid, 3)?, "lin")
+        for at in [".ssh/authorized_keys", ".ssh", "."] {
+            for mode in ["g+w", "o+w"] {
+                sh_ok("chmod $mode '$home/$at'")?
+                assert trusted_error(file, home, uid) == .Some(.BadMode)
+                sh_ok("chmod go-w '$home/$at'")?
+                assert trusted_error(file, home, uid) == .None
+            }
+        }
+        // Someone else's file.
+        assert trusted_error(file, home, uid + 1) == .Some(.BadOwner)
+        // Behind a link, the directories above the target count.
+        sh_ok("mkdir -m 755 '$home/a' && mv '$home/.ssh' '$home/a/ssh' && ln -s a/ssh '$home/.ssh'")?
+        assert trusted_error(file, home, uid) == .None
+        sh_ok("chmod o+w '$home/a'")?
+        assert trusted_error(file, home, uid) == .Some(.BadMode)
+        assert trusted_error("$home/a/ssh", home, uid) == .Some(.NotRegular)
+        assert trusted_error("$home/none", home, uid) == .Some(.NotFound)
+        // Outside the home directory the walk goes to the root.
+        assert trusted_error("/etc/hostname", home, uid) == .None
+    }
+}

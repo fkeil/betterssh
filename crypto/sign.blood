@@ -1,0 +1,133 @@
+/// Signing keys and signature checks.
+namespace crypto
+
+@derive(Copy, Eq, Show)
+pub enum KeyKind { Ed25519, EcdsaP256, EcdsaP384, EcdsaP521, Rsa }
+
+priv fn kind_id(k: KeyKind) -> u32 { match k { .Ed25519 => 1, .EcdsaP256 => 2, .EcdsaP384 => 3, .EcdsaP521 => 4, .Rsa => 5 } }
+
+/// Bytes in one coordinate, and in each half of a signature. Zero for keys that are not ECDSA.
+pub fn KeyKind.field_len(k: KeyKind) -> u64 {
+    match k { .EcdsaP256 => 32, .EcdsaP384 => 48, .EcdsaP521 => 66, .Ed25519 | .Rsa => 0 }
+}
+
+/// The longest signature: RSA with 16384 bits.
+pub const MAX_SIGNATURE: u64 = 2048
+
+/// A private key inside libcrypto. Loading makes a trial signature, so its halves are known to belong
+/// together. RSA keys have 2048 to 16384 bits and a public exponent of at most 64.
+pub linear struct Key { priv key: Handle, priv kind: KeyKind }
+
+priv fn adopt(key: Option<Handle>, why: i32) -> Key needs { Sys } fails { Error } {
+    check(why)?
+    let .Some(h) = key else { fail Error.Backend }
+    let kind: KeyKind = match Sys.key_kind(h) {
+        1 => .Ed25519,
+        2 => .EcdsaP256,
+        3 => .EcdsaP384,
+        4 => .EcdsaP521,
+        5 => .Rsa,
+        _ => { Sys.key_free(h); fail Error.Backend }
+    }
+    Key { key: h, kind }
+}
+
+/// `public` must be the seed's own public key, or empty if the file has none.
+pub fn Key.ed25519(seed: [u8], public: [u8]) -> Key needs { Sys } fails { Error } {
+    let why: i32 = 0
+    let key = Sys.key_ed25519(seed, public, mut why)
+    adopt(key, why)?
+}
+/// Numbers are big-endian. `point` is uncompressed, or empty if the file has none.
+pub fn Key.ecdsa(kind: KeyKind, scalar: [u8], point: [u8]) -> Key needs { Sys } fails { Error } {
+    let why: i32 = 0
+    let key = Sys.key_ecdsa(kind_id(kind), scalar, point, mut why)
+    adopt(key, why)?
+}
+pub fn Key.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], qi: [u8]) -> Key needs { Sys } fails { Error } {
+    let why: i32 = 0
+    let key = Sys.key_rsa(n, e, d, p, q, qi, mut why)
+    adopt(key, why)?
+}
+
+pub fn Key.kind(k: Key) -> KeyKind { k.kind }
+
+/// The Ed25519 key, or the uncompressed ECDSA point.
+pub fn Key.public_point(k: Key) -> Vec<u8> needs { Sys } fails { Error } {
+    if k.kind == .Rsa { fail Error.Backend }
+    public_part(k, 0, 133)?
+}
+/// RSA's modulus and public exponent, big-endian without leading zeros.
+pub fn Key.rsa_public(k: Key) -> (Vec<u8>, Vec<u8>) needs { Sys } fails { Error } {
+    if k.kind != .Rsa { fail Error.Backend }
+    (public_part(k, 1, 2048)?, public_part(k, 0, 8)?)
+}
+priv fn public_part(k: Key, part: u32, max: u64) -> Vec<u8> needs { Sys } fails { Error } {
+    let out = Vec.filled<u8>(max, 0)
+    let n = Sys.key_public(k.key, part, mut out)
+    if n < 0 { fail Error.Backend }
+    out.truncate(n.to_u64())
+    out
+}
+
+/// Signs `message` and returns the length written to `out`: 64 bytes for Ed25519, r and s at field width
+/// for ECDSA, the modulus length for RSA. `hash` is for RSA only (SHA-256 or SHA-512).
+pub fn Key.sign(k: Key, hash: Hash, message: [u8], mut out: [u8]) -> u64 needs { Sys } fails { Error } {
+    let n = Sys.key_sign(k.key, hash_id(hash), message, mut out)
+    if n < 0 { fail Error.Backend }
+    n.to_u64()
+}
+pub fn Key.close(move k: Key) needs { Sys } {
+    let Key { key, .. } = move k
+    Sys.key_free(key)
+}
+
+/// These fail `Refused` for a wrong signature and `Backend` for an unusable public key.
+pub fn ed25519_verify(public: [u8], message: [u8], sig: [u8]) needs { Sys } fails { Error } {
+    check(Sys.ed25519_verify(public, message, sig))?
+}
+/// `sig` is r and s, big-endian at field width.
+pub fn ecdsa_verify(kind: KeyKind, point: [u8], message: [u8], sig: [u8]) needs { Sys } fails { Error } {
+    check(Sys.ecdsa_verify(kind_id(kind), point, message, sig))?
+}
+/// PKCS#1 v1.5. `sig` is as long as the modulus.
+pub fn rsa_verify(hash: Hash, n: [u8], e: [u8], message: [u8], sig: [u8]) needs { Sys } fails { Error } {
+    check(Sys.rsa_verify(hash_id(hash), n, e, message, sig))?
+}
+
+/// Ciphers of an encrypted `openssh-key-v1` file.
+@derive(Copy, Eq, Show)
+pub enum FileCipher { Aes128Ctr, Aes192Ctr, Aes256Ctr, Aes128Cbc, Aes192Cbc, Aes256Cbc, Aes128Gcm, Aes256Gcm, SshChaCha }
+
+/// Decrypts a private section in place with a key from bcrypt_pbkdf. `b` ends with the tag for the last
+/// three ciphers, which fail `Refused` for a wrong passphrase; the others have nothing to check.
+pub fn decrypt_openssh(c: FileCipher, pass: [u8], salt: [u8], rounds: u32, mut b: [u8]) needs { Sys } fails { Error } {
+    let id: u32 = match c {
+        .Aes128Ctr => 1, .Aes192Ctr => 2, .Aes256Ctr => 3, .Aes128Cbc => 4, .Aes192Cbc => 5, .Aes256Cbc => 6,
+        .Aes128Gcm => 7, .Aes256Gcm => 8, .SshChaCha => 9,
+    }
+    check(Sys.openssh_decrypt(id, pass, salt, rounds, mut b))?
+}
+
+/// Decrypts PKCS#8 with PBES2 and returns the length of the key inside, which `out` must have room for: `der`'s
+/// length is enough. Fails `Refused` for a wrong passphrase, and `Unsupported` for older schemes and for more
+/// work than ten million PBKDF2 rounds or 32 MiB of scrypt.
+pub fn decrypt_pkcs8(der: [u8], pass: [u8], mut out: [u8]) -> u64 needs { Sys } fails { Error } {
+    let n = Sys.pkcs8_decrypt(der, pass, mut out)
+    if n < 0 { check(n.to_i32())? }
+    n.to_u64()
+}
+
+/// Ciphers of an old PEM file with a `DEK-Info` header.
+@derive(Copy, Eq, Show)
+pub enum PemCipher { Aes128Cbc, Aes192Cbc, Aes256Cbc, DesEde3Cbc }
+
+/// Decrypts in place and returns the plaintext's length. Bad padding, the usual sign of a wrong
+/// passphrase, fails `Refused`.
+pub fn decrypt_pem(c: PemCipher, pass: [u8], iv: [u8], mut b: [u8]) -> u64 needs { Sys } fails { Error } {
+    let id: u32 = match c { .Aes128Cbc => 1, .Aes192Cbc => 2, .Aes256Cbc => 3, .DesEde3Cbc => 4 }
+    let n = Sys.pem_decrypt(id, pass, iv, mut b)
+    if n == -2 { fail Error.Refused }
+    if n < 0 { fail Error.Backend }
+    n.to_u64()
+}

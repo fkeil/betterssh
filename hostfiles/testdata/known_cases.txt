@@ -1,0 +1,64 @@
+# STATUS host port => lines, separated by " ;; ". KEY is the server's key, OTHER another of its type,
+# ECDSA one of another type. Checked by the tests and, with against_openssh.sh, by the real ssh.
+Known example.org 22 => example.org KEY
+Known EXAMPLE.org 22 => Example.ORG KEY comment
+Known example.org 22 => other.org OTHER ;; example.org KEY
+Known example.org 22 => example.org OTHER ;; example.org KEY
+Known example.org 22 => example.org KEY ;; example.org OTHER
+Unknown example.org 22 => # example.org KEY
+Unknown example.org 22 => other.org KEY
+Unknown example.org 22 => example.org.evil KEY
+Unknown example.org 22 => xexample.org KEY
+Changed example.org 22 => example.org OTHER
+Changed example.org 22 => example.org ECDSA
+Known example.org 22 => example.org ECDSA ;; example.org KEY
+Known example.org 22 => a.org,example.org,b.org KEY
+Known www.example.org 22 => *.example.org KEY
+Unknown example.org 22 => *.example.org KEY
+Known www.example.org 22 => w?w.*.org KEY
+Known example.org 22 => * KEY
+Changed example.org 22 => * OTHER
+Known www.example.org 22 => *.example.org,!bad.example.org KEY
+Unknown bad.example.org 22 => *.example.org,!bad.example.org KEY
+Unknown bad.example.org 22 => !bad.example.org,*.example.org KEY
+Unknown bad.example.org 22 => !bad.example.org KEY
+Unknown good.example.org 22 => !bad.example.org KEY
+Known example.org 22 => |1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= KEY
+Changed example.org 22 => |1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= OTHER
+Unknown other.org 22 => |1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= KEY
+Unknown other.org 22 => |1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= OTHER
+Known example.org 2222 => |1|7gJ3/XluJVcNeku0iX/s6yWkvQI=|3lOEOj8T9+Vfelrt3rHcX1lxEpc= KEY
+Unknown example.org 22 => |1|7gJ3/XluJVcNeku0iX/s6yWkvQI=|3lOEOj8T9+Vfelrt3rHcX1lxEpc= KEY
+Unknown example.org 22 => |1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw! KEY
+Unknown example.org 22 => |2|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= KEY
+Unknown example.org 22 => ,|1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= KEY
+Known example.org 2222 => [example.org]:2222 KEY
+Unknown example.org 22 => [example.org]:2222 KEY
+Unknown example.org 2223 => [example.org]:2222 KEY
+Changed example.org 2222 => [example.org]:2222 OTHER
+Known example.org 2222 => [*.org]:2222 KEY
+Known example.org 2222 => example.org KEY
+Unknown example.org 2222 => example.org OTHER
+Changed example.org 2222 => example.org KEY ;; [example.org]:2222 OTHER
+Known example.org 2222 => [example.org]:2222 KEY ;; example.org OTHER
+Known example.org 22 => [example.org]:22,example.org KEY
+Revoked example.org 22 => @revoked * KEY
+Revoked example.org 22 => @revoked example.org KEY ;; example.org KEY
+Revoked example.org 22 => example.org KEY ;; @revoked example.org KEY
+Revoked example.org 22 => example.org OTHER ;; @revoked * KEY
+Revoked example.org 22 => @revoked |1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= KEY
+Unknown example.org 22 => @revoked other.org KEY
+Unknown example.org 22 => @revoked * OTHER
+Known example.org 22 => @revoked * OTHER ;; example.org KEY
+Unknown example.org 22 => @revoked *,!example.org KEY
+Unknown example.org 22 => @cert-authority * KEY
+Changed example.org 22 => @cert-authority * KEY ;; example.org OTHER
+Unknown example.org 22 => @Revoked * KEY
+Unknown example.org 22 => @revoked @revoked * KEY
+Unknown example.org 22 => @unknown example.org KEY
+Unknown example.org 22 => example.org
+Unknown example.org 22 => example.org ssh-ed25519
+Unknown example.org 22 => example.org ssh-ed25519 AAAA
+Unknown example.org 22 => example.org ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea
+Unknown example.org 22 => example.org # KEY
+Changed example.org 22 => example.org sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1EaAAAABHNzaDo=
