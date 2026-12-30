@@ -7,6 +7,8 @@ linear struct Engine {
     /// One of the two. Until the server's first line tells, it is the first.
     native: Vec<Native>
     ordinary: Vec<Ordinary>
+    /// The connection with ordinary SSH. One before it may still be on its way out.
+    line: u32
     /// What an ordinary connection needs to start.
     settings: bssh.plan.Settings
     algorithms: ssh2.Algorithms
@@ -54,7 +56,7 @@ enum Event {
     /// A new connection met a server with another key.
     OtherHost,
     /// The server does not have the session any more. A new login would be needed.
-    SessionLost,
+    SessionLost { maybe_started: bool },
     /// The session goes on without this client.
     Detached,
 }
@@ -80,7 +82,7 @@ priv const MAX_LINE: u64 = 1024
 
 /// For a connection that is there, with the number 1. `mode`: what is known about the server.
 priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Engine needs { bssh.os.Os, crypto.Sys } {
-    let e = Engine { native: Vec.new_linear<Native>(), ordinary: Vec.new_linear<Ordinary>(), settings: s.clone(), algorithms: algorithms.clone(), early: new_queue() }
+    let e = Engine { native: Vec.new_linear<Native>(), ordinary: Vec.new_linear<Ordinary>(), line: 0, settings: s.clone(), algorithms: algorithms.clone(), early: new_queue() }
     e.native.push_linear(new_native(s, algorithms, mode))
     move e
 }
@@ -94,6 +96,7 @@ fn Engine.is_native(e: Engine) -> bool { e.native.len_linear() > 0 }
 /// The server speaks ordinary SSH only.
 fn Engine.turn_ordinary(mut e: Engine) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     let old = e.native.pop_linear() catch { std.NotFound { .. } => { return } }
+    e.line = old.foreign ?? 0
     e.early.push(old.client.greeting())
     e.early.push(old.client.rest())
     old.close()
@@ -105,11 +108,12 @@ fn Engine.is_terrapin(e: Engine) -> bool { !e.is_native() && e.ordinary[0].terra
 /// Bytes that arrived on this connection. Returns how many were taken; the rest waits for [[Engine.next]].
 fn Engine.feed(mut e: Engine, id: u32, bytes: [u8]) -> u64 needs { crypto.Sys } {
     if e.is_native() { return e.native[0].feed(id, bytes) }
+    if id != e.line { return bytes.len() }
     if e.early.len() > 0 { return 0 }
     e.ordinary[0].feed(bytes)
 }
-fn Engine.output(e: Engine, id: u32) -> [u8] from { e } { if e.is_native() { e.native[0].client.output(id) } else { e.ordinary[0].output() } }
-fn Engine.sent(mut e: Engine, id: u32, n: u64) { if e.is_native() { e.native[0].client.wrote(id, n) } else { e.ordinary[0].sent(n) } }
+fn Engine.output(e: Engine, id: u32) -> [u8] from { e } { if e.is_native() { e.native[0].client.output(id) } else if id == e.line { e.ordinary[0].output() } else { "" } }
+fn Engine.sent(mut e: Engine, id: u32, n: u64) { if e.is_native() { e.native[0].client.wrote(id, n) } else if id == e.line { e.ordinary[0].sent(n) } }
 /// Something may be ready that [[Engine.output]] does not have before the next [[Engine.next]].
 fn Engine.is_stirred(e: Engine) -> bool { e.is_native() && e.native[0].stirred }
 fn Engine.connected(mut e: Engine, id: u32) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.connected(id, now()) } }
@@ -127,7 +131,7 @@ fn Engine.tick(mut e: Engine, name: str) needs { bssh.os.Os, crypto.Sys } fails 
 fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if e.is_native() {
         let got = e.native[0].next(name)?
-        if e.is_native() && !e.native[0].is_foreign { return move got }
+        if e.is_native() && e.native[0].foreign is .None { return move got }
         e.turn_ordinary()?
     }
     while true {

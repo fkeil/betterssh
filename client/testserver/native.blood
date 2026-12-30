@@ -16,10 +16,19 @@ struct Task {
     terminal: bool = false
     input: std.bytes.Bytes
     input_over: bool = false
+    /// Said as soon as there is room, before anything else on this channel.
+    said_open: bool = false
+    /// Nothing can be opened.
+    refused: bool = false
+    /// Input that was dealt with and not given back yet.
+    owed: u32 = 0
+    /// The client has closed it.
+    left: bool = false
     /// What the client takes now.
     credit: u64
     said_exit: bool = false
     said_eof: bool = false
+    said_close: bool = false
     done: bool = false
 }
 linear struct Life {
@@ -310,13 +319,10 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
             t.pid = ssh2drive.os.Os.spawn(std.bytes.of_str(line), if t.terminal { 1 } else { 0 }, cols, rows, mut fds)
             t.fds = fds
             v.lives[k].tasks.push(move t)
-            let _ = v.lives[k].s.send(ch, .OpenOk { window: WINDOW })
         }
         .OpenTcp { window, port, .. } => {
             let fd = ssh2drive.os.Os.connect(port.to_u32())
-            if fd < 0 { let _ = v.lives[k].s.send(ch, .OpenFail { reason: 2, text: "nobody\x1b[2J there" }); return }
-            v.lives[k].tasks.push(Task { ch, fds: [fd, ssh2drive.os.Os.dup(fd), -1], input: std.bytes.Bytes.new(), credit: window.to_u64() })
-            let _ = v.lives[k].s.send(ch, .OpenOk { window: WINDOW })
+            v.lives[k].tasks.push(Task { ch, fds: [fd, if fd < 0 { -1 } else { ssh2drive.os.Os.dup(fd) }, -1], refused: fd < 0, input: std.bytes.Bytes.new(), credit: window.to_u64() })
         }
         _ => {
             let .Some(i) = at else { return }
@@ -329,8 +335,8 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
                     let t = v.lives[k].tasks[i].clone()
                     if t.pid > 0 { ssh2drive.os.Os.kill(t.pid, 1) }
                     for fd in t.fds { bssh.os.Os.close(fd) }
-                    if !t.said_eof { let _ = v.lives[k].s.send(ch, .Close) }
-                    v.lives[k].tasks[i].done = true
+                    v.lives[k].tasks[i].fds = [-1i32; 3]
+                    v.lives[k].tasks[i].left = true
                 }
                 _ => {}
             }
@@ -341,12 +347,12 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
 fn Srv.misbehave(mut v: Srv, k: u64, ch: u32, now: u64) -> bool needs { crypto.Sys } {
     let s: view str = v.setup.bad
     let ok = native.ChannelMsg.OpenOk { window: WINDOW }
-    let big = Vec.filled<u8>(32768, 'x')
     match s {
+        // No answer at all.
+        "silent" => {}
         "refuse" => { let _ = v.lives[k].s.send(ch, .OpenFail { reason: 1, text: "no\x1b[2J" }) }
         "early" => { let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "before the answer" }) }
         "other" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch + 7, .Data { stderr: false, bytes: "for nobody" }) }
-        "flood" => { let _ = v.lives[k].s.send(ch, ok); for _ in 0..65u32 { let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: big }) } }
         "window" => { let _ = v.lives[k].s.send(ch, ok); for _ in 0..3u32 { let _ = v.lives[k].s.send(ch, .Window { add: 0x7fff_ffff }) } }
         "after" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, .Eof); let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "after the end" }) }
         "twice" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, ok) }
@@ -371,7 +377,17 @@ fn Srv.misbehave(mut v: Srv, k: u64, ch: u32, now: u64) -> bool needs { crypto.S
 
 /// Moves data between the channel and what is behind it.
 priv fn work(mut s: native.session.ServerSession, mut t: Task) needs { bssh.os.Os, ssh2drive.os.Os } {
-    if t.done || t.said_eof { return }
+    if !t.said_open {
+        if t.refused { t.done = s.send(t.ch, .OpenFail { reason: 2, text: "nobody\x1b[2J there" }); return }
+        t.said_open = s.send(t.ch, .OpenOk { window: WINDOW })
+        if !t.said_open { return }
+    }
+    if t.left {
+        if !t.said_close { t.said_close = s.send(t.ch, .Close) }
+        t.done = t.said_close
+        return
+    }
+    if t.said_close { return }
     if t.fds[0] >= 0 {
         let n: u64 = 0
         while t.input.len() > 0 {
@@ -381,16 +397,17 @@ priv fn work(mut s: native.session.ServerSession, mut t: Task) needs { bssh.os.O
             t.input.consume(r.to_u64())
             n += r.to_u64()
         }
-        if n > 0 { let _ = s.send(t.ch, .Window { add: n.to_u32() }) }
+        t.owed += n.to_u32()
         if t.input_over && t.input.len() == 0 && !t.terminal && t.fds[0] >= 0 {
             if t.pid == 0 { bssh.os.Os.shut(t.fds[0]) }
             bssh.os.Os.close(t.fds[0])
             t.fds[0] = -1
         }
     } else if t.input.len() > 0 {
-        let _ = s.send(t.ch, .Window { add: t.input.len().to_u32() })
+        t.owed += t.input.len().to_u32()
         t.input.clear()
     }
+    if t.owed > 0 && s.send(t.ch, .Window { add: t.owed }) { t.owed = 0 }
     let buf = Vec.filled<u8>(32768, 0)
     for which in 1u64..3 {
         while t.fds[which] >= 0 {
@@ -412,9 +429,10 @@ priv fn work(mut s: native.session.ServerSession, mut t: Task) needs { bssh.os.O
         t.said_exit = true
         t.pid = -1
     }
+    if !t.said_eof { t.said_eof = s.send(t.ch, .Eof) }
+    // The other direction of a connection may still be in use. The rest is over with the client's answer.
     if t.pid == 0 && !(t.input_over && t.fds[0] < 0) { return }
-    // The rest is over with the client's answer.
-    if s.send(t.ch, .Eof) && s.send(t.ch, .Close) { t.said_eof = true }
+    if t.said_eof { t.said_close = s.send(t.ch, .Close) }
 }
 
 fn Srv.wait(mut v: Srv, listener: i32) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
@@ -436,7 +454,7 @@ fn Srv.wait(mut v: Srv, listener: i32) needs { bssh.os.Os, ssh2drive.os.Os, cryp
     for k in 0..v.lives.len_linear() {
         if v.lives[k].s.deadline() is .Some(t) { end = std.num.min(end, t) }
         for t in v.lives[k].tasks {
-            if t.said_eof { continue }
+            if t.said_close { continue }
             if t.fds[0] >= 0 && t.input.len() > 0 { fds.push(t.fds[0]); events.push(bssh.os.WRITE) }
             for w in 1u64..3 { if t.fds[w] >= 0 && t.credit > 0 && v.lives[k].s.send_room() > 0 { fds.push(t.fds[w]); events.push(bssh.os.READ) } }
             // A process that has closed its output is about to end.

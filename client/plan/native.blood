@@ -22,11 +22,11 @@ priv fn host_ids(algs: Vec<keys.SigAlg>) -> Vec<u8> {
 
 pub fn reason_of(code: native.Code) -> str {
     match code {
-        .Normal => "the server ended it", .Detached => "the session was left running", .ProtocolError => "this side broke the rules of the protocol, says the server",
+        .Normal => "the server ended it", .Detached => "the session was left running", .ProtocolError => "one side broke the rules of the protocol",
         .BadMac => "a packet was damaged or forged", .UnsupportedVersion => "no common version of bssh's own protocol", .NoCommonAlgorithm => "no common algorithm",
         .HandshakeFailed => "the secure connection could not be made", .Deadline => "it took too long", .Busy => "the server is busy", .AuthLimit => "too many authentication failures",
         .AccessRevoked => "the access was revoked", .Superseded => "another connection took its place", .ResumeStateLost => "client and server disagree about the session",
-        .KeepAliveTimeout => "the server heard nothing any more", .TakenOver => "another client has the session", .ServerShutdown => "the server was shut down",
+        .KeepAliveTimeout => "one side heard nothing any more from the other", .TakenOver => "another client has the session", .ServerShutdown => "the server was shut down",
         .AdminKill => "the administrator ended the session", .InternalError => "an internal error of the server",
     }
 }

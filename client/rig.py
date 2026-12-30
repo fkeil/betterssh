@@ -5,7 +5,7 @@ temporary directory is read or changed. KEEP=DIR keeps the directory, BUILT=yes 
 import sys
 
 sys.dont_write_bytecode = True
-import base64, concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, pwd, queue, re, resource, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
+import base64, concurrent.futures, contextlib, fcntl, hashlib, itertools, os, pathlib, pwd, queue, re, resource, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
 import termios, threading, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -413,7 +413,8 @@ def main(setup):
                 return f, shorter(f"{type(e).__name__}: {e}"), time.time() - begun
 
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
-            for f, wrong, took in pool.map(attempt, [f for f in cases if only.search(f.__name__)]):
+            for done in concurrent.futures.as_completed([pool.submit(attempt, f) for f in cases if only.search(f.__name__)]):
+                f, wrong, took = done.result()
                 print(f"{'FAIL' if wrong else 'ok  '} {f.__name__.replace('_', ' ')} ({took:.1f} s)" + (f"\n     {wrong}" if wrong else ""), flush=True)
                 failed += bool(wrong)
         if only.pattern == ".":

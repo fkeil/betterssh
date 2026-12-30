@@ -93,7 +93,8 @@ fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys,
                 info_verbose("The connection to $name is lost. Reconnecting.")
             }
             .Resumed => { w.warned = false; info_verbose("The connection to $name is back.") }
-            .SessionLost => fail passing("The connection to $name was lost, and the server does not have the session any more."),
+            .SessionLost { maybe_started: true } => fail wrong(nobody_knows(name)),
+            .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not have the session any more."),
             other => if i == w.last() { return .Some(move other) } else { w.relay(i, other) },
         }
     }
@@ -352,6 +353,8 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
         if w.hops[i].engine.silent_since() is .None { end = sooner(end, w.hops[i].engine.stalls_at()) }
         for l in w.hops[i].lines {
             end = sooner(end, l.leaves)
+            // Both sides are done with it, and nothing will come that wakes anybody up.
+            if l.ended && l.leaves is .Some(_) && w.hops[i].over is .None { at_once = true }
             if i > 0 { continue }
             end = sooner(end, l.next_at)
             all.push(l.fd)
