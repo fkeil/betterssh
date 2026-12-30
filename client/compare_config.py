@@ -10,6 +10,9 @@ BSSH = os.path.abspath(sys.argv[1])
 # What bssh prints from its own lists, or on purpose differently.
 OWN = {"ciphers", "macs", "kexalgorithms", "hostkeyalgorithms", "pubkeyacceptedalgorithms", "requiredrsasize"}
 
+# Every file that a pattern finds adds one line of its own.
+SETS = ["*", "?", "[a-c]", "[!a-c]", "[^a-c]", "[ac]", "[]a]", "[!]a]", "[a-]", "[a", "[", "\\[a", "\\a", "\\*", "a\\*", "a*", "[*]", "[[:digit:]]", "[[:alpha:]]", "[![:alnum:]]", "[[:punct:]]", "[[:x:]]", ".*", ".h", "[.]h", "\\.h", "?h", "[c-a]", "[\\]]", "[\\a-b]", "ü", "?x", "[ä-ü]", "a[b*]c", "a[*b]", "[a-c][b]", "a/b", "../*", "..", "\\"]
+
 SAME = [
     # Hosts, users, ports
     ("", "foo"), ("", "me@foo"), ("", "ssh://me@foo:2222"), ("", "ssh://foo/"), ("", "ssh://a%20b@h:5"), ("", "me@x@foo"), ("", "FOO"), ("", "::1"),
@@ -41,6 +44,7 @@ SAME = [
     ("Include sub/*.conf\nPort 9", "foo"), ("Include @DIR/sub/one.conf\nPort 9", "foo"), ("Host bar\nInclude @DIR/sub/one.conf\nHost foo\nPort 9", "foo"), ("Host foo\nInclude @DIR/sub/match.conf\nUser after", "foo"),
     ("Include @DIR/sub/*.conf\nUser z", "foo"), ("Include @DIR/nothing @DIR/sub/two.conf", "foo"), ("Include @DIR/loop.conf", "foo"), ("Include ${TEST_DIR}/sub/one.conf", "foo"), ("Include @DIR/open.conf\nPort 9", "foo"),
     ("Include @DIR/sub/t??.conf", "foo"), ("Include", "foo"), ("Host bar\nInclude @DIR/sub/match.conf", "foo"), ("Include @DIR/sub/%h.conf", "one"),
+    *[(f"Include @DIR/set/{p}", "foo") for p in (*SETS, "[b-c]*", "**", "")], ("Include @DIR/s[t-v]b/one.conf", "foo"), ("Include @DIR/s\\ub/one.conf", "foo"), ("Include @DIR/s?t/[ab]", "foo"),
     # Forwards and jumps
     ("LocalForward 80 a:90\nLocalForward *:80 [::1]:90\nLocalForward [::1]:5 a:1\nLocalForward localhost:6 a:1", "foo"), ("", "-L 1:h:2 -L x:1:h:2 -L :1:h:2 foo -L [::1]:1:[::2]:2"), ("", "-L 1:h foo"), ("", "-L 0:h:1 foo"),
     ("", "-L 1:h:0 foo"), ("", "-L 1:h:x foo"), ("", "-L 1:h:2:3:4 foo"), ("LocalForward 1 a:1\nClearAllForwardings yes", "foo"), ("LocalForward 1:a:2", "foo"),
@@ -89,6 +93,8 @@ root = tempfile.TemporaryDirectory(prefix="bssh-config-")
 base = root.name
 os.makedirs(base + "/sub")
 files = {"sub/one.conf": "Port 1\nUser one\n", "sub/two.conf": "User two\nIdentityFile two\n", "sub/match.conf": "Match host nothing\nPort 5\n", "loop.conf": f"Include {base}/loop.conf\n", "open.conf": "Port 2\n"}
+os.makedirs(base + "/set")
+files |= {f"set/{name}": f"IdentityFile set{n}\n" for n, name in enumerate(("a", "b", "c", "d", "-", "]", "[", "[a", "*", "a*", "ab", "5", ".h", "ü", "üx", "x", "!", "abc", "a*c", "\\", "\\a", "Z"))}
 for name, text in files.items():
     with open(f"{base}/{name}", "w") as f: f.write(text)
     os.chmod(f"{base}/{name}", 0o666 if name == "open.conf" else 0o600)

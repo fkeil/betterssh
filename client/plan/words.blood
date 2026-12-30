@@ -133,6 +133,76 @@ pub fn fits_pattern(text: [u8], pattern: [u8]) -> bool {
     while p < pattern.len() && pattern[p] == '*' { p += 1 }
     p == pattern.len()
 }
+/// The pattern of a file name as OpenSSH's own `glob` reads it, byte by byte: besides `*` and `?` a set as `[a-m]`, `[!xy]` or `[[:digit:]]`,
+/// and `\` in front of a character that means itself.
+pub fn fits_file(name: str, pattern: str) -> bool {
+    // A dot at the start is never found by accident.
+    if name.starts_with(".") && !pattern.starts_with(".") && !pattern.starts_with("\\.") { return false }
+    let n: [u8] = name
+    let p: [u8] = pattern
+    let i: u64 = 0
+    let at: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while i < n.len() {
+        let next = at
+        if at < p.len() && p[at] == '*' { at += 1; star = .Some(at); retry = i }
+            else if at < p.len() && fits_one(n[i], p, mut next) { i += 1; at = next }
+            else {
+                let .Some(s) = star else { return false }
+                retry += 1
+                i = retry
+                at = s
+            }
+    }
+    while at < p.len() && p[at] == '*' { at += 1 }
+    at == p.len()
+}
+pub fn is_file_pattern(s: str) -> bool { s.contains("*") || s.contains("?") || s.contains("[") || s.contains("\\") }
+/// Whether the byte fits what stands at `at`, which moves on.
+priv fn fits_one(c: u8, p: [u8], mut at: u64) -> bool {
+    let first = p[at]
+    at += 1
+    if first == '?' { return true }
+    if first == '\\' && at < p.len() { at += 1; return p[at - 1] == c }
+    if first != '[' { return first == c }
+    let i = at
+    let negated = i < p.len() && p[i] == '!'
+    if negated { i += 1 }
+    let start = i
+    let found = false
+    // The first character of a set may be the closing bracket.
+    while i < p.len() && (p[i] != ']' || i == start) {
+        if p[i] == '[' && i + 1 < p.len() && p[i + 1] == ':' {
+            let end = i + 2
+            while end + 1 < p.len() && (p[end] != ':' || p[end + 1] != ']') { end += 1 }
+            if end + 1 < p.len() { if is_of_class(c, p[i + 2..end]) { found = true }; i = end + 2; continue }
+        }
+        let low = set_letter(p, mut i)
+        let high = low
+        if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' { i += 1; high = set_letter(p, mut i) }
+        if low <= c && c <= high { found = true }
+    }
+    // Without an end it is an ordinary character.
+    if i >= p.len() { return c == '[' }
+    at = i + 1
+    found != negated
+}
+priv fn set_letter(p: [u8], mut i: u64) -> u8 {
+    if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+    i += 1
+    p[i - 1]
+}
+priv fn is_of_class(c: u8, class: [u8]) -> bool {
+    let digit = c >= '0' && c <= '9'
+    let upper = c >= 'A' && c <= 'Z'
+    let lower = c >= 'a' && c <= 'z'
+    match std.text.from_utf8_lossy(class) {
+        "digit" => digit, "upper" => upper, "lower" => lower, "alpha" => upper || lower, "alnum" => digit || upper || lower,
+        "xdigit" => digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'), "space" => c == ' ' || (c >= 9 && c <= 13), "blank" => c == ' ' || c == 9,
+        "punct" => c > ' ' && c < 0x7f && !digit && !upper && !lower, _ => false,
+    }
+}
 /// A comma-separated list of patterns. One match with `!` in front rules everything out.
 pub fn fits_list(text: str, list: str) -> bool {
     let found = false
