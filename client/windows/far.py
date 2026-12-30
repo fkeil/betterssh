@@ -10,6 +10,8 @@ THERE = os.environ.get("FAR_THERE", "C:/Users/bssh/AppData/Local/Temp")
 here, home = os.environ["FAR_DIR"], pathlib.Path(os.environ["BSSH_TEST_HOME"])
 there = f"{THERE}/{os.path.basename(here)}"
 CACHE = (".cache/bssh/", "AppData/Local/bssh/")
+# What the console itself says at the start and the end.
+OWN = re.compile(rb"\x1b\[\?9001[hl]\x1b\[\?1004[hl]|\x1b\[\?25l\x1b\[2J\x1b\[m\x1b\[H|\x1b\]0;[^\x07]*\.exe *\x07(\x1b\[\?25h)?")
 s = None
 
 
@@ -58,6 +60,8 @@ def split(args):
             parts.append(args[i])
             i += 1
         value = parts[-1] if len(parts) > 1 else a[2:]
+        if a[1] == "J":
+            parts[-1] = re.sub(r"(^-J|^|,)(ssh://)?(?=[\w.]+(:|,|$))", rf"\g<1>\g<2>{os.environ['USER']}@", parts[-1])
         files += re.findall(re.escape(here) + r"/[^\s:=]+", value)
         if a[1] == "p":
             ports.add(int(value))
@@ -69,14 +73,31 @@ def split(args):
     return out, files, ports, own
 
 
+def carry(a, b):
+    with contextlib.suppress(OSError):
+        while data := a.recv(65536):
+            b.sendall(data)
+        b.shutdown(socket.SHUT_WR)
+
+
+def bridge(path):
+    """The port of an agent with this socket."""
+    l = socket.create_server(("127.0.0.1", 0))
+
+    def run():
+        while True:
+            a, _ = l.accept()
+            b = socket.socket(socket.AF_UNIX)
+            b.connect(path)
+            for x in ((a, b), (b, a)):
+                threading.Thread(target=carry, args=x, daemon=True).start()
+
+    threading.Thread(target=run, daemon=True).start()
+    return l.getsockname()[1]
+
+
 def forward(port):
     """A port that bssh.exe listens at there can be reached here."""
-    def carry(a, b):
-        with contextlib.suppress(OSError):
-            while data := a.recv(65536):
-                b.sendall(data)
-            b.shutdown(socket.SHUT_WR)
-
     def dial():
         c = connect()
         ask(c, {"dial": port})
@@ -131,8 +152,17 @@ def main():
     env["BSSH_TEST_HOME"] = f"{there}/{home.name}"
     env.setdefault("SSH_AUTH_SOCK", "//./pipe/no-agent-in-tests")
     what = {"home": env["BSSH_TEST_HOME"], "files": files, "env": env, "tty": is_tty, "rows": rows, "cols": cols, "ports": sorted(p for p in ports if p > 1), "args": [os.environ.get("FAR_EXE", "C:/b/out/bssh-x64.exe"), *args]}
+    for sock in [env["SSH_AUTH_SOCK"], *re.findall(r"IdentityAgent=(\S+)", " ".join(sys.argv))]:
+        if os.path.exists(sock):
+            pipe = f"bssh-test-{os.getpid()}"
+            what["agent"] = {"pipe": pipe, "port": bridge(sock)}
+            env["SSH_AUTH_SOCK"] = f"//./pipe/{pipe}"
+            what["args"] = [a.replace(sock.replace(here, there), env["SSH_AUTH_SOCK"]) for a in what["args"]]
+            break
     if "FAR_LINE" in os.environ:
+        what["cwd"] = f"{there}/{home.name}"
         what["line"] = os.environ["FAR_LINE"].replace(here, there)
+    sent = {f["path"]: f["data"] for f in files}
     s = connect()
     ask(s, what)
     for p in own:
@@ -146,6 +176,7 @@ def main():
 
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, stop)
+    signal.signal(signal.SIGUSR1, lambda *_: give(b"m"))
     if is_tty:
         tty.setraw(0)
         signal.signal(signal.SIGWINCH, lambda *_: give(b"r", struct.pack("<hh", *reversed(size()))))
@@ -168,7 +199,7 @@ def main():
                     for a, b in names:
                         data = data.replace(a, b)
                 if is_tty:  # How the console writes a blank at the end of a line.
-                    data = data.replace(b"\x1b[1C", b" ")
+                    data = OWN.sub(b"", data.replace(b"\x1b[1C", b" "))
                 try:
                     while data:
                         data = data[os.write(1 if kind == b"o" else 2, data):]
@@ -181,12 +212,16 @@ def main():
                 for f in json.loads(data):
                     path = home / f["path"].split(f"/{home.name}/", 1)[1].replace(CACHE[1], CACHE[0])
                     data = base64.b64decode(f["data"])
-                    if not path.exists() or path.read_bytes() != data:
+                    if f["data"] != sent.get(f["path"]):  # Another program may have changed the one here meanwhile.
                         for d in reversed(path.relative_to(home).parents):
                             (home / d).mkdir(mode=0o700, exist_ok=True)
                         path.write_bytes(data)
+            if kind == b"m":  # The settings of the console, in answer to SIGUSR1.
+                pathlib.Path(os.environ["FAR_NOTES"]).write_text(data.decode())
             if kind == b"x":
-                code = struct.unpack("<I", data)[0]
+                code, took = struct.unpack("<II", data)
+                if "FAR_NOTES" in os.environ:  # How many ms the program went on after a signal.
+                    pathlib.Path(os.environ["FAR_NOTES"]).write_text(str(took))
                 break
     finally:
         if is_tty:

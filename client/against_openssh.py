@@ -482,6 +482,27 @@ def signals_and_lost_connections():
     has(t.end(255), "Connection closed by [127.0.0.1]:")
 
 
+@case
+def what_a_dead_connection_leaves():
+    """Modes that a program there had switched on are switched off when it can no longer do that, and only then."""
+    on = "printf '\\033[?1002h\\033[?1006h\\033[?2004h\\033[?1049h\\033[?25lgo'; "
+    off = "\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?25h"
+    net = Net(int(plain))
+    home = new_home([net.port, plain])
+    for end in ("cut", "escape", "signal"):
+        t = Terminal(home, "-p", net.port, "127.0.0.1", "-t", on + "sleep 20").expect("go")
+        {"cut": net.cut, "escape": lambda: t.send("\r~."), "signal": t.p.terminate}[end]()
+        equal(t.end(255).split("go")[1].count(off), 1, end)
+    # A title or something to copy that was cut off would swallow all that follows.
+    t = Terminal(home, "-p", net.port, "127.0.0.1", "-t", "printf 'go\\033]52;c;AAAA'; sleep 20").expect("AAAA")
+    net.cut()
+    equal(t.end(255).split("AAAA")[1][0], "\x18")
+    # The program came to its own end, and may have meant it.
+    equal("\x1b" in Terminal(home, "-p", plain, "127.0.0.1", "-t", on + "exit 3").end(3).split("go")[1], False)
+    out, _, _ = run(home, "-tt", "-p", plain, "127.0.0.1", on + "kill -9 $$")
+    equal(out.split("go")[1], "", "a file")
+
+
 def through(c, port):
     with socket.create_connection(("127.0.0.1", port)) as d:
         while True:

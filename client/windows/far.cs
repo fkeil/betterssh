@@ -1,6 +1,6 @@
 // Runs in the Windows VM for far.py: starts programs there, at a pseudo console or with pipes, and carries bytes between them and the test on
 // the other side. One connection for each program. Listens on the VM's loopback only, and ends with the connection that started it.
-using System; using System.Collections.Concurrent; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Linq; using System.Net; using System.Net.Sockets;
+using System; using System.Collections.Concurrent; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.IO.Pipes; using System.Linq; using System.Net; using System.Net.Sockets;
 using System.Runtime.InteropServices; using System.Security.AccessControl; using System.Security.Principal; using System.Text; using System.Text.Json; using System.Threading; using Microsoft.Win32.SafeHandles;
 
 public static class Far {
@@ -22,18 +22,38 @@ public static class Far {
     [DllImport("kernel32")] static extern bool FreeConsole();
     [DllImport("kernel32")] static extern bool AttachConsole(int pid);
     [DllImport("kernel32")] static extern bool SetConsoleCtrlHandler(IntPtr f, bool add);
+    delegate bool Handler(int what);
+    [DllImport("kernel32")] static extern bool SetConsoleCtrlHandler(Handler f, bool add);
+    static readonly Handler stay = _ => true;
     [DllImport("kernel32")] static extern bool GenerateConsoleCtrlEvent(int what, int group);
+
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name, uint access, int share, IntPtr a, int how, int flags, IntPtr b);
+    [DllImport("kernel32")] static extern bool GetConsoleMode(IntPtr h, out int mode);
+    static int Mode(string name) { var h = CreateFileW(name, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); GetConsoleMode(h, out int m); CloseHandle(h); return m; }
 
     static readonly object consoles = new object();
     static readonly ConcurrentDictionary<int, bool> ways = new();
     static readonly ConcurrentDictionary<string, object> homes = new();
 
     public static void Serve(int port) {
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => { Console.WriteLine(e.ExceptionObject); Console.Out.Flush(); };
         var l = new TcpListener(IPAddress.Loopback, port); l.Start(200);
         Console.WriteLine("ready"); Console.Out.Flush();
         new Thread(() => { while (true) { var c = l.AcceptTcpClient(); c.NoDelay = true; new Thread(() => { try { One(c); } catch (Exception e) { Console.Error.WriteLine(e.Message); } finally { c.Close(); } }) { IsBackground = true }.Start(); } }) { IsBackground = true }.Start();
         while (Console.In.Read() >= 0) { }
         Environment.Exit(0);
+    }
+    // A pipe there for a socket here. Its owner is this user, or the Administrators.
+    static void Agent(string name, int port) {
+        NamedPipeServerStream Make() => new NamedPipeServerStream(name, PipeDirection.InOut, -1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var next = Make();
+        new Thread(() => { while (true) {
+            next.WaitForConnection(); var p = next; next = Make();
+            new Thread(() => { try {
+                using var d = new TcpClient(); d.Connect("10.0.2.2", port); var s = d.GetStream();
+                var t = p.CopyToAsync(s).ContinueWith(_ => d.Client.Shutdown(SocketShutdown.Send)); s.CopyTo(p);
+            } catch (Exception) { } finally { p.Dispose(); } }) { IsBackground = true }.Start();
+        } }) { IsBackground = true }.Start();
     }
     static byte[] Take(Stream s, int n) { var b = new byte[n]; s.ReadExactly(b, 0, n); return b; }
     static void Give(Stream s, char type, byte[] b, int n) { lock (s) { var h = new byte[5]; h[0] = (byte)type; BitConverter.GetBytes(n).CopyTo(h, 1); s.Write(h, 0, 5); s.Write(b, 0, n); } }
@@ -100,6 +120,7 @@ public static class Far {
         string home = ask.GetProperty("home").GetString();
         var gate = homes.GetOrAdd(home, _ => new object());
         lock (gate) Put(home, ask.GetProperty("files"));
+        if (ask.TryGetProperty("agent", out var agent)) Agent(agent.GetProperty("pipe").GetString(), agent.GetProperty("port").GetInt32());
         bool tty = ask.GetProperty("tty").GetBoolean();
         var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) env[(string)e.Key] = (string)e.Value;
@@ -124,16 +145,18 @@ public static class Far {
             foreach (var h in new[] { inR, outW, errW }) SetHandleInformation(h, 1, 1);
             UpdateProcThreadAttribute(start.attributes, 0, (IntPtr)0x20002, held, (IntPtr)(3 * IntPtr.Size), IntPtr.Zero, IntPtr.Zero);
         }
+        Info p;
         var cwd = ask.TryGetProperty("cwd", out var w) ? w.GetString() : home;
-        if (!CreateProcessW(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, !tty, 0x80400 | (tty ? 0 : 0x08000000), block, cwd, ref start, out var p)) throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot start " + line);
+        lock (consoles) { SetConsoleCtrlHandler(IntPtr.Zero, false); // A program inherits that Ctrl-C means nothing to its parent.
+        if (!CreateProcessW(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, !tty, 0x80400 | (tty ? 0 : 0x08000000), block, cwd, ref start, out p)) throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot start " + line); }
         CloseHandle(p.thread); Marshal.FreeHGlobal(block);
         if (!tty) { CloseHandle(inR); CloseHandle(outW); CloseHandle(errW); }
         Thread Pump(IntPtr from, char type) {
-            var t = new Thread(() => { using var f = new FileStream(new SafeFileHandle(from, true), FileAccess.Read, 1); var b = new byte[65536]; try { int n; while ((n = f.Read(b, 0, b.Length)) > 0) Give(s, type, b, n); } catch (IOException) { } }) { IsBackground = true };
+            var t = new Thread(() => { using var f = new FileStream(new SafeFileHandle(from, true), FileAccess.Read, 1); var b = new byte[65536]; try { int n; while ((n = f.Read(b, 0, b.Length)) > 0) Give(s, type, b, n); } catch (Exception) { } }) { IsBackground = true };
             t.Start(); return t;
         }
         var pumps = new List<Thread> { Pump(outR, 'o') }; if (!tty) pumps.Add(Pump(errR, 'e'));
-        bool closed = false; var shut = new object();
+        long stopped = 0; bool closed = false; var shut = new object();
         void Close() { lock (shut) { if (!closed && tty) ClosePseudoConsole(pc); closed = true; } }
         var control = new Thread(() => {
             using var f = new FileStream(new SafeFileHandle(inW, true), FileAccess.Write, 1);
@@ -143,22 +166,23 @@ public static class Far {
                 var h = Take(s, 5); var b = Take(s, BitConverter.ToInt32(h, 1));
                 switch ((char)h[0]) {
                     case 'i': todo.TryAdd(b, 60000); break;
-                    case 'q': if (!tty) todo.Add(new byte[0]); break;
+                    case 'q': if (!tty) todo.TryAdd(new byte[0], 60000); break;
                     case 'r': lock (shut) if (!closed) ResizePseudoConsole(pc, BitConverter.ToInt32(b)); break;
                     case 'k': TerminateProcess(p.process, 137); break;
-                    case 'c': case 'b': lock (consoles) { FreeConsole(); if (AttachConsole(p.pid)) { SetConsoleCtrlHandler(IntPtr.Zero, true); GenerateConsoleCtrlEvent(h[0] == 'c' ? 0 : 1, 0); Thread.Sleep(100); FreeConsole(); } } break;
-                    case 'x': new Thread(Close) { IsBackground = true }.Start(); break;
+                    case 'c': case 'b': stopped = Environment.TickCount64; lock (consoles) { FreeConsole(); if (AttachConsole(p.pid)) { SetConsoleCtrlHandler(stay, true); GenerateConsoleCtrlEvent(h[0] == 'c' ? 0 : 1, 0); Thread.Sleep(100); SetConsoleCtrlHandler(stay, false); FreeConsole(); } } break;
+                    case 'm': string m; lock (consoles) { FreeConsole(); AttachConsole(p.pid); m = $"{Mode("CONIN$"):x} {Mode("CONOUT$"):x}"; FreeConsole(); } Give(s, 'm', Encoding.ASCII.GetBytes(m), m.Length); break;
+                    case 'x': stopped = Environment.TickCount64; new Thread(Close) { IsBackground = true }.Start(); break;
                 }
             } } catch (Exception) { if (WaitForSingleObject(p.process, 0) != 0) TerminateProcess(p.process, 137); todo.CompleteAdding(); }
         }) { IsBackground = true };
         control.Start();
         WaitForSingleObject(p.process, -1);
-        GetExitCodeProcess(p.process, out uint code);
+        GetExitCodeProcess(p.process, out uint code); long took = stopped == 0 ? 0 : Environment.TickCount64 - stopped;
         if (tty) Close();
         foreach (var t in pumps) t.Join(20000);
         byte[] files; lock (gate) files = Back(home);
         Give(s, 'f', files, files.Length);
-        Give(s, 'x', BitConverter.GetBytes(code), 4);
+        Give(s, 'x', BitConverter.GetBytes(code | took << 32), 8);
         control.Join(20000); // The other side has read that, and closed the connection.
         CloseHandle(p.process);
     }

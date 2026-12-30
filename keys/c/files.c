@@ -35,7 +35,7 @@ int32_t bssh_file_acl(void *file, int32_t others) {
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return IO;
     BOOL known = GetTokenInformation(token, TokenUser, &me, sizeof me, &n);
     CloseHandle(token);
-    if (!known || GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &list, NULL, &all) != ERROR_SUCCESS) return IO;
+    if (!known || GetSecurityInfo(file, GetFileType(file) == FILE_TYPE_PIPE ? SE_KERNEL_OBJECT : SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &list, NULL, &all) != ERROR_SUCCESS) return IO;
     if (!owner || !is_one_of_us(owner, me.user.User.Sid)) r = BAD_OWNER;
     else if (others == ANYBODY) {}
     else if (!list) r = BAD_MODE; /* Without a list everybody may do everything. */

@@ -23,7 +23,7 @@ struct flow {
     HANDLE file, busy; /* `busy`: the event of an operation on a pipe */
     BOOL pipe, screen, ends, dropped, started;
     uint8_t *b;
-    size_t at, len;
+    size_t at, len, most;
     int32_t over; /* 0; GONE or FAILED; for a reader 1 is the end */
     CONDITION_VARIABLE moved;
 };
@@ -71,7 +71,7 @@ static void run(LPTHREAD_START_ROUTINE f, void *arg) {
 
 /* Bytes in a buffer. Under `lock`. */
 static size_t put_in(struct flow *f, const uint8_t *b, size_t n) {
-    if (n > ROOM - f->len) n = ROOM - f->len;
+    if (n > f->most - f->len) n = f->most - f->len;
     size_t end = (f->at + f->len) % ROOM, first = n < ROOM - end ? n : ROOM - end;
     memcpy(f->b + end, b, first);
     memcpy(f->b, b + first, n - first);
@@ -91,6 +91,7 @@ static size_t take_out(struct flow *f, uint8_t *to, size_t n) {
 static void set_up(struct flow *f, HANDLE file) {
     memset(f, 0, sizeof *f);
     f->file = file;
+    f->most = ROOM;
     f->pipe = file && GetFileType(file) == FILE_TYPE_PIPE;
     f->busy = CreateEventW(NULL, TRUE, FALSE, NULL);
     f->b = calloc(1, ROOM);
@@ -220,8 +221,8 @@ static void drain(struct flow *f, DWORD ms) {
         ULONGLONG time = GetTickCount64();
         /* Whoever ends the program does not want to wait for a pipe that nobody reads. */
         if (ms != INFINITE && time >= end) break;
-        SleepConditionVariableCS(&f->moved, &lock, ended ? 100 : 1000);
-        if (ended && ms == INFINITE) { ms = 1000; end = time + ms; }
+        SleepConditionVariableCS(&f->moved, &lock, 100);
+        if (ended && ms == INFINITE) { ms = 200; end = time + ms; }
     }
     LeaveCriticalSection(&lock);
 }
@@ -264,7 +265,7 @@ static BOOL edit_line(WCHAR c) {
         echo("\r\n");
         line[line_len] = '\n';
         put_in(&typed, line, line_len + 1);
-    } else if (c == 0x1a && line_len == 0) {
+    } else if ((c == 0x1a || c == 4) && line_len == 0) {
         echo("\r\n");
         typed.over = 1;
     } else {
@@ -286,12 +287,13 @@ static BOOL edit_line(WCHAR c) {
 static BOOL types(const KEY_EVENT_RECORD *k) {
     if (!k->bKeyDown) return k->wVirtualKeyCode == VK_MENU && k->uChar.UnicodeChar != 0;
     if (k->uChar.UnicodeChar != 0) return TRUE;
-    /* Ctrl-Space and Ctrl-@: a 0 without a key, which the console makes for programs that want sequences, or the key itself. */
-    return raw && ((k->wVirtualKeyCode == 0 && k->wVirtualScanCode == 0) || (k->wVirtualKeyCode == VK_SPACE && (k->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED))));
+    /* Ctrl-Space sends a 0. The console says that with the key that this keyboard has for it, which is mostly the 2. Other keys without a
+       character are Shift and the like. */
+    return raw && (k->wVirtualKeyCode == 0 || ((k->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && (k->wVirtualKeyCode == VK_SPACE || k->wVirtualKeyCode == LOBYTE(VkKeyScanW(0)))));
 }
 static DWORD WINAPI read_keys(void *arg) {
     HANDLE both[2] = {told, keyboard};
-    INPUT_RECORD r;
+    static INPUT_RECORD all[512];
     (void)arg;
     EnterCriticalSection(&lock);
     for (;;) {
@@ -303,16 +305,19 @@ static DWORD WINAPI read_keys(void *arg) {
         for (;;) {
             DWORD n = 0;
             reads = raw ? typed.len < ROOM / 2 : wanted && typed.len == 0 && typed.over == 0;
-            if (!reads || !GetNumberOfConsoleInputEvents(keyboard, &n) || n == 0 || !ReadConsoleInputW(keyboard, &r, 1, &n) || n == 0) break;
-            if (r.EventType == WINDOW_BUFFER_SIZE_EVENT) rouse();
-            if (r.EventType != KEY_EVENT || !types(&r.Event.KeyEvent)) continue;
-            WCHAR c = r.Event.KeyEvent.uChar.UnicodeChar;
-            for (int i = r.Event.KeyEvent.wRepeatCount > 1 ? r.Event.KeyEvent.wRepeatCount : 1; i > 0; i--) {
-                if (raw) add_text(c, add_raw);
-                else if (edit_line(c)) { wanted = FALSE; break; }
+            /* What follows a line stays where it is. */
+            if (!reads || !GetNumberOfConsoleInputEvents(keyboard, &n) || n == 0 || !ReadConsoleInputW(keyboard, all, raw ? 512 : 1, &n)) break;
+            for (DWORD at = 0; at < n; at++) {
+                const KEY_EVENT_RECORD *k = &all[at].Event.KeyEvent;
+                if (all[at].EventType == WINDOW_BUFFER_SIZE_EVENT) rouse();
+                if (all[at].EventType != KEY_EVENT || !types(k)) continue;
+                for (int i = k->wRepeatCount > 1 ? k->wRepeatCount : 1; i > 0; i--) {
+                    if (raw) add_text(k->uChar.UnicodeChar, add_raw);
+                    else if (edit_line(k->uChar.UnicodeChar)) { wanted = FALSE; break; }
+                }
             }
         }
-        SecureZeroMemory(&r, sizeof r);
+        SecureZeroMemory(all, sizeof all);
         if (typed.len > 0 || typed.over) rouse();
     }
 }
@@ -323,6 +328,7 @@ static struct flow *the_screen(void) {
     if (!GetConsoleMode(h, &screen_was)) { CloseHandle(h); return NULL; }
     screen = new_flow(h);
     screen->screen = screen->started = TRUE;
+    screen->most = 16384; /* A console is slow, and whoever ends bssh should not have to see all that is waiting here. */
     run(write_all, screen);
     /* Colours and the like, whoever they come from. */
     screen_changed = SetConsoleMode(h, screen_was | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
@@ -581,7 +587,7 @@ static int32_t ready(int32_t fd, int32_t events) {
     struct place *p = place_of(fd);
     int32_t r = 0;
     if ((events & 1) && p->in && (p->in->len > 0 || p->in->over)) r |= 1;
-    if ((events & 2) && p->out && (p->out->len < ROOM || p->out->over)) r |= 2;
+    if ((events & 2) && p->out && (p->out->len < p->out->most || p->out->over)) r |= 2;
     return r;
 }
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) {

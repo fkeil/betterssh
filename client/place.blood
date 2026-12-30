@@ -36,7 +36,10 @@ priv fn find_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
     [f for f in move found if is_file(f)]
 }
 
-priv fn is_file(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind != .Dir } catch { _ => false } }
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match s { .Some(s) => s.kind != .Dir, .None => false }
+}
 
 /// The home is that of the account, as in OpenSSH. `$HOME` may be another user's, for example after `sudo`, and root would trust and change
 /// what is in it.
