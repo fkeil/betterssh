@@ -14,6 +14,7 @@ priv fn checker_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, k
         }
         .Password { user, .. } => check_password_door(s, user),
         .Policy { user } => which_dialog(s, user),
+        .Needed { user, by_key } => server.rules.Msg.Dialogue { code: is_needed_now(s, user, by_key), offer: false, known: true },
         .Again { user, alg, blob, stamp, attach, bare } => {
             let o = Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }
             let again = check_again(s, from, address, o, stamp, bare)

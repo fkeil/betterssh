@@ -99,6 +99,13 @@ fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
     h.lives.push(Life { held, steady: l.steady, line: l.line, pass, papers: Papers { ticket: l.ticket.clone() }, since: now, address: l.address.clone(), port: l.port })
     h.links[i].steady = -1
 }
+/// When something is due for it without a word from anybody.
+fn Life.is_due(v: Life) -> u64 {
+    let next = v.thinks_until()
+    if v.child >= 0 { next = std.num.min(next, v.child_until) }
+    if v.papers.seed.len() > 0 { next = std.num.min(next, v.papers.until) }
+    next
+}
 /// The session is over, or can no longer be believed. In that case it goes on on the connection it has, as without a helper.
 fn Helper.bury(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     if h.lives[k].steady < 0 { return }
@@ -251,27 +258,38 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
             let .Some(ask) = native.ResumeAsk.unpack(asked.content() ?? "") else { return false }
             let .Some(current) = h.lives[k].current else { return false }
             if !verdict.is_about(ask, current) { return false }
-            if h.lives[k].pass.is_too_old(h.s.settings, now) {
-                // The terminals stay, and a new login can attach to them (auth.md A13).
-                log("resume of session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.links[i].address} port ${h.links[i].port} declined: its login is older than MfaMaxAge")
-                h.lives[k].asking = .None
-                h.lives[k].current = .None
-                if !h.decline(i) { h.drop(i) }
-                if !tell_parcel(h.lives[k].steady, native.Decision.TooOld.pack()) { return false }
-                h.next_turn(k, now)
+            if h.lives[k].pass.is_too_old(h.s.settings, now) { return h.too_old(i, k, now) }
+            if h.lives[k].pass.is_past(h.s.settings, now) {
+                // It has shown none, which is only good for as long as none is needed.
+                h.ask_about(i, .Needed { user: h.lives[k].held.user.clone(), by_key: h.lives[k].pass.key.len() > 0 }, now)
                 return true
             }
-            if h.lives[k].pass.key.len() == 0 { return h.go_on(i, k, now) }
-            // Whether the key's line is still the same, seen from the new address.
-            let what: server.rules.Msg = .Key { user: h.lives[k].held.user.clone(), alg: h.lives[k].pass.alg.clone(), blob: h.lives[k].pass.key.clone(), message: [], signature: [] }
-            let packed = what.pack()
-            h.links[i].step = .Lines
-            if !h.ask_checker(i, .Lines, packed, now) { h.drop(i) }
-            return true
+            return h.look_at_line(i, k, now)
         }
     }
     h.next_turn(k, now)
     true
+}
+/// A resume that the login is too old for. The terminals stay, and a new login can attach to them (auth.md A13).
+fn Helper.too_old(mut h: Helper, i: u64, k: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    log("resume of session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.links[i].address} port ${h.links[i].port} declined: its login is older than MfaMaxAge")
+    h.lives[k].asking = .None
+    h.lives[k].current = .None
+    if !h.decline(i) { h.drop(i) }
+    if !tell_parcel(h.lives[k].steady, native.Decision.TooOld.pack()) { return false }
+    h.next_turn(k, now)
+    true
+}
+/// Whether the key's line is still the same, seen from the new address.
+fn Helper.look_at_line(mut h: Helper, i: u64, k: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.lives[k].pass.key.len() == 0 { return h.go_on(i, k, now) }
+    h.ask_about(i, .Key { user: h.lives[k].held.user.clone(), alg: h.lives[k].pass.alg.clone(), blob: h.lives[k].pass.key.clone(), message: [], signature: [] }, now)
+    true
+}
+fn Helper.ask_about(mut h: Helper, i: u64, what: server.rules.Msg, now: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let packed = what.pack()
+    h.links[i].step = .Lines
+    if !h.ask_checker(i, .Lines, packed, now) { h.drop(i) }
 }
 /// The connection whose question was good is gone, so the session hears a no that changes nothing for it.
 fn Helper.forget_question(mut h: Helper, k: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
@@ -280,10 +298,14 @@ fn Helper.forget_question(mut h: Helper, k: u64, now: u64) -> bool needs { serve
     h.next_turn(k, now)
     true
 }
-/// The checker has read the account's key files for a resume. A key that is not there any more is a matter for the last checks,
-/// which end the session (protocol.md 8.3).
+/// The checker has read the account's key files for a resume, or has looked before that whether a second factor is needed by now. A
+/// key that is not there any more is a matter for the last checks, which end the session (protocol.md 8.3).
 fn Helper.on_lines(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(k) = h.life_of(h.links[i].life) else { return h.decline(i) }
+    if m is .Dialogue { code, .. } {
+        if !(if code { h.too_old(i, k, now) } else { h.look_at_line(i, k, now) }) { h.bury(k) }
+        return true
+    }
     let same = match m { .Allowed { line, .. } => hash_of(line) == h.lives[k].pass.line, .Denied { .. } => true, _ => return false }
     if !same {
         log("resume of ${h.lives[k].held.user} from ${h.links[i].address} port ${h.links[i].port} declined: the key's options have changed")
@@ -323,6 +345,7 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
     let now = server.os.Os.ms()
     let none: [i32; 0] = []
     if h.lives[k].steady < 0 { return true }
+    if now >= h.lives[k].papers.until { h.lives[k].papers.forget_seed() }
     if h.lives[k].child >= 0 {
         // Its end, or a word that it does not have now.
         if by.other && h.lives[k].has_to_wait() { return false }
@@ -396,7 +419,7 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
             .Yes => {}
             .After(old) => h.give_way(old),
             .No => {
-                h.lives[k].refused += 1
+                h.lives[k].refused = h.lives[k].refused.saturating_add(1)
                 if h.lives[k].refused <= REFUSALS { log("${h.lives[k].held.user} has too many sessions") }
                 return tell(h.lives[k].steady, .NoRoom)
             }

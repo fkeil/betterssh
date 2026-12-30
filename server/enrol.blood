@@ -6,10 +6,12 @@ namespace server
 /// How often one login may ask at all, begin to set up an app, and get the first code of it wrong.
 priv const QUESTIONS: u32 = 50
 priv const STARTS: u32 = 5
+/// The `policy` of an MfaStatusReply that cannot say it now.
+priv const NOT_KNOWN: u8 = 3
 
-/// What the helper keeps about that for one login. The seed is that of an app that nobody has shown a code of yet; `ticket`: what the
+/// What the helper keeps about that until the next resume or attach; what counts for the login is in [[Pass]]. The seed is that of an app that nobody has shown a code of yet; `ticket`: what the
 /// enrolment code is known by that goes with it, or with the login.
-struct Papers { asked: u32 = 0, starts: u32 = 0, wrong: u32 = 0, ticket: Vec<u8> = [], seed: Vec<u8> = [], until: u64 = 0 }
+struct Papers { wrong: u32 = 0, ticket: Vec<u8> = [], seed: Vec<u8> = [], until: u64 = 0 }
 fn Papers.forget_seed(mut p: Papers) needs { crypto.Sys } { crypto.cleanse(mut p.seed); p.seed = [] }
 
 /// How long the client may register keys from now on, for the session.
@@ -22,20 +24,23 @@ fn Pass.keys_ms(p: Pass, now: u64) -> u32 {
         .Code => p.fresh.saturating_sub(now).to_u32(),
     }
 }
-/// The last login that has shown a second factor is too long ago to go on without another (auth.md A13).
-fn Pass.is_too_old(p: Pass, s: server.rules.Settings, now: u64) -> bool { s.mfa_max_age_ms > 0 && p.factor != .None && now >= p.at + s.mfa_max_age_ms }
+/// The last login is longer ago than MfaMaxAge. If it has shown a second factor, that is too long to go on without another; if not, it
+/// depends on whether it would have to by now (auth.md A13).
+fn Pass.is_past(p: Pass, s: server.rules.Settings, now: u64) -> bool { s.mfa_max_age_ms > 0 && now >= p.at + s.mfa_max_age_ms }
+fn Pass.is_too_old(p: Pass, s: server.rules.Settings, now: u64) -> bool { p.factor != .None && p.is_past(s, now) }
 
 /// A client of session `k` asks for something. False if the session is not what it was.
 fn Helper.on_factor(mut h: Helper, k: u64, serial: u32, what: server.rules.FactorWork, text: [u8], now: u64) -> bool needs { server.os.Os, crypto.Sys } {
     if h.lives[k].child >= 0 || text.len() > 255 { return false }
-    h.lives[k].papers.asked += 1
+    // Whoever asks on and on is not answered, but must not get this process to count too far either.
+    h.lives[k].pass.asked = h.lives[k].pass.asked.saturating_add(1)
     let no: Option<u8> = .None
-    if h.lives[k].papers.asked > QUESTIONS { no = .Some(LATER) } else if what != .Status && h.lives[k].pass.restricted { no = .Some(NOT_BY_POLICY) }
+    if h.lives[k].pass.asked > QUESTIONS { no = .Some(LATER) } else if what != .Status && h.lives[k].pass.restricted { no = .Some(NOT_BY_POLICY) }
     if what == .Start {
         h.lives[k].papers.forget_seed()
-        h.lives[k].papers.starts += 1
+        h.lives[k].pass.starts = h.lives[k].pass.starts.saturating_add(1)
         h.lives[k].papers.wrong = 0
-        if no is .None && h.lives[k].papers.starts > STARTS { no = .Some(LATER) }
+        if no is .None && h.lives[k].pass.starts > STARTS { no = .Some(LATER) }
     }
     if what == .Confirm && no is .None && (h.lives[k].papers.seed.len() == 0 || now >= h.lives[k].papers.until) { h.lives[k].papers.forget_seed(); no = .Some(BAD_TICKET) }
     if no is .Some(status) { return h.say_factor(k, serial, factor_answer(status)) }
@@ -86,6 +91,7 @@ fn Helper.factor_done(mut h: Helper, k: u64, move m: Option<server.rules.Msg>, s
             h.lives[k].papers.ticket = []
             // From here on this login has shown one, whatever it was before.
             h.lives[k].pass.factor = .Code
+            h.lives[k].pass.at = now
             h.lives[k].pass.fresh = now + FRESH.to_u64()
             h.lives[k].pass.granted = with_flags(h.lives[k].pass.granted, 0, native.LOGIN_ENROL_ONLY)
         }
@@ -122,7 +128,8 @@ fn Stay.on_factor_result(mut h: Stay, mut c: Channels, m: server.rules.Msg, now:
 priv fn say_result(mut c: Channels, what: server.rules.FactorWork, m: server.rules.Msg, now: u64) needs { crypto.Sys } {
     let .FactorResult { status, policy, enrolled, left, fresh, all, .. } = m else { return }
     match what {
-        .Status => c.answer(now, .MfaStatusReply { policy, totp: enrolled, recovery_left: left, fresh }),
+        // Without an answer that is what it says, and not that there is nothing to know.
+        .Status => c.answer(now, .MfaStatusReply { policy: if status == DONE { policy } else { NOT_KNOWN }, totp: enrolled, recovery_left: left, fresh }),
         .Remove => c.answer(now, .MfaReply { status }),
         .Start => {
             if status != DONE || all.len() != 3 { return c.answer(now, .MfaEnrolChallenge { status: if status == DONE { LATER } else { status }, seed: [0u8; 20], digits: 6, period: 30, label: "", issuer: "" }) }

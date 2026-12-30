@@ -347,6 +347,42 @@ def guesses():
         s.clear()
 
 
+def tickets():
+    """Where an enrolment code is asked for, nothing else is one: a login that has shown no second factor may only say that it has a
+    ticket, and must not find out there whether it has guessed a code."""
+    s = server("Mfa available\nMfaAfter password\n")
+    try:
+        seed, codes = enrol(login(s), ticket(s))
+        rewind(s.file)
+
+        def start(d, text):
+            return ask(d, "enrol " + text.encode().hex(), "challenge").split()[1]
+
+        def padded(text):
+            return [text, text + " " * (16 - len(text)), "-" * (16 - len(text)) + text, " " * 30 + text]
+
+        d = login(s)
+        check("tickets: a login without a code", is_in(d.last) and ask(d, "mfa", "mfa") == "mfa 1 1 10 0", d.said)
+        before = open(s.file).read()
+        for name, text in (("a wrong code", "000000"), ("the code of the app", totp(seed)), ("a recovery code", codes[0])):
+            # One login may begin five times.
+            x = login(s)
+            said = [start(x, p) for p in padded(text)]
+            check("tickets: %s is none" % name, said == ["2"] * 4, said)
+            check("tickets: nor does %s begin anything" % name, ask(x, "confirm " + totp(seed).encode().hex(), "codes") == "codes 2", x.said)
+            x.quit()
+        # The same while there is one.
+        t = ticket(s)
+        waiting = open(s.file).read()
+        check("tickets: a code is none while one waits either", [start(d, p) for p in (padded(totp(seed))[1], padded(codes[0])[1], "A" * 16)] == ["2"] * 3, d.said)
+        check("tickets: nothing was used up or counted", waiting.startswith(before[:-len("end\n")]) and open(s.file).read() == waiting, (before, waiting, open(s.file).read()))
+        check("tickets: the ticket is one", start(d, t) == "0", d.said)
+        d.quit()
+        check("tickets: and it all still counts at a login", again(s, "Mfa available\n") is None and is_in(ends(s, totp(seed))) and is_in(ends(s, codes[0])))
+    finally:
+        s.clear()
+
+
 def sessions():
     """What goes on without a code, and what does not."""
     s = server("Mfa available\n")
@@ -387,6 +423,68 @@ def sessions():
         check("sessions: a new one does", ask(e, "attach %s 0 80 24 1000" % handle, "attached|attachfail").startswith("attached"), e.said)
         e.quit()
         d.quit()
+
+        # One that has shown no code comes back for as long as none is needed.
+        admin(s, "reset", ME)
+        old, d = login(s), login(s)
+        old.run("cat", pty=1)
+        old.wait("open 1")
+        handle = next(l.split()[1] for l in old.said if l.startswith("opened"))
+        began = time.monotonic()
+        eventually(lambda: time.monotonic() - began > 2.1)
+        old.do("cut")
+        check("sessions: without a second factor there is no last one", old.wait("resumed"), old.said)
+        seed, codes = enrol(d, ticket(s))
+        old.do("cut")
+        check("sessions: once the account has one the old login ends", old.wait("ready 1") and "resumed" not in old.said[old.at:], old.said)
+        check("sessions: which the log says", re.search("resume of session %s of .* declined: its login is older than MfaMaxAge" % handle[:8], s.log()), s.log()[-1500:])
+        e = login(s, codes[0])
+        check("sessions: its terminals wait for a new one", ask(e, "attach %s 0 80 24 1000" % handle, "attached|attachfail").startswith("attached"), e.said)
+        for x in (e, d, old):
+            x.quit()
+    finally:
+        s.clear()
+
+
+def counts():
+    """What one login may ask, however often its connection breaks, and what comes afterwards."""
+    s = server("Mfa available\n")
+    try:
+        d, e = login(s), login(s)
+        d.run("cat", pty=1)
+        d.wait("open 1")
+        handle = next(l.split()[1] for l in d.said if l.startswith("opened"))
+        wrong = "enrol " + ("A" * 16).encode().hex()
+
+        def begin(x, n):
+            return "".join(ask(x, wrong, "challenge").split()[1] for _ in range(n))
+
+        def back(x):
+            x.do("cut")
+            check("counts: it comes back", x.wait("resumed") and x.wait("opened .*"), x.said)
+
+        check("counts: five times", (got := begin(d, 7)) == "2222255", got)
+        for _ in range(2):
+            back(d)
+            check("counts: and none more after a resume", (got := begin(d, 3)) == "555", got)
+        # 13 until here.
+        for n in range(37):
+            if n == 20:
+                back(d)
+            said = ask(d, "mfa", "mfa")
+            if said != "mfa 1 0 0 0":
+                check("counts: 50 questions", False, (n, said))
+        check("counts: the 51st gets no answer, and does not look like `Mfa off`", ask(d, "mfa", "mfa") == "mfa 3 0 0 0", d.said[-3:])
+        back(d)
+        check("counts: nor does the next one after a resume", ask(d, "mfa", "mfa") == "mfa 3 0 0 0", d.said[-3:])
+
+        # Another login takes its own numbers along to the session.
+        check("counts: another login has its own", (got := begin(e, 4)) == "2222", got)
+        said = ask(e, "attach %s 1 80 24 1000" % handle, "attached|attachfail")
+        check("counts: it attaches", said.startswith("attached"), e.said)
+        check("counts: and has one left there", (got := begin(e, 2)) == "25", got)
+        e.quit()
+        d.quit()
     finally:
         s.clear()
 
@@ -397,6 +495,7 @@ def broken():
     try:
         seed, codes = enrol(login(s), ticket(s))
         whole = open(s.file).read()
+        open_one = login(s, codes[2])
 
         def closed(name):
             x = login(s, codes[0])
@@ -424,8 +523,14 @@ def broken():
         os.chmod(s.store, 0o500)
         closed("one that cannot be written")
         os.chmod(s.store, 0o700)
+        os.chmod(s.dir, 0o777)
+        closed("one that somebody else could replace")
+        check("broken: as the log says", "a directory above %s belongs to somebody else, or others may write to it" % s.store in s.log(), s.log())
+        os.chmod(s.dir, 0o700)
         os.rename(s.store, s.store + ".x")
         closed("none")
+        check("broken: a question about it does not get the answer of `Mfa off`", ask(open_one, "mfa", "mfa") == "mfa 3 0 0 0", open_one.said[-3:])
+        open_one.quit()
         r = with_ssh(s, codes[0])
         check("broken: none, with ssh", r[0] == 255 and r[1] == b"", r)
         check("broken: which the log says", "there is no " + s.store in s.log(), s.log())
@@ -560,6 +665,6 @@ def fido():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (life, required, policy, guesses, sessions, broken, commands, fido)}
+PARTS = {f.__name__: f for f in (life, required, policy, guesses, tickets, sessions, counts, broken, commands, fido)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 8)
 finish("factor")

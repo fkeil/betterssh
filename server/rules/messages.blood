@@ -122,6 +122,9 @@ pub enum Msg {
 
     /// Helper to checker: which dialog does somebody with this name get who comes with a password?
     Policy { user: str },
+    /// Helper to checker: would a login of this account with a key, or with a password, have to show a second factor now? The answer is a
+    /// [[Msg.Dialogue]], too.
+    Needed { user: str, by_key: bool },
     /// `code`: a code belongs to it. `offer`: whoever has a ticket may show it, but need not. `known` as in [[Msg.Denied]].
     Dialogue { code: bool, offer: bool, known: bool },
     /// To the net process: the question for a code, or another one about the second factor. The answer is a [[Msg.Answers]]. There may be a
@@ -292,6 +295,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
             keys.push_string(mut b, ticket)
             push_list(mut b, all)
         }
+        .Needed { user, by_key } => { b.push(53); keys.push_string(mut b, user); push_bool(mut b, by_key) }
     }
     b
 }
@@ -423,6 +427,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
             serial: number_at(b, mut at)?, status: byte_at(b, mut at)?, policy: byte_at(b, mut at)?, left: byte_at(b, mut at)?,
             enrolled: bool_at(b, mut at)?, fresh: bool_at(b, mut at)?, ticket: bytes_at(b, mut at)?, all: list_at(b, mut at)?,
         },
+        53 => .Needed { user: user_at(b, mut at)?, by_key: bool_at(b, mut at)? },
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

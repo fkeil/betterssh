@@ -1217,8 +1217,8 @@ stays as it is (attached on its old connection if that still works, otherwise de
 gives its resume credentials up, so from then on the session is reached by attach (§8.8), where the rules
 of §8.8.5 decide who may:
 
-- **`MfaMaxAge`** (auth.md §A13) is set and the session's last full login has passed a second factor, but longer ago than that. The server wipes the
-  session's resume credentials.
+- **`MfaMaxAge`** (auth.md §A13) is set and the session's last full login is longer ago than that, and it has passed a second factor, or it has
+  passed none and the account would need one by now. The server wipes the session's resume credentials.
 - **Changed key options.** At every full login and at every attach the server records `auth_hash`:
   the SHA-256 of the options field, exactly as written, of the `authorized_keys` line that let the key
   in (for a password login the fixed value of §8.8.5). At a resume the helper looks the key up again
