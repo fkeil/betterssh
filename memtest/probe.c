@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 enum { PIECE = 16, MAX_PIECES = 2048, MAX_REGIONS = 512 };
@@ -15,6 +16,7 @@ static volatile uint8_t inverted[MAX_PIECES][PIECE];
 static int first[256], next[MAX_PIECES], pieces;
 static struct { unsigned long lo, hi; } region[MAX_REGIONS];
 static int regions, last_piece;
+static uint8_t seen[MAX_PIECES];
 /* Shared secrets: they are gone when a step of the key exchange returns. */
 static uint8_t brief[MAX_PIECES];
 /* Copies found between two steps where none may be. */
@@ -23,6 +25,7 @@ static unsigned long last_at;
 
 void probe_reset(void) {
     memset(first, -1, sizeof first);
+    memset(seen, 0, sizeof seen);
     pieces = regions = 0;
     dropped = 0;
 }
@@ -70,6 +73,20 @@ void probe_restore(const uint8_t *from, size_t fn, uint8_t *out, size_t n) {
     for (size_t i = 0; i < n && i < fn; i++) o[i] = (uint8_t)~from[i];
 }
 
+/* Without the pages that nobody may read: the guard page of a thread's stack is not listed as such in maps. */
+static void add_region(unsigned long lo, unsigned long hi) {
+    unsigned long page = (unsigned long)sysconf(_SC_PAGESIZE);
+    int inside = 0;
+    for (unsigned long p = lo; p < hi; p += page) {
+        char c;
+        struct iovec to = {&c, 1}, from = {(void *)p, 1};
+        if (process_vm_readv(getpid(), &to, 1, &from, 1, 0) != 1) { inside = 0; continue; }
+        if (!inside && regions == MAX_REGIONS) return;
+        if (!inside) region[regions++].lo = p;
+        inside = 1;
+        region[regions - 1].hi = p + page;
+    }
+}
 /* Lists the readable, writable mappings. Called before a case, so that its own frames bury nothing. */
 void probe_prepare(void) {
     static char maps[1 << 18];
@@ -82,9 +99,10 @@ void probe_prepare(void) {
     regions = 0;
     for (char *l = maps; l && *l && regions < MAX_REGIONS; l = strchr(l, '\n'), l = l ? l + 1 : NULL) {
         char perm[5];
+        unsigned long lo, hi;
         const char *eol = strchr(l, '\n'), *vv = strstr(l, "[v");
-        if (sscanf(l, "%lx-%lx %4s", &region[regions].lo, &region[regions].hi, perm) != 3) continue;
-        if (perm[0] == 'r' && perm[1] == 'w' && !(vv && (!eol || vv < eol))) regions++;
+        if (sscanf(l, "%lx-%lx %4s", &lo, &hi, perm) != 3) continue;
+        if (perm[0] == 'r' && perm[1] == 'w' && !(vv && (!eol || vv < eol))) add_region(lo, hi);
     }
 }
 static uint64_t search(unsigned long lo, unsigned long hi, int only_brief) {
@@ -95,7 +113,7 @@ static uint64_t search(unsigned long lo, unsigned long hi, int only_brief) {
             if (only_brief && !brief[k]) continue;
             int i = 1;
             while (i < PIECE && m[i] == (uint8_t)~inverted[k][i]) i++;
-            if (i == PIECE) { found++; last_piece = k; last_at = p; }
+            if (i == PIECE) { found++; last_piece = k; last_at = p; seen[k] = 1; }
         }
     }
     return found;

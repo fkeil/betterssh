@@ -826,12 +826,7 @@ def servers_that_do_not_speak_ssh():
 
 @case
 def no_secret_stays_in_memory():
-    text = (dir / "user-long").read_text()
-    data, pub = base64.b64decode("".join(text.split("\n")[1:-2])), base64.b64decode((dir / "user-long.pub").read_text().split()[1])[-32:]
-    seed = data[data.rindex(pub) - 32:data.rindex(pub)]
-    h = bytearray(hashlib.sha512(seed).digest())
-    h[0], h[31] = h[0] & 248, h[31] & 127 | 64
-    key = {"seed": seed, "scalar": bytes(h[:32]), "prefix": bytes(h[32:]), "text": text.split("\n")[3].encode()}
+    key = key_secrets("user-long")
     locked = dir / "user-long-locked"
     home = known_home(key=None)
     # Only what is there can be missing.

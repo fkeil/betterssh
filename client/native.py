@@ -790,6 +790,57 @@ def damaged_bytes():
     equal(len(hit), 2, f"{n[0]} pieces")
 
 
+# --- what stays in memory ---
+
+
+def label(secret, name, n=32):
+    """Protocol.md section 4.5, without a context."""
+    info = struct.pack(">HB", n, 6 + len(name)) + b"bssh1 " + name + b"\0"
+    return hmac.digest(secret, info + b"\x01", "sha256")[:n]
+
+
+def session_secrets(file):
+    """Of the last login. The places are those in native/handover.blood."""
+    b = bytes.fromhex(file.read_text().split()[-1])
+    psk, client, server = b[76:108], b[110:142], b[142:174]
+    return {"resume": psk, "client": client, "server": server, "client-key": label(client, b"key"), "server-key": label(server, b"key")}
+
+
+@case
+def no_secret_stays_in_memory():
+    code = LONG[::-1]
+    key = key_secrets("user-long")
+    ways = {
+        "password": (["-oPreferredAuthentications=password,keyboard-interactive"], [("password: ", LONG), ("code:", code)], {"password": LONG.encode(), "code": code.encode()}),
+        "key": (["-i", dir / "user-long"], [], key),
+        "passphrase": (["-i", dir / "user-long-locked"], [("passphrase", LONG)], {**key, "passphrase": LONG.encode()}),
+    }
+
+    def go(name):
+        options, typed, secrets = ways[name]
+        file = dir / f"session-{name}"
+        port = server(f"password={LONG}", f"code={code}", f"keys={file}")
+        net = Net(port)
+        home = home_for(net.port, key=None)
+        t = Terminal(home, "-tt", *options, "-p", net.port, "127.0.0.1", f"stty raw -echo; echo in; exec cat # {CONTROL}", env=searching(home))
+        for question, answer in typed:
+            t.expect(question).send(answer + "\r")
+        t.expect("in\n").send("one").expect("one")
+        session = session_secrets(file)
+        # What is in use is there: the search looks for the right things.
+        equal(search(t, home, {**secrets, **session}), {"control", *session}, f"{name}, logged in")
+        for n in ("two", "three"):
+            net.cut()
+            t.send(n).expect(n, 20)
+            # The way back worked, and a frame of the new connection has said so.
+            equal(search(t, home, {**secrets, **session}), {"control"}, f"{name}, reconnected")
+        equal(len(file.read_text().split()), 1, "logins")
+        t.send("\r~.").end(255)
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        list(pool.map(go, ways))
+
+
 # --- how fast ---
 
 

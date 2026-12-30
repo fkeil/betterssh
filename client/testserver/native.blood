@@ -1,10 +1,11 @@
 /// `testserver HOSTKEY PORTFILE native AUTHORIZED name=value...`: a server with bssh's own protocol for client/native.py. Many connections
 /// and sessions in one process, which runs commands as this user; no privileges and no helper. Settings:
 /// `password=`, `code=` (asked for after the password), `resume=` (seconds that a session outlives its connection, 3600), `replay=` (bytes),
-/// `failed=` (a number of failed logins to tell), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
+/// `failed=` (a number of failed logins to tell), `keys=` (a file that gets the secrets of every login, for the search in the client's
+/// memory), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
 namespace bssh.testserver
 
-struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, resume: u64, replay: u64, failed: u64 }
+struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64 }
 
 /// A channel with a process or a connection behind it.
 struct Task {
@@ -227,12 +228,25 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
     let early = conn.output().to_vec()
     conn.wrote(early.len())
     let .Some(a) = conn.admit(now, grant) else { v.leave(i, early); return }
+    if v.setup.keys.len() > 0 {
+        let .Some(b) = told(move a, grant, now, v.setup.keys) else { v.leave(i, early); return }
+        a = move b
+    }
     v.ids += 1
     v.lives.push_linear(Life { id: v.ids, s: native.session.ServerSession.new(move a, v.setup.replay, now), tasks: [], lost_at: .None, over: false })
     v.peers[i].holder = .Session(v.ids)
     // This is all there is room for in the socket for sure.
     let at: u64 = 0
     while at < early.len() { let n = bssh.os.Os.write(v.peers[i].fd, early.view_range(at, early.len())); if n < 0 { break }; at += n.to_u64() }
+}
+/// Writes the content of the Login parcel of `native/handover.blood` to a file, in hex: the only way to these secrets.
+fn told(move a: native.Admitted, grant: native.AuthSuccess, now: u64, file: str) -> Option<native.Admitted> needs { bssh.os.Os, crypto.Sys } {
+    let .Some(s) = a.pack_login(now) else { return .None }
+    defer s.close()
+    // Behind the header.
+    let content = s.bytes()[6..]
+    let _ = bssh.os.Os.append(std.bytes.of_str(file), std.bytes.of_str(std.enc.hex_str(content)))
+    native.session.open_login(content, grant, now)
 }
 /// Protocol.md section 5.3, written down here a second time on purpose.
 fn Srv.is_signed(v: Srv, i: u64, ask: native.AuthRequest) -> bool needs { crypto.Sys } {
@@ -501,7 +515,7 @@ fn setup_from(args: Vec<str>) -> Setup needs { std.sys.Fs } {
         if (try keys.UserKey.from_text(std.bytes.of_str(words[0]), std.bytes.of_str(words[1]))) is .Ok(k) { authorized.push(k.blob().to_vec()) }
     }
     Setup {
-        authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
+        authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), keys: value(args, "keys"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
         replay: std.text.parse_u64(value(args, "replay")) ?? 1048576, failed: std.text.parse_u64(value(args, "failed")) ?? 0,
     }
 }

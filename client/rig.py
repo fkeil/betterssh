@@ -5,7 +5,7 @@ temporary directory is read or changed. KEEP=DIR keeps the directory, BUILT=yes 
 import sys
 
 sys.dont_write_bytecode = True
-import base64, concurrent.futures, contextlib, fcntl, hashlib, itertools, os, pathlib, pwd, queue, re, resource, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
+import base64, concurrent.futures, contextlib, fcntl, hashlib, hmac, itertools, os, pathlib, pwd, queue, re, resource, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
 import termios, threading, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -343,17 +343,41 @@ def pieces(label, secret):
 
 def in_memory(home, *args, typed=(), secrets):
     """Logs in, and lets the client search its own memory while a command runs."""
-    file = home / "look"
-    file.write_text("".join(pieces(l, s) for l, s in secrets.items()) + pieces("control", b"nothing secret, so it is in memory"))
-    t = Terminal(home, *args, "127.0.0.1", "echo in; cat # nothing secret, so it is in memory", env={"LD_PRELOAD": look, "LOOK": str(file)})
+    t = Terminal(home, *args, "127.0.0.1", f"echo in; cat # {CONTROL}", env=searching(home))
     for question, answer in typed:
         t.expect(question).send(answer + "\r")
     t.expect("in\r\n")
-    t.p.send_signal(signal.SIGUSR1)
-    found = home / "look.found"
-    wait_for(lambda: found.exists() and "done" in found.read_text(), "the search")
+    found = search(t, home, secrets)
     t.send("\x03").end()
+    return found
+
+
+CONTROL = "nothing secret, so it is in memory"
+
+
+def searching(home):
+    """The environment of a client that search() works with."""
+    return {"LD_PRELOAD": look, "LOOK": str(home / "look")}
+
+
+def search(t, home, secrets):
+    """What the client in this terminal has in its memory now. Its command must contain CONTROL."""
+    found = home / "look.found"
+    found.unlink(missing_ok=True)
+    (home / "look").write_text("".join(pieces(l, s) for l, s in secrets.items()) + pieces("control", CONTROL.encode()))
+    t.p.send_signal(signal.SIGUSR1)
+    wait_for(lambda: found.exists() and "done" in found.read_text(), "the search")
     return set(found.read_text().split()) - {"done"}
+
+
+def key_secrets(name):
+    """What must not stay of a private Ed25519 key made by setup."""
+    text = (dir / name).read_text()
+    data, pub = base64.b64decode("".join(text.split("\n")[1:-2])), base64.b64decode((dir / f"{name}.pub").read_text().split()[1])[-32:]
+    seed = data[data.rindex(pub) - 32:data.rindex(pub)]
+    h = bytearray(hashlib.sha512(seed).digest())
+    h[0], h[31] = h[0] & 248, h[31] & 127 | 64
+    return {"seed": seed, "scalar": bytes(h[:32]), "prefix": bytes(h[32:]), "text": text.split("\n")[3].encode()}
 
 
 def nothing_left():
