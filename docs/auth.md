@@ -218,7 +218,7 @@ protocol.md §13 and the push towards a key.
 | Listener | root / LocalSystem, tiny | Accepts sockets, applies connection limits, starts a net process per connection | Parses protocol bytes |
 | **Net process** (one per connection, until login) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login |
 | **Signer** | Owns the host private keys | Signs a 40-byte `session_id` (protocol.md §4.7) | Anything else |
-| **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), key registration (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests from the net process over a local channel. |
+| **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), key registration (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
 | Session process | The logged-in account | Channels, ptys, forwards (after login) | Touches helper state |
 
 Consequences:
@@ -767,6 +767,7 @@ native programs for a relying party the program can legitimately claim.
 | --- | --- | --- |
 | New login | yes, by policy | |
 | Attach (protocol.md §8.8) | yes | An attach is a new full login by construction. |
+| Local attach with `bssh attach` (protocol.md §8.8.8) | no new code; the login it runs in must have passed it | The command acts for a login that this server authenticated. That login passed the second factor where the policy asks for one, and is not older than `MfaMaxAge` if set. A login the server did not make (another SSH server, cron) is refused. |
 | Resume after a lost connection | **no** | It continues the same authenticated session. It needs the resume secret, which exists only in the memory of the client process that passed the second factor, is never sent, and changes on every connection (protocol.md §8.1). Whoever can steal it can already use the live session. Asking for a code on every network drop would make the main use case unusable and add nothing against that attacker. |
 | Key registration, enrolling, replacing or removing a factor, new recovery codes | a **fresh** one | "Fresh" means: this connection itself did a full login that passed a second factor (TOTP, recovery code, or a verified FIDO key), and `AuthSuccess` is at most 10 minutes old. A resumed connection is never fresh. The client opens a new connection for such a change; it costs two round trips. |
 
