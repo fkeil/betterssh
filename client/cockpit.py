@@ -556,6 +556,9 @@ def a_kill_leaves_the_terminal_usable():
     os.kill(its, signal.SIGHUP)
     os.kill(client, signal.SIGHUP)
     w.see("the shell goes on")
+    # The shell is back as soon as the list is gone. The client puts the terminal right when its own signal reaches it, which on a busy
+    # computer is a moment later.
+    wait_for(lambda: not os.path.exists(f"/proc/{client}"), "the end of the client")
     w.end(0)
     equal(w.screen.modes & ITS_MODES, set())
     # The client of a session is killed: the list comes back and says so.
