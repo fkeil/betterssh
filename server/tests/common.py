@@ -62,7 +62,8 @@ def eventually(f, seconds=5):
 
 
 class Server:
-    def __init__(self, exe, settings="", base=None):
+    def __init__(self, exe, settings="", base=None, client="ssh"):
+        self.client = client
         self.dir = tempfile.mkdtemp(prefix="bssh-test.", dir=base)
         # Below the home, because key files elsewhere in /tmp are refused: everybody may write there.
         self.authorized = self.dir + "/authorized"
@@ -102,10 +103,11 @@ class Server:
             f.write("\n".join(self.lines) + "\n")
         os.chmod(self.authorized, 0o644)
 
-    def start(self):
+    def start(self, before=None):
+        """`before` runs in the listener's process before the program does."""
         self.write()
         self.log_file = open(self.dir + "/log", "ab")
-        self.process = subprocess.Popen([self.exe, "-f", self.dir + "/conf"], stderr=self.log_file, stdin=subprocess.DEVNULL)
+        self.process = subprocess.Popen([self.exe, "-f", self.dir + "/conf"], stderr=self.log_file, stdin=subprocess.DEVNULL, preexec_fn=before)
         if not eventually(lambda: "listening" in self.log() or self.process.poll() is not None, 20) or self.process.poll() is not None:
             print(self.log())
             sys.exit("the server does not start")
@@ -157,6 +159,9 @@ class Server:
     def descriptors(pid):
         try:
             return len(os.listdir("/proc/%d/fd" % pid))
+        except PermissionError:
+            # The list of such a process is for root, but Linux says how long it is.
+            return os.stat("/proc/%d/fd" % pid).st_size
         except OSError:
             return None
 
@@ -168,7 +173,7 @@ class Server:
         return OPTIONS + ["-i", "%s/%s" % (self.dir, key), "-o", "UserKnownHostsFile=%s/known" % self.dir, "-o", "HostKeyAlias=[127.0.0.1]:%d" % self.port, *more]
 
     def ssh(self, *words, key="key", user=ME, options=(), input=None, timeout=40, **more):
-        return run(["ssh", *self.options(key, *options), "-p", str(self.port), user + "@127.0.0.1", *words], input, timeout, **more)
+        return run([self.client, *self.options(key, *options), "-p", str(self.port), user + "@127.0.0.1", *words], input, timeout, **more)
 
     def connect(self):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=30)

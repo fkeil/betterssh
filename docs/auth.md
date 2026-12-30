@@ -231,6 +231,12 @@ Consequences:
   for this account", and the helper applies the limits of A5 to those questions as to anyone.
 - The net process does see the password it relays (it holds the connection keys). It wipes it after
   handing it on. This cannot be avoided without ending encryption in the helper.
+- The signer tells the helper, over a channel between these two, which connection it signed for and the first
+  input it signed there: the `session_id`. It does so before it answers the net process, and the helper reads
+  that channel before it hears any net process, so an honest net process never meets a helper that does not
+  know yet. The helper takes a login request with a signature only if the signed bytes begin with that
+  `session_id` (as an SSH string), and otherwise ends the connection. So a signature that the user made for
+  another connection or another server is worth nothing to one who has taken over a net process.
 - The helper is the only reader of second-factor seeds (A8.4) and the only writer of counters.
 
 ### A4.2 Linux and macOS: PAM

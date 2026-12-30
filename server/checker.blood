@@ -30,22 +30,20 @@ priv fn usable(s: Shared, user: str) -> Result<server.os.Account, server.rules.M
     if a.uid == 0 && me == 0 && s.settings.root_login == .No { return .Err(no("PermitRootLogin no")) }
     .Ok(a)
 }
-priv fn become_account(a: server.os.Account) -> bool needs { server.os.Os } {
-    server.os.Os.uid() != 0 || (server.os.Os.join_groups(a.name, a.gid) == 1 && server.os.Os.become(a.uid, a.gid) == 1)
-}
 
 priv struct Offer { user: str, alg: str, blob: Vec<u8>, message: Vec<u8>, signature: Vec<u8> }
 
 priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Clock } {
     let a = match usable(s, o.user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
+    // Before anything else that a stranger has written is read.
+    if !server.os.become(a, .Own) { return no("the server cannot become the account") }
     let .Some(alg) = keys.UserAlg.from_name(o.alg) else { return no("an unknown algorithm") }
     let .Ok(key) = try keys.UserKey.from_blob(o.blob) else { return no("a damaged key") }
     if !key.fits(alg) { return no("the algorithm does not fit the key") }
-    if !become_account(a) { return no("the server cannot become the account") }
     let from_there = hostfiles.Login { address: from, host: .None, now: server_time(), allow_environment: s.settings.key_environment }
     // One file that cannot be used does not stop the next, but it must be in the log: nobody else will tell the user.
     let why = ""
-    for path in s.settings.key_files(a.name, a.home) {
+    for path in s.settings.key_files(a.name, a.home, a.uid) {
         let text = match try keys.read_trusted_file(path, a.home, a.uid, hostfiles.MAX_AUTHORIZED_KEYS) {
             .Ok(t) => t.clone(),
             .Err(.NotFound) => continue,
@@ -83,10 +81,10 @@ priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { se
         .Never => return no("PasswordLogin never"),
         .Always => {}
         .UntilKey => {
-            if !become_account(a) { return no("the server cannot become the account") }
+            if !server.os.become(a, .Own) { return no("the server cannot become the account") }
             // A home directory that is not there now may have a key in it.
             if server.os.Os.is_directory(a.home) == 0 { return no("the home directory cannot be examined for keys") }
-            for path in s.settings.key_files(a.name, a.home) {
+            for path in s.settings.key_files(a.name, a.home, a.uid) {
                 match try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) {
                     .Ok(text) => match hostfiles.has_closing_key(text) {
                         .Some(false) => {}

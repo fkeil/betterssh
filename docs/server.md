@@ -66,7 +66,8 @@ like fail2ban's need little change. Changed settings count after a restart; ther
 ## 3. Settings
 
 Lines of a keyword and its values, as in `sshd_config(5)`, with the same keyword where the meaning is the same. The first line
-with a keyword counts, unless it may be repeated. **An unknown keyword is an error**, and the server does not start: a
+with a keyword counts, unless it may be repeated. Quotes, `=`, comments and capital letters mean what they mean for `sshd`.
+**An unknown keyword is an error**, and the server does not start. So is a value that `sshd` takes and this server does not: a
 setting that is silently ignored may be the one that was meant to protect something. `-f FILE` reads another file.
 
 | Keyword | Default | |
@@ -74,7 +75,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `Port` | 22 | May be repeated. |
 | `ListenAddress` | all | A numeric address, with `:port` if needed. May be repeated. |
 | `HostKey` | `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key` | May be repeated, and replaces the defaults. |
-| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | `%h`, `%u`, `%%` |
+| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | `%h`, `%u`, `%U`, `%%`; `none`. No `~` and no patterns. |
 | `PermitRootLogin` | `prohibit-password` | Or `forced-commands-only`, `no`. For `yes` see `PasswordLoginPrivileged`. |
 | `PasswordLogin` | `until-key` | `until-key`: a password is good until the account has a key (auth.md A2). `always`, `never`. |
 | `PasswordLoginPrivileged` | `no` | Whether that also holds for root. |
@@ -84,14 +85,14 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `NetUser` | `bssh` | The account that owns nothing. |
 | `LoginGraceTime` | `120` | At most a day; `0` is not possible. |
 | `MaxAuthTries` | 6 | Three of them may be passwords. |
-| `MaxStartups` | `10:30:100` | Connections without a login. |
+| `MaxStartups` | `10:30:100` | Connections without a login. A server that may only have few open files lowers it to a quarter of them, and says so in the log. The signer needs one open file for each connection and session. |
 | `PerSourceMaxStartups` | 8 | The same for each address (IPv6: each /64), or `none`. |
-| `PerSourcePenalties` | `yes` | Shuts out an address for a while after failures, for as long as `sshd` does by default. Only `yes` and `no`. |
-| `AcceptEnv` | `LANG LC_*` | `*` only at the end. May be repeated. |
+| `PerSourcePenalties` | `yes` | Shuts out an address for a while after failures, for as long as `sshd` does by default. As there, a login request that the net process refuses by itself (an unknown method or algorithm) counts as none. Only `yes` and `no`. |
+| `AcceptEnv` | `LANG LC_*` | `*` only at the end. May be repeated. As for `sshd`, `none` is only a name, so no variable of any use is taken then. |
 | `PermitUserEnvironment` | `no` | Whether `environment=` in `authorized_keys` counts. |
-| `AllowTcpForwarding` | `yes` | `yes` and `local` mean the same, as there is no remote forwarding yet; or `no`. |
+| `AllowTcpForwarding` | `yes` | `yes`, `all` and `local` mean the same, as there is no remote forwarding yet; or `no`. |
 | `PermitTTY` | `yes` | |
-| `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`. The user's shell runs the program. |
+| `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`, and no `internal-sftp`. The user's shell runs the program. |
 | `HomeDirectory` | | Only without root: a home directory instead of the account's own, for tests. |
 
 In `authorized_keys` these options count: `command=`, `restrict`, `pty`, `no-pty`, `port-forwarding`, `no-port-forwarding`,
@@ -111,6 +112,7 @@ One program, which starts itself again for each role (auth.md A4.1). `ps` shows 
 | `=check`, one per question | root, then the account | Reads the account's key files and checks a signature. |
 | `=login`, one per login | root | PAM. Stays as the parent of the session and closes PAM's at its end. |
 | `=session`, one per login | the account | The connection from then on: programs, terminals, forwarding. |
+| `=find`, one per name | the account | Looks up the host name of a forwarded connection, because that may wait for the network. After 20 s the session gives up on it. |
 
 Without root all of them run as the one account, and are confined just the same.
 
@@ -118,6 +120,7 @@ Without root all of them run as the one account, and are confined just the same.
   anything else ends the process.
 - After the login the net process packs the whole connection, hands it to the session process and ends. Root's processes never
   hold the keys of a connection, and no process that has talked to a stranger runs as the account.
+- A session has the account's groups and, with PAM, those that a module adds, but never those of whoever started the server.
 - Descriptors that a process does not need are closed. Passwords are wiped as soon as they have been checked.
 - As root, the processes with keys in them lock their memory, so that nothing reaches the swap space, if the system allows it.
 - When the server is stopped, sessions go on, and so does the signer, because they need new keys now and then.
@@ -132,6 +135,8 @@ Without root all of them run as the one account, and are confined just the same.
   keyboard-interactive, as long as `PasswordLogin` lets it in with a password.
 - A connection that ends sends a hang-up signal to its programs, also to those without a terminal. `nohup`, `setsid` and
   programs in the background of a shell that has ended behave as usual.
+- A client that sends more than 35 KB behind a login request, without waiting for the answer, is cut off when that request lets
+  it in. The protocol allows only more login requests there, which nobody needs then.
 - `~/.ssh/rc` and `/etc/ssh/sshrc` are not run. `utmp` and `lastlog` are left to PAM's modules.
 
 ## 6. Not there yet
@@ -151,7 +156,7 @@ Without root all of them run as the one account, and are confined just the same.
 | | |
 | --- | --- |
 | `./test.sh` | Includes the next three, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. |
-| `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. |
+| `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. `--client out/bssh` takes our client as the `ssh` of all of them. |
 | `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session. |
 | `server/tests/attack.py out/bssh-server` | Clients that cut, damage, stall, flood and guess, and processes that get killed. Without a part's name it also runs `strangers`, which waits for time limits. |
 | `server/tests/pam/run.sh` | PAM's questions, with wrong answers. |

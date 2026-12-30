@@ -159,6 +159,75 @@ test "a parcel that is cut, longer or changed is refused or harmless" {
         assert !opens(parcel, ServerOptions { version: "SSH-2.0-other", ..options.clone() })
     }
 }
+test "whatever a parcel says, the connection goes on without a trap or ends" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for cipher in Algorithms.standard().ciphers {
+            for mac in Algorithms.standard().macs {
+                if !uses_mac(cipher) && mac != .Sha256 { continue }
+                let d = half_sent(cipher, mac, 17)?
+                let Duo { c, s, host_keys, .. } = move d
+                let rest = c.output().to_vec()
+                c.close()
+                let options = options_of(s, host_keys)
+                std.Vec.drain_with(move host_keys) { move k => k.close() }
+                let parcel = s.pack()?
+                goes_on(parcel, rest, options)
+                // Every byte, so every field, with small and large changes.
+                for i in 0u64..parcel.len() {
+                    let was = parcel[i]
+                    for x in [0u8, 1, 0x7f, 0xff, was ^ 1, was ^ 0x80] { parcel[i] = x; goes_on(parcel, rest, options) }
+                    parcel[i] = was
+                }
+                // The counters, and the length of the packet that has begun.
+                for i in 0u64..parcel.len() - 8 {
+                    let was = parcel.view_of()[i..i + 8].to_vec()
+                    for k in 0u64..8 { parcel[i + k] = 0xff }
+                    goes_on(parcel, rest, options)
+                    for k in 0u64..8 { parcel[i + k] = was[k] }
+                }
+            }
+        }
+        // All lengths up to a few blocks.
+        for cipher in [Cipher.Aes256Ctr, .Aes128Gcm, .ChaCha20Poly1305] {
+            let d = half_sent(cipher, .Sha256, 17)?
+            let Duo { c, s, host_keys, .. } = move d
+            let rest = c.output().to_vec()
+            c.close()
+            let options = options_of(s, host_keys)
+            std.Vec.drain_with(move host_keys) { move k => k.close() }
+            let right = s.rx.need
+            // The number stands in front of the two strings at the end.
+            let at = 4 + 8 + s.rx.buf.len() - s.rx.at + s.output().len()
+            let parcel = s.pack()?
+            at = parcel.len() - at
+            assert parcel[at + 3].to_u64() == right
+            for n in 0u64..256 {
+                parcel[at + 3] = n.to_u8()
+                goes_on(parcel, rest, options)
+                if n != right && n % 8 != right % 8 && n != 0 { assert !opens(parcel, options) }
+            }
+        }
+    }
+}
+/// Opens the parcel, if that is possible, and lets the connection live for a moment.
+priv fn goes_on(parcel: [u8], rest: [u8], o: ServerOptions) needs { crypto.Sys } {
+    let noise = Vec.filled<u8>(600, 0x5a)
+    match try Conn.unpack(parcel, o.clone(), 5) {
+        .Ok(c) => {
+            let _ = try {
+                for more in [rest, noise.view_of()] {
+                    let _ = c.feed(more)
+                    while c.next()? is .Some(_) {}
+                    c.keepalive()?
+                    c.tick(1000)?
+                }
+            }
+            c.sent(c.output().len())
+            c.close()
+        }
+        .Err(_) => {}
+    }
+}
 priv fn opens(parcel: [u8], o: ServerOptions) -> bool needs { crypto.Sys } {
     match try Conn.unpack(parcel, o.clone(), 0) {
         .Ok(c) => { c.close(); true }

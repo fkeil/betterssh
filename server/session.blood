@@ -4,6 +4,8 @@ namespace server
 
 /// Terminals on one connection (protocol.md 11.3). The engine limits the channels.
 priv const TERMINALS: u64 = 8
+/// Channels, with those that the client has closed and that are still being written out.
+priv const TASKS: u64 = 64
 
 /// Who is logged in, and what is allowed.
 priv struct User { account: server.os.Account, grant: hostfiles.Grant, client: server.os.Place, here: server.os.Place, environment: Vec<str>, texts: str }
@@ -14,13 +16,16 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     if root { let _ = server.os.Os.lock_memory() }
     let .Some(s) = read_shared(FIRST + 4) else { return 1 }
     server.os.Os.close(FIRST + 4)
-    let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
-    server.os.Os.close(FIRST)
-    let .Some(u) = who(s, m) else { return 1 }
-    if root && server.os.Os.become(u.account.uid, u.account.gid) == 0 { return 1 }
+    let .Some(.Become { user }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    let .Some(a) = account(s, user) else { return 1 }
+    // Before anything that the account or a stranger has written.
+    if !server.os.become(a, if s.settings.use_pam { .Inherited } else { .Own }) { return 1 }
     // Now, because a change of the user takes it back. Its commands have the same.
     server.os.Os.follow_parent(HUP)
     let _ = crypto.harden()
+    let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    server.os.Os.close(FIRST)
+    let .Some(u) = who(s, a, m) else { return 1 }
 
     let .Some(parcel) = take_over(FIRST + 2) else { return 1 }
     server.os.Os.close(FIRST + 2)
@@ -36,9 +41,8 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     for t in x.tasks { t.stop() }
     if broken { 1 } else { 0 }
 }
-priv fn who(s: Shared, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
-    let .Start { user, line, blob, texts, environment } = m else { return .None }
-    let .Some(account) = account(s, user) else { return .None }
+priv fn who(s: Shared, account: server.os.Account, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
+    let .Start { line, blob, texts, environment } = m else { return .None }
     let .Some(client) = server.os.place(FIRST + 1, false) else { return .None }
     let .Some(here) = server.os.place(FIRST + 1, true) else { return .None }
     // A password allows everything the account may do.
@@ -52,7 +56,7 @@ priv fn who(s: Shared, m: server.rules.Msg) -> Option<User> needs { server.os.Os
         let .Ok(g) = try hostfiles.authorize(line, key, login) else { return .None }
         grant = g.clone()
     }
-    .Some(User { account, grant, client, here, environment: server.os.split_zero(environment), texts: std.text.from_utf8_lossy(texts) })
+    .Some(User { account: account.clone(), grant, client, here, environment: server.os.split_zero(environment), texts: std.text.from_utf8_lossy(texts) })
 }
 
 priv struct Session {
@@ -74,14 +78,16 @@ pub struct Task {
     ch: u32
     /// To what is behind the channel, from it, and its stderr. -1 when that is over. A terminal has one descriptor for both ways.
     fds: [i32; 3] = [-1; 3]
-    /// From the client, not yet written: at most a channel's window.
-    input: Vec<u8> = []
+    /// From the client, and written up to `at`. What is left is at most a channel's window.
+    input: std.bytes.Bytes
     at: u64 = 0
     input_over: bool = false
     said_eof: bool = false
     done: bool = false
-    /// The engine has forgotten the channel, and may use its number again.
-    refused: bool = false
+    /// The engine has forgotten the channel, and may use its number again. What the client sent before is still to be written.
+    closed: bool = false
+    /// Nothing is left to do.
+    over: bool = false
 
     // A program.
     pid: i32 = 0
@@ -94,16 +100,22 @@ pub struct Task {
     /// As in OpenSSH, a client may not send signals to what it did not choose.
     chosen: bool = true
 
-    // A connection. While `dialing`, the address number `tries` is being tried.
+    // A connection. While `dialing`, `finder` leads to the process that looks up the name, until `found_by`; after that one
+    // address after the other is tried, and `tried` counts them.
     dialing: bool = false
-    host: str = ""
     port: u16 = 0
-    tries: u32 = 0
+    finder: i32 = -1
+    finder_pid: i32 = 0
+    found_by: u64 = 0
+    addresses: Vec<str> = []
+    tried: u64 = 0
 }
+pub fn Task.new(ch: u32) -> Task { Task { ch, input: std.bytes.Bytes.new() } }
 
 pub fn Task.stop(t: Task) needs { server.os.Os } {
     if t.pid > 0 && t.ended is .None { server.os.Os.kill_group(t.pid, HUP) }
     server.os.close_all(t.fds)
+    server.os.Os.close(t.finder)
     if t.terminal is .Some(x) { if !t.started { server.os.Os.close(x.fd) } }
 }
 
@@ -115,28 +127,28 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
     c.tick(now)?
     loop {
         while c.next()? is .Some(e) { x.on(mut c, move e)? }
-        if !x.wire.push(mut c) { return false }
-        // The engine stops while its output is full. If the network has taken that, there may be more in what it has read.
-        if x.wire.at == x.wire.end || c.is_deciding() { break }
-        if x.wire.pull(mut c) <= 0 { break }
+        match x.wire.go_on(mut c) { .Again => {}, .Done => break, .Gone => return false }
     }
+    let was_full = c.output().len() > 0
     for i in 0u64..x.tasks.len() { work(mut x.tasks[i], mut c, mut x.scratch, now)? }
-    x.tasks.retain { t => !t.refused }
+    x.tasks.retain { t => !t.over }
     if !x.wire.push(mut c) { return false }
 
     x.fds.clear()
     x.ready.clear()
     x.watch(x.wire.fd, x.wire.events(c))
     x.watch(x.signer, 1)
-    let soon = most
+    // The network has taken now what it did not take above, so the engine may have something to go on with.
+    let soon = if was_full && c.output().len() == 0 { 0 } else { most }
     for i in 0u64..x.tasks.len() {
         let t: view Task = x.tasks[i]
         let writes = t.dialing || t.at < t.input.len()
-        let room = !t.dialing && c.room(t.ch) > 0
+        if t.finder >= 0 { soon = std.num.min(soon, t.found_by.saturating_sub(now)) }
+        let room = !t.dialing && !t.closed && c.room(t.ch) > 0
         let (a, b, d) = (t.fds[0], t.fds[1], t.fds[2])
-        if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done { soon = std.num.min(most, 50) }
+        if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done && !t.closed { soon = std.num.min(soon, 50) }
         x.watch(a, if writes { 2 } else { 0 })
-        x.watch(b, if room { 1 } else { 0 })
+        x.watch(if t.finder >= 0 { t.finder } else { b }, if room || t.finder >= 0 { 1 } else { 0 })
         x.watch(d, if room { 1 } else { 0 })
     }
     if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return false }
@@ -169,13 +181,15 @@ priv fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs {
             x.tasks[i].input.push_bytes(c.data())
         }
         .SignHost { alg, hash } => { if !tell(x.signer, .Sign { alg: alg.name(), hash }) { fail ssh2.Error.Backend } }
-        .OpenSession { ch } => { x.tasks.push(Task { ch }); c.accept_channel(ch)? }
+        // 4: resource shortage (RFC 4254 section 5.1).
+        .OpenSession { ch } | .OpenTcp { ch, .. } if x.tasks.len() >= TASKS => c.refuse_channel(ch, 4)?,
+        .OpenSession { ch } => { x.tasks.push(Task.new(ch)); c.accept_channel(ch)? }
         .OpenTcp { ch, host, port, .. } => {
             // 1: not allowed (RFC 4254 section 5.1).
             if !x.s.tcp_forwarding || !x.u.grant.may_open(host, port) { return c.refuse_channel(ch, 1)? }
-            x.tasks.push(Task { ch, dialing: true, host, port })
+            x.tasks.push(Task { dialing: true, port, ..Task.new(ch) })
             let i = x.tasks.len() - 1
-            dial(mut x.tasks[i])
+            find(mut x.tasks[i], host)
         }
         .Pty { ch, term, size, modes } => {
             let used = x.tasks.count { t => t.terminal is .Some(_) }
@@ -211,14 +225,19 @@ priv fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs {
         }
         .Eof { ch } => { if x.find(ch) is .Some(i) { x.tasks[i].input_over = true } }
         .Closed { ch } => {
-            if x.find(ch) is .Some(i) { x.tasks[i].stop() }
-            x.tasks.retain { t => t.ch != ch }
+            let .Some(i) = x.find(ch) else { return }
+            // As OpenSSH: nothing is read any more, but what has arrived still goes to the program, which then sees its end.
+            // [[work]] does that.
+            x.tasks[i].closed = true
+            x.tasks[i].input_over = true
+            if !x.tasks[i].started { x.tasks[i].stop(); x.tasks[i].over = true }
+            for k in 1u64..3 { server.os.Os.close(x.tasks[i].fds[k]); x.tasks[i].fds[k] = -1 }
         }
         // Logins are over, and this side asks for nothing.
         _ => {}
     }
 }
-priv fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch } }
+priv fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch && !t.closed } }
 
 /// Runs a shell for an empty `command`, otherwise that, unless the key's line has its own.
 priv fn Session.start(mut x: Session, mut c: ssh2.Conn, ch: u32, command: [u8], subsystem: bool) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
@@ -242,9 +261,11 @@ priv fn Session.start(mut x: Session, mut c: ssh2.Conn, ch: u32, command: [u8], 
 
     let tty = match x.tasks[i].terminal { .Some(t) => t.path.clone(), .None => "" }
     let fds: [i32; 3] = [-1; 3]
+    let reader: i32 = -1
+    if x.tasks[i].terminal is .Some(t) { reader = server.os.Os.dup(t.fd); if reader < 0 { return c.reply(false)? } }
     let pid = server.os.Os.start(words, joined(env), x.u.account.home, tty, mut fds)
-    if pid < 0 { return c.reply(false)? }
-    if x.tasks[i].terminal is .Some(t) { fds = [t.fd, server.os.Os.dup(t.fd), -1] }
+    if pid < 0 { server.os.Os.close(reader); return c.reply(false)? }
+    if x.tasks[i].terminal is .Some(t) { fds = [t.fd, reader, -1] }
     x.tasks[i].pid = pid
     x.tasks[i].fds = fds
     x.tasks[i].started = true
@@ -291,21 +312,44 @@ priv fn joined(env: Vec<(str, Vec<u8>)>) -> Vec<u8> {
     b
 }
 
-/// The next address of the host that lets itself be tried. `dialing` stays on without a descriptor if there is none left.
+/// How long it may take to find a host's addresses.
+priv const FINDING: u64 = 20000
+/// Some name servers list hundreds.
+priv const ADDRESSES: u64 = 16
+
+/// Starts with a connection: a numeric address at once, a name in a process of its own, because the system's functions for that
+/// wait for the network.
+priv fn find(mut t: Task, host: str) needs { server.os.Os, crypto.Sys } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(_) { t.addresses = [host.clone()]; return dial(mut t) }
+    let .Some((mine, its)) = server.os.pair() else { return }
+    let pid = server.os.Os.spawn("=find", [its])
+    server.os.Os.close(its)
+    if pid < 0 || !tell(mine, .Find { host: host.clone() }) { server.os.Os.close(mine); return }
+    t.finder = mine
+    t.finder_pid = pid
+    t.found_by = server.os.Os.ms() + FINDING
+}
+/// Finds the addresses of one name and ends. It runs as the account.
+priv fn find_main() -> i32 needs { server.os.Os, crypto.Sys } {
+    server.os.Os.follow_parent(KILL)
+    let .Some(.Find { host }) = wait_for(FIRST, server.os.Os.ms() + 5000) else { return 1 }
+    let all = server.os.addresses(host)
+    all.truncate(ADDRESSES)
+    if tell(FIRST, .Found { addresses: all }) { 0 } else { 1 }
+}
+/// The next address that lets itself be tried. If there is none left, the descriptor stays closed.
 priv fn dial(mut t: Task) needs { server.os.Os } {
-    loop {
-        let fd = server.os.Os.dial(t.host, t.port.to_u32(), t.tries)
-        t.tries += 1
-        // Some name servers list hundreds.
-        if fd == -3 || t.tries > 16 { t.fds[0] = -1; return }
-        if fd >= 0 { t.fds[0] = fd; return }
+    t.fds[0] = -1
+    while t.fds[0] < 0 && t.tried < t.addresses.len() {
+        t.fds[0] = std.num.max(server.os.Os.dial(t.addresses[t.tried], t.port.to_u32()), -1)
+        t.tried += 1
     }
 }
 
 /// Exit status or signal, as soon as the program has ended; its output may still go on.
 priv fn report(mut c: ssh2.Conn, mut t: Task, how: i32) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     t.ended = .Some(server.os.Os.ms())
-    if t.done { return }
+    if t.done || t.closed { return }
     if how < 256 { return c.send_exit(t.ch, how.to_u32())? }
     let name = match how - 256 {
         1 => "HUP", 2 => "INT", 3 => "QUIT", 4 => "ILL", 6 => "ABRT", 8 => "FPE", 9 => "KILL", 10 => "USR1", 11 => "SEGV", 12 => "USR2",
@@ -316,13 +360,13 @@ priv fn report(mut c: ssh2.Conn, mut t: Task, how: i32) needs { server.os.Os, cr
 
 /// Moves data between a channel and what is behind it.
 priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
-    if t.done { return }
-    if t.dialing { return finish_dial(mut t, mut c)? }
+    if t.over || (t.done && !t.closed) { return }
+    if t.dialing { return finish_dial(mut t, mut c, now)? }
     if !t.started { return }
     // Towards the program.
     let taken: u64 = 0
     while t.fds[0] >= 0 && t.at < t.input.len() {
-        let n = server.os.Os.write(t.fds[0], t.input.view_of()[t.at..])
+        let n = server.os.Os.write(t.fds[0], t.input.view_range(t.at, t.input.len()))
         if n == server.os.BLOCKED { break }
         // Nobody reads there any more. A terminal still has to be read.
         if n < 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; break }
@@ -330,7 +374,12 @@ priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) need
         taken += n.to_u64()
     }
     if t.fds[0] < 0 { taken += t.input.len() - t.at; t.at = t.input.len() }
-    if t.at == t.input.len() { t.input.clear(); t.at = 0 }
+    // A program that is always a little behind must not make it grow. What moves here is less than what was written.
+    if t.at == t.input.len() { t.input.clear(); t.at = 0 } else if t.at >= 65536 && t.at >= t.input.len() - t.at { t.input.consume(t.at); t.at = 0 }
+    if t.closed {
+        if t.input.len() == 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; t.over = true }
+        return
+    }
     if taken > 0 { c.consumed(t.ch, taken)? }
     // The end of the input is the end of a pipe or of one direction of a connection. A terminal knows no such thing.
     if t.input_over && t.input.len() == 0 && t.fds[0] >= 0 && t.terminal is .None {
@@ -356,7 +405,8 @@ priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) need
     }
     if t.fds[1] >= 0 || t.fds[2] >= 0 { return }
     if !t.said_eof { c.send_eof(t.ch)?; t.said_eof = true }
-    let over = if t.pid == 0 { t.input_over && t.fds[0] < 0 } else { t.ended is .Some(_) }
+    // A connection is over once both directions are: after its end from the client, or when nobody takes what the client sends.
+    let over = if t.pid == 0 { t.fds[0] < 0 } else { t.ended is .Some(_) }
     if over {
         server.os.Os.close(t.fds[0])
         t.fds[0] = -1
@@ -364,17 +414,31 @@ priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) need
         t.done = true
     }
 }
-priv fn finish_dial(mut t: Task, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+priv fn finish_dial(mut t: Task, mut c: ssh2.Conn, now: u64) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    if t.finder >= 0 {
+        let none: [i32; 0] = []
+        match move hear(t.finder, mut none) {
+            .Msg(.Found { addresses }) => { t.addresses = addresses }
+            .Nothing if now < t.found_by => return,
+            // It still has the channel, so it is still there.
+            .Nothing => server.os.Os.kill(t.finder_pid, KILL),
+            _ => {}
+        }
+        server.os.Os.close(t.finder)
+        t.finder = -1
+        dial(mut t)
+    }
     loop {
         // 2: the connection fails (RFC 4254 section 5.1).
-        if t.fds[0] < 0 { t.refused = true; return c.refuse_channel(t.ch, 2)? }
-        let ready: [i32; 1] = [2]
-        if server.os.Os.poll([t.fds[0]], mut ready, 0) < 0 || ready[0] == 0 { return }
+        if t.fds[0] < 0 { t.over = true; return c.refuse_channel(t.ch, 2)? }
+        if server.os.Os.wait_for(t.fds[0], 2, 0) == 0 { return }
         if server.os.Os.is_connected(t.fds[0]) == 1 { break }
         server.os.Os.close(t.fds[0])
         dial(mut t)
     }
     t.fds[1] = server.os.Os.dup(t.fds[0])
+    // 4: resource shortage.
+    if t.fds[1] < 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; t.over = true; return c.refuse_channel(t.ch, 4)? }
     t.dialing = false
     t.started = true
     c.accept_channel(t.ch)?

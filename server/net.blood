@@ -47,17 +47,19 @@ priv fn talk(mut c: ssh2.Conn, mut w: Wire, helper: i32, signer: i32, started: u
     let heard = false
     loop {
         c.tick(server.os.Os.ms())?
-        while !c.can_pack() {
-            let .Some(e) = c.next()? else { break }
-            if !pass_on(move e, c, helper, signer) { return false }
+        loop {
+            while !c.can_pack() {
+                let .Some(e) = c.next()? else { break }
+                if !pass_on(move e, c, helper, signer) { return false }
+            }
+            if c.can_pack() { return true }
+            match w.go_on(mut c) { .Again => {}, .Done => break, .Gone => return false }
         }
-        if c.can_pack() { return true }
-        if !w.push(mut c) { return false }
         let now = server.os.Os.ms()
         if !heard && now >= started + FIRST_BYTE { return false }
         let ready: [i32; 3] = [w.events(c), 1, 1]
         let left = if heard { 60000 } else { started + FIRST_BYTE - now }
-        if server.os.Os.poll([w.fd, helper, signer], mut ready, if w.at < w.end { 0 } else { wait_ms(c, now, left) }) < 0 { return false }
+        if server.os.Os.poll([w.fd, helper, signer], mut ready, wait_ms(c, now, left)) < 0 { return false }
         if ready[1] != 0 {
             match move hear(helper, mut none) { .Msg(m) => obey(mut c, m)?, .Nothing => {}, .Gone => return false }
         }
@@ -68,7 +70,7 @@ priv fn talk(mut c: ssh2.Conn, mut w: Wire, helper: i32, signer: i32, started: u
                 _ => return false
             }
         }
-        if !c.is_deciding() && (w.at < w.end || ready[0] & 1 != 0) {
+        if ready[0] & 1 != 0 {
             if w.pull(mut c) < 0 { return false }
             // Anything else is not an SSH-2 client (protocol.md 3.2).
             if !heard && w.end > 0 { if w.input[0] != 'S' { return false }; heard = true }

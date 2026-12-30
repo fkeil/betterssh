@@ -304,9 +304,11 @@ pub fn ServerSession.send(mut s: ServerSession, channel: u32, m: native.ChannelM
 }
 /// The most channel data [[ServerSession.send]] takes at once now.
 pub fn ServerSession.send_room(s: ServerSession) -> u64 { s.stream.room() }
-/// Asks for new keys in both directions, or changes only ours.
+/// Asks for new keys in both directions, or changes only ours. Nothing happens while SessionOpened, which comes first
+/// (section 8.8.1), has no room yet: the keys are as good as new then.
 pub fn ServerSession.rekey(mut s: ServerSession, now: u64, both: bool) needs { crypto.Sys } {
-    if s.is_live() { if (try s.link.rekey(now, both)) is .Err(e) { s.end(now, e.code()) } }
+    if s.owes_opened { s.flush(now) }
+    if s.is_live() && !s.owes_opened { if (try s.link.rekey(now, both)) is .Err(e) { s.end(now, e.code()) } }
 }
 
 priv fn ServerSession.flush(mut s: ServerSession, now: u64) needs { crypto.Sys } {
