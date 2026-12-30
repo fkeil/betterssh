@@ -35,6 +35,8 @@ pub struct AuthSuccess {
     pub flags: u8,
     pub failed_logins: u16,
 }
+/// The bytes of a login or Session message on the wire, header and tag aside, are never more than this.
+priv const MAX_BODY: u64 = MAX_LOGIN_FRAME - HEADER_LEN - TAG_LEN
 pub const LOGIN_PASSWORD: u8 = 1
 pub const LOGIN_MAY_REGISTER: u8 = 2
 pub const LOGIN_SHOULD_REGISTER: u8 = 4
@@ -87,6 +89,8 @@ pub fn AuthMsg.decode(b: [u8]) -> Option<AuthMsg> {
             let resume_timeout = u32_at(b, mut at)?
             let replay_buffer = u32_at(b, mut at)?
             let idle_timeout = u16_at(b, mut at)?
+            // No time at all is not a limit but the end of the connection.
+            if idle_timeout == 0 { return .None }
             let flags = span_at(b, mut at, 0, 15)?
             let failed_logins = u16_at(b, mut at)?
             whole(b, at, AuthMsg.Success { grant: AuthSuccess { max_channels, resume_timeout, replay_buffer, idle_timeout, flags, failed_logins } })
@@ -97,8 +101,8 @@ pub fn AuthMsg.decode(b: [u8]) -> Option<AuthMsg> {
             if b.len() != PASSWORD_LEN { return .None }
             let user = read_user(b, mut at)?
             let password = read16(b, mut at)?
-            // Section A3.1 calls an empty password "refused before any check": here it is a malformed message.
-            if password.len() == 0 || password.len() > MAX_ANSWER || !all_zero(b[at..]) { return .None }
+            // An empty one is a wrong password, not a malformed message: see [[ServerEvent]].
+            if password.len() > MAX_ANSWER || !all_zero(b[at..]) { return .None }
             .Some(AuthMsg.Password { user, password })
         }
         8 => {
@@ -134,10 +138,23 @@ priv fn read_user(b: [u8], mut at: u64) -> Option<[u8]> {
     if user.len() == 0 || user.len() > MAX_USER { .None } else { .Some(user) }
 }
 
-/// Appends the message. False, with `out` as it was, if a field breaks a limit.
+/// How long the fields without a fixed size are.
+priv fn AuthMsg.bulk(m: AuthMsg) -> u64 {
+    match m {
+        .Request { ask } => ask.user.len() + ask.sig_alg.len() + ask.pubkey.len() + (ask.signature ?? "").len(),
+        .KeyOk { fingerprint } => fingerprint.len(),
+        .Password { user, password } => user.len() + password.len(),
+        .Prompt { text, prompts, .. } => text.len() + prompts[0].label.len() + prompts[1].label.len() + prompts[2].label.len() + prompts[3].label.len(),
+        .Answer { answers, .. } => answers[0].len() + answers[1].len() + answers[2].len() + answers[3].len(),
+        .Failure { .. } | .Success { .. } | .Methods | .MethodsReply { .. } => 0,
+    }
+}
+/// Appends the message. False, with `out` as it was, if a field breaks a limit. `out` never grows by much more
+/// than [[MAX_BODY]], not even for a message that is refused: a buffer that has the room is not moved, which
+/// would leave a copy of what is in it.
 pub fn AuthMsg.encode(m: AuthMsg, mut out: Vec<u8>) -> bool {
     let from = out.len()
-    let good = m.write(mut out, from) && AuthMsg.decode(out.view_of()[from..]) is .Some(_)
+    let good = m.bulk() <= MAX_BODY && m.write(mut out, from) && AuthMsg.decode(out.view_of()[from..]) is .Some(_)
     settle(mut out, from, good)
 }
 

@@ -150,10 +150,10 @@ test "a client's probes: the first frame of a burst, then a ping when it is quie
     p.ack(1100, 5)
     assert p.probe is .None
     assert p.check(15_999) == .Nothing && p.check(16_000) == .Ping
-    let k = p.ping(16_000, 0)
-    p.pong(16_100, k.token + 1)
+    p.ping(16_000)
+    p.pong(16_100, p.token + 1)
     assert p.probe is .Some(_)
-    p.pong(16_100, k.token)
+    p.pong(16_100, p.token)
     assert p.probe is .None
     // 45 s without a frame, whatever else goes on.
     assert p.check(46_000) == .Dead
@@ -172,7 +172,7 @@ test "a server's probes: one in 2 s, 8 s of patience, a ping at 70 s, the end at
     p.heard(3000)
     p.ack(3000, 2)
     assert p.check(72_999) == .Nothing && p.check(73_000) == .Ping
-    let _ = p.ping(73_000, 0)
+    p.ping(73_000)
     assert p.check(80_999) == .Nothing && p.check(81_000) == .Dead
     // A slow link: patience grows with the round trip.
     let p = Pulse.new(.Server, 0, IDLE_TIMEOUT, 0)

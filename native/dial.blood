@@ -123,6 +123,7 @@ pub fn Dial.forget(mut d: Dial) needs { crypto.Sys } {
 
 /// Queues the ClientHello, with the resume extension if there are credentials.
 pub fn Dial.greet(mut d: Dial, now: u64, offers: Offers, mut creds: Credentials) needs { crypto.Sys } fails { ShakeError } {
+    creds.drop_spent()
     let built = try d.build_hello(offers, creds)
     if built is .Err(_) { fail .Quiet }
     d.offered = creds.len()
@@ -141,19 +142,20 @@ priv fn Dial.build_hello(mut d: Dial, offers: Offers, creds: Credentials) needs 
     crypto.random(mut random)?
     b.push_bytes(random)
     b.push(offers.suites.len().to_u8())
-    for a in offers.suites { b.push_u16_be(suite_id(a)) }
+    for a in offers.suites { b.push_u16_be(suite_id(a) ?? { fail crypto.Error.Backend }) }
     let _ = push8(mut b, offers.hostkey_algs)
     let count_at = b.len()
     b.push(0)
     for g in offers.groups {
         if !g.is_supported() { continue }
+        let .Some(id) = group_id(g) else { fail crypto.Error.Backend }
         let share = Vec.filled<u8>(g.client_share_len(), 0)
         let e = crypto.Ephemeral.generate(g)?
         let made = try e.public(mut share)
         let old = if g == .X25519 { std.mem.replace(mut d.x25519, .Some(move e)) } else { std.mem.replace(mut d.hybrid, .Some(move e)) }
         if move old is .Some(o) { o.close() }
         if made is .Err(x) { fail x }
-        b.push_u16_be(group_id(g))
+        b.push_u16_be(id)
         let _ = push16(mut b, share)
         b[count_at] += 1
     }
@@ -236,7 +238,7 @@ priv fn Dial.server_hello(mut d: Dial, f: Frame, creds: Credentials) -> Went nee
     let .Some(h) = ServerHello.decode(d.link.body(f)) else { fail .Refused }
     // Only what this very ClientHello offered. Its own bytes say what that was.
     let .Some(mine) = ClientHello.decode(d.hello.view_of()[HEADER_LEN..]) else { fail .Backend }
-    if !lists(mine.suites, suite_id(h.alg)) { fail .Refused }
+    if !lists(mine.suites, suite_id(h.alg) ?? 0) { fail .Refused }
     if h.resume_index == NO_INDEX { if std.bytes.find_byte_opt(mine.hostkey_algs, h.hostkey_alg) is .None { fail .Refused } }
     else if h.resume_index >= d.offered { fail .Refused }
     let psk: Option<[u8]> = if h.resume_index == NO_INDEX { .Some(NO_PSK) } else { creds.psk(h.resume_index) }

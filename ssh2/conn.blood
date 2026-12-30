@@ -203,7 +203,11 @@ pub fn Conn.tick(mut c: Conn, now: u64) needs { crypto.Sys } fails { Error } {
     if c.over is .Some(e) { fail e }
     c.now = std.num.max(c.now, now)
     if patience(c) is .Some(at) { if c.now >= at { fail stopped(mut c, Error.Timeout) } }
-    if c.kex.step == .Hold && c.now >= c.kex.started + HOLD_MS { begin_exchange(mut c) catch { e => fail stopped(mut c, e) } }
+    if c.kex.step == .Hold && c.now >= c.kex.started + HOLD_MS {
+        // Perhaps an old client on a slow line. A modern one can do with the short lists, too.
+        c.kex.narrow = c.algs.without_strict_kex().ciphers.len() > 0
+        begin_exchange(mut c) catch { e => fail stopped(mut c, e) }
+    }
     if c.peer_line.len() > 0 { rekey_if_due(mut c) catch { e => fail stopped(mut c, e) } }
 }
 /// When [[Conn.tick]] must be called next, on the caller's clock.

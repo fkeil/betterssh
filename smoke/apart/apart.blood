@@ -102,12 +102,12 @@ priv fn answer(mut s: native.session.ServerSession, ask: native.ResumeAsk, p: Pi
     let decision = native.Decision.unpack(said.content() ?? "")?
     if decision != .GoOn { let _ = s.resumption.decline(decision == .TooOld); return .None }
 
-    let share = Vec.filled<u8>(ask.group.server_share_len(), 0)
+    let share = Vec.filled<u8>(ask.group().server_share_len(), 0)
     let got = s.resumption.accept(ask, mut share)?
     let _ = smoke.net.send(p.net[k].b, native.ResumeAnswer.Accepted { index, share }.pack())
     let hello = smoke.net.receive(p.net[k].b, .Hello)
     defer hello.close()
-    let frame = native.unpack_hello(hello.content() ?? "", ask.group)?
+    let frame = native.unpack_hello(hello.content() ?? "", ask.group())?
     let room = native.Secret.zeros(2 * native.KEY_IV_LEN)
     defer room.close()
     let next = s.recv_next()
@@ -124,11 +124,11 @@ priv fn switch(mut s: native.session.ServerSession, t: native.session.Ticket, p:
     let _ = smoke.net.send(p.help.a, native.pack_id(id))
     let said = smoke.net.receive(p.help.a, .Recheck)
     defer said.close()
-    let .Some(allowed) = native.unpack_flag(said.content() ?? "") else { return false }
-    let old = s.take_over(t, smoke.net.Os.now(), last.round_trip, allowed)
+    let .Some(answer) = native.Recheck.unpack(said.content() ?? "") else { return false }
+    let old = s.take_over(t, smoke.net.Os.now(), last.round_trip, answer)
     let taken = old is .Some(_)
     if move old is .Some(l) { l.close() }
-    let _ = smoke.net.send(p.net[k].b, native.pack_flag(.Result, taken))
+    let _ = smoke.net.send(p.net[k].b, native.pack_result(taken))
     taken && s.resumption.id() == .Some(id)
 }
 
@@ -201,7 +201,7 @@ priv fn Front.run(mut f: Front, p: Pipes) -> bool needs { smoke.net.Os, crypto.S
                 defer box.close()
                 let .Some(id) = native.unpack_id(box.content() ?? "") else { return false }
                 f.table = id
-                if f.resuming { let _ = smoke.net.send(p.help.b, native.pack_flag(.Recheck, true)); f.resuming = false }
+                if f.resuming { let _ = smoke.net.send(p.help.b, native.Recheck.Allowed.pack()); f.resuming = false }
             }
             1 => {
                 let room = f.client.room(f.id)
@@ -233,7 +233,7 @@ priv fn Front.on_ask(mut f: Front, p: Pipes, from: i32) -> bool needs { smoke.ne
     defer box.close()
     let .Some(ask) = native.ResumeAsk.unpack(box.content() ?? "") else { return false }
     let known = false
-    for i in 0..ask.n { if std.bytes.eq(ask.id(i), f.table) { known = true } }
+    for i in 0..ask.count() { if std.bytes.eq(ask.id(i) ?? "", f.table) { known = true } }
     if !known || !smoke.net.send(p.help.b, ask.pack()) { return false }
     let said = smoke.net.receive(p.help.b, .Verdict)
     defer said.close()

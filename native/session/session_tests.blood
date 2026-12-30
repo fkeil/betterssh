@@ -207,6 +207,14 @@ test "server: what it may say in each state" {
         // An attach that waits: nothing else is read until it is answered.
         let h = at(.Select)?
         defer h.close()
+        // The session ends before the caller looked at its CH_OPEN.
+        let e = at(.Select)?
+        defer e.close()
+        assert e.send(0, .Data, 0, std.bytes.of_str(OPEN))? == .Some(.Created)
+        e.s.end(0, .AdminKill)
+        assert e.s.next(0) == .Some(.Ended { code: .AdminKill }) && e.s.next(0) is .None
+        // Before there is a session there is nothing to detach.
+        assert h.s.detach(0) is .None && h.s.resumption.id() is .Some(_) && h.s.next(0) is .None && h.s.output().len() == 0
         let b: Vec<u8> = Vec.new<u8>()
         assert native.SessionMsg.Attach { handle: "0123456789abcdef", force: false, window: 1, cols: 1, rows: 1, xpixel: 0, ypixel: 0 }.encode(mut b)
         assert h.send(0, .Session, 0, b)? == .Some(.Session)
@@ -255,5 +263,143 @@ test "server: ten minutes to enrol, 8 s without an answer, a ping at 70 s, 90 s 
         assert kind == .KeepAlive && b[0] == 0
         h.s.tick(78_000)
         assert h.s.next(78_000) == .Some(.Detached)
+    }
+}
+
+priv fn ping_with(token: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    native.KeepAlive { pong: false, token, recv_next: 0 }.encode(mut b)
+    move b
+}
+/// The client asks without end and reads nothing.
+priv fn Hand.flood(mut h: Hand, now: u64, rounds: u64) -> bool needs { crypto.Sys } fails { native.Fault } {
+    for i in 0..rounds {
+        if h.send(now, .KeepAlive, 0, ping_with(i))? is .Some(_) { return false }
+        if i % 100 == 7 { h.l.rekey(now, true)? }
+        if i % 500 == 9 { h.s.rekey(now, true) }
+        if (h.s.deadline() ?? 0) <= now { return false }
+    }
+    true
+}
+/// The session has said so much that nobody read that hardly a frame fits any more.
+priv fn Hand.fill(mut h: Hand) needs { crypto.Sys } fails { native.Fault } {
+    let b = Vec.filled<u8>(3000, 1)
+    while h.s.link.put_session(0, .KeyRemove { pubkey: b })? {}
+    while h.s.link.has_room(100) { h.s.link.put(0, .Session, 0, b.view_of()[0..50])? }
+}
+/// Everything the session has to say once the client reads again: kinds and bodies.
+priv fn Hand.drain(mut h: Hand, now: u64) -> Vec<(native.Kind, Vec<u8>)> needs { crypto.Sys } fails { native.Fault } {
+    let all: Vec<(native.Kind, Vec<u8>)> = Vec.new<(native.Kind, Vec<u8>)>()
+    loop {
+        let room = h.l.room()
+        let n = pour(mut room, h.s.output())
+        h.l.filled(n)
+        h.s.wrote(n)
+        let more = n > 0
+        while h.l.next()? is .Some(f) {
+            more = true
+            all.push((f.kind, h.l.body(f).to_vec()))
+            if f.kind == .Rekey { h.l.rekeyed(f)? }
+        }
+        if h.s.next(now) is .None && !more && h.s.output().len() == 0 { return move all }
+    }
+}
+
+test "server: a client that reads nothing and asks without end: what is owed waits, and the newest answer goes out" {
+    provide { crypto.Sys } {
+        for state in [In.EnrolOnly, .Select, .Open] {
+            let h = at(state)?
+            defer h.close()
+            h.fill()?
+            assert h.flood(0, 600)?
+            let all = h.drain(0)?
+            let last: u64 = 0
+            for (kind, b) in all { if kind == .KeepAlive { last = std.bytes.load_u64_be(b, 1) } }
+            assert last == 599
+            // Both directions have the same keys at the end.
+            assert h.send(0, .KeepAlive, 0, ping_with(7))? is .None && h.drain(0)?.len() == 1
+        }
+        // The CH_OPEN comes while nothing fits: SessionOpened waits, and still comes before all that depends on it.
+        let h = at(.Select)?
+        defer h.close()
+        h.fill()?
+        assert h.flood(0, 200)?
+        assert h.send(0, .Data, native.ACKREQ, std.bytes.of_str(OPEN))? == .Some(.Created)
+        assert h.s.next(0) == .Some(.Channel) && h.s.next(0) is .None
+        assert h.s.send(1, .OpenOk { window: 5 }) && h.s.next(0) is .None
+        assert (h.s.deadline() ?? 0) > 0
+        let (opened, acked, data) = (0u32, 0u32, 0u32)
+        for (kind, b) in h.drain(0)? {
+            match kind {
+                .Session => if b[0] == 7 { opened += 1 },
+                .Ack => { assert opened == 1; acked += 1 }
+                .Data => { assert opened == 1; data += 1 }
+                _ => (),
+            }
+        }
+        assert opened == 1 && acked == 1 && data == 1
+
+        // Room for an Ack, but not yet for SessionOpened.
+        let h = at(.Select)?
+        defer h.close()
+        while h.s.link.put_session(0, .KeyRemove { pubkey: Vec.filled<u8>(1000, 1) })? {}
+        assert h.s.link.has_room(1000)
+        assert h.send(0, .Data, native.ACKREQ, std.bytes.of_str(OPEN))? == .Some(.Created)
+        assert h.s.next(0) == .Some(.Channel) && h.s.next(0) is .None && (h.s.deadline() ?? 0) > 0
+        let opened = false
+        for (kind, b) in h.drain(0)? {
+            if kind == .Session && b[0] == 7 { opened = true }
+            assert kind != .Ack || opened
+        }
+        assert opened
+
+        // A SessionAttach waits for its answer, and the ping before it for room.
+        let h = at(.Select)?
+        defer h.close()
+        h.fill()?
+        assert h.flood(0, 100)?
+        let b: Vec<u8> = Vec.new<u8>()
+        assert native.SessionMsg.Attach { handle: "0123456789abcdef", force: false, window: 1, cols: 1, rows: 1, xpixel: 0, ypixel: 0 }.encode(mut b)
+        assert h.send(0, .Session, 0, b)? == .Some(.Session)
+        let last: u64 = 0
+        for (kind, b) in h.drain(0)? { if kind == .KeepAlive { last = std.bytes.load_u64_be(b, 1) } }
+        assert last == 99
+
+        // Nothing drains and nothing comes: the connection ends, the session stays.
+        let h = at(.Open)?
+        defer h.close()
+        h.fill()?
+        assert h.flood(0, 200)?
+        h.s.tick(70_000)
+        assert h.s.next(70_000) is .None && h.s.deadline() == .Some(78_000)
+        h.s.tick(78_000)
+        assert h.s.next(78_000) == .Some(.Detached) && h.s.resumption.id() is .Some(_)
+    }
+}
+
+test "server: once everything due was done, nothing is due, in every state" {
+    provide { crypto.Sys } {
+        for state in [In.EnrolOnly, .Select, .Open] {
+            for step in [0u64, 400, 3000, 7000, 40_000] {
+                for full in [false, true] {
+                    let h = at(state)?
+                    defer h.close()
+                    if full { h.fill()? }
+                    let now: u64 = 0
+                    for round in 0..40u64 {
+                        now = if step > 0 { now + step } else { h.s.deadline() ?? break }
+                        h.s.tick(now)
+                        while h.s.next(now) is .Some(_) {}
+                        if h.s.deadline() is .Some(t) { assert t > now }
+                        // Alive now and then, with something to acknowledge.
+                        if round % 5 == 3 && state == .Open && h.s.deadline() is .Some(_) {
+                            let b = std.bytes.of_str(EOF_1)
+                            b[7] = (1 + round / 5).to_u8()
+                            assert h.send(now, .Data, 0, b)? is .Some(_)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

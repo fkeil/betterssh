@@ -56,7 +56,7 @@ test "terrapin: a peer without strict key exchange gets no cipher the attack wor
 priv fn send_first(mut d: Duo) needs { crypto.Sys, std.test.Asserts } fails { Error } {
     assert carry(mut d.c, mut d.s, d.c.line.len() + 2)
     assert d.s.next()? is .None
-    d.s.tick(1000 + HOLD_MS)?
+    begin_exchange(mut d.s)?
 }
 /// Spoils `kex-strict-` in the KEXINIT that waits in the output, and where the exchange hash takes it from.
 priv fn unmark(mut c: Conn) {
@@ -471,6 +471,34 @@ test "a security key nobody touched does not log in unless the caller allows it"
             if more { d.s.partial_login(Methods { interactive: true })? } else { d.s.accept_login()? }
             talk(mut d)?
             expect(mut d, if !allowed { "c LoginFailed false true true true" } else if more { "c LoginFailed true false false true" } else { "c LoggedIn" })
+        }
+    }
+}
+
+test "a security key whose PIN is required does not log in with a touch alone" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for (flags, needed, good) in [(1u8, false, true), (1, true, false), (5, true, true), (4, true, false)] {
+            let d = new_duo(standard())?
+            defer close_duo(move d)
+            talk(mut d)?
+            let blob = st("sk-ssh-ed25519@openssh.com")
+            blob.push_bytes(d.host_keys[0].public().blob()[15..])
+            keys.push_string(mut blob, "ssh:")
+            let signed = Vec.filled<u8>(69, 0)
+            crypto.digest(.Sha256, "ssh:", mut signed.slice_mut(0, 32))?
+            signed[32] = flags
+            crypto.digest(.Sha256, d.c.key_message(.SkEd25519, blob)?, mut signed.slice_mut(37, 69))?
+            let plain = d.host_keys[0].sign(.Ed25519, signed)?
+            let sig = st("sk-ssh-ed25519@openssh.com")
+            sig.push_bytes(plain.view_of()[15..])
+            sig.push_bytes([flags, 0, 0, 0, 0])
+            d.c.login_key(.SkEd25519, blob, sig)?
+            talk(mut d)?
+            let _ = heard(mut d)
+            if needed { d.s.need_verified()? }
+            d.s.accept_login()?
+            talk(mut d)?
+            expect(mut d, if good { "c LoggedIn" } else { "c LoginFailed false true true true" })
         }
     }
 }

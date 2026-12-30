@@ -20,36 +20,70 @@ pub struct ServerConfig {
     pub host_keys: Vec<HostKey>,
 }
 
-/// What the net side passes on of a ClientHello that offers a resume: section 8.2, row "ClientHello". The
-/// session process takes ids and attempts from the bytes under the binder, not from what this process claims.
+/// What the net side passes on of a ClientHello that offers a resume: section 8.2, row "ClientHello". It may come
+/// from a process that somebody took over, and it is read by the root helper and by session processes. So one
+/// whose parts do not fit together cannot exist: [[ResumeAsk.new]] is the only way to make one.
 @derive(Copy)
 pub struct ResumeAsk {
-    pub banner: [u8],
-    /// The whole frame. It ends with `n` binders, and before them come `n` identities.
-    pub hello: [u8],
-    pub n: u8,
-    pub group: crypto.Group,
-    /// Of exactly the size of the group.
-    pub share: [u8],
-    pub alg: crypto.Alg,
+    priv banner: [u8],
+    priv hello: [u8],
+    priv n: u8,
+    priv group: crypto.Group,
+    priv share: [u8],
+    priv alg: crypto.Alg,
 }
-/// Offer `i` as the resume extension lists it, for finding the session: 16 bytes.
-pub fn ResumeAsk.id(a: ResumeAsk, i: u8) -> [u8] from { a } {
-    let at = a.covered() - (a.n - i).to_u64() * IDENTITY_LEN
-    a.hello[at..at + 16]
+/// A ClientHello frame.
+priv const MAX_HELLO: u64 = 2054
+/// `hello`: the whole frame. It ends with `n` binders, and before them come `n` identities. `share`: the client's
+/// for `group`. `.None` if a size is wrong, or an algorithm is not one of the protocol.
+pub fn ResumeAsk.new(banner: [u8], hello: [u8], n: u8, group: crypto.Group, share: [u8], alg: crypto.Alg) -> Option<ResumeAsk> {
+    if n < 1 || n > 2 || group_id(group) is .None || suite_id(alg) is .None { return .None }
+    if banner.len() > MAX_LINE || hello.len() > MAX_HELLO || hello.len() <= HEADER_LEN + n.to_u64() * (IDENTITY_LEN + HASH_LEN) { return .None }
+    if share.len() != group.client_share_len() { return .None }
+    .Some(ResumeAsk { banner, hello, n, group, share, alg })
 }
-pub fn ResumeAsk.attempt(a: ResumeAsk, i: u8) -> u32 {
-    std.bytes.load_u32_be(a.hello, a.covered() - (a.n - i).to_u64() * IDENTITY_LEN + 16)
+pub fn ResumeAsk.banner(a: ResumeAsk) -> [u8] from { a } { a.banner }
+pub fn ResumeAsk.hello(a: ResumeAsk) -> [u8] from { a } { a.hello }
+pub fn ResumeAsk.count(a: ResumeAsk) -> u8 { a.n }
+pub fn ResumeAsk.group(a: ResumeAsk) -> crypto.Group { a.group }
+pub fn ResumeAsk.share(a: ResumeAsk) -> [u8] from { a } { a.share }
+pub fn ResumeAsk.alg(a: ResumeAsk) -> crypto.Alg { a.alg }
+/// The part of `hello` that the binders cover.
+pub fn ResumeAsk.covered(a: ResumeAsk) -> [u8] from { a } { a.hello[0..a.hello.len() - a.n.to_u64() * HASH_LEN] }
+/// Identity `i` with its attempt, from the bytes under the binder and not from what the net process claims.
+priv fn ResumeAsk.identity(a: ResumeAsk, i: u8) -> Option<[u8]> from { a } {
+    if i >= a.n { return .None }
+    let b = a.covered()
+    let at = b.len() - (a.n - i).to_u64() * IDENTITY_LEN
+    .Some(b[at..at + IDENTITY_LEN])
 }
-/// How many bytes of `hello` the binders cover.
-pub fn ResumeAsk.covered(a: ResumeAsk) -> u64 { a.hello.len() - a.n.to_u64() * HASH_LEN }
-pub fn ResumeAsk.binder(a: ResumeAsk, i: u8) -> [u8] from { a } {
-    let at = a.covered() + i.to_u64() * HASH_LEN
-    a.hello[at..at + HASH_LEN]
+/// Offer `i` as the resume extension lists it, for finding the session: 16 bytes. `.None` from [[ResumeAsk.count]]
+/// on, here and below: the index may come from another process.
+pub fn ResumeAsk.id(a: ResumeAsk, i: u8) -> Option<[u8]> from { a } {
+    let b = a.identity(i)?
+    .Some(b[0..16])
 }
-/// Whether the parts have the sizes that the other functions rely on.
-pub fn ResumeAsk.is_sound(a: ResumeAsk) -> bool {
-    a.n >= 1 && a.n <= 2 && a.hello.len() > HEADER_LEN + a.n.to_u64() * (IDENTITY_LEN + HASH_LEN) && a.share.len() == a.group.client_share_len()
+pub fn ResumeAsk.attempt(a: ResumeAsk, i: u8) -> Option<u32> {
+    let b = a.identity(i)?
+    .Some(std.bytes.load_u32_be(b, 16))
+}
+pub fn ResumeAsk.binder(a: ResumeAsk, i: u8) -> Option<[u8]> from { a } {
+    if i >= a.n { return .None }
+    let at = a.covered().len() + i.to_u64() * HASH_LEN
+    .Some(a.hello[at..at + HASH_LEN])
+}
+/// Names this very ask. The length of every part is fixed by the ones before it.
+pub fn ResumeAsk.digest(a: ResumeAsk) -> [u8; 32] needs { crypto.Sys } fails { crypto.Error } {
+    let head: Vec<u8> = Vec.with_capacity<u8>(6)
+    head.push_u16_be(suite_id(a.alg) ?? 0)
+    head.push_u16_be(group_id(a.group) ?? 0)
+    head.push_bytes([a.n, a.banner.len().to_u8()])
+    let sum: [u8; 32] = [0u8; 32]
+    let h = crypto.Hasher.new(.Sha256)?
+    defer h.close()
+    for part in [head.view_of()[0..], a.banner, a.share, a.hello] { h.update(part)? }
+    h.peek(mut sum)?
+    sum
 }
 
 /// What the session process answers after the ServerHello, apart from the two handshake keys.
@@ -83,7 +117,8 @@ pub enum ServerEvent {
     ResumeFinish,
     /// The handshake is complete and the login may start.
     Ready,
-    /// [[ServerConn.body]] has an [[AuthMsg]]: answer it with `reply`, `admit` or `refuse`.
+    /// [[ServerConn.body]] has an [[AuthMsg]]: answer it with `reply`, `admit` or `refuse`. That wipes it. An empty
+    /// password is refused like a wrong one, and counted, but checked against nothing (auth.md section A5.3).
     Auth,
     /// Write what `output` has and close the socket.
     Ended { why: ServerEnd },
@@ -197,7 +232,7 @@ pub fn ServerConn.ask(c: ServerConn, config: ServerConfig) -> Option<ResumeAsk> 
     let h = ClientHello.decode(c.hello.view_of()[HEADER_LEN..])?
     let r = h.resume?
     let share = (if c.group == .X25519 { h.x25519 } else { h.hybrid })?
-    .Some(ResumeAsk { banner: config.banner, hello: c.hello, n: r.n, group: c.group, share, alg: c.alg })
+    ResumeAsk.new(config.banner, c.hello, r.n, c.group, share, c.alg)
 }
 /// The client's last two frames of a resume, and the round trip from ServerFinished to there: the first sample of
 /// section 7.3.
@@ -211,9 +246,18 @@ priv fn ServerConn.finish_with(mut c: ServerConn, why: ServerEnd) needs { crypto
     if c.stage == .Over { return }
     c.stage = .Over
     c.link.shut()
-    c.seen = .None
+    c.answered()
+    let secrets = std.mem.replace(mut c.secrets, .None)
+    if move secrets is .Some(s) { s.close() }
+    let pair = std.mem.replace(mut c.pair, .None)
+    if move pair is .Some(p) { p.close() }
     c.events.clear()
     c.events.push(.Ended { why })
+}
+/// Wipes the last Auth message, which has no use any more.
+priv fn ServerConn.answered(mut c: ServerConn) needs { crypto.Sys } {
+    c.seen = .None
+    c.link.wipe_read()
 }
 priv fn ServerConn.drop_it(mut c: ServerConn) needs { crypto.Sys } { c.finish_with(.Dropped) }
 /// Ends with a Close if one may be sent now: before ServerHello in the clear, after ClientFinished sealed.
@@ -336,7 +380,7 @@ pub fn ServerConn.resume_keys(mut c: ServerConn, now: u64, keys: [u8], flight: F
 priv fn ServerConn.put_server_hello(mut c: ServerConn, now: u64, hostkey_alg: u8, resume_index: u8, share: [u8]) needs { crypto.Sys } fails { crypto.Error, Fault } {
     let random: [u8; 32] = [0u8; 32]
     crypto.random(mut random)?
-    let b = ServerHello { random, alg: c.alg, hostkey_alg, group: c.group, share, resume_index }.encode()
+    let b = ServerHello { random, alg: c.alg, hostkey_alg, group: c.group, share, resume_index }.encode() ?? { fail Fault.Internal }
     c.transcript.add("", c.hello)
     c.link.put_handshake(now, mut c.transcript, b)?
     c.server_hello.push_bytes(handshake_header(false, b.len()))
@@ -486,7 +530,7 @@ pub fn ServerConn.reply(mut c: ServerConn, now: u64, m: AuthMsg) -> bool needs {
         _ => return false,
     }
     match try c.link.put_auth(now, m) {
-        .Ok(sent) => { if sent { c.stage = next }; sent }
+        .Ok(sent) => { if sent { c.stage = next; c.answered() }; sent }
         .Err(e) => { c.over(now, e.code()); false }
     }
 }

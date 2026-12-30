@@ -5,7 +5,7 @@
 /// - Stop reading from the network while it owes a decision (`Conn.is_deciding`); `feed` takes nothing then.
 /// - Let go of everything it keeps for a channel while it handles `Event.Closed`: the number is used again at once.
 /// - Make raw bytes harmless before they reach a terminal or a log (see `Event`).
-/// - Ask `Conn.passed` in a login of several steps, check a key's proof with `hostfiles.Grant.accepts`, and take only
+/// - Ask `Conn.passed` in a login of several steps, pass on what a key's line says about touch and PIN (`Conn.waive_touch`, `Conn.need_verified`), and take only
 ///   environment variables it knows.
 Package {
     name: "ssh2"

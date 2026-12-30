@@ -125,7 +125,7 @@ priv fn use_resumption(seed: u64) -> u64 needs { crypto.Sys, Probe } fails { cry
         b.push_u32_be(attempt)
         let mac = native.binder(pair.psk(), b)?
         b.push_bytes(mac)
-        let ask = native.ResumeAsk { banner: "banner", hello: b, n: 1, group: .X25519, share, alg: .ChaCha20Poly1305 }
+        let .Some(ask) = native.ResumeAsk.new("banner", b, 1, .X25519, share, .ChaCha20Poly1305) else { fail crypto.Error.Backend }
         if r.check(ask)? != (.Good { index: 0 }) { fail crypto.Error.Backend }
         let out: [u8; 32] = [0u8; 32]
         let got = r.accept(ask, mut out)?
@@ -189,6 +189,32 @@ priv fn use_session(seed: u64, how: u32) -> u64 needs { crypto.Sys, Probe } fail
     b.run({ _ => () })?
     crypto.cleanse(mut b.got)
     if b.sessions[0].resumption.id() is .None || (how == 3 && Probe.copies() > 0) { fail crypto.Error.Backend }
+    seen
+}
+
+/// Answers and recovery codes that are too long are refused in a send buffer that is as full as it may be.
+/// `how` 0: AuthAnswer. 1: MfaCodes. 2: a CH_OPEN with a long command. 3: AuthPassword.
+@inline(never)
+priv fn use_oversized(seed: u64, how: u32) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let long: Vec<u8> = Vec.filled<u8>(40_000, 1)
+    Probe.fresh(seed, mut long.slice_mut(1000, 1032))
+    let l = native.Link.new(.Client)
+    defer l.close()
+    l.open_up()
+    l.write_with(0, native.Traffic.from_secret(.ChaCha20Poly1305, native.NO_PSK, true)?)
+    let s = native.Stream.new(.Client, 0)
+    defer s.close()
+    let b = long.view_of()
+    while l.has_room(7500) { if (try l.put_session(0, .KeyRemove { pubkey: b[2000..5000] })) != .Ok(true) { fail crypto.Error.Backend } }
+    let sent: Option<bool> = try { match how {
+        0 => l.put_auth(0, .Answer { n: 4, answers: [b[0..2000], b[0..2000], b[0..2000], b[0..2000]] })?,
+        1 => l.put_session(0, .MfaCodes { status: 0, codes: native.List { n: 1, raw: b } })?,
+        2 => s.push(1, .OpenSession { window: 1, mode: 2, command: b[0..20_000], pty: .None, env: native.List { n: 1, raw: b[2000..] } }),
+        _ => l.put_auth(0, .Password { user: "me", password: b[0..10_000] })?,
+    } }
+    let seen = Probe.copies()
+    crypto.cleanse(mut long)
+    if sent != .Some(false) { fail crypto.Error.Backend }
     seen
 }
 

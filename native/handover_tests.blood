@@ -29,7 +29,8 @@ priv fn again(kind: Parcel, b: [u8], group: crypto.Group) -> Option<Secret> need
         .Keys => ResumeKeys.unpack(b)?.pack(),
         .Last => LastFrames.unpack(b)?.pack(),
         .NewId => pack_id(unpack_id(b)?),
-        .Recheck | .Result => pack_flag(kind, unpack_flag(b)?),
+        .Recheck => Recheck.unpack(b)?.pack(),
+        .Result => pack_result(unpack_result(b)?),
         .Login | .Attach => .None,
     }
 }
@@ -46,8 +47,8 @@ priv fn parcels() -> Vec<Packed> needs { crypto.Sys } {
     for group in [crypto.Group.X25519, .X25519MlKem768] {
         for n in [1u8, 2] {
             let hello = Vec.filled<u8>(HEADER_LEN + 40 + n.to_u64() * 52, 7)
-            let a = ResumeAsk { banner: "SSH-2.0-x\r\n", hello, n, group, share: share.view_of()[0..group.client_share_len()], alg: if n == 1 { .Aes256Gcm } else { .ChaCha20Poly1305 } }
-            add(mut v, .Ask, group, a.pack())
+            let a = ResumeAsk.new("SSH-2.0-x\r\n", hello, n, group, share.view_of()[0..group.client_share_len()], if n == 1 { .Aes256Gcm } else { .ChaCha20Poly1305 })
+            if a is .Some(a) { add(mut v, .Ask, group, a.pack()) } else { assert false }
         }
         for a in [ResumeAnswer.Declined, .Busy, .Accepted { index: 1, share: share.view_of()[0..group.server_share_len()] }] { add(mut v, .Answer, group, a.pack()) }
         let hello = handshake_header(false, 45 + group.server_share_len()).to_vec()
@@ -56,7 +57,8 @@ priv fn parcels() -> Vec<Packed> needs { crypto.Sys } {
     }
     for x in [Verdict.Unknown, .Repeated, .Good { index: 0 }, .Good { index: 1 }] { add(mut v, .Verdict, .X25519, x.pack()) }
     for x in [Decision.GoOn, .OptionsChanged, .TooOld] { add(mut v, .Decision, .X25519, x.pack()) }
-    for yes in [true, false] { add(mut v, .Recheck, .X25519, pack_flag(.Recheck, yes)); add(mut v, .Result, .X25519, pack_flag(.Result, yes)) }
+    for x in [Recheck.Allowed, .Revoked, .IdTaken] { add(mut v, .Recheck, .X25519, x.pack()) }
+    for taken in [true, false] { add(mut v, .Result, .X25519, pack_result(taken)) }
     add(mut v, .NewId, .X25519, pack_id([9u8; 16]))
     let flight = Flight { state: encode_state(3), finished: encode_finished(MSG_SERVER_FINISHED, [8u8; 32]) }
     add(mut v, .Keys, .X25519, ResumeKeys { keys: share.view_of()[0..88], flight }.pack())
@@ -134,24 +136,13 @@ test "parcels: what a sender must not say is not packed" {
         server.push_bytes(encode_finished(MSG_SERVER_FINISHED, [8u8; 32]))
         let hello = Vec.filled<u8>(3000, 1)
         let flight = Flight { state: encode_state(3), finished: encode_finished(MSG_SERVER_FINISHED, [8u8; 32]) }
-        let ask = ResumeAsk { banner: "b", hello: hello.view_of()[0..200], n: 1, group: .X25519, share: hello.view_of()[0..32], alg: .Aes256Gcm }
-        let (none, many, big, thin) = (ask, ask, ask, ask)
-        none.n = 0
-        many.n = 3
-        big.hello = hello
-        thin.share = hello.view_of()[0..31]
-        for p in 0..11u32 {
+        for p in 0..6u32 {
             let made: Option<Secret> = match p {
                 0 => LastFrames { state: finished, finished, round_trip: 0 }.pack(),
                 1 => LastFrames { state, finished: state, round_trip: 0 }.pack(),
                 2 => LastFrames { state, finished: server, round_trip: 0 }.pack(),
                 3 => pack_hello("short"),
                 4 => ResumeKeys { keys: "short", flight }.pack(),
-                5 => pack_flag(.Decision, true),
-                6 => none.pack(),
-                7 => many.pack(),
-                8 => big.pack(),
-                9 => thin.pack(),
                 _ => ResumeAnswer.Accepted { index: 0, share: hello }.pack(),
             }
             if move made is .Some(s) { s.close(); assert false }
@@ -181,7 +172,7 @@ test "parcels: what looks right in size but is not what the step is about" {
         }
         // Two identities in a hello that has room for one.
         let short = Vec.filled<u8>(HEADER_LEN + 90, 7)
-        let a = ResumeAsk { banner: "b", hello: short, n: 1, group: .X25519, share: short.view_of()[0..32], alg: .Aes256Gcm }
+        let .Some(a) = ResumeAsk.new("b", short, 1, .X25519, short.view_of()[0..32], .Aes256Gcm) else { assert false; return }
         let p = a.pack()
         let .Some(p) = move p else { assert false; return }
         defer p.close()
@@ -221,6 +212,75 @@ test "damaged parcels never trap, and what is accepted is packed back unchanged"
                     }
                 }
             }
+        }
+    }
+}
+
+test "login: what the connection owes goes with it" {
+    provide { crypto.Sys } {
+        for rekey in [Option<bool>.None, .Some(false), .Some(true)] {
+            for pong in [Option<u64>.None, .Some(0), .Some(0x0102_0304_0506_0708)] {
+                let l = Link.new(.Server)
+                errdefer l.close()
+                l.open_up()
+                l.read_with(.Open, Traffic.from_secret(.Aes256Gcm, [1u8; 32], false)?)
+                l.write_with(0, Traffic.from_secret(.Aes256Gcm, [2u8; 32], true)?)
+                l.owed_rekey = rekey
+                l.owed_pong = pong
+                let grant = AuthSuccess { max_channels: 1, resume_timeout: 1, replay_buffer: 0, idle_timeout: 90, flags: 0, failed_logins: 0 }
+                let p = Admitted.new(move l, Pair.restore([3u8; 16], [4u8; 32]), grant, 0, session_id([5u8; 32])).pack_login(0)
+                let .Some(p) = move p else { assert false; return }
+                defer p.close()
+                let l = Link.restore(p.bytes()[PARCEL_HEADER + ADMITTED_LEN..], 0)
+                let .Some(l) = move l else { assert false; return }
+                assert l.owed_rekey == rekey && l.owed_pong == pong
+                l.close()
+            }
+        }
+    }
+}
+
+test "an ask whose parts do not fit together cannot be made, and an index beyond it finds nothing" {
+    provide { crypto.Sys } {
+        let long = Vec.filled<u8>(3000, 1)
+        let b = long.view_of()
+        // banner, hello, n, group, share, alg.
+        for (banner, hello, n, group, share, alg, good) in [
+            (10u64, 200u64, 1u8, crypto.Group.X25519, 32u64, crypto.Alg.Aes256Gcm, true),
+            (255, 2054, 2, .X25519MlKem768, 1216, .ChaCha20Poly1305, true), (0, 59, 1, .X25519, 32, .Aes256Gcm, true),
+            (0, 111, 2, .X25519, 32, .Aes256Gcm, true), (256, 200, 1, .X25519, 32, .Aes256Gcm, false), (10, 2055, 1, .X25519, 32, .Aes256Gcm, false),
+            (10, 200, 0, .X25519, 32, .Aes256Gcm, false), (10, 200, 3, .X25519, 32, .Aes256Gcm, false), (10, 200, 255, .X25519, 32, .Aes256Gcm, false),
+            (0, 58, 1, .X25519, 32, .Aes256Gcm, false), (0, 110, 2, .X25519, 32, .Aes256Gcm, false), (0, 0, 1, .X25519, 32, .Aes256Gcm, false),
+            (10, 200, 1, .X25519, 31, .Aes256Gcm, false), (10, 200, 1, .X25519, 33, .Aes256Gcm, false), (10, 200, 1, .X25519MlKem768, 32, .Aes256Gcm, false),
+            (10, 200, 1, .P256, 65, .Aes256Gcm, false), (10, 200, 1, .P384, 97, .Aes256Gcm, false), (10, 200, 1, .P521, 133, .Aes256Gcm, false),
+            (10, 200, 1, .X25519, 32, .Aes128Gcm, false),
+        ] {
+            let a = ResumeAsk.new(b[0..banner], b[0..hello], n, group, b[0..share], alg)
+            assert (a is .Some(_)) == good
+            if a is .Some(a) {
+                for i in [0u8, 1, 2, 3, 127, 255] {
+                    let there = i < n
+                    assert (a.id(i) is .Some(_)) == there && (a.attempt(i) is .Some(_)) == there && (a.binder(i) is .Some(_)) == there
+                }
+            }
+        }
+    }
+}
+
+test "an algorithm that is none of the protocol gets no number" {
+    provide { crypto.Sys } {
+        for (alg, id) in [(crypto.Alg.ChaCha20Poly1305, Option.Some(1u16)), (.Aes256Gcm, .Some(2)), (.Aes128Gcm, .None)] { assert suite_id(alg) == id }
+        for (group, id) in [(crypto.Group.X25519, Option.Some(0x001Du16)), (.X25519MlKem768, .Some(0x11EC)), (.P256, .None), (.P384, .None), (.P521, .None)] { assert group_id(group) == id }
+        assert ServerHello { random: [0u8; 32], alg: .Aes128Gcm, hostkey_alg: 1, group: .X25519, share: "", resume_index: NO_INDEX }.encode() is .None
+        // A client that was configured with one does not connect at all, instead of offering something else.
+        for how in 0..2u32 {
+            let c = ClientConfig.default(.Native, 1)
+            if how == 0 { c.offers.suites = [crypto.Alg.Aes128Gcm] } else { c.offers.groups = [crypto.Group.P256] }
+            let c = Client.new(move c, 0)
+            defer c.close()
+            let _ = c.next(0)
+            c.connected(1, 0)
+            assert c.output(1).len() == 0 && c.next(0) == .Some(.Hangup { id: 1 }) && c.next(0) == .Some(.Ended { why: .HandshakeFailed })
         }
     }
 }

@@ -21,7 +21,7 @@ priv enum Phase { Service, Request, Deciding, Answers }
 
 /// What the server's caller decides on.
 @derive(Copy, Eq, Show)
-priv enum Trial { Query, Key { valid: bool, touched: bool }, Password, Dialog }
+priv enum Trial { Query, Key { valid: bool, touched: bool, verified: bool }, Password, Dialog }
 
 priv struct Login {
     since: u64

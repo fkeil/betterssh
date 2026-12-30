@@ -43,13 +43,14 @@ pub enum End {
     /// A Close in the clear. Anybody could have sent it.
     Hint { code: Code },
     /// The connection was lost and there is nothing to resume. `maybe_started`: a command may have reached the
-    /// server, so repeat it only after asking.
+    /// server, so repeat it only after asking. After a SessionDetach: the session is or will be detached.
     Lost { maybe_started: bool },
     /// The greeting was not that of a native server.
     NotNative,
     HandshakeFailed,
     /// Ask the user, then start a new client that accepts only this [[Client.host_key]] (section 4.9).
     HostUnknown,
+    /// Both only while there is no session to resume: a reconnect asks nobody.
     HostRefused,
     /// The server declined a resume beside the last connection, and that connection is gone now too.
     SessionGone,
@@ -80,6 +81,10 @@ pub enum ClientEvent {
     /// The connection is gone; the client is getting a new one. `stolen`: someone else resumed this session,
     /// so its secret leaked. Warn the user.
     Reconnecting { stolen: bool },
+    /// A connection meant to resume reached a host with another key. Nothing was sent to it and nothing is lost:
+    /// the attempts go on. But if this comes again and again, the user should hear of it: the server may have
+    /// been set up anew, or somebody is in between.
+    OtherHost,
     Resumed,
     Ended { why: End },
 }
@@ -95,6 +100,24 @@ priv enum Asked {
     Verdict,
     /// A prompt waits for this many answers, perhaps none.
     Dialog { n: u8 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Attach {
+    None,
+    /// The server has to answer.
+    Asked,
+    /// It did, but until its first Data frame arrived it says so again after a resume (section 8.8.1).
+    Answered,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Detach {
+    None,
+    /// As soon as all that is queued went out.
+    Wanted,
+    /// Nothing more is sent and there is nothing to resume with: the server's Close is all that can come.
+    Sent,
 }
 
 /// How long one attempt to connect may take up to the verified flight. The document has no such number; this
@@ -132,7 +155,8 @@ pub linear struct Client {
     priv early: bool,
     priv early_frames: u64,
     priv early_bytes: u64,
-    priv attaching: bool,
+    priv attach: Attach,
+    priv detach: Detach,
     /// The server has to say SessionOpened before anything else.
     priv unopened: bool,
     priv grant: AuthSuccess,
@@ -159,7 +183,7 @@ pub fn Client.new(move config: ClientConfig, now: u64) -> Client {
         config: move config, main: Dial.new(1, now), race: Dial.none(), going: Dial.none(), ids: 1, creds: Credentials.none(),
         stream: Stream.new(.Client, replay), pulse: Pulse.new(.Client, now, IDLE_PING, MIN_FLOOR), calm: Calm.new(now),
         backoff: Backoff.new(seed), events: std.VecDeque.new<ClientEvent>(), seen: .None, seen_from: 0, greeting: (0, 0), answer: .None,
-        host: Vec.new<u8>(), asked: .Nothing, methods_asked: false, early: false, early_frames: 0, early_bytes: 0, attaching: false,
+        host: Vec.new<u8>(), asked: .Nothing, methods_asked: false, early: false, early_frames: 0, early_bytes: 0, attach: .None, detach: .None,
         unopened: false, grant, resumable: false, no_race: false, carried_since: 0, lost_at: 0, retry_at: .None, last_words: Vec.new<u8>(), paused: false, ended: false,
     }
     c.tell(.Connect { id: 1 })
@@ -222,7 +246,7 @@ pub fn Client.wrote(mut c: Client, id: u32, n: u64) {
 
 pub fn Client.connected(mut c: Client, id: u32, now: u64) needs { crypto.Sys } {
     if c.ended || id == 0 { return }
-    let eager = match c.config.mode { .Native => true, .Auto { cached } => cached } || c.creds.len() > 0
+    let eager = match c.config.mode { .Native => true, .Auto { cached } => cached } || c.resumable
     if id == c.main.id && c.main.step == .Connecting {
         c.main.step = .Greeting
         if eager { if (try c.main.greet(now, c.config.offers, mut c.creds)) is .Err(_) { c.dial_failed(now, .Quiet) } }
@@ -239,7 +263,7 @@ pub fn Client.lost(mut c: Client, id: u32, now: u64) needs { crypto.Sys } {
     if id != c.main.id { return }
     if c.main.link.is_mid_frame() && c.main.step is .Login | .EnrolOnly | .Select | .Open {
         // The stream ended inside a frame: a header failure (section 4.1).
-        c.main.link.put_close(now, .BadMac, "")
+        c.say_close(now, .BadMac)
     }
     c.main_lost(now, false)
 }
@@ -260,6 +284,7 @@ priv fn Client.end(mut c: Client, now: u64, why: End) needs { crypto.Sys } {
     if c.race.id != 0 { c.drop_race(now, false) }
     if c.main.id != 0 { c.tell(.Hangup { id: c.main.id }) }
     c.main.link.shut()
+    c.main.forget()
     c.creds.wipe()
     c.tell(.Ended { why })
 }
@@ -279,7 +304,7 @@ priv fn Client.main_lost(mut c: Client, now: u64, stolen: bool) needs { crypto.S
     let was = c.main.step
     let had_session = c.resumable && c.grant.resume_timeout > 0
     if !had_session || c.creds.len() == 0 {
-        let maybe_started = c.stream.high > 0 || c.attaching
+        let maybe_started = c.stream.high > 0 || c.attach == .Asked
         c.end(now, .Lost { maybe_started })
         return
     }
@@ -332,9 +357,12 @@ priv fn Client.connect(mut c: Client, now: u64) needs { crypto.Sys } {
     c.tell(.Connect { id: c.ids })
 }
 
+priv fn Client.say_close(mut c: Client, now: u64, code: Code) needs { crypto.Sys } {
+    if c.detach != .Sent { c.main.link.put_close(now, code, "") }
+}
 /// A Close with this code under our keys, then the end.
 priv fn Client.fail_with(mut c: Client, now: u64, code: Code) needs { crypto.Sys } {
-    c.main.link.put_close(now, code, "")
+    c.say_close(now, code)
     match code.after() {
         .Resume => c.main_lost(now, false),
         .SessionEnded | .SessionLeft => c.end(now, .Closed { code }),
@@ -343,7 +371,7 @@ priv fn Client.fail_with(mut c: Client, now: u64, code: Code) needs { crypto.Sys
 /// The user ends the session, or the program does.
 pub fn Client.leave(mut c: Client, now: u64, code: Code) needs { crypto.Sys } {
     if c.ended { return }
-    if c.main.step is .Login | .EnrolOnly | .Select | .Open { c.main.link.put_close(now, code, "") }
+    if c.main.step is .Login | .EnrolOnly | .Select | .Open { c.say_close(now, code) }
     c.end(now, .Closed { code })
 }
 
@@ -371,7 +399,7 @@ pub fn Client.next(mut c: Client, now: u64) -> Option<ClientEvent> needs { crypt
 
 priv fn Client.dial_main(mut c: Client, now: u64) -> Option<ClientEvent> needs { crypto.Sys } {
     loop {
-        let ssh2 = c.config.mode is .Auto { .. } && c.creds.len() == 0
+        let ssh2 = c.config.mode is .Auto { .. } && !c.resumable
         match try c.main.next(now, c.config.offers, mut c.creds, ssh2) {
             .Ok(.Idle) => return .None,
             .Ok(.On) => (),
@@ -380,7 +408,16 @@ priv fn Client.dial_main(mut c: Client, now: u64) -> Option<ClientEvent> needs {
                 c.ended = true
                 return .Some(.Ssh2 { id: c.main.id })
             }
-            .Ok(.HostKey) => return .Some(.HostKey),
+            .Ok(.HostKey) => {
+                if !c.resumable { return .Some(.HostKey) }
+                // Nothing of this is proven yet, so it must not end the session. Which host it is on is known.
+                if !std.bytes.eq(c.main.host_key, c.host) {
+                    c.tell(.OtherHost)
+                    c.dial_failed(now, .Say { code: .HandshakeFailed })
+                    return .None
+                }
+                c.host_answer(now, .Known)
+            }
             .Ok(.Verified) => { c.verified(now); return .None }
             .Err(e) => { c.dial_failed(now, e); return .None }
         }
@@ -404,7 +441,7 @@ priv fn Client.verified(mut c: Client, now: u64) needs { crypto.Sys } {
     if c.answer != .Some(.Known) { c.end(now, .HostUnknown); return }
     let r = try c.main.finish(now, 0)
     let pair = match move r { .Ok(p) => move p, .Err(e) => { c.dial_failed(now, e); return } }
-    let session_lost = c.main.offered > 0
+    let session_lost = c.resumable
     c.creds.replace(move pair)
     // Whatever was queued belonged to a session that is out of reach.
     if session_lost {
@@ -418,7 +455,8 @@ priv fn Client.verified(mut c: Client, now: u64) needs { crypto.Sys } {
     c.early = false
     c.early_frames = 0
     c.early_bytes = 0
-    c.attaching = false
+    c.attach = .None
+    c.detach = .None
     c.resumable = false
     c.no_race = false
     c.tell(.Ready { session_lost })
@@ -433,6 +471,7 @@ priv fn Client.take_over(mut c: Client, now: u64) needs { crypto.Sys } {
     c.main.step = .Open
     c.start_pulse(now)
     c.unopened = true
+    if c.attach == .Answered { c.attach = .Asked }
     c.no_race = false
     c.retry_at = .None
     if (try c.stream.resumed(c.main.peer_next)) is .Err(_) { c.fail_with(now, .ResumeStateLost); return }
@@ -441,7 +480,9 @@ priv fn Client.take_over(mut c: Client, now: u64) needs { crypto.Sys } {
 
 priv fn Client.start_pulse(mut c: Client, now: u64) {
     c.carried_since = now
-    c.pulse = Pulse.new(.Client, now, c.config.idle_ping, c.calm.now(now))
+    // Time for a second ping before the server gives up.
+    let idle = std.num.min(std.num.clamp(c.config.idle_ping, MIN_IDLE_PING, MAX_IDLE_PING), c.grant.idle_timeout.to_u64() * 1000 / 2)
+    c.pulse = Pulse.new(.Client, now, idle, c.calm.now(now))
     c.pulse.sample(c.main.round_trip)
 }
 
@@ -462,7 +503,7 @@ priv fn Client.dial_race(mut c: Client, now: u64) -> bool needs { crypto.Sys } {
         .Ok(.On) => (),
         .Ok(.HostKey) => {
             // A decline counts only from the server we know. Nobody is asked about a key here.
-            if std.bytes.eq(c.race.host_key, c.host) { c.race.step = .HostVerify } else { c.drop_race(now, true) }
+            if std.bytes.eq(c.race.host_key, c.host) { c.race.step = .HostVerify } else { c.tell(.OtherHost); c.drop_race(now, true) }
         }
         .Ok(.Verified) => {
             if c.race.index == NO_INDEX {
@@ -534,6 +575,7 @@ priv fn Client.frame(mut c: Client, now: u64, f: Frame) -> Option<ClientEvent> n
             if c.main.step != .Open || c.unopened { fail .Protocol }
             let .Some(m) = c.stream.accept(now, f.flags, b)? else { return .None }
             if ChannelMsg.decode(.Server, m) is .None { fail .Protocol }
+            c.attach = .None
             c.seen_from = b.len() - m.len()
             .Some(.Channel)
         }
@@ -547,7 +589,7 @@ priv fn Client.frame(mut c: Client, now: u64, f: Frame) -> Option<ClientEvent> n
             let .Some(k) = KeepAlive.decode(b) else { fail .Protocol }
             c.acked(now, k.recv_next)?
             if k.pong { c.pulse.pong(now, k.token); c.settle_floor(now) }
-            else { c.main.link.put_keepalive(now, KeepAlive { pong: true, token: k.token, recv_next: c.stream.recv_next() })? }
+            else { c.main.link.owe_pong(k.token) }
             .None
         }
         .Rekey => { c.main.link.rekeyed(f)?; .None }
@@ -576,14 +618,14 @@ priv fn Client.logged_in(mut c: Client, now: u64, grant: AuthSuccess) needs { cr
     c.main.link.open_up()
     c.main.step = if grant.flags & LOGIN_ENROL_ONLY != 0 { .EnrolOnly } else { .Select }
     c.unopened = c.stream.high > 0
-    c.resumable = c.stream.high > 0 || c.attaching
+    c.resumable = c.stream.high > 0 || c.attach == .Asked
     c.start_pulse(now)
 }
 /// What went out behind the login was discarded: it counts as never sent.
 priv fn Client.not_yet(mut c: Client) {
     c.stream.unsend()
     c.early = false
-    c.attaching = false
+    c.attach = .None
 }
 
 priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
@@ -592,14 +634,19 @@ priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
         (.EnrolOnly, _) => m.is_mfa(),
         (.Select, .Opened { .. }) => { let good = c.unopened; c.unopened = false; c.main.step = .Open; good }
         (.Open, .Opened { .. }) => { let good = c.unopened; c.unopened = false; good }
-        (.Select, .AttachOk { .. }) => { let good = c.attaching; c.main.step = .Open; good }
-        (.Select, .AttachFail { .. }) => { let good = c.attaching; c.attaching = false; c.resumable = false; good }
-        // After a resume the server says it again if the attach was never acknowledged.
-        (.Open, .AttachOk { .. }) => c.attaching && !c.unopened,
+        (.Select, .AttachOk { .. }) => { c.main.step = .Open; c.attach_answered() }
+        (.Select, .AttachFail { .. }) => { let good = c.attach == .Asked; c.attach = .None; c.resumable = false; good }
+        (.Open, .AttachOk { .. }) => !c.unopened && c.attach_answered(),
         (.Open, .AttachFail { .. }) => false,
         (.Select, _) | (.Open, _) => c.main.step is .Select || !c.unopened,
         _ => false,
     }
+}
+
+priv fn Client.attach_answered(mut c: Client) -> bool {
+    let good = c.attach == .Asked
+    c.attach = .Answered
+    good
 }
 
 // Sending.
@@ -629,23 +676,26 @@ pub fn Client.send_auth(mut c: Client, now: u64, m: AuthMsg) -> bool needs { cry
 
 /// False if this message has no place now, breaks a limit, or does not fit yet. Behind a login it takes
 /// effect only if the login succeeds at once.
+/// A `Detach` goes out behind all that is queued, and from now on nothing else can be sent. The answer is a
+/// verified Close; a connection that is lost after the Detach is not replaced.
 pub fn Client.send_session(mut c: Client, now: u64, m: SessionMsg) -> bool needs { crypto.Sys } {
-    if c.ended || m.sender() != .Client { return false }
+    if c.ended || c.detach != .None || m.sender() != .Client { return false }
     let early = c.main.step == .Login && c.early
     let fits = match (c.main.step, m) {
         (.EnrolOnly, _) => m.is_mfa(),
-        (_, .Attach { .. }) => (c.main.step == .Select || early) && c.stream.next == 0 && !c.attaching,
+        (_, .Attach { .. }) => (c.main.step == .Select || early) && c.stream.next == 0 && c.attach == .None,
         (.Open, _) => !c.unopened,
         (.Select, .Detach) => false,
         (.Select, _) => true,
         _ => early && !(m is .Detach),
     }
     if !fits || (early && !c.early_room()) { return false }
+    if m is .Detach { c.detach = .Wanted; return true }
     let before = c.main.link.bytes_out
     match try c.main.link.put_session(now, m) {
         .Ok(sent) => {
             if sent && early { c.count_early(before) }
-            if sent && m is .Attach { .. } { c.attaching = true; if !early { c.resumable = true } }
+            if sent && m is .Attach { .. } { c.attach = .Asked; if !early { c.may_resume(now) } }
             sent
         }
         .Err(e) => { c.fail_with(now, e.code()); false }
@@ -655,7 +705,7 @@ pub fn Client.send_session(mut c: Client, now: u64, m: SessionMsg) -> bool needs
 /// Queues a channel message; it goes out as soon as the connection allows, and again after a resume. False if
 /// the replay buffer is full or a field breaks a limit. The first message of a session has to open a channel.
 pub fn Client.send(mut c: Client, channel: u32, m: ChannelMsg) -> bool {
-    if c.ended || c.attaching && c.main.step != .Open { return false }
+    if c.ended || c.detach != .None || (c.attach == .Asked && c.main.step != .Open) { return false }
     if c.stream.next == 0 && !(m is .OpenSession { .. } | .OpenTcp { .. }) && c.main.step != .Open { return false }
     c.stream.push(channel, m)
 }
@@ -672,7 +722,7 @@ priv fn Client.count_early(mut c: Client, before: u64) {
 
 /// Asks for new keys in both directions, or changes only ours.
 pub fn Client.rekey(mut c: Client, now: u64, both: bool) needs { crypto.Sys } {
-    if c.is_live() { if (try c.main.link.rekey(now, both)) is .Err(e) { c.fail_with(now, e.code()) } }
+    if c.is_live() && c.detach != .Sent { if (try c.main.link.rekey(now, both)) is .Err(e) { c.fail_with(now, e.code()) } }
 }
 
 /// Moves what is due into the output of `main`.
@@ -680,6 +730,9 @@ priv fn Client.flush(mut c: Client, now: u64) needs { crypto.Sys } {
     if (try c.flush_inner(now)) is .Err(e) { c.fail_with(now, e.code()) }
 }
 priv fn Client.flush_inner(mut c: Client, now: u64) needs { crypto.Sys } fails { Fault } {
+    if c.detach == .Sent { return }
+    if c.is_live() { c.stream.put_owed(mut c.main.link, now, mut c.pulse)? }
+    if c.main.step == .Open { c.stream.put_ack(mut c.main.link, now)? }
     match c.main.step {
         .Login => {
             // Behind a login: small frames, few of them (section 5.2).
@@ -690,13 +743,23 @@ priv fn Client.flush_inner(mut c: Client, now: u64) needs { crypto.Sys } fails {
             }
         }
         .Select | .Open => {
-            if c.stream.ack_at() is .Some(t) { if t <= now && c.main.step == .Open { c.stream.put_ack(mut c.main.link, now)? } }
             while c.stream.send_one(mut c.main.link, now, mut c.pulse, MAX_FRAME)? {
-                if c.main.step == .Select { c.unopened = true; c.resumable = true }
+                if c.main.step == .Select && !c.resumable { c.unopened = true; c.may_resume(now); c.stream.put_owed(mut c.main.link, now, mut c.pulse)? }
+            }
+            // Not beside a race: the connection it takes over is the better place.
+            if c.detach == .Wanted && c.main.step == .Open && c.race.id == 0 && c.stream.sent == c.stream.next {
+                if c.main.link.put_session(now, .Detach)? { c.detach = .Sent; c.creds.wipe() }
             }
         }
         _ => (),
     }
+}
+
+/// Something was sent that may have made a session. From now on silence is a reason to race, but not the silence
+/// so far: a ping without an answer is asked again.
+priv fn Client.may_resume(mut c: Client, now: u64) {
+    c.resumable = true
+    if c.pulse.probe is .Some(.Ping { .. }) { c.pulse.ping(now) }
 }
 
 // Time.
@@ -707,7 +770,7 @@ priv fn Client.is_live(c: Client) -> bool { c.main.step is .EnrolOnly | .Select 
 pub fn Client.deadline(c: Client) -> Option<u64> {
     if c.ended || c.paused { return .None }
     let at = c.timers_at()
-    if c.is_live() { if c.stream.ack_at() is .Some(t) { at = sooner(at, t) } }
+    if c.is_live() && c.detach != .Sent { if c.stream.deadline(c.main.link) is .Some(t) { at = sooner(at, t) } }
     at
 }
 priv fn sooner(a: Option<u64>, b: u64) -> Option<u64> { .Some(std.num.min(a ?? b, b)) }
@@ -718,7 +781,7 @@ priv fn Client.timers_at(c: Client) -> Option<u64> {
     if c.is_live() {
         // While a race runs or waits, or none may start, only the 45 s count.
         let idle = c.pulse.probe is .None
-        let busy = c.race.id != 0 || c.no_race
+        let busy = c.race.id != 0 || !c.may_race()
         let next = if idle || !busy { c.pulse.deadline() } else { c.pulse.heard + CLIENT_SILENCE }
         if !idle && !busy { if c.retry_at is .Some(t) { next = std.num.min(std.num.max(next, t), c.pulse.heard + CLIENT_SILENCE) } }
         return sooner(at, next)
@@ -728,19 +791,22 @@ priv fn Client.timers_at(c: Client) -> Option<u64> {
     if c.resumable { at = sooner(at, c.expires_at()) }
     at
 }
+/// Whether a second connection could take the session over.
+priv fn Client.may_race(c: Client) -> bool { c.resumable && c.grant.resume_timeout > 0 && !c.no_race && c.detach != .Sent }
 priv fn Client.expires_at(c: Client) -> u64 { c.lost_at + c.grant.resume_timeout.to_u64() * 1000 }
 
 pub fn Client.tick(mut c: Client, now: u64) needs { crypto.Sys } {
     if c.ended || c.paused { return }
     if c.race.id != 0 && now >= c.race.since + DIAL_LIMIT { c.drop_race(now, true) }
     if c.is_live() {
-        // A timer that fires this late means that the computer slept (section 7.3).
+        // A timer that fires this late means that the computer slept (section 7.3): `tick` and `next` never leave
+        // one behind that is already due.
         if c.timers_at() is .Some(t) { if now > t + WAKE_LATE { c.wake(now); return } }
         match c.pulse.check(now) {
             .Nothing => (),
-            .Ping => c.ping(now),
+            .Ping => c.pulse.ping(now),
             .Dead => c.main_lost(now, false),
-            .Race => if c.race.id == 0 && !c.no_race && c.resumable && now >= (c.retry_at ?? now) { c.start_race(now) },
+            .Race => if c.race.id == 0 && c.may_race() && now >= (c.retry_at ?? now) { c.start_race(now) },
         }
         if c.is_live() { c.flush(now) }
         return
@@ -751,15 +817,12 @@ pub fn Client.tick(mut c: Client, now: u64) needs { crypto.Sys } {
     } else if c.main.step != .Login && now >= c.main.since + DIAL_LIMIT { c.dial_failed(now, .Quiet) }
 }
 
-priv fn Client.ping(mut c: Client, now: u64) needs { crypto.Sys } {
-    let k = c.pulse.ping(now, c.stream.recv_next())
-    if (try c.main.link.put_keepalive(now, k)) is .Err(e) { c.fail_with(now, e.code()) }
-}
 /// Time passed in which nothing could be heard. Ask at once, with little patience.
 priv fn Client.wake(mut c: Client, now: u64) needs { crypto.Sys } {
     c.pulse.restart(now, WAKE_FLOOR)
     c.retry_at = .None
-    c.ping(now)
+    c.pulse.ping(now)
+    c.flush(now)
 }
 
 /// The OS reports another network, or a wake from sleep. `address_gone`: the local address of the connection
@@ -780,7 +843,8 @@ pub fn Client.unpause(mut c: Client, now: u64) needs { crypto.Sys } {
     if c.race.id != 0 { c.race.since = now }
     if c.is_live() {
         c.pulse.restart(now, c.calm.now(now))
-        c.ping(now)
+        c.pulse.ping(now)
+        c.flush(now)
     } else {
         c.main.since = now
         if c.main.id == 0 { c.retry_at = .Some(now) }

@@ -46,6 +46,8 @@ pub linear struct Resumption {
     priv pair: Option<native.Pair>,
     /// The highest attempt accepted for `pair`.
     priv highest: u32,
+    /// The [[native.ResumeAsk.digest]] of the ask that `check` called good and nobody has accepted yet.
+    priv good: Option<[u8; 32]>,
     /// One at most (section 8.3).
     priv pending: Option<Pending>,
     priv serial: u64,
@@ -53,7 +55,7 @@ pub linear struct Resumption {
 
 /// `pair` is that of the login, or of an attach.
 pub fn Resumption.new(move pair: native.Pair) -> Resumption {
-    Resumption { pair: .Some(move pair), highest: 0, pending: .None, serial: 0 }
+    Resumption { pair: .Some(move pair), highest: 0, good: .None, pending: .None, serial: 0 }
 }
 pub fn Resumption.close(move r: Resumption) needs { crypto.Sys } {
     let Resumption { pair, pending, .. } = move r
@@ -88,29 +90,33 @@ pub fn Resumption.wipe(mut r: Resumption) -> Option<Ticket> needs { crypto.Sys }
     let old = std.mem.replace(mut r.pair, .None)
     if move old is .Some(p) { p.close() }
     r.highest = 0
+    r.good = .None
     abort(mut r)
 }
 
 /// Row "ClientHello": the binder in constant time, then the attempt, which is recorded.
 pub fn Resumption.check(mut r: Resumption, ask: native.ResumeAsk) -> native.Verdict needs { crypto.Sys } fails { crypto.Error } {
-    if !ask.is_sound() { return .Unknown }
+    r.good = .None
     let found: Option<u8> = .None
     if r.pair is .Some(p) {
-        for i in 0..ask.n {
-            if found is .Some(_) || !std.bytes.eq(ask.id(i), p.id) { continue }
-            let want = native.binder(p.psk(), ask.hello[0..ask.covered()])?
-            if crypto.ct_eq(ask.binder(i), want) { found = .Some(i) }
+        for i in 0..ask.count() {
+            if found is .Some(_) || !std.bytes.eq(ask.id(i) ?? "", p.id) { continue }
+            let want = native.binder(p.psk(), ask.covered())?
+            if crypto.ct_eq(ask.binder(i) ?? "", want) { found = .Some(i) }
         }
     }
     let .Some(index) = found else { return .Unknown }
-    if ask.attempt(index) <= r.highest { return .Repeated }
-    r.highest = ask.attempt(index)
+    let attempt = ask.attempt(index) ?? 0
+    if attempt <= r.highest { return .Repeated }
+    r.highest = attempt
+    r.good = .Some(ask.digest()?)
     .Good { index }
 }
 
 /// Row "Checks that decline": the helper found a reason. For `MfaMaxAge` the credentials go; for changed key
 /// options nothing changes. Answers a handshake that this ended.
 pub fn Resumption.decline(mut r: Resumption, too_old: bool) -> Option<Ticket> needs { crypto.Sys } {
+    r.good = .None
     if too_old { r.wipe() } else { .None }
 }
 
@@ -122,19 +128,23 @@ pub struct Accepted {
 }
 
 /// Row "Key exchange", after [[Resumption.check]] was good and nothing declined. Writes the server's key share.
+/// Fails for any other ask than the one checked last, a second time, and if the session moved on since. Then
+/// close the connection without a frame, so that the client tries again: a decline would tell it that its
+/// session is lost.
 pub fn Resumption.accept(mut r: Resumption, ask: native.ResumeAsk, mut share: [u8]) -> Accepted needs { crypto.Sys } fails { crypto.Error } {
+    let good = std.mem.replace(mut r.good, .None)
+    if good != .Some(ask.digest()?) { fail crypto.Error.Refused }
     let .Some(id) = r.id() else { fail crypto.Error.Refused }
-    if !ask.is_sound() { fail crypto.Error.Refused }
-    let shared = native.Secret.zeros(ask.group.secret_len())
+    let shared = native.Secret.zeros(ask.group().secret_len())
     errdefer shared.close()
-    crypto.respond(ask.group, ask.share, mut share, mut shared.room())?
+    crypto.respond(ask.group(), ask.share(), mut share, mut shared.room())?
     r.serial += 1
     let ticket = Ticket { serial: r.serial }
-    let transcript = native.Transcript.new(ask.banner)
-    transcript.add("", ask.hello)
+    let transcript = native.Transcript.new(ask.banner())
+    transcript.add("", ask.hello())
     let aborted = abort(mut r)
     let none = std.mem.replace(mut r.pending, .Some(Pending {
-        ticket, id, alg: ask.alg, transcript: move transcript, shared: .Some(move shared), secrets: .None, th2: [0u8; 32], ready: .None,
+        ticket, id, alg: ask.alg(), transcript: move transcript, shared: .Some(move shared), secrets: .None, th2: [0u8; 32], ready: .None,
     }))
     if move none is .Some(p) { p.close() }
     Accepted { ticket, aborted }
@@ -144,6 +154,12 @@ pub fn Resumption.accept(mut r: Resumption, ask: native.ResumeAsk, mut share: [u
 priv fn take_pending(mut r: Resumption, t: Ticket) -> Option<Pending> {
     let mine = if r.pending is .Some(p) { p.ticket == t } else { false }
     if mine { std.mem.replace(mut r.pending, .None) } else { .None }
+}
+
+/// Ends this handshake. The session keeps its pair and its connection.
+pub fn Resumption.give_up(mut r: Resumption, t: Ticket) needs { crypto.Sys } {
+    let taken = take_pending(mut r, t)
+    if move taken is .Some(p) { p.close() }
 }
 
 /// Row "Handshake frames": the ServerHello frame as sent. Writes what the net side needs to seal and open the
@@ -248,5 +264,6 @@ pub fn Resumption.take_over(mut r: Resumption, t: Ticket) -> Option<Switch> need
     let old = std.mem.replace(mut r.pair, .Some(move pair))
     if move old is .Some(o) { o.close() }
     r.highest = 0
+    r.good = .None
     .Some(move switch)
 }

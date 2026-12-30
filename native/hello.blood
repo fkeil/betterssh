@@ -6,11 +6,16 @@ priv const EXT_RESUME: u16 = 1
 priv const IDENTITY_LEN: u64 = 20
 pub const NO_INDEX: u8 = 0xFF
 
-pub fn suite_id(a: crypto.Alg) -> u16 { if a == .Aes256Gcm { 2 } else { 1 } }
+/// `.None`: not an algorithm of this protocol.
+pub fn suite_id(a: crypto.Alg) -> Option<u16> {
+    match a { .ChaCha20Poly1305 => .Some(1), .Aes256Gcm => .Some(2), _ => .None }
+}
 pub fn suite_of(id: u16) -> Option<crypto.Alg> {
     match id { 1 => .Some(.ChaCha20Poly1305), 2 => .Some(.Aes256Gcm), _ => .None }
 }
-pub fn group_id(g: crypto.Group) -> u16 { if g == .X25519MlKem768 { 0x11EC } else { 0x001D } }
+pub fn group_id(g: crypto.Group) -> Option<u16> {
+    match g { .X25519 => .Some(0x001D), .X25519MlKem768 => .Some(0x11EC), _ => .None }
+}
 pub fn group_of(id: u16) -> Option<crypto.Group> {
     match id { 0x001D => .Some(.X25519), 0x11EC => .Some(.X25519MlKem768), _ => .None }
 }
@@ -127,18 +132,18 @@ pub fn ServerHello.decode(b: [u8]) -> Option<ServerHello> {
     if (resume_index == NO_INDEX) == (hostkey_alg == 0) { return .None }
     .Some(ServerHello { random, alg, hostkey_alg, group, share, resume_index })
 }
-pub fn ServerHello.encode(h: ServerHello) -> Vec<u8> {
+pub fn ServerHello.encode(h: ServerHello) -> Option<Vec<u8>> {
     let out: Vec<u8> = Vec.with_capacity<u8>(48 + h.share.len())
     out.push(2)
     out.push_u16_be(VERSION)
     out.push_bytes(h.random)
-    out.push_u16_be(suite_id(h.alg))
+    out.push_u16_be(suite_id(h.alg)?)
     out.push(h.hostkey_alg)
-    out.push_u16_be(group_id(h.group))
+    out.push_u16_be(group_id(h.group)?)
     let _ = push16(mut out, h.share)
     out.push(h.resume_index)
     out.push_u16_be(0)
-    move out
+    .Some(move out)
 }
 
 pub const MSG_HOST_KEY: u8 = 3

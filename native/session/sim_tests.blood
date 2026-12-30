@@ -100,6 +100,7 @@ priv fn Sim.step(mut s: Sim, harmful: u64) needs { crypto.Sys } fails { crypto.E
         let both = s.rng.below(2) == 0
         if s.rng.below(2) == 0 { s.w.client.rekey(s.w.now, both) } else { s.w.sessions[0].rekey(s.w.now, both) }
     }
+    else if what < 36 { if s.rng.below(2) == 0 { s.w.stuck_up = !s.w.stuck_up } else { s.w.stuck_down = !s.w.stuck_down } }
     else if what < 55 {
         s.w.now += match s.rng.below(8) { 0 => s.rng.below(9000), 1 => s.rng.below(1500), _ => s.rng.below(60) }
         s.w.tick()?
@@ -125,6 +126,8 @@ test "on a bad network with an attacker: every byte once and in order, and no en
             // From a rough network to a hostile one.
             for _ in 0..400u32 { s.step(4 + 6 * round)?; s.check() }
             // The attacker gives up: everything arrives.
+            s.w.stuck_up = false
+            s.w.stuck_down = false
             s.w.release(true)?
             for i in 0..s.w.peers.len_linear() { s.w.peers[i].dead = false }
             s.w.pass(1000)?

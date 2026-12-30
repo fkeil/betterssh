@@ -138,7 +138,9 @@ pub fn Stream.ack_at(s: Stream) -> Option<u64> {
     if s.ack_now || s.got_bytes >= ACK_BYTES || s.got_frames >= ACK_FRAMES { return .Some(0) }
     if s.got_since is .Some(t) { .Some(t + ACK_DELAY) } else { .None }
 }
+/// The Ack, if one is due and there is room. It can wait: the next one covers all that came until then.
 pub fn Stream.put_ack(mut s: Stream, mut l: Link, now: u64) needs { crypto.Sys } fails { Fault } {
+    if (s.ack_at() ?? now + 1) > now || !l.has_room(RSEQ_LEN) { return }
     let b: Vec<u8> = std.mem.take(mut s.scratch)
     b.clear()
     b.push_u64_be(s.recv_next)
@@ -150,6 +152,17 @@ pub fn Stream.put_ack(mut s: Stream, mut l: Link, now: u64) needs { crypto.Sys }
     s.ack_now = false
     if done is .Err(e) { fail e }
 }
+
+/// What a connection owes the peer besides Acks, as far as there is room, and a ping that is due. Goes before
+/// everything else.
+pub fn Stream.put_owed(s: Stream, mut l: Link, now: u64, mut p: Pulse) needs { crypto.Sys } fails { Fault } {
+    l.put_owed(now, s.recv_next)?
+    if p.unsent is .Some(token) {
+        if l.put_keepalive(now, KeepAlive { pong: false, token, recv_next: s.recv_next })? { p.went_out(now) }
+    }
+}
+/// When [[Stream.put_ack]] has something to do. An Ack without room waits for the socket, not for time.
+pub fn Stream.deadline(s: Stream, l: Link) -> Option<u64> { if l.has_room(RSEQ_LEN) { s.ack_at() } else { .None } }
 
 /// The peer has everything below `upto`. It must not go back, nor beyond what was sent.
 pub fn Stream.acked(mut s: Stream, upto: u64) fails { Fault } {

@@ -71,7 +71,7 @@ pub fn serve(p: Ports, config: native.ServerConfig, host: keys.PrivateKey, grant
                 conn.close()
                 let result = receive(p.session, .Result)
                 defer result.close()
-                return if sent && native.unpack_flag(result.content() ?? "") == .Some(true) { HANDED_ON } else { WRONG }
+                return if sent && native.unpack_result(result.content() ?? "") == .Some(true) { HANDED_ON } else { WRONG }
             }
             .Some(.Ssh2) => { conn.close(); return WRONG }
             .Some(.Ended { why }) => { flush(mut conn, p.client); gone = .Some(why) }
@@ -89,7 +89,7 @@ priv fn flush(mut c: native.ServerConn, fd: i32) needs { Os } {
 /// From the ask to the server's flight.
 priv fn resume(mut c: native.ServerConn, p: Ports, config: native.ServerConfig) -> bool needs { Os, crypto.Sys } {
     let .Some(ask) = c.ask(config) else { return false }
-    let group = ask.group
+    let group = ask.group()
     if !send(p.helper, ask.pack()) { return false }
     // The helper declines, or the session process answers.
     let from = if Os.ready([p.helper, p.session], 5000) == 0 { p.helper } else { p.session }

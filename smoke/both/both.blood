@@ -105,7 +105,7 @@ priv fn Both.server_side(mut b: Both, on_login: [u8] -> ()) needs { crypto.Sys }
                 let .Some(t) = b.ticket else { return }
                 let last = b.conn.last()
                 if b.sessions[0].resumption.finish(t, last.state, last.finished)? is .Some(_) {
-                    if b.sessions[0].take_over(t, b.now, last.round_trip, true) is .Some(old) { old.close(); b.on_session = true }
+                    if b.sessions[0].take_over(t, b.now, last.round_trip, .Allowed) is .Some(old) { old.close(); b.on_session = true }
                 }
             }
             _ => (),
@@ -120,7 +120,7 @@ priv fn Both.server_side(mut b: Both, on_login: [u8] -> ()) needs { crypto.Sys }
 priv fn Both.resume(mut b: Both) needs { crypto.Sys } fails { crypto.Error } {
     let .Some(ask) = b.conn.ask(b.config) else { return }
     if b.sessions[0].resumption.check(ask)? is .Good { index } {
-        let share = Vec.filled<u8>(ask.group.server_share_len(), 0)
+        let share = Vec.filled<u8>(ask.group().server_share_len(), 0)
         let got = b.sessions[0].resumption.accept(ask, mut share)?
         b.ticket = .Some(got.ticket)
         let hello = (b.conn.resume_accepted(b.now, index, share) ?? "").to_vec()

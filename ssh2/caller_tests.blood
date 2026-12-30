@@ -185,7 +185,7 @@ test "a goodbye in clear has no text" {
 
 test "text from the peer cannot steer a terminal" {
     for (text, fine) in [
-        ("ann", true), ("josé", true), ("ユーザー", true), ("\u{a0}", true), ("\u{2029}\u{202f}\u{2065}\u{206a}", true), ("", true),
+        ("ann", true), ("josé", true), ("ユーザー", true), ("\u{a0}", true), ("\u{2027}\u{202f}\u{2065}\u{206a}", true), ("a\u{2028}", false), ("\u{2029}b", false), ("", true),
         ("a\nb", false), ("a\x1b[2J", false), ("a\x7f", false), ("ann\u{80}", false), ("ann\u{9b}2J", false), ("\u{9f}", false),
         ("ann\u{202a}", false), ("ann\u{202e}x", false), ("\u{2066}ann", false), ("ann\u{2069}", false),
     ] {

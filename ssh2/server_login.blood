@@ -131,7 +131,7 @@ priv fn on_key(mut c: Conn, p: [u8], start: u64, bound: bool, move user: str) ->
     // Any failure means no: libcrypto reports a point off its curve only now, and not as a wrong signature.
     let checked: Option<keys.Presence> = try key.verify(alg, m, signature)
     let presence = checked ?? keys.Presence { touched: false }
-    decide(mut c, .Key { valid: checked is .Some(_), touched: presence.touched }, .Key(key.clone()))
+    decide(mut c, .Key { valid: checked is .Some(_), touched: presence.touched, verified: presence.verified }, .Key(key.clone()))
     .Some(Event.Key { user, alg, key, proof: .Some(Proof { valid: checked is .Some(_), presence, message: m, signature: signature.to_vec() }) })
 }
 
@@ -159,7 +159,7 @@ pub fn Conn.answer_at(c: Conn, i: u64) -> [u8] from { c } {
 priv fn has_trial(c: Conn) -> bool { c.over is .None && c.login.phase == .Deciding }
 /// Whether the proof on the table can log anyone in.
 priv fn is_proven(c: Conn) -> bool {
-    match c.login.trial { .Query => false, .Key { valid, touched } => valid && touched, .Password | .Dialog => true }
+    match c.login.trial { .Query => false, .Key { valid, touched, .. } => valid && touched, .Password | .Dialog => true }
 }
 
 /// Yes. A key that the client only asked about is called welcome; everything else completes the login. A key with a wrong
@@ -168,7 +168,12 @@ pub fn Conn.accept_login(mut c: Conn) needs { crypto.Sys } fails { Error } { dec
 /// The key's line has `no-touch-required`: the decision that follows does not ask for a touch.
 pub fn Conn.waive_touch(mut c: Conn) fails { Error } {
     if !has_trial(c) { fail Error.Misuse }
-    if c.login.trial is .Key { valid, .. } { c.login.trial = .Key { valid, touched: true } }
+    if c.login.trial is .Key { valid, verified, .. } { c.login.trial = .Key { valid, touched: true, verified } }
+}
+/// The key's line has `verify-required`: without a PIN or a fingerprint the decision that follows is a refusal.
+pub fn Conn.need_verified(mut c: Conn) fails { Error } {
+    if !has_trial(c) { fail Error.Misuse }
+    if c.login.trial is .Key { valid, touched, verified } { c.login.trial = .Key { valid: valid && verified, touched, verified } }
 }
 /// This step was right, but one of `next` must follow. Then [[Conn.passed]] tells about it.
 pub fn Conn.partial_login(mut c: Conn, next: Methods) needs { crypto.Sys } fails { Error } { decided(mut c, .More(next))? }

@@ -144,7 +144,7 @@ only after the client verified the server (protocol.md §4.6).
 | --- | --- | --- |
 | msg | u8 | `0x07` |
 | user | opaque8 | 1 to 64 bytes |
-| password | opaque16 | 1 to 512 bytes. Empty is refused before any check. |
+| password | opaque16 | 0 to 512 bytes. An empty one is a wrong password: it is checked against nothing, counts as an attempt and is answered as in A5.3. |
 | padding | rest | Zero bytes up to 640 |
 
 **AuthPrompt**
@@ -314,7 +314,8 @@ minimum time, with the same `methods`:
 - wrong password;
 - unknown account;
 - account that may not use a password: KEYED or UNKNOWN under `until-key`, privileged, locked;
-- empty password;
+- empty password. It is not given to PAM or Windows, where an account without a password would accept it.
+  It is a valid message, not a protocol error: the connection stays;
 - a second factor that was wrong or missing, when the first factor was a password (A9).
 
 For unknown accounts and accounts that may not use a password the helper does **not** run the system's
