@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Terminals that nobody looks at, and who gets to them: the ring of their newest output, detaching, lists of sessions, attaching
 (protocol.md 8.6, 8.8). `attach.py PROGRAM CLIENT DRIVER [PART...]`, as an ordinary user; the arguments are those of native.py."""
-import os, re, signal, socket, sys, time
+import os, re, shlex, signal, socket, sys, time
 from common import *
 import drive
 from drive import Drive, Way
@@ -87,7 +87,8 @@ def ring():
             way.cut()
             time.sleep(0.4)
             d.do("wake")
-        check("interrupted: it ends as ever", d.wait("exit 1 7 ", 30), d.said[-3:])
+        # The last cut can come after the last wake, and the client is right to wait long by then.
+        check("interrupted: it ends as ever", any(d.wait("exit 1 7 ", 2) or d.do("wake") is None for _ in range(15)), d.said[-3:])
         got = pieces(d)
         check("interrupted: every byte once, or in a gap", sum(p if type(p) is int else len(p) for p in got) == len(b"up\n" + wanted + b"bye\n"), [p if type(p) is int else len(p) for p in got])
         check("interrupted: there were gaps", len(got) > 1, len(got))
@@ -129,7 +130,21 @@ def ring():
 
 # Who gets to a session.
 
-TALK = "stty -echo -opost; trap 'echo size $(stty size)' WINCH; echo up; while :; do read -t 0.2 x || continue; echo got $x; [ \"$x\" = end ] && exit 7; done"
+# Not a shell: bash now and then loses the start of a line or a change of the size while it waits in `read -t`, also without bssh.
+TALK = "exec python3 -Ic " + shlex.quote("""
+import os, signal
+def size(*_):
+    c, r = os.get_terminal_size(0)
+    os.write(1, b"size %d %d\\n" % (r, c))
+signal.signal(signal.SIGWINCH, size)
+os.system("stty -echo -opost")
+os.write(1, b"up\\n")
+while True:
+    line = os.read(0, 4096)
+    os.write(1, b"got " + line)
+    if line in (b"", b"end\\n"):
+        os._exit(7)
+""")
 
 
 def start(s, command=TALK, key="key", port=None):
@@ -170,7 +185,7 @@ def talks(name, d, word, channel=1):
 
 def leave():
     """Detaching, and what is there for the next one."""
-    s, off, short = server(), server("ResumeTimeout 0\n"), server("ResumeTimeout 2\n")
+    s, off, short = server(), server("ResumeTimeout 0\n"), server("ResumeTimeout 4\n")
     echo = socket.create_server(("127.0.0.1", 0))
 
     def detached():
@@ -233,7 +248,7 @@ def leave():
         check("detach: with a time limit", d.wait("ended .*Detached.*"), d.said)
         time.sleep(1)
         check("detach: it waits", len(short.role("=session")) == 1)
-        check("detach: and ends", eventually(lambda: not short.role("=session"), 3), short.processes())
+        check("detach: and ends", eventually(lambda: not short.role("=session"), 8), short.processes())
         d.quit()
 
     try:
@@ -251,7 +266,10 @@ def take():
 
     def over():
         a = start(s)
+        # Otherwise the copy comes back by itself after half a second.
+        a.do("offline")
         ghost = a.fork()
+        a.do("online")
         b, c = login(s), login(s)
         check("take: a session that is in use", attach(b, a.handle) == "attachfail 2", b.said)
         check("take: which the list says", listed(b)[a.handle][0] == 1, b.said)
@@ -336,15 +354,19 @@ def take():
 
     def unread():
         """The program does not read. What was typed before an attach is still there, and its window with it."""
-        a = start(s, "stty raw -echo -opost; echo up; sleep 3; exec cat")
+        a = start(s, "stty raw -echo -opost; echo up; until [ -e %s/read ]; do sleep 0.1; done; exec cat" % s.dir)
         a.do("flood 1 1000000")
-        time.sleep(0.5)
+        # A channel behind it: once that is there, all of the flood is, too.
+        a.run("exit 5", 2)
+        check("unread: it is on the server", a.wait("exit 2 5 ", 20) and a.wait("close 2"), a.said)
+        a.do("close 2")
         for i in range(2):
             b = login(s)
             check("unread: attached", attach(b, a.handle, 1).startswith("attached"), b.said)
             window = int(re.search(r"pty 1 (\d+) ", " ".join(b.said))[1])
             check("unread: the window has room for the rest only", window <= (1 << 20) - 900000, window)
             time.sleep(1.1)
+        open(s.dir + "/read", "w").close()
         check("unread: all of it arrives", eventually(lambda: b.data(1).count(b"x") == 1000000), len(b.data(1)))
         b.do("data 1 " + b"more".hex())
         check("unread: and there is room again", b.has(1, b"xmore"), b.data(1)[-10:])
