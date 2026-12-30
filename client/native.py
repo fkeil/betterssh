@@ -506,6 +506,28 @@ def forwards_through_cuts():
     finish(p)
 
 
+@case
+def only_forwards_and_a_cut():
+    """With -N there is a session only as long as something is open."""
+    for busy in (True, False):
+        net, own = Net(good), free_port()
+        p = begin(home_for(net.port), "-N", "-L", f"{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1")
+        wait_for(lambda: listens(own), "the listener")
+        if busy:
+            with socket.create_connection(("127.0.0.1", own)) as s:
+                time.sleep(0.3)
+                net.cut()
+                s.sendall(b"SSH-2.0-somebody\r\n")
+                has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
+            p.terminate()
+            equal(finish(p), (b"", "", 255))
+        else:
+            net.cut()
+            out, err, code = finish(p)
+            equal((out, code), (b"", 255), err)
+            has(err, "was lost")
+
+
 # --- servers that break the rules ---
 
 
@@ -545,16 +567,19 @@ def hostile_servers():
 @case
 def damaged_bytes():
     """A flipped bit ends the connection and not the session: the next connection brings what is missing."""
-    n = [0]
+    n, hit = [0], []
 
     def change(up, data):
         n[0] += 1
-        return data[:-5] + bytes([data[-5] ^ 64]) + data[-4:] if n[0] in (30, 60) and len(data) > 20 else data
+        if n[0] < (25, 40, 1000000)[len(hit)] or len(data) <= 20:
+            return data
+        hit.append(n[0])
+        return data[:-5] + bytes([data[-5] ^ 64]) + data[-4:]
 
     port = middleman(change)
     out, err, code = finish(begin(home_for(port), "-p", port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.02; done; exit 9"))
     equal((out.split(), code), ([b"%d" % i for i in range(1, 61)], 9), err)
-    equal(n[0] > 60, True, f"{n[0]} pieces")
+    equal(len(hit), 2, f"{n[0]} pieces")
 
 
 # --- how fast ---

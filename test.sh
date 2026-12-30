@@ -41,7 +41,17 @@ windows() { # ARCH: compiles, but does not link or run
     rm -rf "out/windows-$1" && mkdir "out/windows-$1" && blood build smoke.main --target "windows-$1" --emit ir -o "out/windows-$1/smoke.ll" &&
         blood build bssh.main --target "windows-$1" --emit ir -o "out/windows-$1/bssh.ll"
 }
-client() { client/against_openssh.py && client/compare_config.py out/bssh; } # the first one builds out/bssh
+client() { # against sshd, against a small server with bssh's own protocol, and `-G` against that of `ssh`
+    blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver &&
+        blood build ssh2drive.main --release -o out/ssh2drive || return 1
+    local all=() bad=0 p
+    export BUILT=yes
+    client/against_openssh.py & all+=($!)
+    client/native.py & all+=($!)
+    client/compare_config.py out/bssh & all+=($!)
+    for p in "${all[@]}"; do wait "$p" || bad=1; done
+    [ "$bad" = 0 ] && echo "the client: all good"
+}
 
 run fixtures fixtures
 run lint blood lint

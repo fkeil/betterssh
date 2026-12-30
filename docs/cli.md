@@ -27,6 +27,9 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 - A first connection to an unknown server shows the fingerprint and asks, like `ssh`; the answer is written to
   `~/.ssh/known_hosts`, so `ssh` knows the server afterwards too. While you decide, no connection is held open: bssh
   connects again after the answer and insists on the same key.
+- bssh keeps in `~/.cache/bssh/native_hosts` (or under `$XDG_CACHE_HOME`) which servers have proven to speak its protocol,
+  in the format of `known_hosts`. With them it does not wait for the server's first line. Deleting the file costs a moment and
+  nothing else. If such a server suddenly speaks ordinary SSH only, bssh says so in one line and goes on (protocol.md 3.3).
 - If the bssh protocol fails with a server that offers it, bssh reports the error. It does not fall back to ordinary SSH.
 - Vaults, hosts.toml and offers to save a login are additions. Without them everything above works. An offer comes
   only in an interactive session and can be turned off for good.
@@ -111,6 +114,7 @@ hosts.toml keeps its place: command line first, then hosts.toml, then ssh_config
 - Questions go to the terminal device, messages to stderr. With `BatchMode=yes` or without a terminal nothing is
   asked: bssh fails with a message.
 - Exit status: that of the remote command, or 255 if bssh itself failed.
+- A message with text from the server takes one line of at most 1024 characters, so on a narrow terminal it can wrap.
 
 These calls were recorded from the real programs on 2026-12-30 and must work unchanged:
 
@@ -172,3 +176,24 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Subcommand words as host names, and the program called as `ssh`.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
+
+## 8. When the connection is lost
+
+With a bssh server the session outlives its connection. bssh connects again by itself, and nothing is lost or comes twice:
+output, input, forwarded connections (`-L`, `-W`) and the exit status.
+
+- **In a terminal** nothing is shown for a pause of less than three seconds. After that the top row says for how long the server
+  has not answered. What you type is kept and sent later. The row disappears when the connection is back, and the program gets a
+  change of size, so that it paints the screen again.
+- **`~.` gives up**, also while there is no connection. Then the server cannot be told, bssh says so, and the session ends there
+  after the server's time limit.
+- **In scripts** nothing is shown without `-v`; the command only takes longer.
+- A second connection is tried as soon as the first one looks dead, and the first that works carries on. After suspend, or when
+  this computer's address changes, that happens at once. Tries come after 0.5, 1, 2, 4 and up to 30 seconds.
+- A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
+- It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
+  bssh says that **nobody can tell whether it was started**; look before you repeat it.
+- `-N` survives a lost connection only while a forwarded connection is open. Without one there is no session to come back to, and
+  bssh ends, as `ssh` does.
+
+With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveInterval` decides how soon that is noticed.

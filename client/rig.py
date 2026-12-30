@@ -13,7 +13,8 @@ only = re.compile(sys.argv[1] if len(sys.argv) > 1 else ".")
 blood = {**os.environ, "PATH": f"{os.environ['HOME']}/.blood/bin:{os.environ['PATH']}"}
 me = subprocess.check_output(["id", "-un"], text=True).strip()
 dir = pathlib.Path(tempfile.mkdtemp(prefix="bssh-e2e-"))
-bssh, drive, hostile, look = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver", "look.so"))
+bssh, drive, hostile = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver"))
+look = str(dir / "look.so")
 SFTP = next((p for p in ("/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server", "/usr/libexec/openssh/sftp-server") if os.path.exists(p)), "")
 SECRETS = ["right answer", "secret words", "another secret", "123456789012"]
 LONG = "a password that is long enough to be found again in memory"  # Not a secret: it is the same as in the servers' arguments.
