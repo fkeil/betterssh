@@ -1316,8 +1316,8 @@ target that is not on its list. After success, offer to add the target.
 - If the login has a key in a vault as well, the password is only a way back in: `The key for anna@web1 was not enough. Send the saved password as well?`
 - It is sent once. If the server does not take it, bssh says so and asks for one as always. It is also the answer if the server asks in its own words (`keyboard-interactive`): only to a
   single question without echo that is about a password and not about a code or a one-time password, and never to one after that.
-- With `BatchMode=yes` no password is sent, as in `ssh`. A program without a terminal gets in with the saved password only if there is nothing to ask: the host key is known for it, and
-  the vault's login is in the keychain.
+- With `BatchMode=yes`, or where there is no terminal to ask at (a service, cron), bssh tries only keys, as it always does there, so a saved password is not sent. A program that somebody
+  starts in a terminal, such as `rsync -e bssh`, can use it, and the questions appear in that terminal.
 - **An item in Vaultwarden without a key of its own is refused for passwords.** Bitwarden's older clients make such items. All their texts are under the one key of the account, so a hostile server could put
   another item's password in this one's place, and bssh would send it to the wrong host. Saving it again with bssh helps, or editing it with a current client.
   Infisical gives no such protection: its server has the values in the clear (3.5), so it could change them as it likes. A KeePass file is checked as a whole.

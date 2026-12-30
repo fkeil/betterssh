@@ -285,9 +285,11 @@ def a_password_is_kept():
         # The next login needs only the vault, asks nothing else, and is no login that somebody has typed.
         text = at_work(unlock(login(home, port), s, "lab"))
         equal(("'s password" in text, "yes/no" in text), (False, False), text)
-        # Nobody can type the login of the vault here, and nothing waits for it.
-        out, _, code = run(home, "-p", port, "-oBatchMode=yes", HOST, "echo in")
-        equal((out, code), ("", 255))
+        # Without a terminal only keys count, so nothing waits for the login of the vault, and the vault is not asked.
+        asked = len(s.asked)
+        for more in (("-oBatchMode=yes",),) if WINDOWS else (("-oBatchMode=yes",), ()):
+            out, _, code = run(home, "-p", port, *more, HOST, "echo in")
+            equal((out, code, len(s.asked)), ("", 255, asked))
     # Never.
     port, _ = native()
     home = register(new_home([port], key=None), lab=s)

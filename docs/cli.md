@@ -660,8 +660,8 @@ Host key now: SHA256:q0D...
 Send the saved password to this server? (yes/no):
 ```
 
-It is sent once. If it is wrong, bssh says so, asks for the right one, and offers to save that in its place. With `BatchMode=yes` it is not sent, and
-without a terminal only if there is nothing to ask.
+It is sent once. If it is wrong, bssh says so, asks for the right one, and offers to save that in its place. With `BatchMode=yes`, or where
+there is no terminal (a service, cron), it is not sent: only keys work there.
 Once a key works for the login, bssh asks whether to take the password out of the vault. If it stays, it is a way back in, and bssh asks each time before it sends it.
 
 **With a second factor** (section 12) the vault is asked once per login, not again for the code.
