@@ -687,8 +687,11 @@ def the_end_does_not_take_long():
         return took
 
     def through_another(_):
+        p = begin(home, "-J", f"127.0.0.1:{good}", "-p", inner, "127.0.0.1", "echo in")
+        equal(p.stdout.readline(), b"in\n")
+        # The two logins may take longer than that on a busy machine.
         begun = time.time()
-        equal(run(home, "-J", f"127.0.0.1:{good}", "-p", inner, "127.0.0.1", "echo in")[0], "in\n")
+        p.wait(10)
         return time.time() - begun
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
