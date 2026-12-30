@@ -269,6 +269,8 @@ test "the list in parts: groups, where a host is added, and the two files of ssh
 }
 
 test "the colours: what the user sets, what the terminal says, and how many it has" {
+    assert from_home("/home/me/.ssh/id_ed25519_me@web1", "/home/me") == "~/.ssh/id_ed25519_me@web1" && from_home("C:\\Users\\me\\.ssh\\id", "C:\\Users\\me") == "~\\.ssh\\id"
+    assert from_home("/home/meyer/.ssh/id", "/home/me") == "/home/meyer/.ssh/id" && from_home("/home/me", "/home/me") == "/home/me" && from_home("~/.ssh/id", "/home/me") == "~/.ssh/id"
     assert theme_named(" Light ") == .Some(true) && theme_named("dark") == .Some(false) && theme_named("") is .None && theme_named("blue") is .None
     assert light_by_colorfgbg("0;15") == .Some(true) && light_by_colorfgbg("15;0") == .Some(false) && light_by_colorfgbg("0;default;7") == .Some(true)
     assert light_by_colorfgbg("") is .None && light_by_colorfgbg("15;default") is .None && light_by_colorfgbg("0;99") is .None

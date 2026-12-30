@@ -49,6 +49,10 @@ class Window(Terminal):
         """The shell of the far side waits."""
         return self.until(lambda: self.screen.line(self.screen.r).endswith("$") and self.screen.c > 1, "the prompt of the shell")
 
+    def asked(self, text):
+        """The line with the cursor ends like this: a question that waits now, not one from before that is still on the screen."""
+        return self.until(lambda: self.screen.line(self.screen.r).rstrip().endswith(text), f"the question {text!r}")
+
     def gone(self, text):
         return self.until(lambda: text not in self.screen.text(), f"the end of {text!r}")
 
@@ -521,6 +525,35 @@ def a_test_of_a_host_only_when_asked():
     # Without the pane for it, the answer is with the host.
     w.resize(24, 80).see("Reachable no: ")
     w.quit()
+
+
+@case
+def a_key_instead_of_the_password_is_offered_from_the_list_too():
+    """cli.md section 11: after a login with a password, before the shell. Whatever the answer is, the session begins and the list comes back."""
+    port = with_port_file("enrol", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized", "password=right answer", "flags=6"])
+    home = home_with(f"Host pw\n  HostName 127.0.0.1\n  Port {port}\n", [port], key=None)
+    asks = "from now on? (yes/no/never) [no]"
+    w = Window(home).in_list().pick("pw").see("Key       no key file")
+
+    def login(answer, *said):
+        w.key("\r").in_session().asked("assword:").key("right answer\r").see(f"You logged in to {me}@[127.0.0.1]:{port} with a password.").asked(asks).key(answer)
+        w.see(*said).prompt().key("echo it is $((6 * 7))\r").see("it is 42").key("exit\r")
+        return w.in_list().see("pw: the session ended.").whole()
+
+    login("no\r")
+    login("never\r", "does not ask about")
+    offer = home / ".config" / "bssh" / "no_key_offer"
+    equal(offer.read_text(), f"{me}@[127.0.0.1]:{port}\n")
+    # Nothing is asked now: the password, and the shell.
+    w.key("\r").in_session().asked("assword:").key("right answer\r").prompt().key("exit\r").in_list()
+    offer.unlink()
+    w.key("\r").in_session().asked("assword:").key("right answer\r").asked(asks).key("yes\r").asked("nothing for none:").key("\r")
+    w.see("The key works.").prompt().key("exit\r").in_list().see("pw: the session ended.", "Key       ~/.ssh/id_ed25519_").whole()
+    # From now on the key: no password, no question.
+    w.key("\r").in_session().prompt().key("exit\r").in_list().see("pw: the session ended.")
+    w.quit()
+    said = w.screen.history()
+    equal(("The key works." in said, "'s password:" in said.split("The key works.")[-1]), (True, False), "a password after the key")
 
 
 # --- sessions that go on without a client ---

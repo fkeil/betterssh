@@ -88,7 +88,7 @@ pub fn detail_of_typed(arguments: Vec<str>, me: bssh.plan.Local, natives: str) -
             .Connect(c) => {
                 let o = c.options.clone()
                 o.read_files(c.file, c.host, me)?
-                fill(o.settle(c.host, me)?, natives)
+                fill(o.settle(c.host, me)?, natives, me.home)
             }
             _ => Detail { problem: "this is no host" },
         }
@@ -98,12 +98,20 @@ pub fn detail_of_typed(arguments: Vec<str>, me: bssh.plan.Local, natives: str) -
 priv fn settled(arguments: Vec<str>, name: str, me: bssh.plan.Local, natives: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } fails { bssh.plan.Wrong } {
     let o = options_of(arguments, name, me)?
     o.read_files(.None, name, me)?
-    fill(o.settle(name, me)?, natives)
+    fill(o.settle(name, me)?, natives, me.home)
 }
 
-priv fn fill(s: bssh.plan.Settings, natives: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } {
+/// A file in the user's home directory as `~/...`, which is shorter and is how the others are shown.
+pub fn from_home(path: str, home: str) -> str {
+    if home.len() > 0 && path.len() > home.len() + 1 && path.starts_with(home) && (path[home.len()..home.len() + 1] == "/" || path[home.len()..home.len() + 1] == "\\") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+priv fn fill(s: bssh.plan.Settings, natives: str, home: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let d = Detail { user: s.user.clone(), address: s.host.clone(), port: s.port, jumps: [stop_text(j) for j in s.jumps], warnings: s.warnings.clone() }
-    for i in s.identities { if bssh.plan.Place.exists(i.path) && !d.keys.contains(i.shown) { d.keys.push(i.shown.clone()) } }
+    for i in s.identities {
+        let shown = from_home(i.shown, home)
+        if bssh.plan.Place.exists(i.path) && !d.keys.contains(shown) { d.keys.push(shown) }
+    }
     if s.agent is .Some(a) { d.agent = a.clone() }
     if s.escape is .Some(key) { d.escape = if key < ' ' { "^${std.text.from_utf8_lossy([key + 64])}" } else { std.text.from_utf8_lossy([key]) } }
     // The name in known_hosts, as the client looks it up.
