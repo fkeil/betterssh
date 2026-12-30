@@ -6,7 +6,11 @@ linear struct Engine {
     ssh2: ssh2.Conn
     /// The connection ended with the one error that another try can cure.
     terrapin: bool
+    alive: Alive
 }
+/// `ServerAliveInterval`: from the login on, silence is answered with a question.
+@derive(Copy)
+struct Alive { every: u64, most: u64, on: bool = false, since: u64 = 0, asked: u64 = 0, heard: bool = false }
 
 /// What the server did. Every `str` can be printed as it is; [[Engine.data]] is raw.
 enum Event {
@@ -42,22 +46,38 @@ priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms) -> Engine
     if s.rekey_ms > 0 { limits.rekey_ms = s.rekey_ms }
     let options = ssh2.ClientOptions { version: "SSH-2.0-bssh_$NUMBER", user: s.user.clone(), algorithms: algorithms.clone(), limits }
     let conn = ssh2.Conn.client(move options, now()) catch { e => fail wrong("bssh cannot start a connection: $e") }
-    Engine { ssh2: move conn, terrapin: false }
+    Engine { ssh2: move conn, terrapin: false, alive: Alive { every: s.alive_ms, most: s.alive_max } }
 }
 fn Engine.close(move e: Engine) needs { crypto.Sys } {
     let Engine { ssh2, .. } = move e
     ssh2.close()
 }
 
-fn Engine.feed(mut e: Engine, bytes: [u8]) -> u64 needs { crypto.Sys } { e.ssh2.feed(bytes) }
+fn Engine.feed(mut e: Engine, bytes: [u8]) -> u64 needs { crypto.Sys } {
+    if bytes.len() > 0 { e.alive.heard = true }
+    e.ssh2.feed(bytes)
+}
 fn Engine.output(e: Engine) -> [u8] from { e } { e.ssh2.output() }
 fn Engine.sent(mut e: Engine, n: u64) { e.ssh2.sent(n) }
 fn Engine.data(e: Engine) -> [u8] from { e } { e.ssh2.data() }
-fn Engine.deadline(e: Engine) -> Option<u64> { e.ssh2.deadline() }
+fn Engine.deadline(e: Engine) -> Option<u64> {
+    let own = e.ssh2.deadline()
+    if !e.alive.on || e.alive.every == 0 { return own }
+    let at = e.alive.since + e.alive.every
+    .Some(std.num.min(own ?? at, at))
+}
 
 /// `name` is the server's, for messages.
 fn Engine.tick(mut e: Engine, name: str) needs { crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
-    e.ssh2.tick(now()) catch { x => fail e.broken(x, name) }
+    let time = now()
+    e.ssh2.tick(time) catch { x => fail e.broken(x, name) }
+    if !e.alive.on || e.alive.every == 0 { return }
+    if e.alive.heard { e.alive.heard = false; e.alive.since = time; e.alive.asked = 0 }
+    if time < e.alive.since + e.alive.every { return }
+    if e.alive.most > 0 && e.alive.asked >= e.alive.most { fail wrong("Timeout, server $name not responding.") }
+    e.alive.asked += 1
+    e.alive.since = time
+    e.ssh2.keepalive() catch { x => fail inside(x) }
 }
 fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { crypto.Sys } fails { bssh.plan.Wrong } {
     while true {
@@ -74,7 +94,7 @@ fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { crypto.Sys } f
             }),
             .Some(.LoginFailed { partial, methods }) => .LoginFailed { partial, methods },
             .Some(.PasswordExpired) => .PasswordExpired,
-            .Some(.LoggedIn) => .LoggedIn,
+            .Some(.LoggedIn) => { e.alive.on = true; e.alive.heard = true; Event.LoggedIn }
             .Some(.Opened { ch }) => .Opened(ch),
             .Some(.OpenRefused { ch, reason, text }) => .Refused { ch, why: refusal(reason, text) },
             .Some(.Reply { to, ok, .. }) => .Reply { to, ok },

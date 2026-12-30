@@ -4,7 +4,7 @@
 Runs sshd as this user on 127.0.0.1, with keys made for this run and a home directory of its own. Nothing outside a
 temporary directory is read or changed. Takes about 15 seconds; KEEP=DIR keeps the directory. Needs what test.sh needs, and
 git, rsync, scp and setsid."""
-import concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
+import concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, queue, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
 import termios, threading, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -145,6 +145,79 @@ def relay(target, gone=None):
             gone.append(n)
 
     return raw_server(go)
+
+
+class Net:
+    """The network on the way to a port: it can be slow, silent in one direction or both, or gone."""
+
+    def __init__(self, target, delay=0):
+        self.target, self.delay, self.links, self.closed, self.silent = target, delay, [], False, ()
+        self.port, self.count = raw_server(self.carry)
+
+    def carry(self, c, n):
+        if self.closed:
+            c.close()
+            return
+        d = socket.create_connection(("127.0.0.1", self.target))
+        link = {"up": threading.Event(), "down": threading.Event(), "ends": (c, d)}
+        for way in ("up", "down"):
+            if way not in self.silent:
+                link[way].set()
+        self.links.append(link)
+        for s in (c, d):
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for way, a, b in (("up", c, d), ("down", d, c)):
+            q = queue.Queue(64)
+            threading.Thread(target=self.take, args=(a, q), daemon=True).start()
+            threading.Thread(target=self.give, args=(link[way], q, a, b), daemon=True).start()
+
+    def take(self, a, q):
+        data = b"x"
+        while data:
+            try:
+                data = a.recv(65536)
+            except OSError:
+                data = b""
+            q.put((time.time() + self.delay, data))
+
+    def give(self, flows, q, a, b):
+        with contextlib.suppress(OSError):
+            while True:
+                at, data = q.get()
+                time.sleep(max(0, at - time.time()))
+                flows.wait()
+                if not data:
+                    break
+                b.sendall(data)
+        for s in (a, b):
+            with contextlib.suppress(OSError):
+                s.shutdown(socket.SHUT_RDWR)
+
+    def cut(self, closed=False):
+        """Ends all connections. `closed`: new ones do not come through either, until open()."""
+        self.closed = closed
+        for link in self.links:
+            for s in link["ends"]:
+                with contextlib.suppress(OSError):
+                    s.shutdown(socket.SHUT_RDWR)
+        self.links.clear()
+
+    def open(self):
+        self.closed = False
+
+    def stall(self, *ways, new=False):
+        """Nothing arrives any more in these directions, and nobody is told. `new`: also not on connections still to come."""
+        if new:
+            self.silent = ways
+        for link in self.links:
+            for way in ways:
+                link[way].clear()
+
+    def flow(self):
+        self.silent = ()
+        for link in self.links:
+            link["up"].set()
+            link["down"].set()
 
 
 # --- clients ---
@@ -605,6 +678,22 @@ def through(c, port):
 
 
 # --- forwards and jump hosts ---
+
+
+@case
+def server_alive():
+    net = Net(int(plain))
+    home = new_home([net.port])
+    ask = ("-oServerAliveInterval=1", "-p", net.port, "127.0.0.1")
+    # Somebody who answers but has nothing to say is not dead.
+    equal(run(home, "-oServerAliveCountMax=1", *ask, "sleep 2.5; echo in; exit 3"), ("in\n", "", 3))
+    p = subprocess.Popen([bssh, "-oServerAliveCountMax=2", *map(str, ask), "echo go; sleep 30"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home))
+    p.stdout.read(3)
+    net.stall("down")
+    begun = time.time()
+    has(p.stderr.read().decode(), f"Timeout, server [127.0.0.1]:{net.port} not responding.")
+    equal((p.wait(), 2 < time.time() - begun < 4.5), (255, True), f"after {time.time() - begun} s")
+    net.cut()
 
 
 @case

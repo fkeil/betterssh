@@ -32,6 +32,8 @@ pub fn Settings.dump(s: Settings, o: Options) -> str {
     out.push(("connectionattempts", word_of(o, "connectionattempts") ?? "1"))
     out.push(("numberofpasswordprompts", "${s.prompts}"))
     out.push(("requiredrsasize", "${s.min_rsa}"))
+    out.push(("serveraliveinterval", "${s.alive_ms / 1000}"))
+    out.push(("serveralivecountmax", "${s.alive_max}"))
     if s.bind is .Some(b) { out.push(("bindaddress", b.clone())) }
     out.push(("ciphers", std.text.join([x.name() for x in s.algorithms.ciphers], ",")))
     out.push(("hostkeyalgorithms", std.text.join([x.name() for x in s.algorithms.host_keys], ",")))

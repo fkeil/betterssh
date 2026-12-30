@@ -49,6 +49,7 @@ SAME = [
     # The rest
     ("SendEnv A B*\nSendEnv -B*\nSetEnv X=1 X=2 Y=\"a b\"\nSetEnv Z=1", "foo"), ("SetEnv X", "foo"), ("SendEnv A=B", "foo"), ("EscapeChar ^a", "foo"), ("EscapeChar none", "foo"), ("EscapeChar ab", "foo"), ("EscapeChar x", "-e none foo"),
     ("RekeyLimit 1G 1h", "foo"), ("RekeyLimit 5M", "foo"), ("RekeyLimit default none", "foo"), ("RekeyLimit 1K 1h30m", "foo"), ("RekeyLimit 4", "foo"), ("RekeyLimit x", "foo"), ("ConnectTimeout 5", "foo"), ("ConnectTimeout 1m", "foo"),
+    ("ServerAliveInterval 1m\nServerAliveCountMax 7", "foo"), ("ServerAliveInterval none", "foo"), ("ServerAliveInterval x", "foo"), ("ServerAliveCountMax 0", "foo"), ("ServerAliveCountMax -1", "foo"),
     ("ConnectTimeout none", "foo"), ("ConnectTimeout x", "foo"), ("RemoteCommand  echo \"x y\"  # z ", "foo"), ("RemoteCommand none", "foo"), ("RequestTTY yes", "foo"), ("RequestTTY force", "foo"), ("RequestTTY maybe", "foo"),
     ("", "-t foo"), ("", "-tt foo"), ("", "-T foo"), ("", "-t -T foo"), ("RequestTTY no", "-t foo"), ("", "-N foo"), ("", "-n foo"), ("", "-s foo sftp"), ("", "-s foo"), ("", "-N -s foo x"), ("SessionType none", "foo"),
     ("", "-4 foo"), ("", "-6 foo"), ("", "-4 -6 foo"), ("AddressFamily inet", "-6 foo"), ("BindAddress 1.2.3.4", "foo"), ("BindAddress 1.2.3.4", "-b ::1 foo"), ("StrictHostKeyChecking no", "foo"), ("StrictHostKeyChecking YES", "foo"),
@@ -113,6 +114,8 @@ def same(job):
     if a[0] != b[0]: return f"exit {a[0]} from ssh ({a[2].strip()[:200]}), {b[0]} from bssh ({b[2].strip()[:200]})"
     if a[0] != 0: return None
     theirs, ours = settings(a[1]), settings(b[1])
+    # Debian's own default for BatchMode.
+    if theirs.get("batchmode") == ["yes"] and "alive" not in config.lower() and "debian" in open("/etc/os-release").read(): theirs["serveraliveinterval"] = ["0"]
     wrong = [f"{k}: ssh {theirs.get(k)}, bssh {ours[k]}" for k in ours if k not in OWN and theirs.get(k) != ours[k]]
     wrong += [f"bssh lacks {k}" for k in ("proxyjump", "localforward", "sendenv", "setenv", "hostkeyalias", "bindaddress", "remotecommand", "identityagent") if k in theirs and k not in ours]
     return "; ".join(wrong) or None
