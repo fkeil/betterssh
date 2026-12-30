@@ -81,13 +81,13 @@ def no(said, reason):
     return said.startswith("failure ") and said.endswith(" %d" % reason)
 
 
-def with_ssh(s, *answers, key="key", words=("echo in",), options=()):
+def with_ssh(s, *answers, key="key", words=("echo in",), options=(), more={}):
     """An ordinary client. What it was asked comes last."""
     with lock:
         s.runs += 1
         path = "%s/answers%d" % (s.dir, s.runs)
     open(path, "w").write("\n".join(answers))
-    env = {**os.environ, "SSH_ASKPASS": s.dir + "/askpass", "SSH_ASKPASS_REQUIRE": "force", "ANSWERS": path}
+    env = {**os.environ, "SSH_ASKPASS": s.dir + "/askpass", "SSH_ASKPASS_REQUIRE": "force", "ANSWERS": path, **more}
     o = s.options(key, *options)
     o[o.index("BatchMode=yes")] = "BatchMode=no"
     with open(path + ".err", "wb") as err:
@@ -494,6 +494,68 @@ def commands():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (life, required, policy, guesses, sessions, broken, commands)}
-all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 7)
+
+
+def fido():
+    """Security keys, played by a library: a touch is one factor, with a PIN it is two."""
+    s = server("Mfa required\n")
+    agents = []
+    try:
+        provider = s.dir + "/soft_key.so"
+        here = os.path.dirname(os.path.abspath(__file__)) + "/../../hostfiles/testdata/soft_key.c"
+        r = run(["cc", "-shared", "-fPIC", "-O1", "-o", provider, here, "-lcrypto"])
+        check("fido: the library", r[0] == 0, r)
+        for kind in ("ed25519", "ecdsa"):
+            run(["ssh-keygen", "-q", "-t", kind + "-sk", "-w", provider, "-N", "", "-C", "", "-f", s.dir + "/" + kind])
+            s.lines.append(open(s.dir + "/%s.pub" % kind).read().strip())
+
+        def attempt(flags, counter=0, key="ed25519"):
+            return with_ssh(s, key=key, options=("-o", "SecurityKeyProvider=" + provider), more={"SOFT_KEY_FLAGS": str(flags), "SOFT_KEY_COUNTER": str(counter)})
+
+        def said():
+            return re.findall(r"(?m)^warning: .*$", s.log())
+
+        again(s, "Mfa required\n")
+        for kind in ("ed25519", "ecdsa"):
+            check("fido: %s, a touch and a PIN" % kind, is_ssh_in(r := attempt(5, key=kind)), r)
+            r = attempt(1, key=kind)
+            check("fido: %s, only a touch" % kind, r[0] == 255 and "in" not in r[1].decode(), r)
+            r = attempt(4, key=kind)
+            check("fido: %s, a PIN without a touch" % kind, r[0] == 255, r)
+        check("fido: the log says what it was", s.log().count("which has asked for a PIN or a finger") == 2, s.log())
+
+        # The same with bssh's own protocol, where only an agent has such a key.
+        for flags in (5, 1):
+            sock = "%s/agent%d" % (s.dir, flags)
+            agents.append(subprocess.Popen(["ssh-agent", "-D", "-a", sock, "-P", provider], env={**os.environ, "SOFT_KEY_FLAGS": str(flags), "SOFT_KEY_COUNTER": "0"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            check("fido: an agent", eventually(lambda: os.path.exists(sock)))
+            env = {**os.environ, "SSH_AUTH_SOCK": sock}
+            r = run(["ssh-add", "-q", "-S", provider, s.dir + "/ed25519"], env=env)
+            check("fido: has the key", r[0] == 0, r)
+            r = run([CLIENT, *[o.replace("IdentityAgent=none", "IdentityAgent=" + sock) for o in s.options("ed25519.pub")], "-p", str(s.port), ME + "@127.0.0.1", "echo in"], env=env)
+            check("fido: bssh, flags %d" % flags, (r[1] == b"in\n") == (flags == 5) and (r[0] == 0) == (flags == 5), (r, s.log()[-600:]))
+        check("fido: with that protocol", "bssh: sk-ssh-ed25519@openssh.com" in s.log(), s.log())
+        d = login(s)
+        check("fido: another key needs a code all the same", not is_in(d.last), d.said)
+        d.quit()
+
+        again(s, "Mfa required\nMfaSkVerified no\n")
+        check("fido: MfaSkVerified no", (r := attempt(5))[0] == 255, r)
+
+        # A counter that does not go up may mean two devices with one key. That is news, and no reason to refuse anybody.
+        again(s, "Mfa required\n")
+        for counter, warned in ((0, 0), (0, 0), (7, 0), (8, 0), (8, 1), (3, 2), (0, 2), (9, 2)):
+            check("fido: counter %d" % counter, is_ssh_in(r := attempt(5, counter)) and len(said()) == warned, (r, said()))
+        check("fido: another key has its own", is_ssh_in(attempt(5, 2, "ecdsa")) and len(said()) == 2, said())
+        check("fido: a login that fails says nothing", attempt(4, 1)[0] == 255 and len(said()) == 2, said())
+        check("fido: the warning", re.search(r"^warning: the counter of the security key sk-ssh-ed25519@openssh.com SHA256:\S+ of %s from 127.0.0.1 port \d+ has not gone up \(3 after 8\), so somebody may have a copy of it$" % ME, said()[1]) if len(said()) > 1 else False, said())
+    finally:
+        for a in agents:
+            a.terminate()
+            a.wait()
+        s.clear()
+
+
+PARTS = {f.__name__: f for f in (life, required, policy, guesses, sessions, broken, commands, fido)}
+all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 8)
 finish("factor")

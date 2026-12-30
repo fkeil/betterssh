@@ -135,6 +135,9 @@ If a phone is lost, a recovery code gets its owner in. If those are lost as well
 - If the store is missing, damaged, full, or readable for others, nobody gets in for whom `Mfa` is not `off`. The log says why. Root
   repairs that at the console, or writes `Mfa off user=NAME` and restarts. So have a way in that does not lead through this server.
 - A backup of the store has the seeds in it: whoever reads it can make everybody's codes.
+- A FIDO key counts as both factors if it has asked for a PIN or a finger (`verify-required` in its line makes that a must). With only a
+  touch a code is asked for. The server sees a flag and no proof of real hardware: `MfaSkVerified no` if that is not enough. A line
+  `warning: the counter of the security key ...` in the log says that two devices may have the same key.
 - With `ssh`, the plain method `password` is always refused for an account with a second factor, because it has no room for the code.
   `ssh` tries keyboard-interactive first, so nobody notices.
 
@@ -226,7 +229,6 @@ Without root all of them run as the one account, and are confined just the same.
 - `ResumeOverflow block` (protocol.md 8.6): a program with a terminal always goes on, and loses output that nobody fetches.
 - Sessions that outlive a restart of the server.
 - How often somebody else has failed to log in, in the greeting of bssh's own protocol.
-- A warning when the counter of a FIDO key goes backwards (auth.md A11.2).
 - `Match`, `AllowUsers`, `AllowGroups`, `DenyUsers`, `Include`; PAM can restrict accounts (`pam_access`, `pam_succeed_if`).
 - Remote forwarding (`-R`), forwarding of Unix sockets, the agent and X11.
 - Host names in `from=`, certificates, GSSAPI, host-based login, compression.
@@ -244,7 +246,7 @@ Without root all of them run as the one account, and are confined just the same.
 | `server/tests/native.py out/bssh-server out/bssh out/nativedrive` | Sessions that outlive their connection: cuts at every step, a frozen connection, two clients with one session, crowds, limits, and processes that get killed. |
 | `server/tests/attach.py out/bssh-server out/bssh out/nativedrive` | Terminals that nobody looks at, detaching, lists, attaching, who may have what, and two who want the same at the same time. |
 | `server/tests/register.py out/bssh-server out/bssh out/nativedrive` | Registering a key: who may, wrong proofs, files that are not as they should be, many at the same time, and `ssh-copy-id`. |
-| `server/tests/factor.py out/bssh-server out/bssh out/nativedrive` | The second factor after a key: enrolment, codes that are used, wrong or typed at the same time, the policy, sessions, a damaged store, and root's commands. |
+| `server/tests/factor.py out/bssh-server out/bssh out/nativedrive` | The second factor after a key: enrolment, codes that are used, wrong or typed at the same time, the policy, sessions, a damaged store, root's commands, and FIDO keys, played by a library. |
 | `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session, and a reserve process that does. |
 | `server/tests/attack.py out/bssh-server` | Clients that cut, damage, stall, flood and guess, and processes that get killed. Without a part's name it also runs `strangers` and `stuck`, which wait for time limits. |
 | `server/tests/pam/run.sh` | PAM's questions, with wrong answers. |

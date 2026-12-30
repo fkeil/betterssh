@@ -1,6 +1,7 @@
 /* A security key without a device, for the scripts against_openssh.sh: a library that ssh and ssh-keygen load as
    SecurityKeyProvider (OpenSSH's sk-api.h, version 0x000a0000). The key handle is the private key itself, so it protects
-   nothing. Signatures carry the flags in the environment variable SOFT_KEY_FLAGS, a digit: 1 is a touch, 4 a PIN. */
+   nothing. Signatures carry the flags in the environment variable SOFT_KEY_FLAGS, a digit: 1 is a touch, 4 a PIN; and the counter in
+   SOFT_KEY_COUNTER, below 256. */
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -49,7 +50,7 @@ int sk_enroll(uint32_t alg, const uint8_t *challenge, size_t challenge_len, cons
 int sk_sign(uint32_t alg, const uint8_t *data, size_t data_len, const char *application, const uint8_t *handle, size_t handle_len,
             uint8_t flags, const char *pin, void **options, struct sk_sign_response **out) {
     (void)flags; (void)pin; (void)options;
-    const char *say = getenv("SOFT_KEY_FLAGS");
+    const char *say = getenv("SOFT_KEY_FLAGS"), *count = getenv("SOFT_KEY_COUNTER");
     struct sk_sign_response *r = calloc(1, sizeof *r);
     uint8_t m[69] = {0}, sig[128];
     size_t n = sizeof sig;
@@ -57,10 +58,10 @@ int sk_sign(uint32_t alg, const uint8_t *data, size_t data_len, const char *appl
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     if (!r || !k || !c) return -1;
     r->flags = say ? (uint8_t)(say[0] - '0') : 1;
-    r->counter = 1;
+    r->counter = count ? (uint8_t)atoi(count) : 1;
     SHA256((const uint8_t *)application, strlen(application), m);
     m[32] = r->flags;
-    m[36] = 1;
+    m[36] = (uint8_t)r->counter;
     SHA256(data, data_len, m + 37);
     if (EVP_DigestSignInit(c, NULL, alg == ED25519 ? NULL : EVP_sha256(), NULL, k) != 1 || EVP_DigestSign(c, sig, &n, m, sizeof m) != 1) return -1;
     if (alg == ED25519) {

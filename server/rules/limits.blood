@@ -13,6 +13,24 @@ pub fn source_of(ip: std.sys.IpAddr) -> str {
 /// How many addresses are remembered. Above it the one that would be forgotten first goes, as in OpenSSH.
 priv const MANY: u64 = 65536
 
+/// The highest counter that each security key has shown, by a hash of the key (auth.md A11.2). Two devices with the same key would show
+/// one that does not go up. Only for logins that were good, so strangers cannot fill it.
+pub struct Counters { priv all: Vec<([u8; 32], u32)> }
+pub fn Counters.new() -> Counters { Counters { all: [] } }
+priv const MANY_KEYS: u64 = 4096
+/// The highest one so far, if `n` is not above it. Many devices always say 0, which means nothing.
+pub fn Counters.behind(mut c: Counters, key: [u8; 32], n: u32) -> Option<u32> {
+    if n == 0 { return .None }
+    if c.all.find_index({ x => x.0 == key }) is .Some(i) {
+        if n <= c.all[i].1 { return .Some(c.all[i].1) }
+        c.all[i].1 = n
+        return .None
+    }
+    if c.all.len() >= MANY_KEYS { c.all = c.all.view_of()[1..].to_vec() }
+    c.all.push((key, n))
+    .None
+}
+
 /// Connections without a login yet: all of them, those of one source, and sources that have to wait. The numbers are those of
 /// OpenSSH's MaxStartups and PerSourcePenalties.
 pub struct Gate {

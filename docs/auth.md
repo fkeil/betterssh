@@ -1,6 +1,6 @@
 # bssh authentication beyond plain keys: passwords, key registration, second factors
 
-Status: part of [protocol.md](protocol.md). The server for Linux has A2 to A10 and A13; what is still missing is in
+Status: part of [protocol.md](protocol.md). The server for Linux has A2 to A11 and A13; what is still missing is in
 [server.md](server.md), section 6.
 Statements marked **unconfirmed** were not checked against a source or a real system.
 
@@ -965,7 +965,7 @@ verifies over these 69 bytes; ECDSA P-256 verifies over their SHA-256.
 | User presence (flag bit `0x01`, a touch) | MUST be set, unless the key's line has the option `no-touch-required`. |
 | User verification (flag bit `0x04`, PIN or biometric checked by the device) | MUST be set if the line has `verify-required`. Otherwise it is optional and, when set, noted for A11.3. |
 | Other flag bits | Bits `0x40` and `0x80` (attested data, extensions) MUST be clear; no extension is defined for SSH. |
-| Counter | The helper remembers the highest counter seen per key. A lower or equal non-zero value is **logged as a warning**, not refused. |
+| Counter | The helper remembers the highest counter that each key has shown at a login, for the last 4096 keys and until it restarts. A lower or equal non-zero value is **logged as a warning**, not refused. A try that fails changes nothing, or a stranger could set it. |
 
 Both options are added to the list honoured in protocol.md §5.7. Neither makes a key restricted in the
 sense of protocol.md §8.8.5.

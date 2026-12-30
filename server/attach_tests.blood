@@ -12,7 +12,7 @@ fn Helper.settle(mut h: Helper, b: u8) -> i32 needs { server.os.Os, crypto.Sys, 
 }
 /// `k` asks for a session, and the checker finds its login as good as ever.
 fn Helper.wants(mut h: Helper, k: u64, its: i32, handle: [u8], force: bool) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false })))
+    h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 })))
 }
 /// As if the checker had said this.
 fn Helper.finds(mut h: Helper, k: u64, move m: Option<server.rules.Msg>) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
@@ -146,8 +146,8 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
 
 test "a login that waited gets to a session only if it would still be let in" {
     provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
-        let line = server.rules.Msg.Allowed { line: b"line", waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }
-        let other = server.rules.Msg.Allowed { line: b"restrict line", waive_touch: false, need_verified: false, restricted: true, new: false, verified: false }
+        let line = server.rules.Msg.Allowed { line: b"line", waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }
+        let other = server.rules.Msg.Allowed { line: b"restrict line", waive_touch: false, need_verified: false, restricted: true, new: false, verified: false, counter: 0 }
         let h = empty_helper()?
         let (t, a) = (h.settle(1), h.begin())
         h.lives[1].pass.key = b"key"

@@ -60,8 +60,8 @@ pub enum Msg {
     Again { user: str, alg: str, blob: Vec<u8>, stamp: Vec<u8>, attach: bool, bare: bool },
     /// The key's line, whose options count. Empty if a password was the question. `restricted`: as protocol.md 8.8.5 means it.
     /// `new`: the key was registered over a connection, and this is the first login with it (auth.md A6.4).
-    /// `verified`: the key is one of FIDO, and has asked for a PIN or a finger.
-    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool, restricted: bool, new: bool, verified: bool },
+    /// `verified`: the key is one of FIDO, and has asked for a PIN or a finger. `counter`: that of its signature, or 0.
+    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool, restricted: bool, new: bool, verified: bool, counter: u32 },
     /// `why` is for the log. `known`: there is such an account, so its name may be written there.
     Denied { why: str, known: bool },
 
@@ -197,7 +197,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Client { id, address, port } => { b.push(13); b.push_u32_be(id); keys.push_string(mut b, address); b.push_u32_be(port) }
         .Ended { id, how } => { b.push(14); b.push_u32_be(id); b.push(match how { .LoggedIn => 0, .Failed => 1, .NoTry => 2, .TooLate => 3 }) }
         .Request { address, what } => { b.push(15); keys.push_string(mut b, address); keys.push_string(mut b, what) }
-        .Allowed { line, waive_touch, need_verified, restricted, new, verified } => {
+        .Allowed { line, waive_touch, need_verified, restricted, new, verified, counter } => {
             b.push(16)
             keys.push_string(mut b, line)
             push_bool(mut b, waive_touch)
@@ -205,6 +205,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
             push_bool(mut b, restricted)
             push_bool(mut b, new)
             push_bool(mut b, verified)
+            b.push_u32_be(counter)
         }
         .Denied { why, known } => { b.push(17); keys.push_string(mut b, why); push_bool(mut b, known) }
         .Login { user, address, line, blob, password, dialog, until, grant, new, restricted, verified, code, asked } => {
@@ -365,7 +366,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         13 => .Client { id: number_at(b, mut at)?, address: text_at(b, mut at, false)?, port: number_at(b, mut at)? },
         14 => .Ended { id: number_at(b, mut at)?, how: match byte_at(b, mut at)? { 0 => How.LoggedIn, 1 => .Failed, 2 => .NoTry, 3 => .TooLate, _ => fail Bad.Message } },
         15 => .Request { address: text_at(b, mut at, false)?, what: bytes_at(b, mut at)? },
-        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, restricted: bool_at(b, mut at)?, new: bool_at(b, mut at)?, verified: bool_at(b, mut at)? },
+        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, restricted: bool_at(b, mut at)?, new: bool_at(b, mut at)?, verified: bool_at(b, mut at)?, counter: number_at(b, mut at)? },
         17 => .Denied { why: text_at(b, mut at, false)?, known: bool_at(b, mut at)? },
         18 => .Login {
             user: user_at(b, mut at)?, address: text_at(b, mut at, false)?, line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?,

@@ -474,7 +474,7 @@ def dialogs(r):
 
 def hostile_messages(r):
     return {
-        "yes": WOULD_DO, "ready": message(READY, s(""), b"\0", s("")), "allowed": message(ALLOWED, s(r.x.key), bytes(5)), "ended": message(ENDED, u(1), b"\0"), "a client": message(CLIENT, u(99), s("127.0.0.1"), u(1)),
+        "yes": WOULD_DO, "ready": message(READY, s(""), b"\0", s("")), "allowed": message(ALLOWED, s(r.x.key), bytes(9)), "ended": message(ENDED, u(1), b"\0"), "a client": message(CLIENT, u(99), s("127.0.0.1"), u(1)),
         "a login": message(LOGIN, s(ME), s("127.0.0.1"), s(""), s(""), s(""), b"\0", u(9999), s(""), bytes(4), s("")), "start": message(START, *[s("")] * 5, u(0)), "answers to nothing": message(ANSWERS, lists([b"x"])),
         "a parcel": message(PARCEL, u(100)), "a password, although there are none": message(PASSWORD, s(ME), s("x")), "a dialog": message(DIALOG, s(ME)), "a kind that is none": b"\xff", "a name with a line end": r.key(user="a\nb"),
         "a very long name": r.key(user="a" * 300), "too much": bytes([KEY]) + bytes(120000), "a list without end": bytes([ANSWERS]) + u(0xffffffff),

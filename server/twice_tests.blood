@@ -13,7 +13,7 @@ fn Helper.end_all(mut h: Helper, fds: [i32]) needs { server.os.Os, crypto.Sys, s
     for i in 0u64..h.links.len() { h.drop(i) }
     server.os.close_all(fds)
 }
-priv fn allowed() -> Option<server.rules.Msg> { .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }) }
+priv fn allowed() -> Option<server.rules.Msg> { .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }) }
 
 /// Somebody is at work for the connection. What a test starts ends at once, which nobody has noticed yet.
 fn Helper.works(mut h: Helper, i: u64, at: Step) needs { server.os.Os } {

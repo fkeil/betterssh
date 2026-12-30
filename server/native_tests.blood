@@ -105,7 +105,7 @@ test "a native session's data allocates nothing: to a program and back" {
 priv fn empty_helper() -> Helper needs { server.os.Os } fails { server.rules.Mistake } {
     Helper {
         s: Shared { settings: server.rules.Settings.parse("")?, host_keys: [] }, shared: -1, listener: -1, teller: -1, links: [], guesses: server.rules.Guesses.new(std.crypto.SipKey.from_bytes([1u8; 16])), over: [], most: 100,
-        binders: server.rules.Binders.new(), reserve: -1,
+        binders: server.rules.Binders.new(), counters: server.rules.Counters.new(), reserve: -1,
     }
 }
 /// Of a login with a password.

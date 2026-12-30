@@ -83,7 +83,7 @@ test "a restricted key changes nothing, and a resume ends what a code is good fo
         h.lives[0].pass.fresh = server.os.Os.ms() + 1000
         h.lives[0].papers.seed = Vec.filled<u8>(20, 9)
         h.lives[0].coming = .Some(("10.0.0.1", 5))
-        assert h.say(0, a, new_id(2)) && h.finds(0, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }))
+        assert h.say(0, a, new_id(2)) && h.finds(0, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }))
         assert next_parcel(a) == [11u8, 0] && h.lives[0].pass.fresh == 0 && h.lives[0].papers.seed.len() == 0 && h.lives[0].pass.factor == .Code
         assert h.lives[0].pass.keys_ms(server.os.Os.ms()) == 0
         server.os.Os.close(a)

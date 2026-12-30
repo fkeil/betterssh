@@ -93,6 +93,7 @@ struct Helper {
     most: u64
     last: u32 = 0
     binders: server.rules.Binders
+    counters: server.rules.Counters
     reserve: i32
     /// The last number for a connection from there.
     last_late: u32 = 0
@@ -108,7 +109,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let files = server.os.Os.raise_files().to_u64()
     let _ = crypto.harden()
     let .Some(key) = random_key() else { return 1 }
-    let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key), over: [], most: lives_for(files, s.settings.startups.full), binders: server.rules.Binders.new(), reserve: FIRST + 3 }
+    let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key), over: [], most: lives_for(files, s.settings.startups.full), binders: server.rules.Binders.new(), counters: server.rules.Counters.new(), reserve: FIRST + 3 }
     let fds: Vec<i32> = []
     let ready: Vec<i32> = []
     let tidied = server.os.Os.ms()
@@ -460,7 +461,7 @@ fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64
     match m {
         _ if step == .Lines => h.on_lines(i, m, now),
         .Dialogue { code, offer, known } if step == .Policy => { h.links[i].known = known; h.on_dialogue(i, if code { .Needed } else if offer { .Offered } else { .None }, now) }
-        .Allowed { line, waive_touch, need_verified, restricted, new, verified } if step == .Key || step == .Door => {
+        .Allowed { line, waive_touch, need_verified, restricted, new, verified, counter } if step == .Key || step == .Door => {
             h.links[i].known = true
             h.links[i].restricted = restricted
             h.links[i].new = new
@@ -469,6 +470,7 @@ fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64
             h.links[i].need_verified = need_verified
             h.links[i].verified = verified
             if step == .Key && !h.links[i].signed { return h.answer(i, .Yes { waive_touch, need_verified, grant: [] }, now, now) }
+            if step == .Key { h.look_at_counter(i, counter) }
             h.start_login(i, line, false, now)
         }
         .Denied { why, known } if step == .Key || step == .Door || step == .Policy => { h.links[i].known = known; h.refuse(i, "", why, now); true }
@@ -486,6 +488,14 @@ fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64
             true
         }
         _ => false,
+    }
+}
+/// The key has signed for this login. That its counter has not gone up is weak evidence, so it is only news (auth.md A11.2).
+fn Helper.look_at_counter(mut h: Helper, i: u64, counter: u32) needs { crypto.Sys, std.sys.Stdio } {
+    let l = h.links[i]
+    let key = hash_of(l.blob)
+    if h.counters.behind(key, counter) is .Some(highest) {
+        log("warning: the counter of the security key ${describe(l.blob)} of ${l.user} from ${l.address} port ${l.port} has not gone up ($counter after $highest), so somebody may have a copy of it")
     }
 }
 /// The first factor is right, or the account may have a password at all: the rest is for the login process. `asked` as in

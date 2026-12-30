@@ -54,15 +54,16 @@ priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg
     if line.len() > 0 { line.push(' ') }
     line.push_bytes(key.to_text())
     if line.len() > server.rules.MAX_LINE { return no("the key's line in $path is too long") }
-    let verified = false
+    let (verified, counter) = (false, 0u32)
     if o.signature.len() > 0 || o.message.len() > 0 {
         if !server.rules.is_login_request(o.message, o.user, o.alg, o.blob, s.host_keys) { return no("a signature over something else") }
         let proof: Option<keys.Presence> = try key.verify(alg, o.message, o.signature)
         let .Some(p) = proof else { return no("a wrong signature") }
         if !g.accepts(p) { return no("the key's line asks for a touch or a PIN") }
         verified = p.verified
+        counter = p.counter
     }
-    .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted(), new: g.is_new(), verified }
+    .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted(), new: g.is_new(), verified, counter }
 }
 /// The line that lets this key in from there, and its file. The account's files are read by the account.
 priv fn find_grant(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr) -> Result<(hostfiles.Grant, str), server.rules.Msg> needs { server.os.Os, keys.Files, std.sys.Clock } {
@@ -116,7 +117,7 @@ priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { se
             }
         }
     }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }
 }
 
 /// Whether a session may go on on another connection (protocol.md 8.3 item 4). For a password this does not ask whether the
@@ -139,5 +140,5 @@ priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, sta
     // The system may not say; then this part is left out.
     let now = stamp_of(o.user)
     if stamp.len() > 0 && now.len() > 0 && !std.bytes.eq(stamp, now) { return no("the password has changed") }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }
 }
