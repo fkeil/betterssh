@@ -1,0 +1,121 @@
+/// What both sides of the driver share: settings from the command line, a socket with the engine on it, and pipes.
+namespace ssh2drive
+
+pub extern service Os {
+    priv fn start() = "drive_start"
+    priv fn listen() -> i32 = "drive_listen"
+    priv fn port(s: i32) -> i32 = "drive_port"
+    priv fn accept(s: i32) -> i32 = "drive_accept"
+    priv fn connect(port: u32) -> i32 = "drive_connect"
+    priv fn spawn(command: [u8], terminal: i32, cols: u32, rows: u32, mut fds: [i32]) -> i32 = "drive_spawn"
+    priv fn wait(pid: i32) -> i32 = "drive_wait"
+    priv fn kill(pid: i32, sig: i32) = "drive_kill"
+    priv fn size(fd: i32, cols: u32, rows: u32) = "drive_size"
+    priv fn read(fd: i32, mut b: [u8]) -> i64 = "drive_read"
+    priv fn write(fd: i32, b: [u8]) -> i64 = "drive_write"
+    priv fn close(fd: i32) = "drive_close"
+    priv fn dup(fd: i32) -> i32 = "drive_dup"
+    priv fn shut(fd: i32) = "drive_shut"
+    priv fn poll(fds: [i32], mut events: [i32], ms: i32) = "drive_poll"
+    priv fn ms() -> u64 = "drive_ms"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wrong { Usage, Lost, Refused }
+
+/// `name=value` arguments; a name may come more than once.
+priv struct Args { all: Vec<str> }
+priv fn values(a: Args, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a.all {
+        if std.text.starts_with(x, "$name=") { out.push(x[name.len() + 1..x.len()].clone()) }
+    }
+    out
+}
+priv fn value(a: Args, name: str, or: str) -> str {
+    let all = values(a, name)
+    if all.len() == 0 { or.clone() } else { all[0].clone() }
+}
+priv fn number(a: Args, name: str, or: u64) -> u64 { std.text.parse_u64(value(a, name, "")) ?? or }
+
+/// The algorithms of the arguments `kex`, `host`, `cipher` and `mac`; all of them for a name that is not given.
+priv fn algorithms(a: Args) -> ssh2.Algorithms fails { Wrong } {
+    let all = ssh2.Algorithms.standard()
+    if values(a, "kex").len() > 0 { all.kex = [] }
+    for x in values(a, "kex") { let .Some(k) = ssh2.Kex.from_name(x) else { fail Wrong.Usage }; all.kex.push(k) }
+    if values(a, "host").len() > 0 { all.host_keys = [] }
+    for x in values(a, "host") { let .Some(k) = keys.SigAlg.from_name(x) else { fail Wrong.Usage }; all.host_keys.push(k) }
+    if values(a, "cipher").len() > 0 { all.ciphers = [] }
+    for x in values(a, "cipher") { let .Some(k) = ssh2.Cipher.from_name(x) else { fail Wrong.Usage }; all.ciphers.push(k) }
+    if values(a, "mac").len() > 0 { all.macs = [] }
+    for x in values(a, "mac") { let .Some(k) = ssh2.Mac.from_name(x) else { fail Wrong.Usage }; all.macs.push(k) }
+    all
+}
+priv fn limits(a: Args) -> ssh2.Limits { ssh2.Limits { rekey_bytes: number(a, "rekey", 1073741824), ..ssh2.Limits {} } }
+
+/// `type base64 comment` as in a `.pub` file.
+priv fn public_key(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Wrong } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Wrong.Usage }
+    let words = std.text.split(text, " ")
+    if words.len() < 2 { fail Wrong.Usage }
+    std.enc.base64_decode_vec(words[1], .Standard) catch { _ => fail Wrong.Usage }
+}
+priv fn private_key(path: str) -> keys.PrivateKey needs { crypto.Sys, keys.Files } fails { Wrong } {
+    keys.PrivateKey.load(path, .None) catch { _ => fail Wrong.Usage }
+}
+priv fn sign(k: keys.PrivateKey, alg: keys.SigAlg, message: [u8]) -> Vec<u8> needs { crypto.Sys } fails { Wrong } {
+    k.sign(alg, message) catch { _ => fail Wrong.Usage }
+}
+
+/// Bytes on their way to a descriptor.
+priv struct Queue { b: std.bytes.Bytes, at: u64 }
+priv fn new_queue() -> Queue { Queue { b: std.bytes.Bytes.new(), at: 0 } }
+priv fn left(q: Queue) -> u64 { q.b.len() - q.at }
+/// Writes what the descriptor takes and returns how much that was. False if nobody reads any more.
+priv fn push_out(mut q: Queue, fd: i32, mut done: u64) -> bool needs { Os } {
+    done = 0
+    while left(q) > 0 {
+        let n = Os.write(fd, q.b.view_range(q.at, q.b.len()))
+        if n == -1 { return true }
+        if n < 0 { done += left(q); q.b.clear(); q.at = 0; return false }
+        q.at += n.to_u64()
+        done += n.to_u64()
+    }
+    q.b.clear()
+    q.at = 0
+    true
+}
+
+/// Sends what the engine has to say.
+priv fn flush(mut c: ssh2.Conn, fd: i32) needs { Os } fails { Wrong } {
+    while c.output().len() > 0 {
+        let n = Os.write(fd, c.output())
+        if n == -1 { return }
+        if n < 0 { fail Wrong.Lost }
+        c.sent(n.to_u64())
+    }
+}
+priv fn say_goodbye(mut c: ssh2.Conn, fd: i32) -> bool needs { Os } { (try flush(mut c, fd)) is .Ok(_) }
+/// Hands the engine what arrived. False once there is nothing new.
+priv fn pull(mut c: ssh2.Conn, fd: i32, mut q: Queue) -> bool needs { Os, crypto.Sys } fails { Wrong } {
+    if left(q) == 0 {
+        q.b.resize(65536, 0)
+        q.at = 0
+        let n = Os.read(fd, mut q.b.slice_mut(0, 65536))
+        q.b.truncate(std.num.max(n, 0).to_u64())
+        if n == -1 { return false }
+        if n <= 0 { fail Wrong.Lost }
+    }
+    let n = c.feed(q.b.view_range(q.at, q.b.len()))
+    q.at += n
+    n > 0
+}
+priv fn wait_ms(c: ssh2.Conn, most: u64) -> i32 needs { Os } {
+    let now = Os.ms()
+    let end = c.deadline() ?? now + most
+    std.num.min(most, end - std.num.min(end, now)).to_i32()
+}
+priv fn algorithm_of(k: keys.PublicKey) -> keys.SigAlg {
+    match k.kind() { .Ed25519 => .Ed25519, .EcdsaP256 => .EcdsaP256, .EcdsaP384 => .EcdsaP384, .EcdsaP521 => .EcdsaP521, .Rsa => .RsaSha512 }
+}
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("drive: $line") }
