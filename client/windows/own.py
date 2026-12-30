@@ -325,6 +325,54 @@ def forwards():
 
 
 @case
+def our_server():
+    """The real bssh-server, out/bssh-server, over a network that is cut: a shell, a program with the whole screen, files both ways."""
+    there_home, own = new_home(key=None), free_port()
+    for name in (".bash_profile", ".bashrc", ".profile", ".zshenv"):
+        (there_home / name).write_text("unset HISTFILE\nPS1='$ '\n")
+    (there_home / "authorized").write_bytes((dir / "authorized").read_bytes())
+    (there_home / "authorized").chmod(0o600)
+    conf = dir / "server.conf"
+    conf.write_text(f"Port {own}\nListenAddress 127.0.0.1\nHostKey {dir}/host-ed25519\nAuthorizedKeysFile {there_home}/authorized\nHomeDirectory {there_home}\n")
+    start("bssh-server", [root / "out/bssh-server", "-f", conf])
+    wait_for(lambda: listens(own), "bssh-server")
+    data = os.urandom(60_000_000)
+
+    def shell():
+        net = Net(own)
+        t = Terminal(new_home([net.port]), "-p", net.port, "127.0.0.1").expect("$ ").send("echo $((6*7)); pwd\r").expect("42\r\n").expect(there_home.name)
+        t.resize(40, 120)
+        t.send("stty size\r").expect("40 120")
+        net.cut()
+        t.send("vi -u NONE -c 'set mouse=a' note\r").expect("note").send("isome text\x1b").expect("some text")
+        net.cut()
+        t.send(":wq\r").expect("$ ").send("cat note; exit 7\r").expect("some text\r\n").end(7)
+
+    def files(way):
+        net = Net(own)
+
+        def cuts():
+            for n in range(3):
+                wait_for(lambda: len(net.count) > n and net.links, "a connection", 20)
+                time.sleep(0.7)
+                net.cut()
+
+        threading.Thread(target=cuts, daemon=True).start()
+        if way == "down":
+            (there_home / "big").write_bytes(data)
+            out, err, code = run(new_home([net.port]), "-p", net.port, "127.0.0.1", "cat big; exit 3", text=False, timeout=45)
+            equal((digest(out), code), (digest(data), 3), err)
+        else:
+            out, err, code = run(new_home([net.port]), "-p", net.port, "127.0.0.1", "sha256sum", input=data, timeout=45)
+            equal((out[:64], code), (digest(data), 0), err)
+        equal(len(net.count) > 3, True, f"{len(net.count)} connections")
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        for job in [pool.submit(shell), pool.submit(files, "down"), pool.submit(files, "up")]:
+            job.result()
+
+
+@case
 def the_check_for_other_computers():
     """check.cmd of the release. PACKAGE: its folder in the VM."""
     package = os.environ.get("PACKAGE")

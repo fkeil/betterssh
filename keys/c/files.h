@@ -1,4 +1,4 @@
-/* For the client's own checks on Windows, which follow the same rule: client/os/windows.c. */
+/* For the client's own checks on Windows, which follow the same rule: client/os/windows.c, which repeats this. */
 #include <stddef.h>
 #include <stdint.h>
 #include <wchar.h>

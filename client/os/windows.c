@@ -11,9 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <userenv.h>
-#include "../../keys/c/files.h"
 #undef FAILED
 #include "os.h"
+
+/* The rule for key files, in keys/c/files.h: Blood lets a package include only what is its own. */
+enum { NOTHING, THEY_READ, ANYBODY };
+int32_t bssh_file_acl(void *file, int32_t others);
+int32_t bssh_file_wide(const uint8_t *path, size_t n, wchar_t *to, size_t room);
 
 #define ROOM 262144
 #define PIECE 65536
