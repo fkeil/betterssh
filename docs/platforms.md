@@ -56,7 +56,7 @@ Which library does the encryption of the connection, and why, is in vaults.md se
 
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| TLS (`client/os/tls.c`) | `libssl.so.3`, in the same package as `libcrypto.so.3` in most distributions | `libssl.lib`, inside the program | Homebrew's openssl@3. Not tried |
+| TLS (`client/os/tls.c`) | `libssl.so.3`, in the same package as `libcrypto.so.3` in most distributions. Loaded only when a vault is asked | `libssl.lib`, inside the program | Homebrew's openssl@3. Not tried |
 | Which certificates count | The list of the distribution | What Windows trusts | The list of OpenSSL. Not tried |
 | Keychain (`client/os/keychain.c`) | `libsecret-1.so.0` if it is there, over D-Bus. It is no dependency of a package | Credential Manager | None yet |
 | Locked memory (`crypto/c/vault.c`) | `mlock`, `MADV_DONTDUMP` | `VirtualLock` | `mlock` |

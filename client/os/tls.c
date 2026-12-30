@@ -25,6 +25,55 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#ifdef __linux__
+/* Only somebody with a vault needs libssl, so it is loaded for them alone: every start of bssh would take longer otherwise. */
+#include <dlfcn.h>
+#define ALL_OF(X) X(OPENSSL_init_ssl) X(TLS_client_method) X(SSL_CTX_new) X(SSL_CTX_free) X(SSL_CTX_ctrl) X(SSL_CTX_set_security_level) \
+    X(SSL_CTX_set_cipher_list) X(SSL_CTX_set_options) X(SSL_CTX_set_verify) X(SSL_CTX_set_verify_depth) X(SSL_CTX_get_cert_store) X(SSL_new) X(SSL_free) \
+    X(SSL_ctrl) X(SSL_get0_param) X(SSL_set_alpn_protos) X(SSL_set_bio) X(SSL_set_connect_state) X(SSL_get_error) X(SSL_get_verify_result) \
+    X(SSL_do_handshake) X(SSL_is_init_finished) X(SSL_read_ex) X(SSL_write_ex) X(SSL_shutdown)
+#define POINTER(f) __typeof__(f) *f;
+static struct { ALL_OF(POINTER) } ssl;
+int32_t bssh_os_tls_ready(void) {
+    static int state; /* Only the main thread comes here. */
+    if (state) return state > 0;
+    state = -1;
+    void *lib = dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return 0;
+#define FIND(f) if (!(*(void **)&ssl.f = dlsym(lib, #f))) return 0;
+    ALL_OF(FIND)
+    state = 1;
+    return 1;
+}
+#define OPENSSL_init_ssl ssl.OPENSSL_init_ssl
+#define TLS_client_method ssl.TLS_client_method
+#define SSL_CTX_new ssl.SSL_CTX_new
+#define SSL_CTX_free ssl.SSL_CTX_free
+#define SSL_CTX_ctrl ssl.SSL_CTX_ctrl
+#define SSL_CTX_set_security_level ssl.SSL_CTX_set_security_level
+#define SSL_CTX_set_cipher_list ssl.SSL_CTX_set_cipher_list
+#define SSL_CTX_set_options ssl.SSL_CTX_set_options
+#define SSL_CTX_set_verify ssl.SSL_CTX_set_verify
+#define SSL_CTX_set_verify_depth ssl.SSL_CTX_set_verify_depth
+#define SSL_CTX_get_cert_store ssl.SSL_CTX_get_cert_store
+#define SSL_new ssl.SSL_new
+#define SSL_free ssl.SSL_free
+#define SSL_ctrl ssl.SSL_ctrl
+#define SSL_get0_param ssl.SSL_get0_param
+#define SSL_set_alpn_protos ssl.SSL_set_alpn_protos
+#define SSL_set_bio ssl.SSL_set_bio
+#define SSL_set_connect_state ssl.SSL_set_connect_state
+#define SSL_get_error ssl.SSL_get_error
+#define SSL_get_verify_result ssl.SSL_get_verify_result
+#define SSL_do_handshake ssl.SSL_do_handshake
+#define SSL_is_init_finished ssl.SSL_is_init_finished
+#define SSL_read_ex ssl.SSL_read_ex
+#define SSL_write_ex ssl.SSL_write_ex
+#define SSL_shutdown ssl.SSL_shutdown
+#else
+int32_t bssh_os_tls_ready(void) { return 1; }
+#endif
+
 struct bssh_tls {
     SSL_CTX *ctx;
     SSL *ssl;
@@ -125,6 +174,7 @@ void bssh_os_tls_free(struct bssh_tls *t) {
 /* host: a name in ASCII, or an address. pem: the only certificates to trust, or nothing for those of this computer. NULL: there is no usable
    certificate in pem, or memory is short. */
 struct bssh_tls *bssh_os_tls_new(const uint8_t *host, size_t hn, const uint8_t *pem, size_t pn) {
+    if (!bssh_os_tls_ready()) return NULL;
     /* No openssl.cnf: OPENSSL_CONF could name one that loads other code or allows old versions. */
     if (OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) return NULL;
     struct bssh_tls *t = OPENSSL_zalloc(sizeof *t);

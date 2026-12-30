@@ -256,6 +256,20 @@ def a_server_that_behaves_badly():
 
 
 @case
+def libssl_only_for_a_vault():
+    """Loading it takes time that a login without a vault should not cost. Where it is missing, everything else works."""
+    if WINDOWS:
+        return  # There it is inside the program.
+    equal("libssl" in sh("ldd", bssh), False)
+    s, home = infisical(), new_home(key=None)
+    register(home, lab=s)
+    (home / "libssl.so.3").write_text("no library")
+    t = unlock(vault(home, "test", "lab", env={"LD_LIBRARY_PATH": str(home)}), s, "lab").expect("bssh needs OpenSSL's libssl.so.3 for this")
+    t.end(1)
+    equal(s.asked, [])
+
+
+@case
 def a_new_account_of_vaultwarden():
     """Encryption V2 is seen at the login, whatever the server says about it."""
     for version in ("1.38.0", "1.37.5"):

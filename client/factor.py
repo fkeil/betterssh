@@ -184,10 +184,12 @@ def ordinary_ssh():
     # Every line says whose it is.
     for line in t.out.decode().split("\r\n"):
         equal(line == "" or line.startswith(f"({WHO}) "), True, line)
-    t.send(wrong(seed) + "\r").expect(": ").send(totp(seed) + "\r").expect("nter")
+    t.send(wrong(seed) + "\r").expect(": ")
+    first = totp(seed)
+    t.send(first + "\r").expect("nter")
     codes = re.findall(r"[A-Z2-7]{4}-?[A-Z2-7]{4}-?[A-Z2-7]{4}\b", t.out.decode().split("otpauth")[-1])
     t.send("\r").expect("in\r\n").end(0)
-    t = s.terminal("echo in").expect(CODE).send(totp(seed) + "\r").expect("Permission denied, please try again").expect(CODE)
+    t = s.terminal("echo in").expect(CODE).send(first + "\r").expect("Permission denied, please try again").expect(CODE)  # A new one would be good.
     s.rewind()
     t.send(totp(seed) + "\r").expect("in\r\n").end(0)
     out, err, code = run(s.home, "-p", s.port, "-oBatchMode=yes", WHO, "echo in")

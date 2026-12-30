@@ -102,7 +102,8 @@ a login is stored on disk (encrypted by the OS). The profile config file holds o
 | libcurl | A new dependency on all systems, and most of it is what must be switched off here |
 
 libssl is no new project: it is built and released together with the libcrypto that bssh uses for everything, and is in the same package of every
-distribution. On Linux the program now needs `libssl.so.3` beside `libcrypto.so.3`. On Windows both are inside the program.
+distribution. On Linux `libssl.so.3` is loaded when the first vault is asked, and not before: loading it at every start cost everybody 0.2 to 0.4 ms, also
+those without a vault. If it is not there, bssh says so, and everything but the vaults works. On Windows both are inside the program.
 
 What the shim makes sure of, without a switch for any of it:
 
