@@ -1,12 +1,12 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import os, pwd, re, socket, subprocess, sys, threading, time
+import os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
 import daily, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
-PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate", "lena"]
+PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate", "lena", "mona"]
 
 
 def write(path, text, owner=0, mode=0o644):
@@ -25,7 +25,7 @@ def accounts():
         uid = 1001 + i
         users.append("%s:x:%d:%d::/home/%s:%s" % (name, uid, uid, name, "/bin/none" if name == "frank" else "/bin/bash"))
         groups.append("%s:x:%d:" % (name, uid))
-        changed, ends = (0 if name in ("carl", "jack") else today), (str(today - 5) if name in ("dora", "kate") else "")
+        changed, ends = (0 if name in ("carl", "jack") else today), ({"dora": str(today - 5), "kate": str(today - 5), "mona": str(today)}.get(name, ""))
         shadow.append("%s:%s%s:%d:0:99999:7::%s:" % (name, "!" if name == "eve" else "", lena if name == "lena" else crypted, changed, ends))
         os.mkdir("/home/" + name, 0o700)
         os.chown("/home/" + name, uid, uid)
@@ -198,11 +198,17 @@ def owners(s):
         if role in ("=sign", "=net", "=session"):
             check(role + " is locked in memory", int(x["VmLck"][0]) > 1000, x["VmLck"])
         if role == "=session":
-            check("nobody but root looks into a session", os.stat("/proc/%d/fd" % s.role(role)[0]).st_uid == 0)
+            closed_to_the_account(s, role)
     tty = [x for x in os.listdir("/dev/pts") if x != "ptmx"]
     check("the terminal belongs to the account", tty and all(os.stat("/dev/pts/" + x).st_uid == 1001 for x in tty), tty)
     p.communicate(b"\n", timeout=10)
     c.close()
+
+
+def closed_to_the_account(s, role):
+    pid = s.role(role)[0]
+    check("nobody but root looks into " + role, os.stat("/proc/%d/fd" % pid).st_uid == 0)
+    check("no way from %s into the log" % role, os.readlink("/proc/%d/fd/2" % pid) == "/dev/null", os.readlink("/proc/%d/fd/2" % pid))
 
 
 def pam_sessions(s):
@@ -233,6 +239,7 @@ def names(s):
     c = socket.create_connection(("127.0.0.1", 7001))
     check("the name server is asked", deaf.recv(512) != b"")
     time.sleep(0.5)
+    closed_to_the_account(s, "=find")
     p.stdin.write(b"x\n")
     p.stdin.flush()
     good = p.stdout.readline() == b"x\n"
@@ -326,7 +333,7 @@ def other_settings():
     s.stop()
 
     s = Server("/usr/sbin/bssh-server", QUIET + "UsePAM no\n", "/srv")
-    prepare(s, "anna", "eve", "ben")
+    prepare(s, "root", "anna", "eve", "ben", "dora", "mona")
     s.start(root_with_groups)
     for user, groups in {"anna": b"1001 2000\n", "ben": b"1002 2000\n"}.items():
         r = s.ssh("id -G; cat /etc/shadow", user=user)
@@ -339,7 +346,53 @@ def other_settings():
     r = with_password(s, "ben", OLD)
     check("without PAM there are no passwords", is_out(r) and r[4] < 2 and b"publickey)" in r[2], r)
     check("without PAM keys work", b"uid=1001(anna)" in s.ssh("id", user="anna")[1])
-    check("without PAM a locked account is closed", is_out(s.ssh("id", user="eve")))
+    for user, why in {"eve": "the account is locked", "dora": "the account has expired"}.items():
+        r = s.ssh("id", user=user)
+        check("without PAM there is no way in: " + why, is_out(r) and why in s.log() and b"xpired" not in r[2], (r, s.log()[-600:]))
+    check("the last day of an account counts", b"(mona)" in s.ssh("id", user="mona")[1])
+    write("/etc/nologin", "Closed for today\n")
+    r = s.ssh("id", user="anna")
+    check("/etc/nologin without PAM", is_out(r) and b"Closed for today" in r[2] and "/etc/nologin exists" in s.log(), r)
+    r = s.ssh("id", user="anna", key="first")
+    check("its text is only for those who prove who they are", is_out(r) and b"Closed" not in r[2], r)
+    check("/etc/nologin is not for root", b"uid=0(root)" in s.ssh("id", user="root")[1])
+    os.unlink("/etc/nologin")
+    s.stop()
+
+
+def slow_pam():
+    """PAM's session takes long to open, and is closed all the same."""
+    write("/etc/slow", "#!/bin/bash\n[ $PAM_TYPE = open_session ] && sleep 1.5\necho $PAM_TYPE >> /var/log/slow\n", mode=0o755)
+    write("/etc/pam.d/slow", "auth required pam_permit.so\naccount required pam_permit.so\nsession required pam_exec.so quiet /etc/slow\n")
+    def one(seconds, stop):
+        s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\nLoginGraceTime %d\n" % seconds, "/srv")
+        prepare(s, "anna")
+        s.start()
+        write("/var/log/slow", "")
+        said = []
+        t = threading.Thread(target=lambda: said.append(s.ssh("echo in", user="anna")))
+        t.start()
+        check("a login process", eventually(lambda: s.role("=login")))
+        if stop:
+            os.kill(s.role("=help")[0], signal.SIGSTOP)
+            time.sleep(seconds + 0.5)
+            os.kill(s.role("=help")[0], signal.SIGCONT)
+        t.join()
+        check("nothing is left", eventually(s.is_at_rest), s.processes())
+        s.stop()
+        return said[0], open("/var/log/slow").read().split(), s.log()
+    r, sessions, log = one(1, False)
+    check("too late while PAM opens the session, which is closed again", is_out(r) and "Timeout before" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
+    r, sessions, log = one(2, True)
+    check("a login that is ready in time, but that the helper sees late, is closed, too", "Accepted" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
+    s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\n", "/srv")
+    prepare(s, "anna")
+    s.start()
+    write("/var/log/slow", "")
+    p = subprocess.Popen(["ssh", *s.options("key"), "-p", str(s.port), "anna@127.0.0.1", "echo in; sleep 20"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p.stdout.readline()
+    os.kill(s.role("=login")[0], signal.SIGTERM)
+    check("a login process that is told to end ends the session first", p.wait(5) == 255 and eventually(s.is_at_rest) and open("/var/log/slow").read().split()[-1] == "close_session")
     s.stop()
 
 
@@ -399,6 +452,8 @@ def main():
         print(s.log())
     if not parts or "sshd" in parts:
         rules_of_sshd()
+    if not parts or "slow" in parts:
+        slow_pam()
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")

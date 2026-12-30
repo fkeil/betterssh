@@ -158,7 +158,8 @@ priv fn Helper.drop(mut h: Helper, i: u64) needs { server.os.Os, crypto.Sys, std
     // As OpenSSH: whatever the helper was asked is a try, and what the net process refuses by itself is none.
     let how: server.rules.How = if server.os.Os.ms() >= l.until { .TooLate } else if l.requests > 0 { .Failed } else { .NoTry }
     if how == .TooLate { log("Timeout before authentication for ${l.address} port ${l.port}") }
-    if l.pid > 0 { server.os.Os.kill(l.pid, KILL) }
+    // A login process that has begun with PAM's session does not end from that. It finds its channel closed, and closes PAM's session.
+    if l.pid > 0 { server.os.Os.kill(l.pid, if l.step == .Login { TERM } else { KILL }) }
     server.os.Os.shut(l.client, 1)
     h.over.push(Over { id: l.id, how })
     h.links[i].let_go()
@@ -173,7 +174,17 @@ priv fn Link.let_go(mut l: Link) needs { server.os.Os, crypto.Sys } {
 priv fn Helper.step(mut h: Helper, i: u64, from_net: bool, from_child: bool) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let now = server.os.Os.ms()
     let none: [i32; 0] = []
-    if now >= h.links[i].until { return false }
+    let late = now >= h.links[i].until
+    if late && h.links[i].step != .Login { return false }
+    // First what the other process has said, even if the time is over or the net process gone by now: a login that is ready is.
+    if h.links[i].child >= 0 && (from_child || from_net || late) {
+        match move hear(h.links[i].child, mut none) {
+            .Msg(m) => { h.links[i].dismiss(); return h.verdict(i, m, now) }
+            .Nothing => {}
+            .Gone => { h.links[i].dismiss(); h.refuse(i, "", "the process that checks it ended", now); return true }
+        }
+    }
+    if late { return false }
     if h.links[i].step == .Answering && now >= h.links[i].reply_at {
         if !tell(h.links[i].net, h.links[i].reply) { return false }
         h.links[i].step = .Request
@@ -186,14 +197,7 @@ priv fn Helper.step(mut h: Helper, i: u64, from_net: bool, from_child: bool) -> 
             .Gone => return false,
         }
     }
-    if h.links[i].child < 0 { return true }
-    if from_child {
-        match move hear(h.links[i].child, mut none) {
-            .Msg(m) => { h.links[i].dismiss(); return h.verdict(i, m, now) }
-            .Nothing => {}
-            .Gone => { h.links[i].dismiss(); h.refuse(i, "", "the process that checks it ended", now) }
-        }
-    } else if now >= h.links[i].child_until {
+    if h.links[i].child >= 0 && now >= h.links[i].child_until {
         server.os.Os.kill(h.links[i].pid, KILL)
         h.links[i].dismiss()
         h.refuse(i, "", "the check took too long", now)

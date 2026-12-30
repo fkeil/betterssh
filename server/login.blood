@@ -16,7 +16,7 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
     let .Some(a) = account(s, user) else { return 1 }
     let order = Order { user: user.clone(), address: address.clone(), key: blob.len() > 0, dialog, until: server.os.Os.ms() + until.to_u64() }
     let result: Result<Welcome, Refusal> = .Ok(Welcome { texts: [], environment: [] })
-    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) }
+    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) } else if a.uid != 0 { result = ask_nologin() }
     let grant = (line.clone(), blob.clone())
     wipe(move m)
     match result {
@@ -34,6 +34,16 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
 }
 
 priv struct Order { user: str, address: str, key: bool, dialog: bool, until: u64 }
+
+/// What pam_nologin does with PAM, and sshd itself without: while the file is there, only root gets in. Whoever has come this
+/// far has proven who he is, so he may read why.
+priv fn ask_nologin() -> Result<Welcome, Refusal> needs { server.os.Os } {
+    match try server.os.read_file("/etc/nologin", 4096) {
+        .Err(.Missing) => .Ok(Welcome { texts: [], environment: [] }),
+        .Err(.Unreadable) => refused("/etc/nologin exists"),
+        .Ok(text) => refused_with(server.rules.printable(text, true), "/etc/nologin exists"),
+    }
+}
 
 priv const EXPIRED: str = "Your password has expired."
 
@@ -57,6 +67,8 @@ priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: 
     server.os.Os.old_limits()
     // The session keeps these, and those that a module adds.
     if !server.os.join_groups(a) { return refused("the groups of the account cannot be set") }
+    // What PAM opens has to be closed, so from here on this process does not end before that.
+    server.os.Os.end_with_child()
     if server.os.Pam.open() != server.os.PAM_SUCCESS { return refused("the PAM session does not open: ${server.os.pam_reason()}") }
     server.os.Os.keep_limits()
     .Ok(Welcome { texts: server.os.pam_texts(), environment: server.os.pam_environment() })

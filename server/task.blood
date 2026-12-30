@@ -169,6 +169,8 @@ priv fn find(mut t: Task, host: str) needs { server.os.Os, crypto.Sys } {
 /// Finds the addresses of one name and ends. It runs as the account.
 priv fn find_main() -> i32 needs { server.os.Os, crypto.Sys } {
     server.os.Os.follow_parent(KILL)
+    // It is the account's from its start, so the account could attach to it.
+    let _ = crypto.harden()
     let .Some(.Find { host }) = wait_for(FIRST, server.os.Os.ms() + 5000) else { return 1 }
     let all = server.os.addresses(host)
     all.truncate(ADDRESSES)
