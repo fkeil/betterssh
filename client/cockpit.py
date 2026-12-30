@@ -33,14 +33,14 @@ def case_if(here):
 
 
 def vm(command):
-    """PowerShell in the VM. One at a time: it takes only so many who log in at once, and others use it too."""
+    """PowerShell in the VM, started by far.py like bssh.exe: over the connection that this run has already. The ssh server of the VM
+    takes only so many who log in, and at times none for a minute."""
+    home = dir / "for-the-vm"
+    home.mkdir(exist_ok=True)
+    text = f"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}"
     with vm_lock:
-        for _ in range(8):
-            p = subprocess.run(["/srv/vm/bin/ssh", f"$PSStyle.OutputRendering='PlainText'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}"], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
-            if p.returncode != 255:
-                break
-            time.sleep(2)
-    return p.stdout.decode(errors="replace").replace("\r\n", "\n") + p.stderr.decode(errors="replace")
+        out, err, code = run(home, env={"FAR_LINE": f"pwsh -NoProfile -NonInteractive -EncodedCommand {base64.b64encode(text.encode('utf-16-le')).decode()}"}, timeout=90)
+    return out.replace("\r\n", "\n") + err.replace("\r\n", "\n")
 
 
 def there(path):
@@ -798,10 +798,16 @@ def the_console_of_windows_is_as_it_was():
     vm(f"New-Item -ItemType Directory -Force {place} | Out-Null; Copy-Item {os.environ.get('FAR_EXE', 'C:/b/out/bssh-x64.exe')} {place}/bssh.exe")
 
     def start():
-        line = f'cmd /v:on /c "echo first & ping -n 4 127.0.0.1 >NUL & cd /d {place} & .\\bssh & echo =!errorlevel! & ping -n 40 127.0.0.1 >NUL"'.replace("/", "\\").replace("\\v:on \\c", "/v:on /c").replace("\\d", "/d")
+        line = f'cmd /v:on /c "echo first & ping -n 6 127.0.0.1 & cd /d {place} & .\\bssh & echo ended !errorlevel! & ping -n 40 127.0.0.1"'.replace("/", "\\").replace("\\v:on \\c", "/v:on /c").replace("\\d", "/d")
         w = Window(home, env={"FAR_LINE": line, "FAR_NOTES": str(dir / f"notes-{home.name}")})
         w.notes = dir / f"notes-{home.name}"
-        return w.see("first")
+        return pings(w, "first")
+
+    def pings(w, after):
+        """ping runs, and has said so after this text. Between two programs cmd.exe has the console for itself for a moment: with other
+        settings (no mouse), and a Ctrl-C in that moment ends nothing, because the next program is not there yet. That is cmd.exe with any
+        program, so the settings are read and Ctrl-C is pressed only while ping is seen to run."""
+        return w.until(lambda: "TTL=" in w.screen.text().rpartition(after)[2] and after in w.screen.text(), f"ping after {after!r}", 20)
 
     try:
         w = start()
@@ -820,8 +826,9 @@ def the_console_of_windows_is_as_it_was():
         vm(mine + f" | Where-Object CommandLine -like '*{name}*' | ForEach-Object {{ Stop-Process -Force -Id $_.ProcessId }}")
         w.in_list().see(f"{name}: bssh was ended from outside.")
         equal(console(w), during, "the console after a client that was killed")
-        w.key("\x11").see("=0")
+        pings(w.key("\x11"), "ended 0")
         equal((console(w), w.screen.modes & ITS_MODES, w.screen.other is None), (before, set(), True), "the console after the list")
+        # The next program in the window has Ctrl-C as ever.
         w.key("\x03").end()
         # The window is closed while a session runs: both programs end.
         w = start().in_list()
@@ -833,7 +840,7 @@ def the_console_of_windows_is_as_it_was():
         # The list itself is killed: nothing can put the screen back then. cmd.exe has its keys again.
         w = start().in_list()
         vm(mine + " | ForEach-Object { Stop-Process -Force -Id $_.ProcessId }")
-        w.see("=-1")
+        pings(w, "ended -1")
         print(f"     after a kill of the list: the console has {console(w)}, before it had {before}; still switched on in the terminal: {sorted(w.screen.modes & ITS_MODES)}")
         w.key("\x03").end()
     finally:
