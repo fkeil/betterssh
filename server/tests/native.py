@@ -449,13 +449,21 @@ def kills():
         try:
             d = session(s)
             old = s.role("=session")
+            waiting = session(s)
+            late = [p for p in s.role("=session") if p not in old]
+            waiting.do("offline", "cut")
+            waiting.wait("reconnecting .*")
+            time.sleep(0.2)
             s.process.kill()
             s.process.wait()
+            check("listener killed: the log says who can never get back", eventually(lambda: "\n1 sessions without a connection end, because the server stops" in s.log()), s.log()[-500:])
+            check("listener killed: and it ends", eventually(lambda: not any(os.path.exists("/proc/%d" % p) for p in late)), late)
             d.type(1, "on")
             check("listener killed: a session with a connection goes on", d.has(1, b"on"), d.said)
             d.do("leave")
             check("listener killed: and ends as ever", d.wait("ended .*") and eventually(lambda: not any(os.path.exists("/proc/%d" % p) for p in old)), d.said)
             d.quit()
+            waiting.quit()
         finally:
             s.clear()
 
