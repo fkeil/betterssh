@@ -228,13 +228,14 @@ pub fn Link.begin(mut l: Link, now: u64) -> u64 needs { crypto.Sys } fails { Fau
     mark
 }
 
+/// If this fails the frame is gone and so are the keys, and nothing can follow, not even a Close: its number may have been used.
 pub fn Link.commit(mut l: Link, mark: u64, kind: Kind, flags: u8) needs { crypto.Sys } fails { Fault } {
     if l.writer is .Some(t) {
         l.tx.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         l.put_header(mark, kind, flags | ENC)
         let spent = l.frames_out >= HARD_FRAMES || l.bytes_out + (l.tx.len() - mark) > HARD_BYTES
         let sealed: Result<(), crypto.Error> = if spent { .Err(.Refused) } else { try t.seal(l.frames_out, mut l.tx.slice_mut(mark, l.tx.len())) }
-        if sealed is .Err(_) { l.shut = true; fail .Internal }
+        if sealed is .Err(_) { l.tx.truncate_zeroize(mark); l.shut(); fail .Internal }
         l.frames_out += 1
         l.bytes_out += l.tx.len() - mark
     } else { l.put_header(mark, kind, flags) }
@@ -301,13 +302,13 @@ pub fn Link.put_close(mut l: Link, now: u64, code: Code, text: [u8]) needs { cry
     // A failure on the receiving side has already shut the link.
     l.shut = false
     if l.fits(258) {
-        let mark = l.tx.len()
         let sent: Option<()> = try {
             let mark = l.begin(now)?
             CloseMsg { code, text }.encode(mut l.tx)
             l.commit(mark, .Close, 0)?
         }
-        if sent is .None { l.tx.truncate(mark) }
+        // Then the link has shut itself.
+        if sent is .None { return }
     }
     l.shut = true
 }
@@ -338,7 +339,8 @@ priv fn Link.put_rekey(mut l: Link, now: u64) needs { crypto.Sys } fails { Fault
     l.tx.push_bytes([0, 0, 0, 0, 0, 0, bit(request)])
     l.commit(mark, .Rekey, 0)?
     let next: Result<Traffic, crypto.Error> = if l.writer is .Some(t) { try t.next() } else { .Err(crypto.Error.Backend) }
-    match move next { .Ok(t) => l.write_with(now, move t), .Err(_) => { l.shut = true; fail .Internal } }
+    // The peer has moved on to the next key, so nothing more can be said under this one.
+    match move next { .Ok(t) => l.write_with(now, move t), .Err(_) => { l.shut(); fail .Internal } }
 }
 /// Before every frame, whose check for room included this one. The peer accepts a Rekey only once it let us in (section 11.1).
 priv fn Link.rekey_if_due(mut l: Link, now: u64) needs { crypto.Sys } fails { Fault } {

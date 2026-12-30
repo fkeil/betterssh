@@ -1315,3 +1315,41 @@ test "the random part of the signer is for a full handshake only" {
         }
     }
 }
+
+test "what fails while sending ends sending: no Close, no half frame, no key" {
+    provide { crypto.Sys } {
+        // A frame that cannot be sealed, and a key without a successor. The Ack before it is good.
+        for rekey in [false, true] {
+            let l = Link.new(.Client)
+            defer l.close()
+            l.open_up()
+            l.write_with(0, Traffic.from_key(.Aes256Gcm, Vec.filled<u8>(KEY_IV_LEN, 7), true)?)
+            l.put(0, .Ack, 0, "12345678")?
+            if !rekey { l.phase = .Login; l.frames_out = HARD_FRAMES }
+            assert (if rekey { try l.rekey(0, false) } else { try l.put(0, .Session, 0, "secret") }) == .Err(.Internal)
+            // The Rekey went out under a number of its own.
+            let n = l.output().len()
+            assert n == HEADER_LEN + 8 + TAG_LEN + (if rekey { HEADER_LEN + 1 + TAG_LEN } else { 0 })
+            // Whatever it was, it may be over by now.
+            l.frames_out = 1
+            l.put_close(0, .InternalError, "")
+            assert l.output().len() == n && l.writer is .None && l.reader is .None
+            assert (try l.put(0, .Ack, 0, "12345678")) is .Err(_) && !l.fits_data(1) && l.output().len() == n
+        }
+    }
+}
+
+test "client: a handshake that fails while its last frames go out says nothing more" {
+    provide { crypto.Sys } {
+        let d = Dial.new(1, 0)
+        defer d.close()
+        d.index = 0
+        d.link.write_with(0, Traffic.from_key(.Aes256Gcm, Vec.filled<u8>(KEY_IV_LEN, 7), true)?)
+        // The ResumeState goes out, and then the secrets for the Finished are missing.
+        let r = try d.finish(0, 0)
+        if move r is .Ok(p) { p.close(); assert false }
+        let n = d.link.output().len()
+        d.link.put_close(0, .InternalError, "")
+        assert n > 0 && d.link.output().len() == n && d.link.writer is .None
+    }
+}

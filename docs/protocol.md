@@ -1816,6 +1816,11 @@ its error message only and never acts on it beyond giving up this connection. A 
 **resuming** treats every such Close, whatever its code, as a lost connection and retries with backoff:
 anyone can write a clear Close into the stream, and it must not end a resume.
 
+**No Close after a failure to send.** When sealing a frame or making the next sending key fails (libcrypto
+returned an error, or a limit of §10 is reached), it is not certain which nonces were used or which key the peer
+expects next. The side drops that frame and all keys of the connection, sends nothing more, no Close either,
+and closes the TCP connection.
+
 A TCP end without a Close is a connection loss, not a session end.
 
 **No Close from the server during the handshake.** From `ServerHello` until it has verified
