@@ -16,6 +16,35 @@ test "keys from a password" {
         std.crypto.argon2id_into("password", "somesalt", 1024, 3, 4, mut out)?
         assert hex(out) == "e3c3ff0547f31c037b332f7539fe30f6be8aabc4cf765d10eb34847a8f3fa43c"
         assert error_of(try argon2id("password", "short", 1024, 3, 4, mut out)) == .Some(.Backend)
+        argon2d("password", "somesalt", 1024, 3, 4, mut out)?
+        assert hex(out) == "33e9e3fead82a4e347f58ec1956e1384af7c7012fccebf9fd2c4e26dc6711e12"
+        std.crypto.argon2_into("password", "somesalt", "", "", std.crypto.Argon2Params { mem_kib: 1024, iterations: 3, parallelism: 4, variant: .Argon2d }, mut out)?
+        assert hex(out) == "33e9e3fead82a4e347f58ec1956e1384af7c7012fccebf9fd2c4e26dc6711e12"
+        // The way of KeePass before Argon2. 513 is one more than what goes at once.
+        let key: Vec<u8> = [i.to_u8() for i in 0u64..32]
+        for (rounds, end) in [(1u64, "93d81120b620bb4d7e8dbfabe6bf90dc4a5fdf6acb953ceefd636acc79b2d0d3"), (513, "07092755ae4823495b9abfad699b74c657ef9c260d7dc24fe583d5252651d67c"),
+            (1000, "c8fc9fafbac44630b05c4be40f4448696f236f016ca2db2c73fd95c90845fee9")] {
+            let b: Vec<u8> = [(100 + i).to_u8() for i in 0u64..32]
+            aes_rounds(key, rounds, mut b)?
+            assert hex(b) == end
+        }
+        let b = zeros(32)
+        assert (try aes_rounds(key, 0, mut b)) is .Err(_) && (try aes_rounds(key.view_range(0, 31), 1, mut b)) is .Err(_)
+    }
+}
+
+test "chacha20, from anywhere in its stream" {
+    provide { Sys } {
+        let key: Vec<u8> = [i.to_u8() for i in 0u64..32]
+        let nonce: Vec<u8> = [(50 + i).to_u8() for i in 0u64..12]
+        for (at, end) in [(0u64, "44631a665c9f7846f5f693424adc53369e1675db2abbd400aac9b82d8c3617b9e63cd14447299310"), (100, "f1bc2263ec84ce9b871cfd24e2355bfeb870b943d16622cf704a5318c91c9052010d17e99a1f2300"),
+            (255, "cc81ad437900cb7ed90ea457c375ff8c703658757dec5fa6172def26e71ffd2ae12ec11c1d243ff5ff411a0b78")] {
+            let b = zeros(end.len() / 2)
+            chacha20(key, nonce, at, mut b)?
+            assert hex(b) == end
+        }
+        let b = zeros(8)
+        assert (try chacha20(key, nonce, 64 * 0xffffffffu64, mut b)) is .Err(_)
     }
 }
 

@@ -1,4 +1,5 @@
-/* What vaults need besides: memory that stays out of the swap file and out of core dumps, key derivation from a password, and AES-256-CBC. */
+/* What vaults need besides: memory that stays out of the swap file and out of core dumps, key derivation from a password, AES-256-CBC, and
+   ChaCha20 without a tag. */
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -64,10 +65,10 @@ int32_t bssh_pbkdf2(const uint8_t *pass, size_t pn, const uint8_t *salt, size_t 
     bssh_scrub_deep();
     return done(ok);
 }
-/* Argon2id, version 1.3. libcrypto has it since 3.2; before that this is UNSUPPORTED. mem is in KiB. */
-int32_t bssh_argon2id(const uint8_t *pass, size_t pn, const uint8_t *salt, size_t sn, uint32_t mem, uint32_t rounds, uint32_t lanes,
+/* Argon2id, or Argon2d if d, version 1.3. libcrypto has them since 3.2; before that this is UNSUPPORTED. mem is in KiB. */
+int32_t bssh_argon2(int32_t d, const uint8_t *pass, size_t pn, const uint8_t *salt, size_t sn, uint32_t mem, uint32_t rounds, uint32_t lanes,
                       uint8_t *out, size_t on) {
-    EVP_KDF *kdf = EVP_KDF_fetch(NULL, "ARGON2ID", NULL);
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, d ? "ARGON2D" : "ARGON2ID", NULL);
     if (!kdf) { ERR_clear_error(); return UNSUPPORTED; }
     EVP_KDF_CTX *c = EVP_KDF_CTX_new(kdf);
     EVP_KDF_free(kdf);
@@ -106,4 +107,44 @@ int64_t bssh_cbc_seal(const uint8_t *key, size_t kn, const uint8_t *iv, size_t i
 int64_t bssh_cbc_open(const uint8_t *key, size_t kn, const uint8_t *iv, size_t in_, const uint8_t *in, size_t n, uint8_t *out, size_t on) {
     if (n == 0 || n % 16 != 0) return FAIL;
     return cbc(0, key, kn, iv, in_, in, n, out, on);
+}
+
+/* The key derivation of KeePass from before Argon2: each half of b is encrypted `rounds` times with AES-256. CBC over zeros does the same, because
+   every block is the encryption of the one before. */
+int32_t bssh_aes_rounds(const uint8_t *key, size_t kn, uint64_t rounds, uint8_t *b, size_t n) {
+    static const uint8_t zeros[8192];
+    uint8_t out[sizeof zeros];
+    if (kn != 32 || n != 32 || rounds == 0) return FAIL;
+    int ok = 1;
+    for (int half = 0; ok && half < 2; half++) {
+        EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+        ok = c && EVP_EncryptInit_ex2(c, EVP_aes_256_cbc(), key, b + 16 * half, NULL) == 1 && EVP_CIPHER_CTX_set_padding(c, 0) == 1;
+        for (uint64_t left = rounds; ok && left > 0;) {
+            int many = left < sizeof zeros / 16 ? (int)left * 16 : (int)sizeof zeros, got = 0;
+            ok = EVP_EncryptUpdate(c, out, &got, zeros, many) == 1 && got == many;
+            left -= (uint64_t)many / 16;
+            if (left == 0) memcpy(b + 16 * half, out + many - 16, 16);
+        }
+        EVP_CIPHER_CTX_free(c);
+    }
+    OPENSSL_cleanse(out, sizeof out);
+    return done(ok);
+}
+
+/* ChaCha20 with a nonce of 12 bytes, from byte `at` of its stream on. */
+int32_t bssh_chacha20(const uint8_t *key, size_t kn, const uint8_t *nonce, size_t nn, uint64_t at, uint8_t *b, size_t n) {
+    uint8_t iv[16], skip[64] = {0};
+    uint64_t block = at / 64;
+    int before = (int)(at % 64), got = 0;
+    /* The counter has 32 bits. */
+    if (kn != 32 || nn != 12 || n > INT_MAX || block + n / 64 + 2 > UINT32_MAX) return FAIL;
+    for (int i = 0; i < 4; i++) iv[i] = (uint8_t)(block >> (8 * i));
+    memcpy(iv + 4, nonce, 12);
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    int ok = c && EVP_EncryptInit_ex2(c, EVP_chacha20(), key, iv, NULL) == 1 && (before == 0 || EVP_EncryptUpdate(c, skip, &got, skip, before) == 1) &&
+             (n == 0 || EVP_EncryptUpdate(c, b, &got, b, (int)n) == 1);
+    EVP_CIPHER_CTX_free(c);
+    OPENSSL_cleanse(skip, sizeof skip);
+    bssh_scrub_record();
+    return done(ok);
 }
