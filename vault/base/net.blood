@@ -10,6 +10,8 @@ pub struct Ask {
     pub headers: Vec<(str, str)> = []
     /// What the body is, if there is one.
     pub form: bool = false
+    /// The answer is encrypted, but may be long.
+    pub sealed: bool = false
     /// An answer may be so long, and take so many milliseconds.
     pub most: u64 = 1048576
     pub ms: u64 = 30000
@@ -21,6 +23,7 @@ pub linear struct Reply {
     /// The server wants to be left alone for so many seconds.
     pub retry: Option<u64> = .None
 }
+pub fn Reply.new(status: u32, move body: Secret, retry: Option<u64>) -> Reply { Reply { status, body: move body, retry } }
 pub fn Reply.close(move r: Reply) needs { crypto.Sys } { let Reply { body, .. } = move r; body.close() }
 
 /// How a request is sent: the [[Ask]], the token (or nothing), and the body (or nothing).

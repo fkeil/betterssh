@@ -1,0 +1,161 @@
+/// One request to a vault's server, over a connection of its own.
+namespace vault.http
+
+pub struct Server {
+    pub url: vault.base.Url
+    /// The certificates of `ca_file`, or nothing for what this computer trusts.
+    pub ca: Vec<u8> = []
+}
+
+/// So long may it take to look the name up, to connect to one address, and to agree on the encryption.
+priv const ONE_STEP: u64 = 10000
+
+/// Something to wait for, and whether it came. `wait` is how everything else goes on meanwhile: it gets a descriptor, READ or WRITE of `bssh.os`,
+/// and how many milliseconds at most, and returns what is ready, 0 for nothing yet, or below zero to give up.
+///
+/// `(i32, i32, u64) -> i32` is its type everywhere.
+priv fn wait_for(fd: i32, events: i32, end: u64, what: str, wait: (i32, i32, u64) -> i32) needs { bssh.os.Os } fails { vault.base.Error } {
+    while true {
+        let time = bssh.os.Os.now()
+        if time >= end { fail vault.base.trouble(.Timeout, "$what takes too long") }
+        let r = wait(fd, events, end - time)
+        if r > 0 { return }
+        if r < 0 { fail vault.base.trouble(.Cancelled, "given up") }
+    }
+}
+
+/// Sends the request and returns the whole answer, whatever its status is. No error has anything of the request in it.
+pub fn exchange(s: Server, a: vault.base.Ask, token: [u8], body: [u8], wait: (i32, i32, u64) -> i32) -> vault.base.Reply
+    needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error }
+{
+    let out = request(s.url, a, token, body)?
+    let r = try send_and_receive(s, a, out, wait)
+    out.close()
+    match move r {
+        .Ok(r) => move r,
+        // It says which server it was. Several vaults can be involved.
+        .Err(e) => fail vault.base.trouble(e.why, "${s.url.place()}: ${e.text}"),
+    }
+}
+priv fn send_and_receive(s: Server, a: vault.base.Ask, out: vault.base.Secret, wait: (i32, i32, u64) -> i32) -> vault.base.Reply
+    needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error }
+{
+    let fd = connect(s.url, wait)?
+    defer bssh.os.Os.close(fd)
+    bssh.os.Os.tune(fd)
+    let .Some(t) = bssh.os.Os.tls_new(s.url.host, s.ca) else { fail vault.base.trouble(.Tls, if s.ca.len() > 0 { "there is no certificate in the file of ca_file" } else { "TLS cannot start" }) }
+    defer bssh.os.Os.tls_free(t)
+    let end = bssh.os.Os.now() + ONE_STEP
+    while true {
+        let r = bssh.os.Os.tls_step(t)
+        // Also when it failed: the server is told why.
+        push(fd, t, end, wait)?
+        if r == 1 { break }
+        if r != bssh.os.AGAIN { fail tls_trouble(t, r) }
+        pull(fd, t, end, "the encryption", wait)?
+    }
+    let end = bssh.os.Os.now() + a.ms
+    if bssh.os.Os.tls_write(t, out.bytes()) != 0 { fail vault.base.trouble(.Tls, "the request cannot be encrypted") }
+    let answer = Answer.new(a.most, a.sealed)
+    match move try receive(fd, t, mut answer, end, wait) {
+        .Ok(_) => {}
+        .Err(e) => { answer.close(); fail e }
+    }
+    bssh.os.Os.tls_end(t)
+    let _ = try push(fd, t, bssh.os.Os.now() + 1000, wait)
+    if answer.status >= 300 && answer.status < 400 && answer.status != 304 {
+        let to = if answer.elsewhere.len() > 0 { " to ${answer.elsewhere}" } else { "" }
+        answer.close()
+        fail vault.base.trouble(.Protocol, "the server sends us elsewhere$to, and bssh does not follow with a login in its hands. If that is the right address, write it into vaults.toml")
+    }
+    answer.finish()
+}
+priv fn receive(fd: i32, t: bssh.os.Tls, mut answer: Answer, end: u64, wait: (i32, i32, u64) -> i32) needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    defer crypto.cleanse(mut buf)
+    push(fd, t, end, wait)?
+    while !answer.is_done() {
+        let n = bssh.os.Os.tls_read(t, mut buf)
+        if n > 0 { answer.feed(buf[0..n.to_u64()])?; continue }
+        if n == 0 { answer.end()?; return }
+        if n != bssh.os.AGAIN { fail tls_trouble(t, n) }
+        push(fd, t, end, wait)?
+        pull(fd, t, end, "the answer", wait)?
+    }
+}
+priv fn tls_trouble(t: bssh.os.Tls, r: i64) -> vault.base.Error needs { bssh.os.Os } {
+    let buf: [u8; 300] = [0u8; 300]
+    let n = std.num.max(bssh.os.Os.tls_why(t, mut buf), 0).to_u64()
+    let text = vault.base.harmless(buf[0..n], 200)
+    match r {
+        bssh.os.INSECURE => vault.base.trouble(.Tls, "its certificate is not to be trusted ($text), so bssh has sent it nothing. If its authority is your own, name its certificate in ca_file"),
+        bssh.os.GONE => vault.base.trouble(.Network, text),
+        _ => vault.base.trouble(.Tls, text),
+    }
+}
+/// Everything that TLS has for the server goes out.
+priv fn push(fd: i32, t: bssh.os.Tls, end: u64, wait: (i32, i32, u64) -> i32) needs { bssh.os.Os } fails { vault.base.Error } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    while true {
+        let n = std.num.max(bssh.os.Os.tls_output(t, mut buf), 0).to_u64()
+        if n == 0 { return }
+        let at: u64 = 0
+        while at < n {
+            match bssh.os.Os.write(fd, buf[at..n]) {
+                bssh.os.AGAIN => wait_for(fd, bssh.os.WRITE, end, "sending the request", wait)?,
+                w => { if w < 0 { fail vault.base.trouble(.Network, "the connection broke") }; at += w.to_u64() }
+            }
+        }
+    }
+}
+/// Waits for something from the server and gives it to TLS.
+priv fn pull(fd: i32, t: bssh.os.Tls, end: u64, what: str, wait: (i32, i32, u64) -> i32) needs { bssh.os.Os } fails { vault.base.Error } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    while true {
+        let n = bssh.os.Os.read(fd, mut buf)
+        if n == bssh.os.AGAIN { wait_for(fd, bssh.os.READ, end, what, wait)?; continue }
+        if n < 0 { fail vault.base.trouble(.Network, "the connection broke") }
+        if bssh.os.Os.tls_feed(t, buf[0..n.to_u64()]) != 0 { fail vault.base.trouble(.Tls, "out of memory") }
+        return
+    }
+}
+
+/// A socket that is connected to the first address that answers.
+priv fn connect(u: vault.base.Url, wait: (i32, i32, u64) -> i32) -> i32 needs { bssh.os.Os } fails { vault.base.Error } {
+    let last = "its name has no address that bssh can use"
+    for ip in addresses(u.host, wait)? {
+        let fd = bssh.os.Os.connect(ip, 0, u.port, "")
+        if fd < 0 { last = "$ip port ${u.port}: ${(std.os.Errno { code: 0 - fd }).message()}"; continue }
+        let r = try wait_for(fd, bssh.os.WRITE, bssh.os.Os.now() + ONE_STEP, "the connection", wait)
+        let e = if r is .Ok(_) { bssh.os.Os.connected(fd) } else { 0 }
+        if r is .Ok(_) && e == 0 { return fd }
+        bssh.os.Os.close(fd)
+        match r {
+            .Err(x) => { if x.why == .Cancelled { fail x }; last = "$ip port ${u.port} does not answer" }
+            .Ok(_) => { last = "$ip port ${u.port}: ${(std.os.Errno { code: 0 - e }).message()}" }
+        }
+    }
+    fail vault.base.trouble(.Network, "there is no connection ($last)")
+}
+priv fn addresses(host: str, wait: (i32, i32, u64) -> i32) -> Vec<str> needs { bssh.os.Os } fails { vault.base.Error } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(_) { return [host.clone()] }
+    let fd = bssh.os.Os.look_up(host)
+    if fd < 0 { fail vault.base.trouble(.Network, "its name cannot be looked up") }
+    defer bssh.os.Os.close(fd)
+    let end = bssh.os.Os.now() + ONE_STEP
+    let text: Vec<u8> = []
+    let buf: [u8; 1024] = [0u8; 1024]
+    while true {
+        let n = bssh.os.Os.read(fd, mut buf)
+        if n == bssh.os.AGAIN { wait_for(fd, bssh.os.READ, end, "looking its name up", wait)?; continue }
+        if n <= 0 { break }
+        text.push_bytes(buf[0..n.to_u64()])
+        if text.len() > 65536 { break }
+    }
+    let lines: Vec<str> = [l.clone() for l in std.text.split(std.text.from_utf8_lossy(text), "\n") if l.len() > 0]
+    if lines.len() > 0 && lines[0].starts_with("!") { fail vault.base.trouble(.Network, "its name cannot be looked up (${lines[0][1..lines[0].len()]})") }
+    // A link-local address needs an interface, which the name of a server does not have.
+    let good: Vec<str> = [l for l in move lines if (try std.sys.IpAddr.parse(l)) is .Ok(_)]
+    good.truncate(8)
+    good
+}

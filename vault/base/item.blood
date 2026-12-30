@@ -33,6 +33,7 @@ pub linear struct Found {
     /// As they are written there. What other programs wrote may be anything.
     pub targets: Vec<str>
 }
+pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, public: public.clone(), targets: targets.clone() } }
 pub fn Found.close(move f: Found) needs { crypto.Sys } { let Found { secret, .. } = move f; secret.close() }
 
 /// An item with the name that somebody looks for.

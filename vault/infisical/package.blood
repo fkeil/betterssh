@@ -1,0 +1,7 @@
+/// Infisical as a vault (docs/vaults.md sections 3 and 7.4): the login of a machine identity, and secrets read, created and deleted. The server
+/// can read everything that is saved there.
+Package {
+    name: "vault.infisical"
+    caps: []
+    deps: [Dep { name: "vault.base", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+}
