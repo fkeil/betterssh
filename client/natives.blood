@@ -1,0 +1,46 @@
+/// The servers that have spoken bssh's own protocol before, so that the next login can do without waiting for their first line. This is
+/// about speed only: a wrong entry costs one connection (protocol.md 3.3). The file looks like known_hosts.
+namespace bssh
+
+priv const MAX_NATIVES: u64 = 1048576
+
+priv fn natives_file(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
+    let place = "$home/.cache"
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { if x.starts_with("/") && test_home() is .None { place = x } }
+    "$place/bssh/native_hosts"
+}
+/// Whoever keeps no list of hosts wants none here either.
+priv fn keeps_hosts(s: bssh.plan.Settings) -> bool { s.user_known.len() > 0 && s.user_known[0] != "/dev/null" }
+priv fn read_natives(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
+    let buf = Vec.filled<u8>(MAX_NATIVES, 0)
+    let n = std.num.max(bssh.os.Os.read_file(natives_file(home), 0, mut buf), 0).to_u64()
+    if n == MAX_NATIVES { "" } else { std.text.from_utf8_lossy(buf.view_range(0, n)) }
+}
+priv fn names(text: str, s: bssh.plan.Settings) -> bool needs { crypto.Sys, Say } {
+    let k = hostfiles.KnownHosts.new()
+    try { let _ = k.add(text)?; k.kinds(s.host, s.port)?.len() > 0 } catch { e => { debug("native_hosts: $e"); false } }
+}
+
+priv fn is_native_host(s: bssh.plan.Settings, home: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Env, Say } { keeps_hosts(s) && names(read_natives(home), s) }
+
+/// After a verified handshake in bssh's own protocol (`native`), or a verified key exchange of ordinary SSH.
+priv fn note_protocol(s: bssh.plan.Settings, key: keys.PublicKey, native: bool, home: str) needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } {
+    if !keeps_hosts(s) { return }
+    let text = read_natives(home)
+    if names(text, s) == native { return }
+    let file = natives_file(home)
+    if native {
+        let .Some(line) = hostfiles.known_line(s.host, s.port, key, s.hash_names) ?? .None else { return }
+        // Every directory on the way that is missing.
+        let parts = std.text.split(file, "/")
+        for n in 2..parts.len() {
+            let dir = std.text.join(parts[0..n].to_vec(), "/")
+            if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir, 448) catch { e => debug("$dir: ${e.kind.message()}") } }
+        }
+        if bssh.os.Os.append(file, line) != 0 { debug("cannot write $file") }
+        return
+    }
+    info("${place_name(s.host, s.port)} offered bssh's own protocol before, and now it speaks ordinary SSH only.")
+    let left: Vec<str> = [l.clone() for l in std.text.split(text, "\n") if l.len() > 0 && !names(l, s)]
+    std.sys.Fs.write_atomic(file, std.text.join([ "$l\n" for l in left ], "")) catch { e => debug("cannot write $file: ${e.kind.message()}") }
+}

@@ -3,7 +3,7 @@ namespace bssh
 
 priv const NUMBER: str = "0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns } {
     provide { crypto.Sys, keys.Files, bssh.os.Os } {
         let _ = crypto.harden()
         bssh.os.Os.start()
@@ -13,7 +13,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     }
 }
 
-priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns } fails { bssh.plan.Wrong } {
+priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Unix, std.sys.Net, std.sys.Dns } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
     let me = here()?
@@ -72,7 +72,7 @@ priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh
     back
 }
 priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let program = bssh.plan.program(s, c.command, c.through)?
     let terminal = false

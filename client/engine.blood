@@ -1,200 +1,225 @@
-/// The protocol behind one small interface. The rest of the client knows neither SSH-2 nor bssh's own protocol; this
-/// file is where the second one joins. It has no I/O: bytes go in with `feed` and come out of `output`.
+/// The protocol behind one small interface: bssh's own, or ordinary SSH, whichever the server speaks (protocol.md 3.3). The rest of
+/// the client does not know which one it is. This has no I/O: bytes go in with `feed` and come out of `output`, and connections
+/// are made and closed by whoever reads the events.
 namespace bssh
 
 linear struct Engine {
-    ssh2: ssh2.Conn
-    /// The connection ended with the one error that another try can cure.
-    terrapin: bool
-    alive: Alive
+    /// One of the two. Until the server's first line tells, it is the first.
+    native: Vec<Native>
+    ordinary: Vec<Ordinary>
+    /// What an ordinary connection needs to start.
+    settings: bssh.plan.Settings
+    algorithms: ssh2.Algorithms
+    /// The server's first bytes, on their way from the one to the other.
+    early: Queue
 }
-/// `ServerAliveInterval`: from the login on, silence is answered with a question.
-@derive(Copy)
-struct Alive { every: u64, most: u64, on: bool = false, since: u64 = 0, asked: u64 = 0, heard: bool = false }
 
 /// What the server did. Every `str` can be printed as it is; [[Engine.data]] is raw.
 enum Event {
-    /// The server proved that it has this key. [[Engine.accept_host_key]], or hang up.
+    /// The server has this key. [[Engine.host_answer]].
     HostKey(keys.PublicKey),
+    /// Only after [[Answer.Unknown]]: the key is proven, and the connection is over.
+    HostProven,
     LoginReady,
     Banner(str),
     KeyWelcome,
     Questions(Dialog),
-    LoginFailed { partial: bool, methods: ssh2.Methods },
+    /// `why`: what the server says about it, if anything.
+    LoginFailed { partial: bool, methods: ssh2.Methods, why: str },
     PasswordExpired,
     LoggedIn,
+    /// A connection through the server is there, or refused. Also a session can be refused.
     Opened(u32),
     Refused { ch: u32, why: str },
-    Reply { to: ssh2.Request, ok: bool },
+    /// The session has no terminal, though one was wanted.
+    NoTerminal,
+    /// The session's program runs.
+    Started,
     Exited(u32),
     Killed(str),
     /// The bytes are in [[Engine.data]].
     Data { ch: u32, stderr: bool },
+    /// So many bytes of output are lost.
+    Gap(u64),
     Eof(u32),
     Closed(u32),
+
+    /// Connect to the server once more, under this number, and call [[Engine.connected]] or [[Engine.lost]].
+    Dial(u32),
+    /// Close this connection, after what [[Engine.output]] still has for it.
+    HangUp(u32),
+    /// There is no connection. `stolen`: somebody else has taken the session over with its secret.
+    Reconnecting { stolen: bool },
+    Resumed,
+    /// A new connection met a server with another key.
+    OtherHost,
+    /// The server does not have the session any more. A new login would be needed.
+    SessionLost,
+    /// The session goes on without this client.
+    Detached,
 }
 struct Dialog { name: str, instruction: str, prompts: Vec<Prompt> }
 struct Prompt { text: str, echo: bool }
 
+/// Whether the key of [[Event.HostKey]] is the right one.
+@derive(Copy, Eq, Show)
+enum Answer {
+    Yes,
+    /// Somebody has to be asked. Prove the key, and end.
+    Unknown,
+    No,
+}
+
+/// What a session should be.
+struct Wanted { program: bssh.plan.Program, screen: Option<Screen>, env: Vec<(str, Vec<u8>)> }
+/// `modes` is in the encoding of RFC 4254 section 8.
+struct Screen { term: str, size: ssh2.Size, modes: Vec<u8> }
+
 priv const MAX_BANNER: u64 = 65536
 priv const MAX_LINE: u64 = 1024
 
-/// `algorithms` as this server should see them.
-priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms) -> Engine needs { crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
-    let limits = ssh2.Limits {}
-    if s.rekey_bytes > 0 { limits.rekey_bytes = s.rekey_bytes }
-    if s.rekey_ms > 0 { limits.rekey_ms = s.rekey_ms }
-    let options = ssh2.ClientOptions { version: "SSH-2.0-bssh_$NUMBER", user: s.user.clone(), algorithms: algorithms.clone(), limits }
-    let conn = ssh2.Conn.client(move options, now()) catch { e => fail wrong("bssh cannot start a connection: $e") }
-    Engine { ssh2: move conn, terrapin: false, alive: Alive { every: s.alive_ms, most: s.alive_max } }
+/// For a connection that is there, with the number 1. `mode`: what is known about the server.
+priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Engine needs { bssh.os.Os, crypto.Sys } {
+    let e = Engine { native: Vec.new_linear<Native>(), ordinary: Vec.new_linear<Ordinary>(), settings: s.clone(), algorithms: algorithms.clone(), early: new_queue() }
+    e.native.push_linear(new_native(s, algorithms, mode))
+    move e
 }
 fn Engine.close(move e: Engine) needs { crypto.Sys } {
-    let Engine { ssh2, .. } = move e
-    ssh2.close()
+    let Engine { native, ordinary, .. } = move e
+    native.drain_with { move x => x.close() }
+    ordinary.drain_with { move x => x.close() }
 }
+fn Engine.is_native(e: Engine) -> bool { e.native.len_linear() > 0 }
 
-fn Engine.feed(mut e: Engine, bytes: [u8]) -> u64 needs { crypto.Sys } {
-    if bytes.len() > 0 { e.alive.heard = true }
-    e.ssh2.feed(bytes)
+/// The server speaks ordinary SSH only.
+fn Engine.turn_ordinary(mut e: Engine) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let old = e.native.pop_linear() catch { std.NotFound { .. } => { return } }
+    e.early.push(old.client.greeting())
+    e.early.push(old.client.rest())
+    old.close()
+    e.ordinary.push_linear(new_ordinary(e.settings, e.algorithms)?)
 }
-fn Engine.output(e: Engine) -> [u8] from { e } { e.ssh2.output() }
-fn Engine.sent(mut e: Engine, n: u64) { e.ssh2.sent(n) }
-fn Engine.data(e: Engine) -> [u8] from { e } { e.ssh2.data() }
-fn Engine.deadline(e: Engine) -> Option<u64> {
-    let own = e.ssh2.deadline()
-    if !e.alive.on || e.alive.every == 0 { return own }
-    let at = e.alive.since + e.alive.every
-    .Some(std.num.min(own ?? at, at))
-}
+/// Whether another try with [[ssh2.Algorithms.without_strict_kex]] is worth it.
+fn Engine.is_terrapin(e: Engine) -> bool { !e.is_native() && e.ordinary[0].terrapin }
 
+/// Bytes that arrived on this connection. Returns how many were taken; the rest waits for [[Engine.next]].
+fn Engine.feed(mut e: Engine, id: u32, bytes: [u8]) -> u64 needs { crypto.Sys } {
+    if e.is_native() { return e.native[0].feed(id, bytes) }
+    if e.early.len() > 0 { return 0 }
+    e.ordinary[0].feed(bytes)
+}
+fn Engine.output(e: Engine, id: u32) -> [u8] from { e } { if e.is_native() { e.native[0].client.output(id) } else { e.ordinary[0].output() } }
+fn Engine.sent(mut e: Engine, id: u32, n: u64) { if e.is_native() { e.native[0].client.wrote(id, n) } else { e.ordinary[0].sent(n) } }
+/// Something may be ready that [[Engine.output]] does not have before the next [[Engine.next]].
+fn Engine.is_stirred(e: Engine) -> bool { e.is_native() && e.native[0].stirred }
+fn Engine.connected(mut e: Engine, id: u32) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.connected(id, now()) } }
+/// The connection failed or ended, and all that came before that was fed.
+fn Engine.lost(mut e: Engine, id: u32, name: str) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if !e.is_native() { fail passing("Connection closed by $name") }
+    e.native[0].client.lost(id, now())
+}
+fn Engine.data(e: Engine) -> [u8] from { e } { if e.is_native() { e.native[0].data() } else { e.ordinary[0].data() } }
+fn Engine.deadline(e: Engine) -> Option<u64> { if e.is_native() { e.native[0].client.deadline() } else { e.ordinary[0].deadline() } }
 /// `name` is the server's, for messages.
-fn Engine.tick(mut e: Engine, name: str) needs { crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
-    let time = now()
-    e.ssh2.tick(time) catch { x => fail e.broken(x, name) }
-    if !e.alive.on || e.alive.every == 0 { return }
-    if e.alive.heard { e.alive.heard = false; e.alive.since = time; e.alive.asked = 0 }
-    if time < e.alive.since + e.alive.every { return }
-    if e.alive.most > 0 && e.alive.asked >= e.alive.most { fail wrong("Timeout, server $name not responding.") }
-    e.alive.asked += 1
-    e.alive.since = time
-    e.ssh2.keepalive() catch { x => fail inside(x) }
+fn Engine.tick(mut e: Engine, name: str) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].client.tick(now()) } else { e.ordinary[0].tick(name)? }
 }
-fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { crypto.Sys } fails { bssh.plan.Wrong } {
+fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() {
+        let got = e.native[0].next(name)?
+        if e.is_native() && !e.native[0].is_foreign { return move got }
+        e.turn_ordinary()?
+    }
     while true {
-        let got = e.ssh2.next() catch { x => fail e.broken(x, name) }
-        let event: Event = match move got {
-            .None => { return .None }
-            .Some(.HostKey { key, .. }) => Event.HostKey(key),
-            .Some(.LoginReady) => .LoginReady,
-            .Some(.Banner) => .Banner(bssh.plan.harmless(e.ssh2.data(), MAX_BANNER)),
-            .Some(.KeyWelcome) => .KeyWelcome,
-            .Some(.Questions { name: title, instruction, prompts }) => .Questions(Dialog {
-                name: bssh.plan.harmless_line(title, MAX_LINE), instruction: bssh.plan.harmless(instruction, MAX_BANNER),
-                prompts: [Prompt { text: bssh.plan.harmless(p.text, MAX_LINE), echo: p.echo } for p in prompts],
-            }),
-            .Some(.LoginFailed { partial, methods }) => .LoginFailed { partial, methods },
-            .Some(.PasswordExpired) => .PasswordExpired,
-            .Some(.LoggedIn) => { e.alive.on = true; e.alive.heard = true; Event.LoggedIn }
-            .Some(.Opened { ch }) => .Opened(ch),
-            .Some(.OpenRefused { ch, reason, text }) => .Refused { ch, why: refusal(reason, text) },
-            .Some(.Reply { to, ok, .. }) => .Reply { to, ok },
-            .Some(.Exited { code, .. }) => .Exited(code),
-            .Some(.Killed { signal, .. }) => .Killed(signal),
-            .Some(.Data { ch, stderr }) => .Data { ch, stderr },
-            .Some(.Eof { ch }) => .Eof(ch),
-            .Some(.Closed { ch }) => .Closed(ch),
-            // The rest is for servers.
-            .Some(_) => { continue }
-        }
-        return .Some(move event)
+        let n = e.ordinary[0].feed(e.early.bytes())
+        e.early.drop(n)
+        if e.ordinary[0].next(name)? is .Some(x) { return .Some(move x) }
+        if n == 0 { return .None }
     }
     .None
 }
-/// RFC 4254 section 5.1.
-priv fn refusal(reason: u32, text: [u8]) -> str {
-    let why = match reason { 1 => "administratively prohibited", 2 => "connect failed", 3 => "unknown channel type", 4 => "resource shortage", _ => "reason $reason" }
-    if text.len() == 0 { why } else { "$why: ${bssh.plan.harmless_line(text, MAX_LINE)}" }
-}
 
-/// Why the connection ended, for a person.
-fn Engine.broken(mut e: Engine, why: ssh2.Error, name: str) -> bssh.plan.Wrong {
-    e.terrapin = why == .Terrapin
-    wrong(match why {
-        .Version => "$name does not speak SSH-2",
-        .Native => "$name wants bssh's own protocol, which this version does not speak yet",
-        .NoCommon(need) => {
-            let what = match need { .Kex => "key exchange method", .HostKey => "host key type", .Cipher => "cipher", .Mac => "MAC", .Compression => "compression method" }
-            "Unable to negotiate with $name: no matching $what found"
-        }
-        .Terrapin => "$name has only algorithms that are open to the Terrapin attack",
-        .HostKey => "$name did not prove that it has its host key",
-        .Corrupt => "Connection to $name: a packet was damaged or forged",
-        .Protocol | .TooMany => "Connection to $name: the server broke the rules of the protocol",
-        .Timeout => "Connection to $name timed out",
-        .Disconnected { reason } => {
-            let text = bssh.plan.harmless_line(e.ssh2.farewell(), MAX_LINE)
-            "Received disconnect from $name: ${if text.len() > 0 { text } else { "reason $reason" }}"
-        }
-        .Backend | .Misuse => "internal error ($why)",
-    })
-}
+/// Since when the server is silent although it should answer.
+fn Engine.silent_since(e: Engine) -> Option<u64> needs { bssh.os.Os } { if e.is_native() { e.native[0].client.silent_since(now()) } else { .None } }
+/// When its silence starts to count.
+fn Engine.stalls_at(e: Engine) -> Option<u64> { if e.is_native() { e.native[0].client.stalls_at() } else { .None } }
+/// Whether the session lives on without a connection.
+fn Engine.survives(e: Engine) -> bool { e.is_native() && e.native[0].survives() }
+/// The way to the server does not answer, so that nothing can be said about the server itself.
+fn Engine.pause(mut e: Engine) { if e.is_native() { e.native[0].client.pause() } else { e.ordinary[0].pause(true) } }
+fn Engine.unpause(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.unpause(now()) } else { e.ordinary[0].pause(false) } }
+fn Engine.network_changed(mut e: Engine, address_gone: bool) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.network_changed(now(), address_gone) } }
 
-fn Engine.accept_host_key(mut e: Engine) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.accept_host_key() catch { x => fail inside(x) } }
-fn Engine.login_none(mut e: Engine) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.login_none() catch { x => fail inside(x) } }
+fn Engine.host_answer(mut e: Engine, a: Answer) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].host_answer(a) } else if a == .Yes { e.ordinary[0].accept_host_key()? }
+}
+/// Whether the server has shown only the key so far, and not yet that it is its own.
+fn Engine.is_unproven(e: Engine) -> bool { e.is_native() }
+
+/// Finds out what the server takes. `keys`: there is a key to try.
+fn Engine.login_start(mut e: Engine, keys: bool) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].login_start(keys) } else { e.ordinary[0].login_none()? }
+}
 /// Whether the server says it takes signatures of this kind, if it says anything about them.
-fn Engine.takes(e: Engine, alg: keys.UserAlg) -> Option<bool> { e.ssh2.server_takes(alg) }
+fn Engine.takes(e: Engine, alg: keys.UserAlg) -> Option<bool> { if e.is_native() { .None } else { e.ordinary[0].takes(alg) } }
 /// Asks whether the server would let somebody in with this key.
-fn Engine.query_key(mut e: Engine, alg: keys.UserAlg, blob: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    e.ssh2.query_key(alg, blob) catch { x => fail inside(x) }
+fn Engine.query_key(mut e: Engine, alg: keys.UserAlg, blob: [u8]) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].send_key(alg, blob, .None)? } else { e.ordinary[0].query_key(alg, blob)? }
 }
 /// What the key has to sign.
-fn Engine.key_message(e: Engine, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> fails { bssh.plan.Wrong } { e.ssh2.key_message(alg, blob) catch { x => fail inside(x) } }
+fn Engine.key_message(e: Engine, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].key_message(alg, blob) } else { e.ordinary[0].key_message(alg, blob)? }
+}
 /// Tells an agent which connection the signature is for.
-fn Engine.agent_binding(e: Engine) -> Option<Vec<u8>> { e.ssh2.session_bind() }
-fn Engine.login_key(mut e: Engine, alg: keys.UserAlg, blob: [u8], signature: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    e.ssh2.login_key(alg, blob, signature) catch { x => fail inside(x) }
+fn Engine.agent_binding(e: Engine) -> Option<Vec<u8>> { if e.is_native() { .Some(e.native[0].agent_binding()) } else { e.ordinary[0].agent_binding() } }
+fn Engine.login_key(mut e: Engine, alg: keys.UserAlg, blob: [u8], signature: [u8]) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].send_key(alg, blob, .Some(signature))? } else { e.ordinary[0].login_key(alg, blob, signature)? }
 }
 /// The caller wipes secrets.
-fn Engine.login_password(mut e: Engine, password: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.login_password(password) catch { x => fail inside(x) } }
-fn Engine.login_dialog(mut e: Engine) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.login_interactive() catch { x => fail inside(x) } }
-fn Engine.answer(mut e: Engine, answers: Vec<Vec<u8>>) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.answer(answers) catch { x => fail inside(x) } }
+fn Engine.login_password(mut e: Engine, password: [u8]) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].login_password(password)? } else { e.ordinary[0].login_password(password)? }
+}
+/// For a server that lists dialogs among its methods.
+fn Engine.login_dialog(mut e: Engine) needs { crypto.Sys } fails { bssh.plan.Wrong } { if !e.is_native() { e.ordinary[0].login_dialog()? } }
+fn Engine.answer(mut e: Engine, answers: Vec<Vec<u8>>) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].answer(answers)? } else { e.ordinary[0].answer(answers)? }
+}
 
-fn Engine.open_session(mut e: Engine) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.open_session() catch { x => fail inside(x) } }
+/// Opens a session and starts the program in it.
+fn Engine.open_session(mut e: Engine, move w: Wanted) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].open_session(w)? } else { e.ordinary[0].open_session(move w)? }
+}
 /// Asks the server to connect to `host`. `from` is where the connection came from.
 fn Engine.open_tcp(mut e: Engine, host: str, port: u16, from: str, from_port: u16) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    e.ssh2.open_tcp(host, port, from, from_port) catch { x => fail inside(x) }
+    if e.is_native() { e.native[0].open_tcp(host, port, from, from_port) } else { e.ordinary[0].open_tcp(host, port, from, from_port)? }
 }
-/// What the session should be, in this order: the terminal, the variables, and last the program. The server answers the first
-/// and the last one with [[Event.Reply]].
-fn Engine.ask_terminal(mut e: Engine, ch: u32, term: str, size: ssh2.Size, modes: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    e.ssh2.request_pty(ch, term, size, modes) catch { x => fail inside(x) }
+fn Engine.resize(mut e: Engine, ch: u32, size: ssh2.Size) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].resize(ch, size) } else { e.ordinary[0].resize(ch, size)? }
 }
-fn Engine.set_env(mut e: Engine, ch: u32, name: str, value: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    e.ssh2.set_env(ch, name, value) catch { x => fail inside(x) }
-}
-fn Engine.start(mut e: Engine, ch: u32, what: bssh.plan.Program) needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    let done = match what {
-        .Shell => try e.ssh2.start_shell(ch),
-        .Command(c) => try e.ssh2.start_exec(ch, c),
-        .Subsystem(name) => try e.ssh2.start_subsystem(ch, name),
-        .Through { .. } => { return }
-    }
-    if done is .Err(x) { fail inside(x) }
-}
-fn Engine.resize(mut e: Engine, ch: u32, size: ssh2.Size) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.resize(ch, size) catch { x => fail inside(x) } }
 /// How much [[Engine.send]] takes now.
-fn Engine.room(e: Engine, ch: u32) -> u64 { e.ssh2.room(ch) }
+fn Engine.room(e: Engine, ch: u32) -> u64 { if e.is_native() { e.native[0].room(ch) } else { e.ordinary[0].room(ch) } }
 fn Engine.send(mut e: Engine, ch: u32, bytes: [u8]) -> u64 needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    e.ssh2.send_data(ch, false, bytes) catch { x => fail inside(x) }
+    if e.is_native() { e.native[0].send(ch, bytes) } else { e.ordinary[0].send(ch, bytes)? }
 }
 /// The server may send `n` bytes more.
-fn Engine.consumed(mut e: Engine, ch: u32, n: u64) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.consumed(ch, n) catch { x => fail inside(x) } }
+fn Engine.consumed(mut e: Engine, ch: u32, n: u64) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    if n == 0 { return }
+    if e.is_native() { e.native[0].consumed(ch, n) } else { e.ordinary[0].consumed(ch, n)? }
+}
 /// No more data comes from here.
-fn Engine.send_eof(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.send_eof(ch) catch { x => fail inside(x) } }
+fn Engine.send_eof(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { if e.is_native() { e.native[0].send_eof(ch) } else { e.ordinary[0].send_eof(ch)? } }
 /// The answer is [[Event.Closed]].
-fn Engine.close_channel(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.ssh2.close_channel(ch) catch { x => fail inside(x) } }
-fn Engine.goodbye(mut e: Engine) needs { crypto.Sys } { e.ssh2.disconnect(11, "disconnected by user") }
+fn Engine.close_channel(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { e.native[0].close_channel(ch) } else { e.ordinary[0].close_channel(ch)? }
+}
+/// Whether [[Engine.detach]] leaves something behind that can be found again.
+fn Engine.can_detach(e: Engine) -> bool { e.is_native() && e.native[0].client.grant().resume_timeout > 0 }
+/// The session goes on without this client: [[Event.Detached]].
+fn Engine.detach(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].detach() } }
+/// The end, for the session as well.
+fn Engine.goodbye(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.leave(now(), .Normal) } else { e.ordinary[0].goodbye() } }
 
-priv fn inside(e: ssh2.Error) -> bssh.plan.Wrong { wrong("internal error ($e)") }
 priv fn wrong(text: str) -> bssh.plan.Wrong { bssh.plan.Wrong { text: text.clone() } }
-priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+/// Something that may work in a moment.
+priv fn passing(text: str) -> bssh.plan.Wrong { bssh.plan.Wrong { text: text.clone(), passing: true } }
+priv fn now() -> u64 needs { bssh.os.Os } { bssh.os.Os.now() }

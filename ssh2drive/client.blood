@@ -2,25 +2,25 @@
 /// goes to the server and what comes back to its own output. `rekey=BYTES`, `signal=NAME` (after a second of silence), `pty=yes`.
 namespace ssh2drive
 
-priv fn client_main(a: Args) -> u8 needs { Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Fs }
+priv fn client_main(a: Args) -> u8 needs { ssh2drive.os.Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Fs }
     fails { ssh2.Error, Wrong }
 {
-    let fd = Os.connect(number(a, "port", 0).to_u32())
+    let fd = ssh2drive.os.Os.connect(number(a, "port", 0).to_u32())
     if fd < 0 { fail Wrong.Lost }
-    defer Os.close(fd)
+    defer ssh2drive.os.Os.close(fd)
     let key = private_key(value(a, "key", ""))?
     defer key.close()
     let host = public_key(value(a, "hostkey", ""))?
     let c = ssh2.Conn.client(ssh2.ClientOptions {
         version: "SSH-2.0-drive", user: value(a, "name", "nobody"), algorithms: algorithms(a)?, limits: limits(a),
-    }, Os.ms())?
+    }, ssh2drive.os.Os.ms())?
     defer c.close()
     // The farewell goes out whatever happened.
     defer { if !say_goodbye(mut c, fd) { say("the server is gone") } }
     run_client(mut c, fd, a, key, host)?
 }
 
-priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, host: Vec<u8>) -> u8 needs { Os, crypto.Sys, std.sys.Stdio }
+priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, host: Vec<u8>) -> u8 needs { ssh2drive.os.Os, crypto.Sys, std.sys.Stdio }
     fails { ssh2.Error, Wrong }
 {
     let alg = if values(a, "sig").len() > 0 { keys.SigAlg.from_name(value(a, "sig", "")) ?? .Ed25519 } else { algorithm_of(key.public().to_owned()) }
@@ -36,7 +36,7 @@ priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, hos
     let signal = value(a, "signal", "")
     let alive = value(a, "alive", "") == "yes"
     while true {
-        c.tick(Os.ms())?
+        c.tick(ssh2drive.os.Os.ms())?
         let fresh = true
         while fresh {
             fresh = pull(mut c, fd, mut input)?
@@ -86,7 +86,7 @@ priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, hos
         let _ = push_out(mut err, 2, mut n)
         if open { c.consumed(ch, n)? }
         while reading && c.room(ch) > 0 {
-            let got = Os.read(0, mut scratch.slice_mut(0, std.num.min(scratch.len(), c.room(ch))))
+            let got = ssh2drive.os.Os.read(0, mut scratch.slice_mut(0, std.num.min(scratch.len(), c.room(ch))))
             if got == -1 { break }
             if got <= 0 { reading = false; c.send_eof(ch)?; break }
             let _ = c.send_data(ch, false, scratch.view_range(0, got.to_u64()))?
@@ -94,7 +94,7 @@ priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, hos
         }
         flush(mut c, fd)?
         let events: Vec<i32> = [if c.output().len() > 0 { 2 } else { 1 }, if reading && c.room(ch) > 0 { 1 } else { 0 }, if left(out) > 0 { 2 } else { 0 }]
-        Os.poll([fd, 0, 1], mut events, wait_ms(c, if signal.len() > 0 { 1000 } else if alive { 500 } else { 10000 }))
+        ssh2drive.os.Os.poll([fd, 0, 1], mut events, wait_ms(c, if signal.len() > 0 { 1000 } else if alive { 500 } else { 10000 }))
         if alive && open && events[0] == 0 && events[1] == 0 { c.keepalive()? }
         if signal.len() > 0 && open && events[0] == 0 { c.signal(ch, signal)?; signal = "" }
     }
@@ -107,8 +107,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     while std.sys.Env.arg(i) is .Some(x) { all.push(x); i += 1 }
     if all.len() == 0 { say("server or client?"); return 2 }
     let a = Args { all }
-    provide { Os, crypto.Sys, keys.Files } {
-        Os.start()
+    provide { ssh2drive.os.Os, crypto.Sys, keys.Files } {
+        ssh2drive.os.Os.start()
         try { if a.all[0] == "server" { server_main(a)?; 0 } else { client_main(a)? } } catch {
             Wrong.Usage => { say("wrong arguments"); 2 }
             Wrong.Lost => { say("connection lost"); 251 }

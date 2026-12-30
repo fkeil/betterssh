@@ -1,25 +1,6 @@
 /// What both sides of the driver share: settings from the command line, a socket with the engine on it, and pipes.
 namespace ssh2drive
 
-pub extern service Os {
-    priv fn start() = "drive_start"
-    priv fn listen() -> i32 = "drive_listen"
-    priv fn port(s: i32) -> i32 = "drive_port"
-    priv fn accept(s: i32) -> i32 = "drive_accept"
-    priv fn connect(port: u32) -> i32 = "drive_connect"
-    priv fn spawn(command: [u8], terminal: i32, cols: u32, rows: u32, mut fds: [i32]) -> i32 = "drive_spawn"
-    priv fn wait(pid: i32) -> i32 = "drive_wait"
-    priv fn kill(pid: i32, sig: i32) = "drive_kill"
-    priv fn size(fd: i32, cols: u32, rows: u32) = "drive_size"
-    priv fn read(fd: i32, mut b: [u8]) -> i64 = "drive_read"
-    priv fn write(fd: i32, b: [u8]) -> i64 = "drive_write"
-    priv fn close(fd: i32) = "drive_close"
-    priv fn dup(fd: i32) -> i32 = "drive_dup"
-    priv fn shut(fd: i32) = "drive_shut"
-    priv fn poll(fds: [i32], mut events: [i32], ms: i32) = "drive_poll"
-    priv fn ms() -> u64 = "drive_ms"
-}
-
 @derive(Copy, Eq, Show)
 pub enum Wrong { Usage, Lost, Refused }
 
@@ -72,10 +53,10 @@ priv struct Queue { b: std.bytes.Bytes, at: u64 }
 priv fn new_queue() -> Queue { Queue { b: std.bytes.Bytes.new(), at: 0 } }
 priv fn left(q: Queue) -> u64 { q.b.len() - q.at }
 /// Writes what the descriptor takes and returns how much that was. False if nobody reads any more.
-priv fn push_out(mut q: Queue, fd: i32, mut done: u64) -> bool needs { Os } {
+priv fn push_out(mut q: Queue, fd: i32, mut done: u64) -> bool needs { ssh2drive.os.Os } {
     done = 0
     while left(q) > 0 {
-        let n = Os.write(fd, q.b.view_range(q.at, q.b.len()))
+        let n = ssh2drive.os.Os.write(fd, q.b.view_range(q.at, q.b.len()))
         if n == -1 { return true }
         if n < 0 { done += left(q); q.b.clear(); q.at = 0; return false }
         q.at += n.to_u64()
@@ -87,21 +68,21 @@ priv fn push_out(mut q: Queue, fd: i32, mut done: u64) -> bool needs { Os } {
 }
 
 /// Sends what the engine has to say.
-priv fn flush(mut c: ssh2.Conn, fd: i32) needs { Os } fails { Wrong } {
+priv fn flush(mut c: ssh2.Conn, fd: i32) needs { ssh2drive.os.Os } fails { Wrong } {
     while c.output().len() > 0 {
-        let n = Os.write(fd, c.output())
+        let n = ssh2drive.os.Os.write(fd, c.output())
         if n == -1 { return }
         if n < 0 { fail Wrong.Lost }
         c.sent(n.to_u64())
     }
 }
-priv fn say_goodbye(mut c: ssh2.Conn, fd: i32) -> bool needs { Os } { (try flush(mut c, fd)) is .Ok(_) }
+priv fn say_goodbye(mut c: ssh2.Conn, fd: i32) -> bool needs { ssh2drive.os.Os } { (try flush(mut c, fd)) is .Ok(_) }
 /// Hands the engine what arrived. False once there is nothing new.
-priv fn pull(mut c: ssh2.Conn, fd: i32, mut q: Queue) -> bool needs { Os, crypto.Sys } fails { Wrong } {
+priv fn pull(mut c: ssh2.Conn, fd: i32, mut q: Queue) -> bool needs { ssh2drive.os.Os, crypto.Sys } fails { Wrong } {
     if left(q) == 0 {
         q.b.resize(65536, 0)
         q.at = 0
-        let n = Os.read(fd, mut q.b.slice_mut(0, 65536))
+        let n = ssh2drive.os.Os.read(fd, mut q.b.slice_mut(0, 65536))
         q.b.truncate(std.num.max(n, 0).to_u64())
         if n == -1 { return false }
         if n <= 0 { fail Wrong.Lost }
@@ -110,8 +91,8 @@ priv fn pull(mut c: ssh2.Conn, fd: i32, mut q: Queue) -> bool needs { Os, crypto
     q.at += n
     n > 0
 }
-priv fn wait_ms(c: ssh2.Conn, most: u64) -> i32 needs { Os } {
-    let now = Os.ms()
+priv fn wait_ms(c: ssh2.Conn, most: u64) -> i32 needs { ssh2drive.os.Os } {
+    let now = ssh2drive.os.Os.ms()
     let end = c.deadline() ?? now + most
     std.num.min(most, end - std.num.min(end, now)).to_i32()
 }

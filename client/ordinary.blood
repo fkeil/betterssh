@@ -1,0 +1,184 @@
+/// An ordinary SSH server behind the interface of [[Engine]].
+namespace bssh
+
+linear struct Ordinary {
+    conn: ssh2.Conn
+    /// The connection ended with the one error that another try can cure.
+    terrapin: bool
+    alive: Alive
+    /// What the session should be, until the server has opened it.
+    wanted: Option<Wanted>
+    session: Option<u32>
+}
+/// `ServerAliveInterval`: from the login on, silence is answered with a question.
+@derive(Copy)
+struct Alive { every: u64, most: u64, on: bool = false, paused: bool = false, since: u64 = 0, asked: u64 = 0, heard: bool = false }
+
+/// `algorithms` as this server should see them.
+priv fn new_ordinary(s: bssh.plan.Settings, algorithms: ssh2.Algorithms) -> Ordinary needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let limits = ssh2.Limits {}
+    if s.rekey_bytes > 0 { limits.rekey_bytes = s.rekey_bytes }
+    if s.rekey_ms > 0 { limits.rekey_ms = s.rekey_ms }
+    // Whoever offers bssh's own protocol gets that or nothing (protocol.md 3.3).
+    let options = ssh2.ClientOptions { version: "SSH-2.0-bssh_$NUMBER", user: s.user.clone(), algorithms: algorithms.clone(), refuse_native: true, limits }
+    let conn = ssh2.Conn.client(move options, now()) catch { e => fail wrong("bssh cannot start a connection: $e") }
+    Ordinary { conn: move conn, terrapin: false, alive: Alive { every: s.alive_ms, most: s.alive_max }, wanted: .None, session: .None }
+}
+fn Ordinary.close(move e: Ordinary) needs { crypto.Sys } {
+    let Ordinary { conn, .. } = move e
+    conn.close()
+}
+
+fn Ordinary.feed(mut e: Ordinary, bytes: [u8]) -> u64 needs { crypto.Sys } {
+    if bytes.len() > 0 { e.alive.heard = true }
+    e.conn.feed(bytes)
+}
+fn Ordinary.output(e: Ordinary) -> [u8] from { e } { e.conn.output() }
+fn Ordinary.sent(mut e: Ordinary, n: u64) { e.conn.sent(n) }
+fn Ordinary.data(e: Ordinary) -> [u8] from { e } { e.conn.data() }
+fn Ordinary.deadline(e: Ordinary) -> Option<u64> {
+    let own = e.conn.deadline()
+    if !e.alive.on || e.alive.paused || e.alive.every == 0 { return own }
+    let at = e.alive.since + e.alive.every
+    .Some(std.num.min(own ?? at, at))
+}
+
+/// `name` is the server's, for messages.
+fn Ordinary.tick(mut e: Ordinary, name: str) needs { crypto.Sys, bssh.os.Os } fails { bssh.plan.Wrong } {
+    let time = now()
+    e.conn.tick(time) catch { x => fail e.broken(x, name) }
+    if !e.alive.on || e.alive.paused || e.alive.every == 0 { return }
+    if e.alive.heard { e.alive.heard = false; e.alive.since = time; e.alive.asked = 0 }
+    if time < e.alive.since + e.alive.every { return }
+    if e.alive.most > 0 && e.alive.asked >= e.alive.most { fail passing("Timeout, server $name not responding.") }
+    e.alive.asked += 1
+    e.alive.since = time
+    e.conn.keepalive() catch { x => fail inside(x) }
+}
+/// The way to the server does not answer, so its silence means nothing.
+fn Ordinary.pause(mut e: Ordinary, on: bool) { e.alive.paused = on; e.alive.heard = true }
+fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    while true {
+        let got = e.conn.next() catch { x => fail e.broken(x, name) }
+        let event: Event = match move got {
+            .None => { return .None }
+            .Some(.HostKey { key, .. }) => Event.HostKey(key),
+            .Some(.LoginReady) => .LoginReady,
+            .Some(.Banner) => .Banner(bssh.plan.harmless(e.conn.data(), MAX_BANNER)),
+            .Some(.KeyWelcome) => .KeyWelcome,
+            .Some(.Questions { name: title, instruction, prompts }) => .Questions(Dialog {
+                name: bssh.plan.harmless_line(title, MAX_LINE), instruction: bssh.plan.harmless(instruction, MAX_BANNER),
+                prompts: [Prompt { text: bssh.plan.harmless(p.text, MAX_LINE), echo: p.echo } for p in prompts],
+            }),
+            .Some(.LoginFailed { partial, methods }) => .LoginFailed { partial, methods, why: "" },
+            .Some(.PasswordExpired) => .PasswordExpired,
+            .Some(.LoggedIn) => { e.alive.on = true; e.alive.heard = true; Event.LoggedIn }
+            .Some(.Opened { ch }) => { if e.session == .Some(ch) { e.start(ch)?; continue }; Event.Opened(ch) }
+            .Some(.OpenRefused { ch, reason, text }) => .Refused { ch, why: refusal(reason, text) },
+            .Some(.Reply { to: .Pty, ok, .. }) => { if ok { continue }; Event.NoTerminal }
+            .Some(.Reply { to, ok, .. }) => {
+                if !ok { fail wrong("$name refused to start ${match to { .Shell => "a shell", .Exec => "the command", _ => "the subsystem" }}") }
+                Event.Started
+            }
+            .Some(.Exited { code, .. }) => .Exited(code),
+            .Some(.Killed { signal, .. }) => .Killed(signal),
+            .Some(.Data { ch, stderr }) => .Data { ch, stderr },
+            .Some(.Eof { ch }) => .Eof(ch),
+            .Some(.Closed { ch }) => .Closed(ch),
+            // The rest is for servers.
+            .Some(_) => { continue }
+        }
+        return .Some(move event)
+    }
+    .None
+}
+/// RFC 4254 section 5.1.
+priv fn refusal(reason: u32, text: [u8]) -> str {
+    let why = match reason { 1 => "administratively prohibited", 2 => "connect failed", 3 => "unknown channel type", 4 => "resource shortage", _ => "reason $reason" }
+    if text.len() == 0 { why } else { "$why: ${bssh.plan.harmless_line(text, MAX_LINE)}" }
+}
+
+/// Why the connection ended, for a person.
+fn Ordinary.broken(mut e: Ordinary, why: ssh2.Error, name: str) -> bssh.plan.Wrong {
+    e.terrapin = why == .Terrapin
+    let text = match why {
+        .Version => "$name does not speak SSH-2",
+        .Native => "$name offers bssh's own protocol, but its first answer hid that. Somebody may be in between, so bssh does not go on",
+        .NoCommon(need) => {
+            let what = match need { .Kex => "key exchange method", .HostKey => "host key type", .Cipher => "cipher", .Mac => "MAC", .Compression => "compression method" }
+            "Unable to negotiate with $name: no matching $what found"
+        }
+        .Terrapin => "$name has only algorithms that are open to the Terrapin attack",
+        .HostKey => "$name did not prove that it has its host key",
+        .Corrupt => "Connection to $name: a packet was damaged or forged",
+        .Protocol | .TooMany => "Connection to $name: the server broke the rules of the protocol",
+        .Timeout => "Connection to $name timed out",
+        .Disconnected { reason } => {
+            let text = bssh.plan.harmless_line(e.conn.farewell(), MAX_LINE)
+            "Received disconnect from $name: ${if text.len() > 0 { text } else { "reason $reason" }}"
+        }
+        .Backend | .Misuse => "internal error ($why)",
+    }
+    if why is .Timeout | .Disconnected { .. } { passing(text) } else { wrong(text) }
+}
+
+fn Ordinary.accept_host_key(mut e: Ordinary) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.accept_host_key() catch { x => fail inside(x) } }
+fn Ordinary.login_none(mut e: Ordinary) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.login_none() catch { x => fail inside(x) } }
+/// Whether the server says it takes signatures of this kind, if it says anything about them.
+fn Ordinary.takes(e: Ordinary, alg: keys.UserAlg) -> Option<bool> { e.conn.server_takes(alg) }
+/// Asks whether the server would let somebody in with this key.
+fn Ordinary.query_key(mut e: Ordinary, alg: keys.UserAlg, blob: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    e.conn.query_key(alg, blob) catch { x => fail inside(x) }
+}
+/// What the key has to sign.
+fn Ordinary.key_message(e: Ordinary, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> fails { bssh.plan.Wrong } { e.conn.key_message(alg, blob) catch { x => fail inside(x) } }
+/// Tells an agent which connection the signature is for.
+fn Ordinary.agent_binding(e: Ordinary) -> Option<Vec<u8>> { e.conn.session_bind() }
+fn Ordinary.login_key(mut e: Ordinary, alg: keys.UserAlg, blob: [u8], signature: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    e.conn.login_key(alg, blob, signature) catch { x => fail inside(x) }
+}
+/// The caller wipes secrets.
+fn Ordinary.login_password(mut e: Ordinary, password: [u8]) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.login_password(password) catch { x => fail inside(x) } }
+fn Ordinary.login_dialog(mut e: Ordinary) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.login_interactive() catch { x => fail inside(x) } }
+fn Ordinary.answer(mut e: Ordinary, answers: Vec<Vec<u8>>) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.answer(answers) catch { x => fail inside(x) } }
+
+/// Opens a session and starts the program in it. The answers are [[Event.NoTerminal]], if the server has none, and [[Event.Started]].
+fn Ordinary.open_session(mut e: Ordinary, move w: Wanted) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    let ch = e.conn.open_session() catch { x => fail inside(x) }
+    e.session = .Some(ch)
+    e.wanted = .Some(move w)
+    ch
+}
+/// Says what the session should be, in this order: the terminal, the variables, and last the program.
+fn Ordinary.start(mut e: Ordinary, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    let .Some(w) = std.mem.replace(mut e.wanted, .None) else { return }
+    try {
+        if w.screen is .Some(t) { e.conn.request_pty(ch, t.term, t.size, t.modes)? }
+        for v in w.env { e.conn.set_env(ch, v.0, v.1)? }
+        match w.program {
+            .Shell => e.conn.start_shell(ch)?,
+            .Command(c) => e.conn.start_exec(ch, c)?,
+            .Subsystem(name) => e.conn.start_subsystem(ch, name)?,
+            .Through { .. } => {}
+        }
+    } catch { x => fail inside(x) }
+}
+/// Asks the server to connect to `host`. `from` is where the connection came from.
+fn Ordinary.open_tcp(mut e: Ordinary, host: str, port: u16, from: str, from_port: u16) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    e.conn.open_tcp(host, port, from, from_port) catch { x => fail inside(x) }
+}
+fn Ordinary.resize(mut e: Ordinary, ch: u32, size: ssh2.Size) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.resize(ch, size) catch { x => fail inside(x) } }
+/// How much [[Ordinary.send]] takes now.
+fn Ordinary.room(e: Ordinary, ch: u32) -> u64 { e.conn.room(ch) }
+fn Ordinary.send(mut e: Ordinary, ch: u32, bytes: [u8]) -> u64 needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    e.conn.send_data(ch, false, bytes) catch { x => fail inside(x) }
+}
+/// The server may send `n` bytes more.
+fn Ordinary.consumed(mut e: Ordinary, ch: u32, n: u64) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.consumed(ch, n) catch { x => fail inside(x) } }
+/// No more data comes from here.
+fn Ordinary.send_eof(mut e: Ordinary, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.send_eof(ch) catch { x => fail inside(x) } }
+/// The answer is [[Event.Closed]].
+fn Ordinary.close_channel(mut e: Ordinary, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.close_channel(ch) catch { x => fail inside(x) } }
+fn Ordinary.goodbye(mut e: Ordinary) needs { crypto.Sys } { e.conn.disconnect(11, "disconnected by user") }
+
+priv fn inside(e: ssh2.Error) -> bssh.plan.Wrong { wrong("internal error ($e)") }

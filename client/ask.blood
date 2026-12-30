@@ -13,7 +13,7 @@ fn Secret.close(move s: Secret) needs { crypto.Sys } {
 priv const LONGEST: u64 = 1024
 
 /// `.None`: there is no terminal, or the answer was the end of input. `hidden`: what is typed is not shown.
-priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let tty = bssh.os.Os.open_terminal()
     if tty < 0 { return .None }
     defer bssh.os.Os.close(tty)
@@ -30,7 +30,7 @@ priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bss
     .None
 }
 /// False at the end of input. What is longer than the buffer is cut off.
-priv fn read_line(mut w: Way, tty: i32, mut s: Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+priv fn read_line(mut w: Way, tty: i32, mut s: Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     // For what is cut off. It may be the end of a secret.
     let more: [u8; 256] = [0u8; 256]
     defer crypto.cleanse(mut more)

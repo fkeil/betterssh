@@ -1,0 +1,21 @@
+/// The calls in `drive.c`.
+namespace ssh2drive.os
+
+pub extern service Os {
+    fn start() = "drive_start"
+    fn listen() -> i32 = "drive_listen"
+    fn port(s: i32) -> i32 = "drive_port"
+    fn accept(s: i32) -> i32 = "drive_accept"
+    fn connect(port: u32) -> i32 = "drive_connect"
+    fn spawn(command: [u8], terminal: i32, cols: u32, rows: u32, mut fds: [i32]) -> i32 = "drive_spawn"
+    fn wait(pid: i32) -> i32 = "drive_wait"
+    fn kill(pid: i32, sig: i32) = "drive_kill"
+    fn size(fd: i32, cols: u32, rows: u32) = "drive_size"
+    fn read(fd: i32, mut b: [u8]) -> i64 = "drive_read"
+    fn write(fd: i32, b: [u8]) -> i64 = "drive_write"
+    fn close(fd: i32) = "drive_close"
+    fn dup(fd: i32) -> i32 = "drive_dup"
+    fn shut(fd: i32) = "drive_shut"
+    fn poll(fds: [i32], mut events: [i32], ms: i32) = "drive_poll"
+    fn ms() -> u64 = "drive_ms"
+}

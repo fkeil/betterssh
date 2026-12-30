@@ -1,5 +1,6 @@
 /// A server with fixed answers: the user keys in `authorized=FILE`, the password in `password=`, or a dialog with that password
 /// and then `code=`. Commands run as this user in `/bin/sh`; the subsystem `sftp` runs `sftp=PROGRAM`.
+/// `version=` is its first line, which offers bssh's own protocol if nothing else is said, though it does not speak it.
 /// `second=yes` wants a key and then the code. `alive=yes` asks a silent client twice a second whether it is there.
 namespace ssh2drive
 
@@ -22,12 +23,12 @@ priv fn task_of(tasks: Vec<Task>, ch: u32) -> u64 fails { Wrong } {
     let .Some(i) = tasks.find_index { t => t.ch == ch } else { fail Wrong.Lost }
     i
 }
-priv fn end_task(t: Task) needs { Os } {
-    if t.pid > 0 { Os.kill(t.pid, 1) }
-    for fd in t.fds { Os.close(fd) }
+priv fn end_task(t: Task) needs { ssh2drive.os.Os } {
+    if t.pid > 0 { ssh2drive.os.Os.kill(t.pid, 1) }
+    for fd in t.fds { ssh2drive.os.Os.close(fd) }
 }
 
-priv fn end_all(tasks: Vec<Task>) needs { Os } { for t in tasks { end_task(t) } }
+priv fn end_all(tasks: Vec<Task>) needs { ssh2drive.os.Os } { for t in tasks { end_task(t) } }
 
 /// One step of a dialog: password first, then the code.
 priv struct Login { authorized: Vec<u8>, password: str, code: str, round: u64 = 0, second: bool }
@@ -64,15 +65,15 @@ priv fn decide(mut c: ssh2.Conn, mut l: Login, e: ssh2.Event) needs { crypto.Sys
     }
 }
 
-priv fn begin(mut c: ssh2.Conn, mut t: Task, command: [u8]) needs { Os, crypto.Sys } fails { ssh2.Error } {
+priv fn begin(mut c: ssh2.Conn, mut t: Task, command: [u8]) needs { ssh2drive.os.Os, crypto.Sys } fails { ssh2.Error } {
     let fds: [i32; 3] = [-1i32; 3]
-    t.pid = Os.spawn(command, if t.terminal { 1 } else { 0 }, t.size.cols, t.size.rows, mut fds)
+    t.pid = ssh2drive.os.Os.spawn(command, if t.terminal { 1 } else { 0 }, t.size.cols, t.size.rows, mut fds)
     t.fds = fds
     c.reply(t.pid > 0)?
 }
 
 priv fn on_event(mut c: ssh2.Conn, mut tasks: Vec<Task>, mut l: Login, hosts: Vec<keys.PrivateKey>, sftp: str, e: ssh2.Event)
-    needs { Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
+    needs { ssh2drive.os.Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
 {
     match e {
         .SignHost { alg, hash } => {
@@ -83,9 +84,9 @@ priv fn on_event(mut c: ssh2.Conn, mut tasks: Vec<Task>, mut l: Login, hosts: Ve
         }
         .OpenSession { ch } => { tasks.push(Task { ch, input: new_queue() }); c.accept_channel(ch)? }
         .OpenTcp { ch, port, .. } => {
-            let fd = Os.connect(port.to_u32())
+            let fd = ssh2drive.os.Os.connect(port.to_u32())
             if fd < 0 { return c.refuse_channel(ch, 2)? }
-            tasks.push(Task { ch, fds: [fd, Os.dup(fd), -1], input: new_queue() })
+            tasks.push(Task { ch, fds: [fd, ssh2drive.os.Os.dup(fd), -1], input: new_queue() })
             c.accept_channel(ch)?
         }
         .Pty { ch, size, .. } => {
@@ -101,11 +102,11 @@ priv fn on_event(mut c: ssh2.Conn, mut tasks: Vec<Task>, mut l: Login, hosts: Ve
             let i = task_of(tasks, ch)?
             if name == "sftp" && sftp.len() > 0 { begin(mut c, mut tasks[i], sftp)? } else { c.reply(false)? }
         }
-        .Resize { ch, size } => { let i = task_of(tasks, ch)?; Os.size(tasks[i].fds[0], size.cols, size.rows) }
+        .Resize { ch, size } => { let i = task_of(tasks, ch)?; ssh2drive.os.Os.size(tasks[i].fds[0], size.cols, size.rows) }
         .Signal { ch, name } => {
             let i = task_of(tasks, ch)?
             let sig: i32 = match name { "INT" => 2, "TERM" => 15, "KILL" => 9, "USR1" => 10, _ => 0 }
-            if tasks[i].pid > 0 && sig > 0 { Os.kill(tasks[i].pid, sig) }
+            if tasks[i].pid > 0 && sig > 0 { ssh2drive.os.Os.kill(tasks[i].pid, sig) }
         }
         .Data { ch, .. } => { let i = task_of(tasks, ch)?; tasks[i].input.b.push_bytes(c.data()) }
         .Eof { ch } => { let i = task_of(tasks, ch)?; tasks[i].input_over = true }
@@ -116,7 +117,7 @@ priv fn on_event(mut c: ssh2.Conn, mut tasks: Vec<Task>, mut l: Login, hosts: Ve
 }
 
 /// Moves data between the channel and what is behind it.
-priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { Os, crypto.Sys } fails { ssh2.Error } {
+priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { ssh2drive.os.Os, crypto.Sys } fails { ssh2.Error } {
     let tcp = t.pid == 0
     if t.fds[0] >= 0 {
         let n: u64 = 0
@@ -124,8 +125,8 @@ priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { Os, cr
         c.consumed(t.ch, n)?
         // A terminal has one descriptor for both ways; its end of input is a character, which clients send.
         if t.input_over && left(t.input) == 0 && !t.terminal {
-            if tcp { Os.shut(t.fds[0]) }
-            Os.close(t.fds[0])
+            if tcp { ssh2drive.os.Os.shut(t.fds[0]) }
+            ssh2drive.os.Os.close(t.fds[0])
             t.fds[0] = -1
         }
     } else {
@@ -134,9 +135,9 @@ priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { Os, cr
     }
     for which in 1u64..3 {
         while t.fds[which] >= 0 && c.room(t.ch) > 0 {
-            let n = Os.read(t.fds[which], mut scratch.slice_mut(0, std.num.min(scratch.len(), c.room(t.ch))))
+            let n = ssh2drive.os.Os.read(t.fds[which], mut scratch.slice_mut(0, std.num.min(scratch.len(), c.room(t.ch))))
             if n == -1 { break }
-            if n <= 0 { Os.close(t.fds[which]); t.fds[which] = -1; break }
+            if n <= 0 { ssh2drive.os.Os.close(t.fds[which]); t.fds[which] = -1; break }
             let _ = c.send_data(t.ch, which == 2, scratch.view_range(0, n.to_u64()))?
         }
     }
@@ -146,7 +147,7 @@ priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { Os, cr
         if t.input_over && t.fds[0] < 0 { c.close_channel(t.ch)?; t.done = true }
         return
     }
-    let st = Os.wait(t.pid)
+    let st = ssh2drive.os.Os.wait(t.pid)
     if st < 0 { return }
     t.pid = -1
     t.done = true
@@ -159,14 +160,14 @@ priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { Os, cr
 priv fn started(t: Task) -> bool { t.pid != 0 || t.fds[0] >= 0 || t.input_over }
 
 priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, authorized: Vec<u8>)
-    needs { Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
+    needs { ssh2drive.os.Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
 {
     let public = [hosts[i].public().to_owned() for i in 0..hosts.len_linear()]
     let l = Login { authorized: authorized.clone(), password: value(a, "password", ""), code: value(a, "code", ""), second: value(a, "second", "") == "yes" }
     let c = ssh2.Conn.server(ssh2.ServerOptions {
-        version: "SSH-2.0-drive native=1", host_keys: public, algorithms: algorithms(a)?, limits: limits(a),
+        version: value(a, "version", "SSH-2.0-drive native=1"), host_keys: public, algorithms: algorithms(a)?, limits: limits(a),
         methods: ssh2.Methods { publickey: true, password: l.password.len() > 0 && l.code.len() == 0, interactive: l.password.len() > 0 },
-    }, Os.ms())?
+    }, ssh2drive.os.Os.ms())?
     defer c.close()
     let tasks: Vec<Task> = []
     defer end_all(tasks)
@@ -176,7 +177,7 @@ priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, authorized: Vec<u8>
     let alive = value(a, "alive", "") == "yes"
     defer { let _ = say_goodbye(mut c, fd) }
     while true {
-        c.tick(Os.ms())?
+        c.tick(ssh2drive.os.Os.ms())?
         let fresh = true
         while fresh {
             fresh = pull(mut c, fd, mut input)?
@@ -196,22 +197,22 @@ priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, authorized: Vec<u8>
             for w in 1u64..3 { if t.fds[w] >= 0 && c.room(t.ch) > 0 { fds.push(t.fds[w]); events.push(1) } }
             if t.pid > 0 && t.fds[1] < 0 { ending = true }
         }
-        Os.poll(fds, mut events, wait_ms(c, if ending { 2 } else if alive { 500 } else { 10000 }))
+        ssh2drive.os.Os.poll(fds, mut events, wait_ms(c, if ending { 2 } else if alive { 500 } else { 10000 }))
         if alive && tasks.len() > 0 && events.all({ x => x == 0 }) { c.keepalive()? }
     }
 }
 
-priv fn server_main(a: Args) needs { Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+priv fn server_main(a: Args) needs { ssh2drive.os.Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { Wrong }
 {
     let hosts = Vec.new_linear<keys.PrivateKey>()
     defer std.Vec.drain_with(move hosts) { move k => k.close() }
     for path in values(a, "hostkey") { hosts.push_linear(private_key(path)?) }
     let authorized = std.sys.Fs.read(value(a, "authorized", "")) catch { _ => fail Wrong.Usage }
-    let s = Os.listen()
-    std.sys.write_text(value(a, "port", "port"), "${Os.port(s)}\n") catch { _ => fail Wrong.Usage }
+    let s = ssh2drive.os.Os.listen()
+    std.sys.write_text(value(a, "port", "port"), "${ssh2drive.os.Os.port(s)}\n") catch { _ => fail Wrong.Usage }
     while true {
-        let fd = Os.accept(s)
+        let fd = ssh2drive.os.Os.accept(s)
         if fd < 0 { fail Wrong.Lost }
         try { serve(fd, a, hosts, authorized)? } catch {
             // Clients close the connection without a word when they are done.
@@ -220,6 +221,6 @@ priv fn server_main(a: Args) needs { Os, crypto.Sys, keys.Files, std.sys.Stdio, 
             Wrong.Usage | Wrong.Refused => say("wrong arguments"),
             e => say("ended with $e"),
         }
-        Os.close(fd)
+        ssh2drive.os.Os.close(fd)
     }
 }

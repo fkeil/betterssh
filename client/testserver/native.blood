@@ -1,0 +1,472 @@
+/// `testserver HOSTKEY PORTFILE native AUTHORIZED name=value...`: a server with bssh's own protocol for client/native.py. Many connections
+/// and sessions in one process, which runs commands as this user; no privileges and no helper. Settings:
+/// `password=`, `code=` (asked for after the password), `resume=` (seconds that a session outlives its connection, 3600), `replay=` (bytes),
+/// `failed=` (a number of failed logins to tell), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
+namespace bssh.testserver
+
+struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, resume: u64, replay: u64, failed: u64 }
+
+/// A channel with a process or a connection behind it.
+struct Task {
+    ch: u32
+    /// Zero for a connection.
+    pid: i32 = 0
+    /// Where data goes to, where it comes from, and stderr. -1 when that is over.
+    fds: [i32; 3] = [-1i32; 3]
+    terminal: bool = false
+    input: std.bytes.Bytes
+    input_over: bool = false
+    /// What the client takes now.
+    credit: u64
+    said_exit: bool = false
+    said_eof: bool = false
+    done: bool = false
+}
+linear struct Life {
+    id: u64
+    s: native.session.ServerSession
+    tasks: Vec<Task>
+    lost_at: Option<u64>
+    over: bool
+}
+/// Who has the server's end of a connection.
+@derive(Copy, Eq, Show)
+enum Holder { Conn, Session(u64), Leaving }
+linear struct Peer {
+    fd: i32
+    conn: native.ServerConn
+    holder: Holder
+    ticket: Option<(u64, native.session.Ticket)>
+    /// Last words of a connection that nobody holds.
+    tail: std.bytes.Bytes
+    /// It got them, and this is when it has to be gone.
+    until: u64
+}
+linear struct Srv {
+    setup: Setup
+    config: native.ServerConfig
+    host: keys.PrivateKey
+    peers: Vec<Peer>
+    lives: Vec<Life>
+    ids: u64
+}
+
+const WINDOW: u32 = 2097152
+
+fn run_native(listener: i32, move setup: Setup, move host: keys.PrivateKey) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+    let config = native.ServerConfig {
+        banner: native.banner("0.1") ?? [], suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups: [crypto.Group.X25519, crypto.Group.X25519MlKem768],
+        host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }],
+    }
+    let v = Srv { setup, config, host: move host, peers: Vec.new_linear<Peer>(), lives: Vec.new_linear<Life>(), ids: 0 }
+    defer v.close()
+    while true {
+        v.turn()
+        v.wait(listener)
+    }
+}
+fn Srv.close(move v: Srv) needs { crypto.Sys } {
+    let Srv { host, peers, lives, .. } = move v
+    host.close()
+    peers.drain_with { move p => { let Peer { conn, .. } = move p; conn.close() } }
+    lives.drain_with { move l => { let Life { s, .. } = move l; s.close() } }
+}
+fn Srv.life(v: Srv, id: u64) -> Option<u64> {
+    for i in 0..v.lives.len_linear() { if v.lives[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Everything that can be done without waiting.
+fn Srv.turn(mut v: Srv) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+    let now = bssh.os.Os.now()
+    for i in 0..v.peers.len_linear() {
+        v.read(i, now)
+        while v.peers[i].holder == .Conn {
+            let .Some(e) = v.peers[i].conn.next(now, v.config) else { break }
+            v.on_conn(i, e, now)
+        }
+    }
+    for k in 0..v.lives.len_linear() {
+        v.on_session(k, now)
+        for t in 0..v.lives[k].tasks.len() { work(mut v.lives[k].s, mut v.lives[k].tasks[t]) }
+        v.lives[k].tasks.retain { t => !t.done }
+        v.on_session(k, now)
+        // Nobody can come back to a session without channels, or after too long.
+        if v.lives[k].lost_at is .Some(t) { if v.lives[k].tasks.len() == 0 || now >= t + v.setup.resume * 1000 || v.setup.bad == "forget" { v.lives[k].over = true } }
+    }
+    for i in 0..v.peers.len_linear() { v.write(i, now) }
+    let i = v.peers.len_linear()
+    while i > 0 {
+        i -= 1
+        if v.peers[i].holder != .Leaving || (v.peers[i].tail.len() > 0 && now < v.peers[i].until) { continue }
+        let Peer { fd, conn, .. } = v.peers.swap_remove(i) catch { std.NotFound { .. } => { return } }
+        bssh.os.Os.close(fd)
+        conn.close()
+    }
+    let k = v.lives.len_linear()
+    while k > 0 {
+        k -= 1
+        if !v.lives[k].over { continue }
+        let Life { s, tasks, id, .. } = v.lives.swap_remove(k) catch { std.NotFound { .. } => { return } }
+        for t in tasks { if t.pid > 0 { ssh2drive.os.Os.kill(t.pid, 1) }; for fd in t.fds { bssh.os.Os.close(fd) } }
+        s.close()
+        for i in 0..v.peers.len_linear() { if v.peers[i].holder == .Session(id) { v.leave(i, "") } }
+    }
+}
+/// The connection gets these last bytes and is closed.
+fn Srv.leave(mut v: Srv, i: u64, last: [u8]) needs { bssh.os.Os } {
+    v.peers[i].tail.push_bytes(last)
+    v.peers[i].holder = .Leaving
+    v.peers[i].until = bssh.os.Os.now() + 2000
+}
+fn Srv.read(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
+    let fd = v.peers[i].fd
+    match v.peers[i].holder {
+        .Leaving => {}
+        .Conn => {
+            let room = v.peers[i].conn.room()
+            if room.len() == 0 { return }
+            let n = bssh.os.Os.read(fd, mut room)
+            if n == bssh.os.AGAIN { return }
+            if n > 0 { v.peers[i].conn.filled(n.to_u64()) } else { v.peers[i].conn.lost(now) }
+        }
+        .Session(id) => {
+            let .Some(k) = v.life(id) else { return }
+            let room = v.lives[k].s.room()
+            if room.len() == 0 { return }
+            let n = bssh.os.Os.read(fd, mut room)
+            if n == bssh.os.AGAIN { return }
+            if n > 0 { v.lives[k].s.filled(n.to_u64()) } else { v.lives[k].s.lost(now) }
+        }
+    }
+}
+fn Srv.write(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
+    let fd = v.peers[i].fd
+    let k: u64 = 0
+    if v.peers[i].holder is .Session(id) { let .Some(x) = v.life(id) else { return }; k = x }
+    while true {
+        let n = match v.peers[i].holder {
+            .Conn => if v.peers[i].conn.output().len() == 0 { return } else { bssh.os.Os.write(fd, v.peers[i].conn.output()) },
+            .Session(_) => if v.lives[k].s.output().len() == 0 { return } else { bssh.os.Os.write(fd, v.lives[k].s.output()) },
+            .Leaving => if v.peers[i].tail.len() == 0 { return } else { bssh.os.Os.write(fd, v.peers[i].tail.view_range(0, v.peers[i].tail.len())) },
+        }
+        if n == bssh.os.AGAIN { return }
+        match v.peers[i].holder {
+            .Conn => if n < 0 { v.peers[i].conn.lost(now); return } else { v.peers[i].conn.wrote(n.to_u64()) },
+            .Session(_) => if n < 0 { v.lives[k].s.lost(now); return } else { v.lives[k].s.wrote(n.to_u64()) },
+            .Leaving => if n < 0 { v.peers[i].tail.clear() } else { v.peers[i].tail.consume(n.to_u64()) },
+        }
+    }
+}
+
+// One connection until its login.
+
+fn Srv.on_conn(mut v: Srv, i: u64, e: native.ServerEvent, now: u64) needs { bssh.os.Os, crypto.Sys } {
+    match e {
+        .Sign { .. } => {
+            let id = v.peers[i].conn.session_id()
+            if v.setup.bad == "sign" { id[0] = id[0] ^ 1 }
+            match try v.host.sign(.Ed25519, id) { .Ok(signature) => v.peers[i].conn.signed(now, signature), .Err(_) => v.leave(i, "") }
+        }
+        .Auth => if v.setup.bad != "mute" { v.on_login(i, now) },
+        .Resume => { let done = try v.on_resume(i, now); if done is .Err(_) { v.leave(i, "") } }
+        .ResumeFinish => { let done = try v.on_finish(i, now); if done is .Err(_) { v.leave(i, "") } }
+        .Ssh2 | .Ended { .. } => { let last = v.peers[i].conn.output().to_vec(); v.leave(i, last) }
+        .Ready => {}
+    }
+}
+fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
+    let body = v.peers[i].conn.body().to_vec()
+    let .Some(m) = native.AuthMsg.decode(body) else { return }
+    let methods: u8 = if v.setup.password.len() > 0 { 3 } else { 1 }
+    let no = native.AuthMsg.Failure { attempts_left: 3, methods, reason: 0 }
+    let good = match m {
+        .Methods => { let _ = v.peers[i].conn.reply(now, .MethodsReply { methods }); return }
+        .Request { ask } => {
+            let known = v.setup.authorized.any({ k => std.bytes.eq(k, ask.pubkey) })
+            if ask.signature is .None {
+                let print: [u8; 32] = [7u8; 32]
+                let _ = v.peers[i].conn.reply(now, if known { .KeyOk { fingerprint: print } } else { no })
+                return
+            }
+            known && v.is_signed(i, ask)
+        }
+        .Password { password, .. } => {
+            let right = std.bytes.eq(password, v.setup.password)
+            if right && v.setup.code.len() > 0 {
+                let prompts: [native.Prompt; 4] = [native.Prompt.blank(); 4]
+                prompts[0] = native.Prompt { kind: 2, echo: true, label: "Verification code:" }
+                let _ = v.peers[i].conn.reply(now, .Prompt { text: "One more thing\x1b[2J", n: 1, prompts })
+                return
+            }
+            right
+        }
+        .Answer { answers, .. } => std.bytes.eq(answers[0], v.setup.code),
+        _ => false,
+    }
+    if !good { let _ = v.peers[i].conn.reply(now, no); return }
+    let grant = native.AuthSuccess { max_channels: 64, resume_timeout: v.setup.resume.to_u32(), replay_buffer: v.setup.replay.to_u32(), idle_timeout: 90, flags: 0, failed_logins: v.setup.failed.to_u16() }
+    let conn = std.mem.replace(mut v.peers[i].conn, native.ServerConn.new(v.config, now))
+    // The end of the handshake may still be on its way out.
+    let early = conn.output().to_vec()
+    conn.wrote(early.len())
+    let .Some(a) = conn.admit(now, grant) else { v.leave(i, early); return }
+    v.ids += 1
+    v.lives.push_linear(Life { id: v.ids, s: native.session.ServerSession.new(move a, v.setup.replay, now), tasks: [], lost_at: .None, over: false })
+    v.peers[i].holder = .Session(v.ids)
+    // This is all there is room for in the socket for sure.
+    let at: u64 = 0
+    while at < early.len() { let n = bssh.os.Os.write(v.peers[i].fd, early.view_range(at, early.len())); if n < 0 { break }; at += n.to_u64() }
+}
+/// Protocol.md section 5.3, written down here a second time on purpose.
+fn Srv.is_signed(v: Srv, i: u64, ask: native.AuthRequest) -> bool needs { crypto.Sys } {
+    let m: Vec<u8> = []
+    let id = v.peers[i].conn.session_id()
+    keys.push_string(mut m, id)
+    m.push(50)
+    for part in [ask.user, b"ssh-connection", b"publickey-hostbound-v00@openssh.com"] { keys.push_string(mut m, part) }
+    m.push(1)
+    keys.push_string(mut m, ask.sig_alg)
+    keys.push_string(mut m, ask.pubkey)
+    keys.push_string(mut m, v.config.host_keys[0].blob)
+    let .Some(alg) = keys.UserAlg.from_name(std.text.from_utf8_lossy(ask.sig_alg)) else { return false }
+    match try keys.UserKey.from_blob(ask.pubkey) { .Ok(k) => (try k.verify(alg, m, ask.signature ?? "")) is .Ok(_), .Err(_) => false }
+}
+
+// A connection that brings back a session.
+
+fn Srv.on_resume(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } fails { crypto.Error } {
+    let .Some(ask) = v.peers[i].conn.ask(v.config) else { v.leave(i, ""); return }
+    for k in 0..v.lives.len_linear() {
+        match v.lives[k].s.resumption.check(ask)? {
+            .Good { index } => {
+                let share = Vec.filled<u8>(ask.group().server_share_len(), 0)
+                let got = v.lives[k].s.resumption.accept(ask, mut share)?
+                let id = v.lives[k].id
+                if got.aborted is .Some(old) { for p in 0..v.peers.len_linear() { if v.peers[p].ticket == .Some((id, old)) && v.peers[p].holder == .Conn { v.leave(p, "") } } }
+                v.peers[i].ticket = .Some((id, got.ticket))
+                let hello = (v.peers[i].conn.resume_accepted(now, index, share) ?? "").to_vec()
+                let k2 = native.Secret.zeros(2 * native.KEY_IV_LEN)
+                defer k2.close()
+                let next = v.lives[k].s.recv_next()
+                if v.lives[k].s.resumption.proceed(got.ticket, hello, next, mut k2.room())? is .Some(flight) { v.peers[i].conn.resume_keys(now, k2.bytes(), flight) }
+                return
+            }
+            .Repeated => { v.peers[i].conn.resume_repeated(now); return }
+            _ => {}
+        }
+    }
+    v.peers[i].conn.resume_declined(now, v.config)
+}
+fn Srv.on_finish(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } fails { crypto.Error } {
+    let .Some((id, t)) = v.peers[i].ticket else { v.leave(i, ""); return }
+    let .Some(k) = v.life(id) else { v.leave(i, ""); return }
+    let last = v.peers[i].conn.last()
+    let next = v.lives[k].s.resumption.finish(t, last.state, last.finished)?
+    if next is .None { v.leave(i, ""); return }
+    let got = v.lives[k].s.take_over(t, now, last.round_trip, .Allowed)
+    let .Some(old) = move got else { v.leave(i, ""); return }
+    for p in 0..v.peers.len_linear() { if v.peers[p].holder == .Session(id) { let rest = old.output().to_vec(); v.leave(p, rest) } }
+    old.close()
+    v.peers[i].holder = .Session(id)
+    v.lives[k].lost_at = .None
+}
+
+// Sessions.
+
+fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+    while true {
+        let .Some(e) = v.lives[k].s.next(now) else { return }
+        let id = v.lives[k].id
+        match e {
+            .Channel => v.on_channel(k, now),
+            .Session | .Created => {}
+            .Detached | .Ended { .. } => {
+                for p in 0..v.peers.len_linear() { if v.peers[p].holder == .Session(id) { let rest = v.lives[k].s.output().to_vec(); v.leave(p, rest) } }
+                if e is .Ended { .. } { v.lives[k].over = true; return }
+                v.lives[k].lost_at = .Some(now)
+            }
+        }
+    }
+}
+/// A `'` in a shell word ends it.
+priv fn quoted(b: [u8]) -> str { "'${std.text.replace(std.text.from_utf8_lossy(b), "'", "'\\''")}'" }
+
+fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+    let body = v.lives[k].s.body().to_vec()
+    let .Some((ch, m)) = native.ChannelMsg.decode(.Client, body) else { return }
+    let at = v.lives[k].tasks.find_index({ t => t.ch == ch })
+    match m {
+        .OpenSession { window, mode, command, pty, env } => {
+            if v.misbehave(k, ch, now) { return }
+            let t = Task { ch, input: std.bytes.Bytes.new(), credit: window.to_u64(), terminal: pty is .Some(_) }
+            let line = ""
+            let at: u64 = 0
+            for _ in 0..env.n { if env.env(mut at) is .Some((name, value)) { line = "${line}export ${std.text.from_utf8_lossy(name)}=${quoted(value)}; " } }
+            if pty is .Some(p) { line = "${line}export TERM=${quoted(p.term)}; " }
+            line = "$line${if mode == 1 { "exec sh" } else { std.text.from_utf8_lossy(command) }}"
+            let fds: [i32; 3] = [-1i32; 3]
+            let (cols, rows): (u32, u32) = match pty { .Some(p) => (p.cols.to_u32(), p.rows.to_u32()), .None => (0, 0) }
+            t.pid = ssh2drive.os.Os.spawn(std.bytes.of_str(line), if t.terminal { 1 } else { 0 }, cols, rows, mut fds)
+            t.fds = fds
+            v.lives[k].tasks.push(move t)
+            let _ = v.lives[k].s.send(ch, .OpenOk { window: WINDOW })
+        }
+        .OpenTcp { window, port, .. } => {
+            let fd = ssh2drive.os.Os.connect(port.to_u32())
+            if fd < 0 { let _ = v.lives[k].s.send(ch, .OpenFail { reason: 2, text: "nobody\x1b[2J there" }); return }
+            v.lives[k].tasks.push(Task { ch, fds: [fd, ssh2drive.os.Os.dup(fd), -1], input: std.bytes.Bytes.new(), credit: window.to_u64() })
+            let _ = v.lives[k].s.send(ch, .OpenOk { window: WINDOW })
+        }
+        _ => {
+            let .Some(i) = at else { return }
+            match m {
+                .Data { bytes, .. } => v.lives[k].tasks[i].input.push_bytes(bytes),
+                .Window { add } => { v.lives[k].tasks[i].credit += add.to_u64() }
+                .Eof => { v.lives[k].tasks[i].input_over = true }
+                .Resize { cols, rows, .. } => ssh2drive.os.Os.size(v.lives[k].tasks[i].fds[1], cols.to_u32(), rows.to_u32()),
+                .Close => {
+                    let t = v.lives[k].tasks[i].clone()
+                    if t.pid > 0 { ssh2drive.os.Os.kill(t.pid, 1) }
+                    for fd in t.fds { bssh.os.Os.close(fd) }
+                    if !t.said_eof { let _ = v.lives[k].s.send(ch, .Close) }
+                    v.lives[k].tasks[i].done = true
+                }
+                _ => {}
+            }
+        }
+    }
+}
+/// What a hostile or broken server does instead of opening a session. True if it did.
+fn Srv.misbehave(mut v: Srv, k: u64, ch: u32, now: u64) -> bool needs { crypto.Sys } {
+    let s: view str = v.setup.bad
+    let ok = native.ChannelMsg.OpenOk { window: WINDOW }
+    let big = Vec.filled<u8>(32768, 'x')
+    match s {
+        "refuse" => { let _ = v.lives[k].s.send(ch, .OpenFail { reason: 1, text: "no\x1b[2J" }) }
+        "early" => { let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "before the answer" }) }
+        "other" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch + 7, .Data { stderr: false, bytes: "for nobody" }) }
+        "flood" => { let _ = v.lives[k].s.send(ch, ok); for _ in 0..65u32 { let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: big }) } }
+        "window" => { let _ = v.lives[k].s.send(ch, ok); for _ in 0..3u32 { let _ = v.lives[k].s.send(ch, .Window { add: 0x7fff_ffff }) } }
+        "after" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, .Eof); let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "after the end" }) }
+        "twice" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, ok) }
+        "signal" => {
+            let _ = v.lives[k].s.send(ch, ok)
+            let _ = v.lives[k].s.send(ch, .Exit { signalled: true, status: 0, signal: "KILL", core: false, text: "text\x1b[2J" })
+            let _ = v.lives[k].s.send(ch, .Close)
+        }
+        "gap" => {
+            let _ = v.lives[k].s.send(ch, ok)
+            let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "one\n" })
+            let _ = v.lives[k].s.send(ch, .Gap { lost: 12345 })
+            let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "three\n" })
+            let _ = v.lives[k].s.send(ch, .Exit { signalled: false, status: 4, signal: "", core: false, text: "" })
+            let _ = v.lives[k].s.send(ch, .Close)
+        }
+        "kill" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "one\n" }); v.lives[k].s.end(now, .AdminKill) }
+        _ => { return false }
+    }
+    true
+}
+
+/// Moves data between the channel and what is behind it.
+priv fn work(mut s: native.session.ServerSession, mut t: Task) needs { bssh.os.Os, ssh2drive.os.Os } {
+    if t.done || t.said_eof { return }
+    if t.fds[0] >= 0 {
+        let n: u64 = 0
+        while t.input.len() > 0 {
+            let r = ssh2drive.os.Os.write(t.fds[0], t.input.view_range(0, t.input.len()))
+            if r == -1 { break }
+            if r < 0 { bssh.os.Os.close(t.fds[0]); t.fds[0] = -1; break }
+            t.input.consume(r.to_u64())
+            n += r.to_u64()
+        }
+        if n > 0 { let _ = s.send(t.ch, .Window { add: n.to_u32() }) }
+        if t.input_over && t.input.len() == 0 && !t.terminal && t.fds[0] >= 0 {
+            if t.pid == 0 { bssh.os.Os.shut(t.fds[0]) }
+            bssh.os.Os.close(t.fds[0])
+            t.fds[0] = -1
+        }
+    } else if t.input.len() > 0 {
+        let _ = s.send(t.ch, .Window { add: t.input.len().to_u32() })
+        t.input.clear()
+    }
+    let buf = Vec.filled<u8>(32768, 0)
+    for which in 1u64..3 {
+        while t.fds[which] >= 0 {
+            let most = std.num.min(std.num.min(t.credit, s.send_room()), buf.len())
+            if most == 0 { return }
+            let n = ssh2drive.os.Os.read(t.fds[which], mut buf.slice_mut(0, most))
+            if n == -1 { break }
+            if n <= 0 { bssh.os.Os.close(t.fds[which]); t.fds[which] = -1; break }
+            if !s.send(t.ch, .Data { stderr: which == 2, bytes: buf.view_range(0, n.to_u64()) }) { bssh.os.Os.end_output(2) }
+            t.credit -= n.to_u64()
+        }
+    }
+    if t.fds[1] >= 0 || t.fds[2] >= 0 { return }
+    if t.pid > 0 && !t.said_exit {
+        let st = ssh2drive.os.Os.wait(t.pid)
+        if st < 0 { return }
+        let signal = match st - 256 { 1 => "HUP", 2 => "INT", 9 => "KILL", 15 => "TERM", _ => "ABRT" }
+        if !s.send(t.ch, .Exit { signalled: st >= 256, status: if st < 256 { st.to_u32() } else { 0 }, signal: if st >= 256 { signal } else { "" }, core: false, text: "" }) { return }
+        t.said_exit = true
+        t.pid = -1
+    }
+    if t.pid == 0 && !(t.input_over && t.fds[0] < 0) { return }
+    // The rest is over with the client's answer.
+    if s.send(t.ch, .Eof) && s.send(t.ch, .Close) { t.said_eof = true }
+}
+
+fn Srv.wait(mut v: Srv, listener: i32) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+    let now = bssh.os.Os.now()
+    let fds: Vec<i32> = [listener]
+    let events: Vec<i32> = [bssh.os.READ]
+    let end = now + 1000
+    for i in 0..v.peers.len_linear() {
+        fds.push(v.peers[i].fd)
+        let (reads, writes) = match v.peers[i].holder {
+            .Conn => (v.peers[i].conn.room().len() > 0, v.peers[i].conn.output().len() > 0),
+            .Session(id) => if v.life(id) is .Some(k) { (v.lives[k].s.room().len() > 0, v.lives[k].s.output().len() > 0) } else { (false, false) },
+            .Leaving => (false, v.peers[i].tail.len() > 0),
+        }
+        events.push((if reads { bssh.os.READ } else { 0 }) | (if writes { bssh.os.WRITE } else { 0 }))
+        if v.peers[i].holder == .Leaving && v.peers[i].tail.len() == 0 { end = now }
+        if v.peers[i].conn.deadline() is .Some(t) { if v.peers[i].holder == .Conn { end = std.num.min(end, t) } }
+    }
+    for k in 0..v.lives.len_linear() {
+        if v.lives[k].s.deadline() is .Some(t) { end = std.num.min(end, t) }
+        for t in v.lives[k].tasks {
+            if t.said_eof { continue }
+            if t.fds[0] >= 0 && t.input.len() > 0 { fds.push(t.fds[0]); events.push(bssh.os.WRITE) }
+            for w in 1u64..3 { if t.fds[w] >= 0 && t.credit > 0 && v.lives[k].s.send_room() > 0 { fds.push(t.fds[w]); events.push(bssh.os.READ) } }
+            // A process that has closed its output is about to end.
+            if t.pid > 0 && t.fds[1] < 0 && t.fds[2] < 0 { end = std.num.min(end, now + 5) }
+        }
+    }
+    bssh.os.Os.poll(fds, mut events, (end - std.num.min(end, now)).to_i32() + 1)
+    let time = bssh.os.Os.now()
+    if events[0] != 0 {
+        let fd = ssh2drive.os.Os.accept(listener)
+        if fd >= 0 { v.peers.push_linear(Peer { fd, conn: native.ServerConn.new(v.config, time), holder: .Conn, ticket: .None, tail: std.bytes.Bytes.new(), until: 0 }) }
+    }
+    for i in 0..v.peers.len_linear() { if v.peers[i].holder == .Conn { v.peers[i].conn.tick(time) } }
+    for k in 0..v.lives.len_linear() { v.lives[k].s.tick(time) }
+}
+
+priv fn value(args: Vec<str>, name: str) -> str {
+    for a in args { if a.starts_with("$name=") { return a[name.len() + 1..a.len()].clone() } }
+    ""
+}
+fn setup_from(args: Vec<str>) -> Setup needs { std.sys.Fs } {
+    let lines = std.text.split(std.sys.Fs.read_text(args[0]) ?? "", "\n")
+    let authorized: Vec<Vec<u8>> = []
+    for l in lines {
+        let words = std.text.split(l, " ")
+        if words.len() < 2 { continue }
+        if (try keys.UserKey.from_text(std.bytes.of_str(words[0]), std.bytes.of_str(words[1]))) is .Ok(k) { authorized.push(k.blob().to_vec()) }
+    }
+    Setup {
+        authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
+        replay: std.text.parse_u64(value(args, "replay")) ?? 1048576, failed: std.text.parse_u64(value(args, "failed")) ?? 0,
+    }
+}

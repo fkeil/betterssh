@@ -1,0 +1,289 @@
+/// A server with bssh's own protocol behind the interface of [[Engine]].
+namespace bssh
+
+linear struct Native {
+    client: native.Client
+    channels: bssh.plan.Channels
+    user: str
+    /// What the engine did not say itself.
+    events: std.VecDeque<Event>
+    /// See [[Engine.is_stirred]].
+    stirred: bool
+    /// The server speaks ordinary SSH only.
+    is_foreign: bool
+    /// What the user's algorithm lists leave nothing of.
+    lacking: str
+    /// Somebody has to be asked about the host key.
+    asks: bool
+    session: u32
+    /// The last message of the login did not go out. If the connection is not over, that is a fault here.
+    unsaid: bool
+    detaching: bool
+    logged_in: bool
+}
+
+priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Native needs { bssh.os.Os, crypto.Sys } {
+    let offers = bssh.plan.native_offers(algorithms, s.algorithms.host_keys)
+    let lacking = if offers.hostkey_algs.len() == 0 { "host key type" } else if offers.suites.len() == 0 { "cipher" } else if offers.groups.len() == 0 { "key exchange method" } else { "" }
+    let time = now()
+    // Without something to offer the first message cannot be built, and this may still be an ordinary server.
+    let config = native.ClientConfig.default(if lacking.len() > 0 && mode is .Auto { .. } { .Auto { cached: false } } else { mode }, time ^ (bssh.os.Os.uid().to_u64() << 32))
+    config.offers = offers
+    let c = Native {
+        client: native.Client.new(move config, time), channels: bssh.plan.Channels.new(), user: s.user.clone(), events: std.VecDeque.new<Event>(), stirred: true,
+        is_foreign: false, lacking: lacking.clone(), asks: false, session: 0, unsaid: false, detaching: false, logged_in: false,
+    }
+    // The caller has made the first connection already.
+    let _ = c.client.next(time)
+    c.client.connected(1, time)
+    move c
+}
+fn Native.close(move c: Native) needs { crypto.Sys } {
+    let Native { client, .. } = move c
+    client.close()
+}
+
+fn Native.feed(mut c: Native, id: u32, bytes: [u8]) -> u64 {
+    let room = c.client.room(id)
+    let n = std.num.min(room.len(), bytes.len())
+    let _ = std.slice.copy_bytes(mut room[0..n], bytes[0..n])
+    c.client.filled(id, n)
+    n
+}
+/// The bytes of a [[Event.Data]].
+fn Native.data(c: Native) -> [u8] from { c } {
+    if native.ChannelMsg.decode(.Server, c.client.body()) is .Some((_, .Data { bytes, .. })) { return bytes }
+    ""
+}
+
+fn Native.next(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    c.speak()
+    while true {
+        if c.events.pop_front() is .Some(e) { return .Some(move e) }
+        let .Some(got) = c.client.next(now()) else { if c.unsaid { fail wrong("internal error (login)") }; break }
+        let event: Option<Event> = match got {
+            .Connect { id } => .Some(Event.Dial(id)),
+            .Hangup { id } => .Some(Event.HangUp(id)),
+            .Ssh2 { .. } => { c.is_foreign = true; return .None }
+            .HostKey => {
+                let key = keys.PublicKey.from_blob(c.client.host_key()) catch { e => { c.client.host_answer(now(), .Refused); fail wrong("$name has a host key that bssh cannot read ($e)") } }
+                .Some(Event.HostKey(key))
+            }
+            .Ready { session_lost } => .Some(if session_lost { Event.SessionLost } else { Event.LoginReady }),
+            .Auth => c.hears(name)?,
+            // The rest answers what this client does not ask.
+            .Session => .None,
+            .Channel => c.takes(name)?,
+            .Reconnecting { stolen } => .Some(Event.Reconnecting { stolen }),
+            .OtherHost => .Some(Event.OtherHost),
+            .Resumed => .Some(Event.Resumed),
+            .Ended { why } => .Some(c.ended(why, name)?),
+        }
+        // An answer may have to go out before the next message is looked at.
+        c.speak()
+        if move event is .Some(e) { return .Some(move e) }
+    }
+    c.stirred = false
+    .None
+}
+
+/// Why the connection is over, unless that is no fault.
+fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.plan.Wrong } {
+    if c.detaching && why is .Closed { code: .Detached } | .Lost { .. } { return .Detached }
+    if why == .HostUnknown { return .HostProven }
+    let said = bssh.plan.harmless_line(c.client.last_words(), MAX_LINE)
+    let more = if said.len() > 0 { ": $said" } else { "" }
+    match why {
+        .Closed { code } => fail closed(code, name, more),
+        .Hint { code } => fail passing("$name refused the connection: ${bssh.plan.reason_of(code)}. This answer could be anybody's, as it came before the connection was secure"),
+        .Lost { maybe_started: true } => fail wrong("Connection to $name was lost, and nobody can tell whether the command was started there. Look before you repeat it"),
+        .Lost { .. } => fail passing("Connection closed by $name"),
+        .NotNative => fail wrong("$name does not speak SSH-2"),
+        .HandshakeFailed => {
+            if c.lacking.len() > 0 { fail wrong("Unable to negotiate with $name: no matching ${c.lacking} found for bssh's own protocol") }
+            fail passing("The secure connection to $name could not be made. bssh does not go on with ordinary SSH by itself, because $name offers bssh's own protocol")
+        }
+        .HostRefused => fail wrong("Host key verification failed."),
+        .SessionGone => fail wrong("Connection to $name was lost, and the server does not let this client back into the session"),
+        .Expired => fail wrong("Connection to $name was lost for so long that the server has ended the session"),
+        .HostUnknown => .HostProven,
+    }
+}
+priv fn closed(code: native.Code, name: str, more: str) -> bssh.plan.Wrong {
+    match code {
+        .Normal => passing("Connection closed by $name$more"),
+        .Busy => passing("$name is busy: try again later$more"),
+        .AuthLimit => wrong("Received disconnect from $name: Too many authentication failures"),
+        .ServerShutdown => passing("$name was shut down, and the session with it$more"),
+        .TakenOver => wrong("The session on $name goes on in another client$more"),
+        _ => wrong("Connection to $name ended: ${bssh.plan.reason_of(code)}$more"),
+    }
+}
+
+/// Hands the engine what the channels have to say.
+fn Native.speak(mut c: Native) {
+    while c.channels.notice() is .Some(n) {
+        let sent = match n.1 {
+            .Tcp { host, port, from, from_port } => c.client.send(n.0, .OpenTcp { window: bssh.plan.WINDOW, host, port, origin_host: from, origin_port: from_port }),
+            .Window(add) => c.client.send(n.0, .Window { add }),
+            .Eof => c.client.send(n.0, .Eof),
+            .Close => c.client.send(n.0, .Close),
+            .Resize(s) => c.client.send(n.0, .Resize { cols: small(s.cols), rows: small(s.rows), xpixel: small(s.width), ypixel: small(s.height) }),
+        }
+        // Until the server has taken more of what waits already.
+        if !sent { c.channels.unsaid(move n); return }
+    }
+}
+priv fn small(n: u32) -> u16 { std.num.min(n, 65535).to_u16() }
+
+/// A message about a channel.
+fn Native.takes(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let .Some((ch, m)) = native.ChannelMsg.decode(.Server, c.client.body()) else { return .None }
+    let news = c.channels.take(ch, m) catch {
+        bssh.plan.Foul { .. } => {
+            c.client.leave(now(), .ProtocolError)
+            fail wrong("Connection to $name: the server broke the rules of the protocol")
+        }
+    }
+    let .Some(n) = move news else { return .None }
+    .Some(match n {
+        .Opened(id) => if id == c.session { Event.Started } else { Event.Opened(id) },
+        .Refused { ch: id, reason, text } => .Refused { ch: id, why: refusal(reason.to_u32(), text) },
+        .Data { ch: id, stderr } => .Data { ch: id, stderr },
+        .Gap(lost) => .Gap(lost),
+        .Exited(code) => .Exited(code),
+        .Killed(signal) => .Killed(bssh.plan.harmless_line(signal, 64)),
+        .Eof(id) => .Eof(id),
+        .Closed(id) => .Closed(id),
+    })
+}
+
+// The login.
+
+/// The answer to a step of the login.
+fn Native.hears(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let .Some(m) = native.AuthMsg.decode(c.client.body()) else { return .None }
+    let event: Event = match m {
+        .KeyOk { .. } => .KeyWelcome,
+        .MethodsReply { methods } => .LoginFailed { partial: false, methods: methods_of(methods), why: "" },
+        .Failure { reason: 2, .. } => .PasswordExpired,
+        .Failure { methods, reason, .. } => .LoginFailed { partial: false, methods: methods_of(methods), why: match reason {
+            1 => "$name has seen too many failed logins and lets nobody try for a while.",
+            3 => "The password was not changed.",
+            4 => "$name wants a second factor for this account, and none is set up. This version of bssh cannot do that.",
+            _ => "",
+        } },
+        .Prompt { text, n, prompts } => .Questions(Dialog {
+            name: "", instruction: bssh.plan.harmless(text, MAX_BANNER),
+            prompts: [Prompt { text: "${std.text.trim_end(bssh.plan.harmless(p.label, MAX_LINE))} ", echo: p.echo } for p in prompts[0..n.to_u64()]],
+        }),
+        .Success { grant } => {
+            if grant.flags & native.LOGIN_ENROL_ONLY != 0 { fail wrong("$name lets this account do nothing before a second factor is set up. This version of bssh cannot do that.") }
+            c.logged_in = true
+            .LoggedIn
+        }
+        _ => { return .None }
+    }
+    .Some(move event)
+}
+priv fn methods_of(bits: u8) -> ssh2.Methods { ssh2.Methods { publickey: bits & 1 != 0, password: bits & 2 != 0 } }
+
+fn Native.host_answer(mut c: Native, a: Answer) needs { bssh.os.Os, crypto.Sys } {
+    c.stirred = true
+    c.client.host_answer(now(), match a { .Yes => .Known, .Unknown => .Unknown, .No => .Refused })
+}
+/// With a key there is no need to ask first which methods the server has: its answer to the key says it.
+fn Native.login_start(mut c: Native, keys: bool) needs { bssh.os.Os, crypto.Sys } {
+    if keys { c.events.push_back(.LoginFailed { partial: false, methods: methods_of(3), why: "" }) } else { c.say_auth(.Methods) }
+}
+fn Native.say_auth(mut c: Native, m: native.AuthMsg) needs { bssh.os.Os, crypto.Sys } {
+    c.stirred = true
+    c.unsaid = !c.client.send_auth(now(), m)
+}
+/// Without a signature it only asks whether the key would do.
+fn Native.send_key(mut c: Native, alg: keys.UserAlg, blob: [u8], signature: Option<[u8]>) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if blob.len() + (signature ?? "").len() > 3500 { fail wrong("the key is too long for bssh's own protocol") }
+    let user = c.user.clone()
+    c.say_auth(.Request { ask: native.AuthRequest { user, sig_alg: alg.name(), pubkey: blob, signature } })
+}
+/// Protocol.md section 5.3.
+fn Native.key_message(c: Native, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    let id = c.client.session_id()
+    keys.push_string(mut m, id)
+    m.push(50)
+    keys.push_string(mut m, c.user)
+    keys.push_string(mut m, "ssh-connection")
+    keys.push_string(mut m, "publickey-hostbound-v00@openssh.com")
+    m.push(1)
+    keys.push_string(mut m, alg.name())
+    keys.push_string(mut m, blob)
+    keys.push_string(mut m, c.client.host_key())
+    m
+}
+/// Protocol.md section 5.4: the same message as for ordinary SSH, with this protocol's session id.
+fn Native.agent_binding(c: Native) -> Vec<u8> {
+    let m: Vec<u8> = [27]
+    let id = c.client.session_id()
+    keys.push_string(mut m, "session-bind@openssh.com")
+    keys.push_string(mut m, c.client.host_key())
+    keys.push_string(mut m, id)
+    keys.push_string(mut m, c.client.host_signature())
+    m.push(0)
+    m
+}
+fn Native.login_password(mut c: Native, password: [u8]) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if password.len() > 512 { fail wrong("the password is too long: 512 bytes are the limit") }
+    let user = c.user.clone()
+    c.say_auth(.Password { user, password })
+}
+fn Native.answer(mut c: Native, given: Vec<Vec<u8>>) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let answers: [[u8]; 4] = [""; 4]
+    if given.any({ a => a.len() > 512 }) { fail wrong("the answer is too long: 512 bytes are the limit") }
+    for i in 0..std.num.min(given.len(), 4) { answers[i] = given[i].view_of() }
+    c.say_auth(.Answer { n: given.len().to_u8(), answers })
+}
+
+// Channels.
+
+fn Native.open_session(mut c: Native, w: Wanted) -> u32 fails { bssh.plan.Wrong } {
+    let (mode, command): (u8, [u8]) = match w.program { .Command(b) => (2, b.view_of()), .Subsystem(s) => (3, std.bytes.of_str(s)), _ => (1, b"") }
+    let raw: Vec<u8> = []
+    let n: u8 = 0
+    for v in w.env { if n < 255 && native.push_env(mut raw, v.0, v.1) { n += 1 } }
+    let pty: Option<native.Pty> = match w.screen {
+        .Some(s) => .Some(native.Pty { term: s.term, cols: small(s.size.cols), rows: small(s.size.rows), xpixel: small(s.size.width), ypixel: small(s.size.height), modes: s.modes }),
+        .None => .None,
+    }
+    c.session = c.channels.add(true)
+    c.stirred = true
+    if !c.client.send(c.session, .OpenSession { window: bssh.plan.WINDOW, mode, command, pty, env: native.List { n, raw } }) {
+        fail wrong("the command and the variables are too long for bssh's own protocol: ${command.len() + raw.len()} bytes, and 32000 are the limit")
+    }
+    c.session
+}
+fn Native.open_tcp(mut c: Native, host: str, port: u16, from: str, from_port: u16) -> u32 {
+    c.stirred = true
+    c.channels.add_tcp(host, port, from, from_port)
+}
+fn Native.resize(mut c: Native, ch: u32, size: ssh2.Size) { c.stirred = true; c.channels.resize(ch, size) }
+fn Native.room(c: Native, ch: u32) -> u64 { if c.detaching { 0 } else { std.num.min(c.channels.room(ch), c.client.send_room()) } }
+fn Native.send(mut c: Native, ch: u32, bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.min(c.room(ch), bytes.len() - at)
+        if n == 0 || !c.client.send(ch, .Data { stderr: false, bytes: bytes[at..at + n] }) { break }
+        c.channels.sent(ch, n)
+        at += n
+    }
+    if at > 0 { c.stirred = true }
+    at
+}
+fn Native.consumed(mut c: Native, ch: u32, n: u64) { c.channels.consumed(ch, n); c.stirred = true }
+fn Native.send_eof(mut c: Native, ch: u32) { c.channels.end(ch); c.stirred = true }
+fn Native.close_channel(mut c: Native, ch: u32) { c.channels.close(ch); c.stirred = true }
+fn Native.detach(mut c: Native) needs { bssh.os.Os, crypto.Sys } {
+    c.stirred = true
+    if c.client.send_session(now(), .Detach) { c.detaching = true }
+}
+fn Native.survives(c: Native) -> bool { c.logged_in && !c.detaching && c.channels.len() > 0 && c.client.grant().resume_timeout > 0 }

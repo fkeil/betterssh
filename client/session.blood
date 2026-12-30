@@ -28,16 +28,21 @@ struct Session {
     closed: bool
     /// 255 until the server says something else.
     code: u8
+    /// Whether to say in the terminal that the server does not answer, and the seconds that are there now.
+    tells: bool
+    told: Option<u64>
 }
 
 /// So many events at a time.
 priv const TURN: u64 = 64
+/// A pause that nobody notices is not worth a word.
+priv const NOTICED: u64 = 3000
 /// So much may be typed while the server takes nothing.
 priv const TYPED: u64 = 65536
 
 /// Runs until the session and all forwarded connections are over. Returns the exit status.
 priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan.Program>, terminal: bool) -> u8
-    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let f = Forwards { listeners: [], pipes: [] }
     defer f.close()
@@ -52,13 +57,14 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         host: s.host.clone(), ch: 0, program: program.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), typed: new_queue(),
         reading: false, ended: false, out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), err_fd: bssh.os.Os.output(2), running: false, ends: false,
         closing: false, closed: false, code: 255,
+        tells: terminal && bssh.os.Os.is_terminal(2) != 0 && !((std.sys.Env.var("TERM") ?? "dumb") is "dumb" | ""), told: .None,
     }
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
     defer bssh.os.Os.restore()
     match program {
         .Some(.Through { host, port }) => { x.ch = w.hops[w.last()].engine.open_tcp(host, port, "127.0.0.1", 65535)? }
-        .Some(_) => { x.ch = w.hops[w.last()].engine.open_session()? }
+        .Some(p) => x.begin(mut w, s, p)?,
         .None => {}
     }
     let done = try x.loop_until_over(mut w, mut f, s)
@@ -77,7 +83,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
 }
 
 fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Settings)
-    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Net, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     while true {
         // Not until there are no more: output without end must not keep the keyboard waiting.
@@ -95,7 +101,8 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
             if x.out.len() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
-        w.wait(fds, mut events, if more { .Some(0) } else { f.patience() })?
+        let next = sooner(f.patience(), x.tell_silence(mut w)?)
+        w.wait(fds, mut events, if more { .Some(0) } else { next })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
         if x.terminal && x.talks() && bssh.os.Os.resized() != 0 { if window() is .Some(size) { w.hops[i].engine.resize(x.ch, size)? } }
         if events[0] != 0 { if !x.read_in(mut w)? { return } }
@@ -109,22 +116,19 @@ priv fn window() -> Option<ssh2.Size> needs { bssh.os.Os } {
 }
 
 fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Settings, e: Event)
-    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong }
 {
     let mine = x.program is .Some(_) && !x.closed
     let i = w.last()
     match e {
-        .Opened(ch) if mine && ch == x.ch => x.start(mut w, s)?,
+        .Opened(ch) if mine && ch == x.ch => x.run(mut w, s)?,
         .Refused { ch, why } if mine && ch == x.ch => {
             if x.program is .Some(.Through { .. }) { info("open failed: $why"); fail wrong("stdio forwarding failed") }
             fail wrong("${x.host} refused a session: $why")
         }
-        .Reply { to, ok } => {
-            if to == .Pty {
-                if !ok { x.terminal = false; bssh.os.Os.restore(); info("PTY allocation request failed") }
-            } else if !ok { fail wrong("${x.host} refused to start ${if to == .Shell { "a shell" } else if to == .Exec { "the command" } else { "the subsystem" }}") }
-            else { x.run(mut w, s)? }
-        }
+        .NoTerminal => { x.terminal = false; bssh.os.Os.restore(); info("PTY allocation request failed") }
+        .Started => x.run(mut w, s)?,
+        .Gap(n) => info("$n bytes of output were lost: the server could not keep more while there was no connection"),
         .Data { ch, stderr } if mine && ch == x.ch => {
             if stderr { x.err.push(w.hops[i].engine.data()) } else { x.out.push(w.hops[i].engine.data()) }
             x.write_out(mut w)?
@@ -152,21 +156,47 @@ fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { crypto
     x.ended = x.ended || s.no_input
     x.pass_on(mut w)?
 }
-fn Session.start(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.os.Os, crypto.Sys, std.sys.Env } fails { bssh.plan.Wrong } {
-    if x.program is .Some(.Through { .. }) { x.run(mut w, s)?; return }
-    let i = w.last()
+/// Opens the session and says what runs in it.
+fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan.Program) needs { bssh.os.Os, crypto.Sys, std.sys.Env } fails { bssh.plan.Wrong } {
+    let screen: Option<Screen> = .None
     if x.terminal {
         let modes: [u8; 1024] = [0u8; 1024]
         let n = std.num.max(bssh.os.Os.modes(0, mut modes), 0).to_u64()
-        let term = bssh.plan.terminal_name(s, std.sys.Env.var("TERM"))
         // An empty list is a single 0.
-        w.hops[i].engine.ask_terminal(x.ch, term, window() ?? ssh2.Size { cols: 0, rows: 0 }, modes[0..std.num.max(n, 1)])?
-        // Fails without a terminal, for `-tt`. From here on Ctrl-C is a key like any other, so the escape keys have to work.
-        if bssh.os.Os.raw(0) == 0 { x.reading = !s.no_input }
+        screen = .Some(Screen { term: bssh.plan.terminal_name(s, std.sys.Env.var("TERM")), size: window() ?? ssh2.Size { cols: 0, rows: 0 }, modes: modes[0..std.num.max(n, 1)].to_vec() })
     }
     let here = [(std.text.from_utf8_lossy(v.key.view_of()), v.value.view_of().to_vec()) for v in std.sys.Env.vars_bytes()]
-    for v in bssh.plan.variables(s, here) { w.hops[i].engine.set_env(x.ch, v.0, v.1)? }
-    if x.program is .Some(p) { w.hops[i].engine.start(x.ch, p)? }
+    x.ch = w.hops[w.last()].engine.open_session(Wanted { program: p.clone(), screen: move screen, env: bssh.plan.variables(s, here) })?
+    // Fails without a terminal, for `-tt`. From here on Ctrl-C is a key like any other, so the escape keys have to work.
+    if x.terminal && bssh.os.Os.raw(0) == 0 { x.reading = !s.no_input }
+}
+/// Says in the first line of the terminal that the server does not answer, and takes that away again. Returns when to look the next time.
+fn Session.tell_silence(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if !x.tells { return .None }
+    let time = now()
+    let silent = time - (w.silent_since() ?? time)
+    if silent >= NOTICED && x.terminal && !x.closed {
+        let next: Option<u64> = .Some(1000 - silent % 1000)
+        // Not into the middle of something.
+        if x.out.len() > 0 || x.told == .Some(silent / 1000) { return next }
+        x.told = .Some(silent / 1000)
+        let n: [u32; 4] = [0u32; 4]
+        let width = if bssh.os.Os.size(0, mut n) == 0 { n[0].to_u64() } else { 80 }
+        // Saves the cursor, goes to the top, clears that line, and comes back.
+        put(x.err_fd, "\x1b7\x1b[1;1H\x1b[0;7m\x1b[2K${bssh.plan.silence_line(x.host, silent / 1000, x.escape, width)}\x1b[0m\x1b8")
+        return next
+    }
+    if x.told is .Some(_) {
+        x.told = .None
+        put(x.err_fd, "\x1b7\x1b[1;1H\x1b[0m\x1b[2K\x1b8")
+        // Another size makes a program that fills the screen paint it again.
+        if x.talks() && x.terminal { if window() is .Some(size) {
+            let i = w.last()
+            w.hops[i].engine.resize(x.ch, ssh2.Size { cols: size.cols, rows: std.num.max(size.rows, 2) - 1, width: size.width, height: size.height })?
+            w.hops[i].engine.resize(x.ch, size)?
+        } }
+    }
+    if silent > 0 { .Some(NOTICED - std.num.min(silent, NOTICED)) } else { .None }
 }
 
 /// Writes what stdout and stderr take. The server may send as much again.
@@ -214,7 +244,10 @@ fn Session.read_in(mut x: Session, mut w: Way) -> bool needs { bssh.os.Os, crypt
     let at: u64 = 0
     while at < got.len() {
         match x.escapes.read(got.bytes(), mut at, mut x.typed.b) {
-            .Some(.Disconnect) => { return false }
+            .Some(.Disconnect) => {
+                if w.silent_since() is .Some(_) { say_here(x, "${x.host} cannot be told that this is the end. The session there goes on until the server gives it up.") }
+                return false
+            }
             .Some(.Suspend) => { say_here(x, "[suspend bssh]"); bssh.os.Os.suspend() }
             .Some(.Help) => say_here(x, bssh.plan.escape_help(x.escape ?? 0)),
             .Some(.Missing(c)) => say_here(x, bssh.plan.escape_missing(x.escape ?? 0, c)),
