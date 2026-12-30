@@ -5,6 +5,7 @@ It needs `bssh-ksm` beside bssh (ksm/build.sh) and Python's `cryptography`. keep
 known from the source code of its SDKs. The cases that are the same for every kind of vault are those of vault.py and saved.py."""
 import saved as sv, vault as v
 from saved import *
+import cockpit as page
 from keeper_server import HOST as REGION, Keeper, b64, sealed, unb64
 
 common = [v.passwords_and_api_keys, v.keys_go_into_a_vault, v.a_new_key_goes_into_a_vault, v.the_server_does_not_take_the_key, v.a_key_from_a_vault_and_a_second_factor, sv.keys_go_from_files_into_a_vault,
@@ -511,6 +512,34 @@ def the_answer_to_a_saving_gets_lost():
     s.trick("create_secret", other, 1)
     t = piped(home, DB, "save", "password", "two", "--to", "lab", "--target", "anna@web2", "--stdin")
     s.unlock(t, "lab").expect("still in the vault, as ksm://lab/").expect("gives back something else than what was saved").end(1)
+
+
+# --- the list of hosts ---
+
+
+@case
+def the_page_of_the_vaults():
+    """cli.md section 13: Ctrl+A, a test, an import and a removal, as with any other vault."""
+    s = keeper()
+    home = page.home_with(book="version = 1\n")
+    homes[home] = s.env()
+    (home / ".ssh/work").write_text(new_key("page").read_text())
+    (home / ".ssh/work").chmod(0o600)
+    w = page.in_vaults(page.Window(home).in_list().see("Tab Vaults: none").key(page.TAB))
+    w.key("\x01").in_session().see("bssh: bssh vault add").expect("The number: ").send("4\r").expect("A short name for it: ").send("office\r").expect(TOKEN).send(f"{s.config}\r").expect("The number [1]: ").send("\r")
+    page.back_to_vaults(w, 'The vault "office" is registered.')
+    w.see("The vault office is registered.", "╭─ office ─", "Kind       Keeper", f"https://{REGION}", f"Folder     {s.folder}", "Favourite  no").whole().shot("vaults-keeper")
+    w.key("\r").in_session().see("bssh: bssh vault test office")
+    page.back_to_vaults(s.unlock(w, "office"), "office: the certificate, the login and reading are fine")
+    w.see("Tested     fine, just now")
+    page.in_vaults(w.key("f").see("bssh: bssh vault favourite office")).see("Favourite  yes: offered first for a new key")
+    w.key("\x07").in_session().see("bssh: bssh vault scan").expect("  2  work").expect(": ").send("2\r").expect("For which login is it?").expect(": ").send("me@box1\r").expect("another one").expect(": ").send("\r")
+    s.unlock(w.expect("The key: ssh-"), "office").expect("Name in the vault").expect(": ").send("\r").expect("came back from there as it was").expect("(yes/no): ").send("yes\r").expect("is deleted.")
+    page.back_to_vaults(w).see("1 more host of the list has a key or a password in a vault.", "box1")
+    equal((len(v.kept(s)), (home / ".ssh/work").exists()), (1, False))
+    w.key("\x12").in_session().see("bssh: bssh vault remove office").expect("(yes/no): ").send("yes\r")
+    page.back_to_vaults(w).see("The vault office is not registered any more.")
+    w.quit()
 
 
 if __name__ == "__main__":

@@ -465,6 +465,15 @@ test "the vaults: what the two files say about them, and bssh vault for everythi
         assert missing(picture(mut s, 120, 36), ["Key        in the vault lab", "Password   in the vault mine", "Shown only."]) == ""
         let _ = key(mut s, terminal.KEY_ESCAPE, 0)
 
+        // Keeper has a folder without a name that anybody here knows, and is a vault like the others.
+        let record = vault.base.ResourceId.parse("ksm://office/R-1_")?
+        assert Shelf.write("/own/hosts.toml", vault.base.with_key("", "deploy", "web1.example.lan", 2222, record)?)
+        assert Shelf.write("/own/vaults.toml", "version = 1\n[vault.office]\ntype = \"keeper\"\nurl = \"https://keepersecurity.eu\"\nfolder = \"AbC_-1\"\nlogin = \"keychain\"\n")
+        let _ = key(mut s, 'l', terminal.MOD_CTRL)
+        let _ = key(mut s, terminal.KEY_TAB, 0)
+        assert chosen_vault(s) == "office" && missing(picture(mut s, 120, 36), ["Kind       Keeper", "https://keepersecurity.eu", "Folder     AbC_-1", "in the keychain of this computer", "Has the key of 1 host of the list", "f Favourite", "Ctrl+R Remove"]) == ""
+        let _ = key(mut s, terminal.KEY_ESCAPE, 0)
+
         // No vault yet: what they are good for, and how one is added.
         assert Shelf.write("/own/vaults.toml", "")
         let _ = key(mut s, 'l', terminal.MOD_CTRL)
