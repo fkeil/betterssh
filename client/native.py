@@ -540,6 +540,43 @@ def forwards_through_cuts():
 
 
 @case
+def detach():
+    """The program goes on without the client. What was typed before goes first, also over a lost connection."""
+    net, own = Net(good), free_port()
+    home = home_for(net.port, plain)
+    done = home / "done"
+    t = Terminal(home, "-L", f"{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1").expect("$ ")
+    t.send("~?").expect("~d   - detach").send("\r")
+    with socket.create_connection(("127.0.0.1", own)) as s:
+        s.settimeout(10)
+        has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
+        t.send(f"sleep 1.5; stty size > {done}\r~d").expect("for up to 60 minutes. The forwarded connection ends. This version").expect("press ~d again")
+        equal(t.p.poll(), None)
+        t.send("~d").expect("Detached. The session on 127.0.0.1 goes on").end(0)
+        equal(s.recv(100), b"")
+    equal(done.exists(), False)
+    wait_for(lambda: done.exists() and done.read_text() == "30 100\n", "the program")
+    equal(len(net.count), 1, "connections")
+    # Without a connection it waits for the next one.
+    t = Terminal(home, "-p", net.port, "127.0.0.1").expect("$ ")
+    net.cut(closed=True)
+    second = home / "second"
+    t.send(f"echo $((6*7)) > {second}\r~d").expect("press ~d again").send("~decho no > {second}\r").expect("detaches as soon as 127.0.0.1 answers")
+    time.sleep(0.5)
+    net.open()
+    t.expect("Detached.", 20).end(0)
+    wait_for(second.exists, "what was typed before")
+    time.sleep(0.3)
+    equal(second.read_text(), "42\n")
+    # It is an ordinary key where nothing would go on.
+    for port in (plain, server("resume=0")):
+        (home / ".ssh/known_hosts").open("a").write(line_for(port))
+        t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty -echo; echo go; exec cat").expect("go\r\n").send("~?").expect("Supported escape sequences")
+        equal("detach" in t.out.decode(errors="replace"), False)
+        t.send("\r~dx\r").expect("~dx").send("~.").end(255)
+
+
+@case
 def only_forwards_and_a_cut():
     """With -N there is a session only as long as something is open."""
     for busy in (True, False):

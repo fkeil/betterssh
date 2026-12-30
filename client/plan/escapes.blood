@@ -2,7 +2,7 @@
 namespace bssh.plan
 
 @derive(Copy, Eq, Show)
-pub enum Press { Disconnect, Suspend, Help, Missing(u8) }
+pub enum Press { Disconnect, Suspend, Help, Detach, Missing(u8) }
 
 @derive(Copy)
 pub struct Escapes {
@@ -10,6 +10,8 @@ pub struct Escapes {
     priv at_start: bool = true
     /// The escape key was pressed and nothing after it yet.
     priv waits: bool = false
+    /// There is a session that can go on without bssh. Otherwise the key is no escape, as in OpenSSH.
+    pub detaches: bool = false
 }
 /// `.None`: every key goes to the server.
 pub fn Escapes.new(key: Option<u8>) -> Escapes { Escapes { key } }
@@ -27,6 +29,7 @@ pub fn Escapes.read(mut e: Escapes, typed: [u8], mut at: u64, mut out: std.bytes
                 '.' => { return .Some(.Disconnect) }
                 0x1a => { return .Some(.Suspend) }
                 '?' => { return .Some(.Help) }
+                'd' if e.detaches => { return .Some(.Detach) }
                 'B' | 'C' | 'R' | 'V' | 'v' | '#' | '&' => { return .Some(.Missing(c)) }
                 _ => { if c != key { out.push_byte(key) } }
             }
@@ -37,11 +40,12 @@ pub fn Escapes.read(mut e: Escapes, typed: [u8], mut at: u64, mut out: std.bytes
     .None
 }
 
-pub fn escape_help(key: u8) -> str {
+pub fn escape_help(key: u8, detaches: bool) -> str {
     let k = shown_key(key)
+    let more = if detaches { "\n ${k}d   - detach: the session goes on without bssh" } else { "" }
     """
     Supported escape sequences:
-     $k.   - terminate connection
+     $k.   - terminate connection$more
      $k^Z  - suspend bssh
      $k?   - this message
      $k$k   - send the escape character by typing it twice
@@ -50,3 +54,14 @@ pub fn escape_help(key: u8) -> str {
 }
 pub fn escape_missing(key: u8, c: u8) -> str { "${shown_key(key)}${shown_key(c)} is not available in bssh" }
 priv fn shown_key(c: u8) -> str { if c < ' ' { "^${std.text.from_utf8_lossy([c + 64])}" } else if c < 0x7f { std.text.from_utf8_lossy([c]) } else { "\\$c" } }
+
+/// Before the first time: there may be more to lose than it seems. `seconds`: how long the server keeps a session that nobody is in.
+pub fn detach_warning(host: str, key: u8, seconds: u32, forwards: u64) -> str {
+    let more = match forwards { 0 => "", 1 => " The forwarded connection ends.", n => " The $n forwarded connections end." }
+    "[${shown_key(key)}d leaves the session on $host running without bssh, for up to ${duration(seconds)}.$more This version of bssh cannot come back to it. To do it, press ${shown_key(key)}d again.]"
+}
+pub fn detached_line(host: str, seconds: u32) -> str { "Detached. The session on $host goes on without bssh, for up to ${duration(seconds)}." }
+priv fn duration(seconds: u32) -> str {
+    let (n, unit): (u32, str) = if seconds >= 172800 { (seconds / 86400, "days") } else if seconds >= 7200 { (seconds / 3600, "hours") } else if seconds >= 120 { (seconds / 60, "minutes") } else { (seconds, "seconds") }
+    "$n $unit"
+}

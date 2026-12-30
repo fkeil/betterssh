@@ -65,7 +65,10 @@ read after the host name, up to the command.
 | `-A` `-X` `-Y` `-R` `-D` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
 
 Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
-`~d` detaches and leaves the session running.
+`~d` detaches: the session goes on without bssh for as long as the server keeps it. bssh first says what that means, which
+forwarded connections end and that this version cannot come back to the session (`bssh attach` does not exist yet); `~d` once more
+does it, and the exit status is 0. Without a terminal, or where the server keeps no sessions, `~d` goes to the program like any other
+key, and `~?` does not list it.
 
 ## 4. ssh_config
 

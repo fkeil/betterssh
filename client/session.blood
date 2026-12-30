@@ -31,6 +31,20 @@ struct Session {
     /// Whether to say in the terminal that the server does not answer, and the seconds that are there now.
     tells: bool
     told: Option<u64>
+    detach: Detach
+}
+
+/// How far the user's wish to leave the session running has come.
+@derive(Copy, Eq, Show)
+enum Detach {
+    No,
+    /// What it means was said, and the next key does it.
+    Warned,
+    /// What was typed before that goes first. What is typed now goes nowhere.
+    Wanted,
+    /// The server knows.
+    Said,
+    Done,
 }
 
 /// So many events at a time.
@@ -57,7 +71,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         host: s.host.clone(), ch: 0, program: program.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), typed: new_queue(),
         reading: false, ended: false, out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), err_fd: bssh.os.Os.output(2), running: false, ends: false,
         closing: false, closed: false, code: 255,
-        tells: terminal && bssh.os.Os.is_terminal(2) != 0 && !((std.sys.Env.var("TERM") ?? "dumb") is "dumb" | ""), told: .None,
+        tells: terminal && bssh.os.Os.is_terminal(2) != 0 && !((std.sys.Env.var("TERM") ?? "dumb") is "dumb" | ""), told: .None, detach: .No,
     }
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
@@ -78,6 +92,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
             fail e
         }
     }
+    if x.detach == .Done { info(bssh.plan.detached_line(x.host, w.hops[w.last()].engine.keeps())); return 0 }
     if x.terminal { info("Connection to ${x.host} closed.") }
     x.code
 }
@@ -92,7 +107,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
             x.handle(mut w, mut f, s, e)?
         } else { true }
         x.write_out(mut w)?
-        if x.closed && f.pipes.len() == 0 { return }
+        if x.closed && (f.pipes.len() == 0 || x.detach == .Done) { return }
         x.pass_on(mut w)?
         let i = w.last()
         let fds: Vec<i32> = [0, x.out_fd, x.err_fd]
@@ -105,7 +120,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
         if x.terminal && x.talks() && bssh.os.Os.resized() != 0 { if window() is .Some(size) { w.hops[i].engine.resize(x.ch, size)? } }
-        if events[0] != 0 { if !x.read_in(mut w)? { return } }
+        if events[0] != 0 { if !x.read_in(mut w, f.pipes.len())? { return } }
         f.react(mut w, events, 3)?
     }
 }
@@ -138,6 +153,7 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
         // A program's end shows in its exit status; that of a connection has to reach whoever reads stdout.
         .Eof(ch) if mine && ch == x.ch => { if x.program is .Some(.Through { .. }) { x.ends = true; x.write_out(mut w)? } }
         .Closed(ch) if mine && ch == x.ch => { x.shut(); if x.program is .Some(.Through { .. }) { x.code = 0 } }
+        .Detached => { x.detach = .Done; x.shut() }
         other => f.handle(mut w, other)?,
     }
 }
@@ -150,9 +166,10 @@ fn Session.shut(mut x: Session) needs { bssh.os.Os } {
     if x.terminal { bssh.os.Os.restore() }
 }
 /// The other end is there: stdin goes to it.
-fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     x.running = true
     x.reading = !s.no_input
+    x.escapes.detaches = x.terminal && w.hops[w.last()].engine.keeps() > 0
     x.ended = x.ended || s.no_input
     x.pass_on(mut w)?
 }
@@ -233,8 +250,8 @@ fn Session.takes(x: Session, w: Way) -> u64 {
     if x.escape.is_some() { return TYPED - std.num.min(x.typed.len(), TYPED) }
     if x.typed.len() > 0 { 0 } else { std.num.min(w.hops[w.last()].engine.room(x.ch), TYPED) }
 }
-/// Reads stdin once. False if the user ends the connection.
-fn Session.read_in(mut x: Session, mut w: Way) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+/// Reads stdin once. False if the user ends the connection. `forwards`: how many forwarded connections there are.
+fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     // There was room when the wait began. New keys may have started since.
     let most = x.takes(w)
     if most == 0 { return true }
@@ -242,14 +259,24 @@ fn Session.read_in(mut x: Session, mut w: Way) -> bool needs { bssh.os.Os, crypt
     let .Some(n) = got.read_from(0, most) else { return true }
     if n <= 0 { x.reading = false; x.ended = true } else if x.terminal { w.hurry() }
     let at: u64 = 0
+    let nowhere = std.bytes.Bytes.new()
     while at < got.len() {
-        match x.escapes.read(got.bytes(), mut at, mut x.typed.b) {
+        let press = if x.detach is .Wanted | .Said { x.escapes.read(got.bytes(), mut at, mut nowhere) } else { x.escapes.read(got.bytes(), mut at, mut x.typed.b) }
+        match press {
             .Some(.Disconnect) => {
                 if w.silent_since() is .Some(_) { say_here(x, "${x.host} cannot be told that this is the end. The session there goes on until the server gives it up.") }
                 return false
             }
             .Some(.Suspend) => { say_here(x, "[suspend bssh]"); bssh.os.Os.suspend() }
-            .Some(.Help) => say_here(x, bssh.plan.escape_help(x.escape ?? 0)),
+            .Some(.Help) => say_here(x, bssh.plan.escape_help(x.escape ?? 0, x.escapes.detaches)),
+            .Some(.Detach) => match x.detach {
+                .No => { x.detach = .Warned; say_here(x, bssh.plan.detach_warning(x.host, x.escape ?? 0, w.hops[w.last()].engine.keeps(), forwards)) }
+                .Warned => {
+                    x.detach = .Wanted
+                    if w.silent_since() is .Some(_) { say_here(x, "[detaches as soon as ${x.host} answers]") }
+                }
+                _ => {}
+            },
             .Some(.Missing(c)) => say_here(x, bssh.plan.escape_missing(x.escape ?? 0, c)),
             .None => {}
         }
@@ -262,10 +289,11 @@ priv fn say_here(x: Session, text: str) needs { bssh.os.Os } {
     put(x.err_fd, "\r\n${std.text.replace(std.text.trim_end(text), "\n", "\r\n")}\r\n")
 }
 /// What was typed goes on, and after it the end.
-fn Session.pass_on(mut x: Session, mut w: Way) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.pass_on(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if x.closing || x.closed { x.typed = new_queue() }
     if !x.talks() { return }
     let i = w.last()
     if x.typed.len() > 0 { let n = w.hops[i].engine.send(x.ch, x.typed.bytes())?; x.typed.drop(n) }
+    if x.detach == .Wanted && x.typed.len() == 0 && w.hops[i].engine.detach() { x.detach = .Said }
     if x.ended && x.typed.len() == 0 { x.ended = false; w.hops[i].engine.send_eof(x.ch)? }
 }

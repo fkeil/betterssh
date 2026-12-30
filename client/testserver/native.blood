@@ -296,7 +296,8 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
         let id = v.lives[k].id
         match e {
             .Channel => v.on_channel(k, now),
-            .Session | .Created => {}
+            .Session => if native.SessionMsg.decode(v.lives[k].s.body()) is .Some(.Detach) { v.on_detach(k, now) },
+            .Created => {}
             .Detached | .Ended { .. } => {
                 for p in 0..v.peers.len_linear() { if v.peers[p].holder == .Session(id) { let rest = v.lives[k].s.output().to_vec(); v.leave(p, rest) } }
                 if e is .Ended { .. } { v.lives[k].over = true; return }
@@ -304,6 +305,14 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
             }
         }
     }
+}
+/// Protocol.md section 8.8.2: only terminals go on.
+fn Srv.on_detach(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
+    for t in v.lives[k].tasks { if !t.terminal { if t.pid > 0 { ssh2drive.os.Os.kill(t.pid, 1) }; for fd in t.fds { bssh.os.Os.close(fd) } } }
+    v.lives[k].tasks.retain { t => t.terminal }
+    if v.lives[k].tasks.len() == 0 { v.lives[k].s.end(now, .Normal); return }
+    let id = v.lives[k].id
+    if v.lives[k].s.detach(now) is .Some(old) { for p in 0..v.peers.len_linear() { if v.peers[p].ticket == .Some((id, old)) && v.peers[p].holder == .Conn { v.leave(p, "") } } }
 }
 /// A `'` in a shell word ends it.
 priv fn quoted(b: [u8]) -> str { "'${std.text.replace(std.text.from_utf8_lossy(b), "'", "'\\''")}'" }
