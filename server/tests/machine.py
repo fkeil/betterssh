@@ -115,8 +115,9 @@ def boot(kernel, image, parts):
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"") + b"\ntoo slow\n"
     text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1bc|\r", "", out.decode(errors="replace"))
-    good = "THE END 0" in text
-    lines = [l for l in text.splitlines() if not good or l.startswith(("ok ", "FAIL"))]
+    good = "THE END 0" in text and " 0 failed" in text
+    # The kernel may have written something in front of it.
+    lines = [l for l in text.splitlines() if not good or re.search("ok   |FAIL", l)]
     print("\n".join(lines).replace("as root", "as root (%s)" % parts), flush=True)
     return good
 
