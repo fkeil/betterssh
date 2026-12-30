@@ -257,14 +257,17 @@ def the_connection_is_lost_and_back():
     w.key("echo o''ne\r").see("one").prompt()
     net.stall("up", "down", new=True)
     w.key("echo tw''o\r").until(lambda: w.screen.line(0).startswith("bssh: no answer from 127.0.0.1 for "), "the line", 15)
-    equal((w.screen.title, w.screen.titles), ("box: no answer - bssh", ["", TITLE]))
+    # The title follows the line, in a piece of its own.
+    w.until(lambda: w.screen.title == "box: no answer - bssh", "the title of a silent server")
+    equal(w.screen.titles, ["", TITLE])
     w.shot("lost")
     # The page says the same, with the seconds, and has room for the line.
     page(w.key(MENU + "s"), "Session", "● No answer for ", "bssh: no answer from 127.0.0.1").shot("session-lost")
     equal(cell(w, "No answer for")[0], "#efbd63", "what waits is amber")
     net.flow()
     w.until(lambda: "Connected" in w.screen.text() and w.screen.line(0).startswith("bssh: 127.0.0.1 answers again, after "), "the news on the page", 15)
-    equal((w.screen.title, w.screen.titles), (TITLE, [""]))
+    w.until(lambda: w.screen.title == TITLE, "the title of before")
+    equal(w.screen.titles, [""])
     # In the shell the line stands for a moment, and what was typed has arrived.
     shell(w.key(ESC)).see("two").prompt()
     w.shot("back")
