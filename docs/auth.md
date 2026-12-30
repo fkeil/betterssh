@@ -221,9 +221,10 @@ protocol.md §13 and the push towards a key.
 | Listener | root / LocalSystem, tiny | Accepts sockets, applies connection limits, starts a net process per connection | Parses protocol bytes |
 | **Net process** (one per connection, until login; for a resume until `ClientFinished`) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login; holds `resume_psk` or a `Finished` key of a resume (protocol.md §8.2) |
 | **Signer** | Owns the host private keys | For each connection first a `session_id` that it computes itself, native (protocol.md §4.7) or SSH-2, over inputs that hold its own random part (below). After that, for new keys of an SSH-2 connection, an exchange hash of exactly 32, 48 or 64 bytes that does not begin with `"SSHSIG"` (a 64-byte `sshsig` input exists, protocol.md §4.8). | Signs 40 bytes that somebody gives it, any other length, or a hash before the `session_id`. Anything else. |
-| **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), key registration (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
+| **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
 | Reserve process (one) | Unprivileged, sandboxed | Reads one `ClientHello` from each connection in the resume reserve and asks the helper about its binder (protocol.md §11.3) | Anything else; holds no secret |
-| Session process | The logged-in account | Channels, ptys, forwards (after login). Holds the session's `resume_psk`; for a resume it checks the binder, runs the key schedule and verifies `ClientFinished` (protocol.md §8.2). | Touches helper state |
+| Session process | The logged-in account | Channels, ptys, forwards (after login). Holds the session's `resume_psk`; for a resume it checks the binder, runs the key schedule and verifies `ClientFinished` (protocol.md §8.2). Decides about key registration and checks the proof (A6). | Touches helper state |
+| Key file process (one per change) | The account | Adds, removes or marks a line in the account's key file (A6.4) | Talks to a client |
 
 Consequences:
 
@@ -414,14 +415,14 @@ ordinary route (`ssh-copy-id`, an editor).
 | Status | Meaning | File changed? |
 | --- | --- | --- |
 | 0 ADDED | Line appended with the `bssh-new:` tag | yes |
-| 1 ALREADY | The same key is already there on an unrestricted line | no |
-| 2 RESTRICTED_EXISTS | The same key is there on a line with options. No second line is added. | no |
-| 3 NOT_ALLOWED | This connection may not register keys (A6.2) | no |
-| 4 UNSAFE_PATH | The permission checks of protocol.md §5.7 fail; `text` names the path. The server does not change permissions. | no |
-| 5 WRITE_FAILED | Disk full, read-only, quota | no (verified by reading back) |
+| 1 ALREADY | The same key is already there on an unrestricted line that lets it in from here | no |
+| 2 RESTRICTED_EXISTS | The same key is there on any other line: with options that restrict it, for another address, expired, or one that the server does not understand. No second line is added. | no |
+| 3 NOT_ALLOWED | This connection may not register keys (A6.2), or has done so four times, or the server has no key files (`AuthorizedKeysFile none`) | no |
+| 4 UNSAFE_PATH | The permission checks of protocol.md §5.7 fail, or a part of the path below the home directory is a link. `text` is the path up to and including the part that is wrong. The server does not change permissions. | no |
+| 5 WRITE_FAILED | Disk full, read-only, quota, somebody else keeps the file locked, or a login would not find the key there. `text` is the path, or a reason, or empty. | no (verified by reading back). Not certain if `text` is empty or no path: then the process that writes has died or took too long. |
 | 6 SHARED_FILE | The key file is shared with other accounts; resend with flag bit 0 after asking the user | no |
-| 7 BAD_PROOF | Signature wrong | no |
-| 8 UNSUPPORTED | Key type or size not accepted | no |
+| 7 BAD_PROOF | Signature wrong, `sig_alg` does not fit the key, or a security key that nobody touched | no |
+| 8 UNSUPPORTED | Key type or size not accepted, or no key at all | no |
 | 9 NEED_FRESH | The account has a second factor and this connection did not just pass it (A13) | no |
 
 **KeyRemove** (type `0x0A`, client): `pubkey opaque16`. Removes a line only if it holds exactly this key
@@ -429,7 +430,10 @@ ordinary route (`ssh-copy-id`, an editor).
 **KeyRemoveReply** (type `0x0B`): `status u8` (0 removed, 1 no such pending line, 3 not allowed,
 5 write failed), `text opaque8`.
 
-At most 4 of these requests per connection.
+At most 4 of these requests per connection; the next ones get NOT_ALLOWED. After an attach (protocol.md
+§8.8.4) the count starts again. One request at a time: until the reply is there the client sends no
+KeyRegister, KeyRemove or SessionAttach, which would be a PROTOCOL_ERROR. Everything else goes on
+meanwhile. The reply can take 15 s, because home directories may be on a network.
 
 ### A6.2 Who may register
 
@@ -447,6 +451,19 @@ it, the connection must have passed a second factor at this login and be at most
 `signature` is made with the new key over the input of protocol.md §5.3 with two changes: the method
 string is `"publickey"` and the last field (server host key) is absent.
 
+Written out, with `string` as in SSH (length in 4 bytes, then the bytes):
+
+```
+string  session_id                 40 bytes, of this connection (protocol.md §4.7)
+byte    50
+string  user name                  as in the login on this connection
+string  "ssh-connection"
+string  "publickey"
+byte    1
+string  sig_alg
+string  pubkey
+```
+
 - It contains this connection's 40-byte `session_id`, so it proves possession **now, to this server,
   on this connection**. It is useless on any other connection and in SSH-2.
 - It differs from a login signature (method `publickey-hostbound-v00@openssh.com`), so neither can
@@ -461,19 +478,30 @@ a user who believes they have a key.
 
 ### A6.4 How the server appends, and when the password closes
 
-The helper does the file work **with the account's own uid and gid**, never as root, so that links and
-odd ownership inside the home directory can only affect the account itself.
+The session process, which has the `session_id`, checks A6.2 and the proof. The file work is done by a
+process of its own **with the account's own uid and gid**, never as root, so that links and odd
+ownership inside the home directory can only affect the account itself.
 
-1. Run the permission checks of protocol.md §5.7 on the path. Fail: UNSAFE_PATH.
-2. Create `~/.ssh` (mode 0700) and the file (0600) only if missing. Take an exclusive lock on the file.
-3. Look for the same key type and blob on any line: ALREADY or RESTRICTED_EXISTS.
-4. If the file does not end in a newline, add one. Append the line
-   `<type> <base64> bssh-new:<comment>` with a single write. Never rewrite, rename or truncate.
-5. Sync, read back, compare. Then run the login evaluation for this key as a dry run. If it would not
-   log in, remove the line again and report why.
+1. Look for the key on any line of all key files: ALREADY or RESTRICTED_EXISTS, and nothing is created.
+2. Walk to the first of the key files, below the home directory one part at a time without following a
+   link, with the permission checks of protocol.md §5.7 on each part. Fail: UNSAFE_PATH.
+   Create `~/.ssh` (mode 0700) and the file (0600) only if missing. Take an exclusive lock on the file,
+   and make sure that the path still leads to it. Then step 1 once more.
+3. If the file does not end in a newline, add one. Append the line
+   `<type> <base64> bssh-new:<comment>` with a single write. Never rename a file, never put another in
+   its place, never move what is there.
+4. Sync. Then run the login evaluation for this key, reading the file again through its path. If it
+   finds the key, that is ADDED.
+5. If not: when the path leads to another file by now (an editor has renamed one into place), start
+   again with step 2, three times at most. Otherwise cut the file to its old length, if nobody has
+   written behind the new line, and answer WRITE_FAILED. The same after a write that did not fit.
 6. On Windows, members of Administrators use `%ProgramData%\ssh\administrators_authorized_keys`, which
    is **shared by all administrator accounts**: SHARED_FILE unless flag bit 0 is set. UTF-8 without
    BOM; a UTF-16 file is reported, not converted.
+
+`KeyRemove` takes the same lock. The line goes by cutting the file if it is the last one. Any other is
+overwritten in place with a comment of the same length (`#` and blanks), because nothing behind it may
+move: a program that appends without the lock would lose what it writes.
 
 **Proving the key.** The client then opens a **new** connection with a full handshake, offers only
 this key and no password, and requires `AuthSuccess` (as `docs/vaults.md` §10.5). Only after that does
@@ -482,7 +510,8 @@ it rely on the key.
 **When password login closes under `until-key`.** At the first successful public-key login with the
 new key on a connection other than the one that registered it, the helper replaces `bssh-new:` by
 `bssh-key:` in place (same length, written at the line's offset under the file lock, after checking
-the bytes are still the expected ones). From that moment the line is a closing key (A2.2) and the
+the bytes are still the expected ones). A login with SSH-2 counts as well. The client may see
+`AuthSuccess` a moment before that is done; the login does not wait for it. From that moment the line is a closing key (A2.2) and the
 password is closed. Not earlier:
 
 | Event | Password login |
@@ -491,7 +520,7 @@ password is closed. Not earlier:
 | The client's test login with the key fails for any reason | still open; the client sends `KeyRemove` |
 | The registering connection drops before the test | still open; the line stays, tagged, and works as a key |
 | The test login succeeds | closed from now on |
-| The tag cannot be rewritten (read-only file system) | still open; logged |
+| The tag cannot be rewritten (read-only file system, a path that is unsafe by now) | still open; logged; tried again at the next login with the key |
 
 The connection that registered the key, and its session, are not affected by the closing.
 
@@ -500,8 +529,48 @@ and closes password login as soon as the line is in the file. That is safe for t
 test "is this a closing key" is the code that decides a login, so a key that closes the password is a
 key the server would accept.
 
+**An ordinary `ssh`** cannot be asked. After a login with a password under `until-key` the server shows, in
+the first shell with a terminal, that the password works only until the account has a key, and the
+`ssh-copy-id` command that adds one. Such a line has no tag, so it closes the password at once, as above.
+Commands without a terminal say nothing of it, because that would get into their output.
+
 **Unsure:** the in-place tag (protocol.md Q18). The user can edit the tag by hand; that only affects
 their own account and is equivalent to declining a key.
+
+### A6.5 All of it from the client's side
+
+`AuthSuccess` (protocol.md §5.1) says what the login may do:
+
+| flags | Meaning | The client |
+| --- | --- | --- |
+| bit 1 not set | This login may not register keys: a restricted key, or a server without key files | Offers nothing |
+| bit 1 | It may | Offers it only if the user asks for it |
+| bits 1 and 2 | It may, and should: `until-key`, and the account has no key that counts | Offers it by itself, once, after the login. The user may decline every time |
+
+Both are about **this connection**. After a resume the answer is NOT_ALLOWED, whatever the flags of the
+login were; after an attach they still count.
+
+| Step | The client sends | The server answers | Then |
+| --- | --- | --- | --- |
+| Register | `KeyRegister` with the new key, signed as in A6.3. In SELECT, or in OPEN at any time | ADDED | Prove it (next step). The password is still good |
+| | | ALREADY | The same: prove it. It may be a line from an earlier try that nobody proved, or an old one |
+| | | RESTRICTED_EXISTS | Tells the user that the key is listed with restrictions, which only they can lift in the file. Another key can be registered |
+| | | NOT_ALLOWED | Says so. A new login may be allowed to |
+| | | UNSAFE_PATH | Shows `text` and what is wrong: it is a link, or others may write to it. The user repairs that (`chmod go-w`) and tries again |
+| | | WRITE_FAILED | Shows `text`. The password is still good. If `text` is empty or no path, it sends `KeyRemove`, to be sure |
+| | | SHARED_FILE | Windows only: asks the user, then again with flag bit 0 |
+| | | BAD_PROOF, UNSUPPORTED | A mistake of the client or the agent, or a key type that this server does not take. Nothing has changed |
+| | | no answer, the connection is lost | Unknown. Prove the key as if ADDED had come: if the login works, it is there. The resumed connection can neither ask nor remove |
+| Prove | A **new connection** with a full handshake that offers only this key, no password | `AuthSuccess` | The key works, and a moment later the password does not any more. Close this connection, or go on with it. Only now rely on the key |
+| | | anything else | `KeyRemove` on the first connection. The password is still good |
+| Take back | `KeyRemove` with the key, on the connection that registered it, or on any other with bit 1 | 0 | It is gone |
+| | | 1 | There is no such line that is still new: it was never there, or a login has proved it meanwhile. The user can take a proven key out of the file |
+| | | 3, 5 | As above. The line stays, does no harm, and the password stays good until somebody logs in with that key |
+
+- `text` comes from the server. Before it is shown, control characters are removed.
+- The comment is for the user, who will read it in the file later: `anna@laptop`, not the name of a program.
+- The first session goes on in all of these cases, also when its password is closed by the new key. It can
+  resume as before, as long as the password itself does not change.
 
 ## A7. Second factor: policy
 
