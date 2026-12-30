@@ -104,7 +104,7 @@ test "a login that does not work" {
     provide { crypto.Sys } {
         let good = login_answer(false)?
         for (status, body, start) in [(400u32, "{\"message\":\"Incorrect client_secret\"}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\". It says: Incorrect client_secret"),
-            (400u32, "{\"errorModel\":{\"message\":\"no: hunter 2\"}}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\""), (404u32, "", "Why.NotFound"), (200u32, "{}", "Why.Protocol"), (200u32, "<html>", "Why.Protocol"),
+            (400u32, "{\"errorModel\":{\"message\":\"no: hunter 2\"}}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\""), (403u32, "<html>Just a moment...</html>", "Why.Protocol"), (401u32, "", "Why.Protocol"), (400u32, "{\"error\":\"invalid_grant\"}", "Why.AuthenticationFailed"), (404u32, "", "Why.NotFound"), (200u32, "{}", "Why.Protocol"), (200u32, "<html>", "Why.Protocol"),
             (200u32, std.text.replace(good, "\"Kdf\":0", "\"Kdf\":2"), "Why.UnsupportedEncryption"), (200u32, std.text.replace(good, "5000", "100"), "Why.LimitExceeded"), (200u32, std.text.replace(good, "5000", "2000000000"), "Why.LimitExceeded"),
             (200u32, std.text.replace(good, "\"Key\"", "\"NoKey\""), "Why.Protocol")] {
             let s = Script { answers: [(status, body.clone())] }

@@ -30,6 +30,8 @@ pub fn Vault.open(p: vault.base.Profile, client_secret: [u8], password: [u8], ne
     let json = r.body.bytes()
     if r.status is 400 | 401 | 403 {
         if vault.base.text_of(json, "error", 100) is .Some(e) { if e == "invalid_client_version" { fail is_v2() } }
+        // Only a program that is not Vaultwarden says nothing that can be read.
+        if login_words(json, "").len() == 0 && vault.base.field(json, "error") is .None { fail vault.base.not_from("Vaultwarden", p.shown, r.status) }
         let said = login_words(json, client_secret)
         fail vault.base.trouble(.AuthenticationFailed, "Vaultwarden does not take the client_id and the client_secret of \"${p.name}\"${if said.len() > 0 { ". It says: $said" } else { "" }}")
     }

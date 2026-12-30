@@ -50,6 +50,10 @@ pub fn refused(r: Reply, doing: str, hidden: [u8], quiet: bool) -> Error {
         s => if s >= 500 { trouble(.ServerError, "$doing: the server has a problem (HTTP $s)$end") } else { trouble(.Protocol, "$doing: the server does not want that (HTTP $s)$end") }
     }
 }
+/// An answer to a login that `program` would not give. The client secret may well be right, so nobody is asked for it again.
+pub fn not_from(program: str, shown: str, status: u32) -> Error {
+    trouble(.Protocol, "The answer of $shown (HTTP $status) is not one of $program. Is there something in front of it that lets only browsers or people who are logged in through, such as Cloudflare or a login page? Then it has to let bssh through to the API")
+}
 /// The message in an error of Infisical or Vaultwarden.
 pub fn words_of(json: [u8], hidden: [u8]) -> str {
     let m = text_of(json, "message", 2000) ?? ""
