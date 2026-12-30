@@ -18,3 +18,11 @@ test "a queue gives back what was put in" {
     q.drop(q.len())
     assert q.len() == 0 && q.bytes().len() == 0
 }
+
+test "nothing read is no end if nothing was asked for" {
+    provide { bssh.os.Os } {
+        let q = new_queue()
+        assert q.read_from(0, 0) is .None
+        assert q.len() == 0
+    }
+}

@@ -327,6 +327,7 @@ int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) {
 }
 
 int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) {
+    if (n == 0) return AGAIN; /* read() would say 0, and that means the end here. */
     ssize_t r = read(fd, out, n);
     /* EIO: the other end of a pseudo-terminal is gone. */
     return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : errno == EIO ? 0 : FAILED;

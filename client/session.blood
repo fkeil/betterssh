@@ -182,8 +182,11 @@ fn Session.drain(mut x: Session) needs { bssh.os.Os } {
 /// Reads stdin once. False if the user ends the connection.
 fn Session.read_in(mut x: Session, mut w: Way) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     let i = w.last()
+    // There was room when the wait began. New keys may have started since.
+    let room = w.hops[i].engine.room(x.ch)
+    if room == 0 { return true }
     let got = new_queue()
-    let .Some(n) = got.read_from(0, std.num.min(w.hops[i].engine.room(x.ch), 65536)) else { return true }
+    let .Some(n) = got.read_from(0, std.num.min(room, 65536)) else { return true }
     if n <= 0 { x.reading = false; w.hops[i].engine.send_eof(x.ch)?; return true }
     let at: u64 = 0
     while at < got.len() {

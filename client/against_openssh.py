@@ -578,6 +578,20 @@ def streams():
 
 
 @case
+def upload_through_new_keys():
+    # New keys while there is input: for a moment nothing can be sent, and that is not the input's end. The way is slow, so that the moment is long.
+    net = Net(int(plain), delay=0.05)
+    home = new_home([net.port])
+    p = subprocess.Popen([bssh, "-oRekeyLimit=default 1s", "-p", str(net.port), "127.0.0.1", "wc -c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), start_new_session=True)
+    end, sent = time.time() + 4, 0
+    with contextlib.suppress(BrokenPipeError):
+        while time.time() < end:
+            sent += os.write(p.stdin.fileno(), bytes(65536))
+    out, err = p.communicate(timeout=20)
+    equal((int(out), err, p.returncode), (sent, b"", 0))
+
+
+@case
 def slow_or_closed_output():
     home = known_home()
     argv = [bssh, "-p", str(plain), "127.0.0.1"]

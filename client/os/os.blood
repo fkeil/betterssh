@@ -47,7 +47,7 @@ pub extern service Os {
     /// Stops the program as Ctrl-Z does, and comes back once it goes on.
     fn suspend() = "bssh_os_suspend"
 
-    /// Bytes read, 0 at the end, [[AGAIN]] or [[FAILED]].
+    /// Bytes read, 0 at the end and only there, [[AGAIN]] or [[FAILED]]. Without room in `out` it is [[AGAIN]].
     fn read(fd: i32, mut out: [u8]) -> i64 = "bssh_os_read"
     /// Bytes written, [[AGAIN]], or [[FAILED]] when nobody reads any more. Never waits.
     fn write(fd: i32, b: [u8]) -> i64 = "bssh_os_write"
