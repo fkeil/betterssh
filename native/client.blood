@@ -699,7 +699,7 @@ pub fn Client.send_session(mut c: Client, now: u64, m: SessionMsg) -> bool needs
     if !fits || (early && !c.early_room()) { return false }
     if m is .Detach { c.detach = .Wanted; return true }
     let before = c.main.link.bytes_out
-    match try c.main.link.put_session(now, m) {
+    match try c.put_session(now, m) {
         .Ok(sent) => {
             if sent && early { c.count_early(before) }
             if sent && m is .Attach { .. } { c.attach = .Asked; if !early { c.may_resume(now) } }
@@ -707,6 +707,12 @@ pub fn Client.send_session(mut c: Client, now: u64, m: SessionMsg) -> bool needs
         }
         .Err(e) => { c.fail_with(now, e.code()); false }
     }
+}
+
+/// Behind the pong for a ping that came in the same read (section 7.3).
+priv fn Client.put_session(mut c: Client, now: u64, m: SessionMsg) -> bool needs { crypto.Sys } fails { Fault } {
+    if c.is_live() { c.stream.put_owed(mut c.main.link, now, mut c.pulse)? }
+    c.main.link.put_session(now, m)?
 }
 
 /// Queues a channel message; it goes out as soon as the connection allows, and again after a resume. False if

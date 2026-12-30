@@ -900,7 +900,8 @@ KeepAlive frame (PacketType `0x04`):
 | token | u64 | Chosen by the pinger, echoed in the pong |
 | recv_next | u64 | Same meaning as in Ack |
 
-A ping MUST be answered with a pong before any other new frame.
+A ping MUST be answered with a pong before any other new frame, except a Rekey and a Close. This also holds for
+a message that answers another frame of the same read.
 
 **When the send buffer is full.** A peer that does not read must cost neither memory nor the session. A
 frame of the connection itself that finds no room is **owed**: it is not an error, it is not queued, and

@@ -708,6 +708,31 @@ test "client, open: a ping is answered before anything else, an Ack must not go 
     }
 }
 
+test "client: a pong goes before the message that the caller sends for a frame behind the ping" {
+    provide { crypto.Sys } {
+        for full in [false, true] {
+            let d = Duo.logged_in(.Open, true)?
+            defer d.close()
+            let _ = d.drain(0)?
+            d.s.link.put(0, .KeepAlive, 0, ping_with(77))?
+            assert d.hear(0, .Data, 0, [0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 1])? == .Some(.Channel)
+            // Without room for both, the message has to wait as well.
+            if full {
+                d.c.main.link.tx.resize_u8(FULL_OUT, 0)
+                assert !d.c.send_session(0, .List)
+                d.c.main.link.tx.clear()
+            }
+            assert d.c.send_session(0, .List)
+            let _ = to_link(mut d.s.link, d.c.output(1))
+            for want in [Kind.KeepAlive, .Session] {
+                let .Some(f) = d.s.link.next()? else { assert false; return }
+                assert f.kind == want
+                if want == .KeepAlive { assert KeepAlive.decode(d.s.link.body(f)) == .Some(KeepAlive { pong: true, token: 77, recv_next: 1 }) }
+            }
+        }
+    }
+}
+
 test "client, open: a gap or a repeated rseq without REPLAY is a protocol error, with it a duplicate" {
     provide { crypto.Sys } {
         for (rseq, flags, want) in [(0u64, 0u8, Option.Some(ClientEvent.Channel)), (1, 0, .Some(failed(.ProtocolError))), (1, REPLAY, .Some(failed(.ProtocolError)))] {
