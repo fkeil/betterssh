@@ -149,13 +149,13 @@ test "settings: the defaults, every keyword, and mistakes" {
         ListenAddress [::1]:2224
         HostKey /a
         HostKey "/b c"
-        AuthorizedKeysFile %h/.ssh/keys /etc/keys/%u %%x none
-        PermitRootLogin forced-commands-only
+        AuthorizedKeysFile = %h/.ssh/keys /etc/keys/%u %%x None '%U.\\" #1' # rest
+        PermitRootLogin Forced-Commands-Only
         PasswordLogin never
         PasswordLogin always
-        PasswordLoginPrivileged yes
+        PasswordLoginPrivileged = YES
         PasswordChange no
-        UsePAM no
+        UsePAM=No
         PAMServiceName sshd
         NetUser sshd
         HomeDirectory /tmp/home
@@ -169,15 +169,23 @@ test "settings: the defaults, every keyword, and mistakes" {
         PermitUserEnvironment yes
         AllowTcpForwarding no
         PermitTTY no
-        Subsystem sftp /bin/x -l INFO
+        Subsystem sftp "/bin/x y" -l 'IN"FO' a\\ b
+        Subsystem sftp /bin/second
         """)?
     assert s.listen == [Listen { address: "127.0.0.1", port: 2222 }, Listen { address: "127.0.0.1", port: 2223 }, Listen { address: "::1", port: 2224 }]
     assert s.host_keys == ["/a", "/b c"] && s.root_login == .ForcedCommands && s.password_login == .Never && s.password_login_privileged
     assert !s.password_change && !s.use_pam && s.pam_service == "sshd" && s.net_user == "sshd" && s.home == "/tmp/home" && d.home == "" && s.login_ms == 90000 && s.attempts == 3
     assert s.startups == Startups { begin: 5, rate: 50, full: 20 } && !s.penalties && s.key_environment && !s.tcp_forwarding && !s.terminals
-    assert s.sftp == "/bin/x -l INFO"
+    assert s.sftp == """
+        "/bin/x y" -l IN\\"FO "a b"
+        """.trim()
     assert s.accepts_env("A") && s.accepts_env("B_x") && s.accepts_env("C") && !s.accepts_env("AB") && !s.accepts_env("LANG") && !s.accepts_env("B")
-    assert s.key_files("ann", "/home/ann") == ["/home/ann/.ssh/keys", "/etc/keys/ann", "/home/ann/%x"]
+    assert s.key_files("ann", "/home/ann", 1001) == ["/home/ann/.ssh/keys", "/etc/keys/ann", "/home/ann/%x", "/home/ann/1001.\" #1"]
+    // What is put in is not looked at again.
+    assert s.key_files("%h", "/%u%%", 1)[0] == "/%u%%/.ssh/keys" && s.key_files("%h", "/", 1)[1] == "/etc/keys/%h"
+    // sshd has no word for none: this is a variable's name, and the default is gone.
+    let none = Settings.parse("AcceptEnv none\nAllowTcpForwarding ALL")?
+    assert none.accept_env == ["none"] && !none.accepts_env("LANG") && none.tcp_forwarding
     assert d.accepts_env("LC_ALL") && d.accepts_env("LANG") && !d.accepts_env("LD_PRELOAD")
 
     for (line, bad) in [
@@ -185,6 +193,10 @@ test "settings: the defaults, every keyword, and mistakes" {
         (1, "PermitRootLogin yes"), (1, "PasswordLogin yes"), (1, "UsePAM maybe"), (1, "HomeDirectory here"), (1, "LoginGraceTime 0"), (1, "LoginGraceTime 2x"),
         (1, "LoginGraceTime 99999999999999999999s"), (1, "MaxStartups 20:30:10"), (1, "MaxStartups 1:2"), (1, "AcceptEnv *_X"), (1, "HostKey \"/a"),
         (1, "Subsystem other /bin/x"), (1, "AllowTcpForwarding remote"), (3, "UsePAM yes\n\nUsePAM maybe"), (1, "ListenAddress [::1"), (1, "ListenAddress [::1]x"),
+        // What sshd takes in another sense, or not at all.
+        (1, "AuthorizedKeysFile ~/keys"), (1, "AuthorizedKeysFile /k/%i"), (1, "AuthorizedKeysFile /k/%"), (1, "AuthorizedKeysFile a \"\""), (1, "AuthorizedKeysFile /k/*"),
+        (1, "Port = = 22"), (1, "AuthorizedKeysFile 'a"), (1, "AuthorizedKeysFile # a"), (1, "= a"), (1, "Subsystem sftp"), (1, "Subsystem sftp \"\""), (1, "Subsystem sftp internal-sftp"),
+        (1, "AcceptEnv A=1"), (1, "AcceptEnv A \"\""), (1, "AcceptEnv A?"), (1, "PermitUserEnvironment YES"), (1, "HostKey none"), (1, "PermitRootLogin Yes"), (1, "UsePAM \"\""),
     ] {
         match try Settings.parse(bad) {
             .Ok(_) => { let _ = dbg(bad.clone()); assert false }

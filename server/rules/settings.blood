@@ -52,27 +52,47 @@ pub fn Settings.standard() -> Settings {
 
 pub struct Mistake { pub line: u64, pub text: str }
 
-/// The words of a line. Quotes keep blanks together; a `#` at the start of a word ends the line.
-priv fn words(line: str) -> Option<Vec<str>> {
-    let all: Vec<str> = []
-    let word: Vec<u8> = []
-    let inside = false
-    let quoted = false
-    for c in std.bytes.of_str(line) {
-        if quoted { if c == '"' { quoted = false } else { word.push(c) }; continue }
-        if c == '#' && !inside { break }
-        // `Keyword=value` is allowed as well.
-        let gap = c == ' ' || c == '\t' || c == '\r' || (c == '=' && all.len() == 0 && inside)
-        if gap {
-            if inside { all.push(std.text.from_utf8_lossy(word)); word.clear(); inside = false }
-            continue
+/// The keyword of a line and its values, as OpenSSH's strdelim and argv_split take them apart (misc.c): between the two may be
+/// blanks and one `=`. Both kinds of quotes keep blanks together, and a `\` makes a quote, a `\` or a blank an ordinary
+/// character. A `#` at the start of a word ends the line. `.None`: a quote is missing.
+priv fn words(whole_line: str) -> Option<Vec<str>> {
+    let line = std.bytes.of_str(whole_line.trim())
+    let at: u64 = 0
+    while at < line.len() && !is_blank(line[at]) && line[at] != '=' { at += 1 }
+    if line.len() == 0 || line[0] == '#' { return .Some([]) }
+    let all: Vec<str> = [std.text.from_utf8_lossy(line[0..at])]
+    let equals = false
+    while at < line.len() && (is_blank(line[at]) || (line[at] == '=' && !equals)) { equals = equals || line[at] == '='; at += 1 }
+    while at < line.len() && line[at] != '#' {
+        let word: Vec<u8> = []
+        let quote: u8 = 0
+        while at < line.len() && (quote != 0 || !is_blank(line[at])) {
+            let c = line[at]
+            let next = if at + 1 < line.len() { line[at + 1] } else { 0 }
+            at += 1
+            if c == '\\' && (next == '\'' || next == '"' || next == '\\' || (next == ' ' && quote == 0)) { word.push(next); at += 1 }
+            else if quote == 0 && (c == '"' || c == '\'') { quote = c }
+            else if quote != 0 && c == quote { quote = 0 }
+            else { word.push(c) }
         }
-        inside = true
-        if c == '"' { quoted = true } else { word.push(c) }
+        if quote != 0 { return .None }
+        all.push(std.text.from_utf8_lossy(word))
+        while at < line.len() && is_blank(line[at]) { at += 1 }
     }
-    if quoted { return .None }
-    if inside { all.push(std.text.from_utf8_lossy(word)) }
     .Some(all)
+}
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+/// Words as one line for a shell, as OpenSSH's argv_assemble puts them together again.
+priv fn line_of(words: [str]) -> str {
+    let b: Vec<u8> = []
+    for i in 0u64..words.len() {
+        if i > 0 { b.push(' ') }
+        let blank = std.text.contains(words[i], " ") || std.text.contains(words[i], "\t")
+        if blank { b.push('"') }
+        for c in std.bytes.of_str(words[i]) { if c == '\\' || c == '\'' || c == '"' { b.push('\\') }; b.push(c) }
+        if blank { b.push('"') }
+    }
+    std.text.from_utf8_lossy(b)
 }
 
 pub fn Settings.parse(text: str) -> Settings fails { Mistake } {
@@ -90,6 +110,7 @@ pub fn Settings.parse(text: str) -> Settings fails { Mistake } {
         let first = !seen.any { x => x == name }
         seen.push(name.clone())
         let value = w[1].clone()
+        if value.len() == 0 { fail Mistake { line: n, text: "${w[0]} needs a value" } }
         let several = name == "subsystem" || name == "authorizedkeysfile" || name == "acceptenv"
         if w.len() > 2 && !several { fail Mistake { line: n, text: "${w[0]} takes one value" } }
         // Only these add up. Any other keyword is checked, but the first line has decided.
@@ -110,13 +131,14 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
     match name {
         "port" => ports.push(whole(value, 1, 65535)?),
         "listenaddress" => addresses.push(listen_address(value)?),
+        "hostkey" if is_word(value, "none") => fail wrong("a server without a host key is of no use"),
         "hostkey" => { if !s.has_host_key { s.host_keys = []; s.has_host_key = true }; s.host_keys.push(value.clone()) }
         "authorizedkeysfile" => {
             s.authorized_keys = []
-            for x in w.view_of()[1..] { s.authorized_keys.push(x.clone()) }
+            for x in w.view_of()[1..] { check_key_file(x)?; s.authorized_keys.push(x.clone()) }
         }
         "permitrootlogin" => {
-            s.root_login = match value {
+            s.root_login = match std.text.ascii_lower_str(value) {
                 "prohibit-password" | "without-password" => .WithoutPassword,
                 "forced-commands-only" => .ForcedCommands,
                 "no" => .No,
@@ -125,7 +147,7 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
             }
         }
         "passwordlogin" => {
-            s.password_login = match value { "until-key" => .UntilKey, "always" => .Always, "never" => .Never, _ => fail wrong("one of until-key, always, never") }
+            s.password_login = match std.text.ascii_lower_str(value) { "until-key" => .UntilKey, "always" => .Always, "never" => .Never, _ => fail wrong("one of until-key, always, never") }
         }
         "passwordloginprivileged" => { s.password_login_privileged = yes(value)? }
         "passwordchange" => { s.password_change = yes(value)? }
@@ -143,27 +165,48 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
             for x in w.view_of()[1..] {
                 let star = std.bytes.find_byte_opt(x, '*')
                 if star is .Some(i) { if i + 1 != x.len() { fail wrong("a * may only stand at the end") } }
+                if x.len() == 0 || std.text.contains(x, "=") { fail wrong("the name of a variable is needed") }
                 if std.text.contains(x, "?") { fail wrong("only * at the end is a pattern here") }
                 s.accept_env.push(x.clone())
             }
         }
-        "permituserenvironment" => { s.key_environment = yes(value)? }
-        "allowtcpforwarding" => { s.tcp_forwarding = match value { "yes" | "local" => true, "no" => false, _ => fail wrong("yes, local or no; there is no remote forwarding yet") } }
+        // Any other word is a list of names for sshd, also `YES`.
+        "permituserenvironment" => { s.key_environment = match value { "yes" => true, "no" => false, _ => fail wrong("yes or no, in small letters") } }
+        "allowtcpforwarding" => { s.tcp_forwarding = match std.text.ascii_lower_str(value) { "yes" | "all" | "local" => true, "no" => false, _ => fail wrong("yes, local or no; there is no remote forwarding yet") } }
         "permittty" => { s.terminals = yes(value)? }
         "subsystem" => {
             if value != "sftp" { fail wrong("only sftp") }
-            let words: Vec<str> = [x.clone() for x in w.view_of()[2..]]
-            s.sftp = std.text.join(words, " ")
+            if w.len() < 3 || w[2].len() == 0 { fail wrong("a command is needed") }
+            if w[2] == "internal-sftp" { fail wrong("this server has no sftp of its own yet; name a program") }
+            s.sftp = line_of(w.view_of()[2..])
         }
         _ => fail wrong("there is no such keyword"),
     }
 }
 priv fn wrong(text: str) -> Mistake { Mistake { line: 0, text: text.clone() } }
-priv fn yes(v: str) -> bool fails { Mistake } { match v { "yes" => true, "no" => false, _ => fail wrong("yes or no") } }
+/// OpenSSH does not care for the case of most words.
+priv fn is_word(v: str, word: str) -> bool { std.text.ascii_lower_str(v) == word }
+priv fn yes(v: str) -> bool fails { Mistake } { match std.text.ascii_lower_str(v) { "yes" => true, "no" => false, _ => fail wrong("yes or no") } }
 priv fn whole(v: str, least: u32, most: u32) -> u32 fails { Mistake } {
     let n = std.text.parse_u64(v) catch { _ => fail wrong("a number is needed") }
     if n < least.to_u64() || n > most.to_u64() { fail wrong("a number from $least to $most") }
     n.to_u32()
+}
+/// What sshd knows here and this server does not must not pass for the name of a file.
+priv fn check_key_file(v: str) fails { Mistake } {
+    if v.len() == 0 { fail wrong("an empty name") }
+    // sshd takes the home directory of whoever runs it, which is hardly what anybody wants.
+    if std.text.starts_with(v, "~") { fail wrong("~ is not the user's home directory here; use %h") }
+    let b = std.bytes.of_str(v)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '*' || b[i] == '?' || b[i] == '[' || b[i] == '\\' { fail wrong("there are no patterns for files here") }
+        if b[i] == '%' {
+            i += 1
+            if i == b.len() || !(b[i] == 'h' || b[i] == 'u' || b[i] == 'U' || b[i] == '%') { fail wrong("only %h, %u, %U and %% have a meaning") }
+        }
+        i += 1
+    }
 }
 /// `120`, or numbers with one of `s m h d w` behind them, as in sshd_config.
 priv fn seconds(v: str) -> u64 fails { Mistake } {
@@ -172,7 +215,7 @@ priv fn seconds(v: str) -> u64 fails { Mistake } {
     for c in std.bytes.of_str(v) {
         if c >= '0' && c <= '9' { n = .Some((n ?? 0) * 10 + (c - '0').to_u64()); if (n ?? 0) > 10000000 { fail wrong("that is too long") }; continue }
         let .Some(k) = n else { fail wrong("a time like 120, 90s or 2m") }
-        let unit: u64 = match std.text.ascii_lower(c) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, _ => fail wrong("a time like 120, 90s or 2m") }
+        let unit: u64 = match std.text.ascii_lower(c) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, 'w' => 604800, _ => fail wrong("a time like 120, 90s or 2m") }
         total += k * unit
         n = .None
     }
@@ -220,17 +263,31 @@ priv fn listen_address(v: str) -> Listen fails { Mistake } {
 pub fn Settings.accepts_env(s: Settings, name: str) -> bool {
     s.accept_env.any { p => if std.text.ends_with(p, "*") { std.text.starts_with(name, p[0..p.len() - 1]) } else { p == name } }
 }
-/// The files of AuthorizedKeysFile for an account: `%h`, `%u` and `%%` as in sshd, relative ones from the home directory.
-pub fn Settings.key_files(s: Settings, user: str, home: str) -> Vec<str> {
+/// The files of AuthorizedKeysFile for an account: `%h`, `%u`, `%U` and `%%` as in sshd, relative ones from the home directory.
+pub fn Settings.key_files(s: Settings, user: str, home: str, uid: u32) -> Vec<str> {
     let all: Vec<str> = []
     for f in s.authorized_keys {
-        if f == "none" { continue }
-        let path = std.text.join([expand(part, user, home) for part in std.text.split(f, "%%")], "%")
+        if is_word(f, "none") { continue }
+        let path = expand(f, user, home, uid)
         all.push(if std.text.starts_with(path, "/") { path } else { "$home/$path" })
     }
     all
 }
-priv fn expand(s: str, user: str, home: str) -> str {
-    // The name last: it may have a percent sign in it, a home directory may too, but that is root's choice.
-    s.replace("%h", home).replace("%u", user)
+/// In one go: what is put in may have a percent sign in it.
+priv fn expand(f: str, user: str, home: str, uid: u32) -> str {
+    let b = std.bytes.of_str(f)
+    let all: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let token = b[i] == '%' && i + 1 < b.len()
+        if token { i += 1 }
+        match b[i] {
+            'h' if token => all.push_bytes(home),
+            'u' if token => all.push_bytes(user),
+            'U' if token => all.push_bytes("$uid"),
+            c => all.push(c),
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(all)
 }

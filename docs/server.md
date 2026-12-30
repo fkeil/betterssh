@@ -66,7 +66,8 @@ like fail2ban's need little change. Changed settings count after a restart; ther
 ## 3. Settings
 
 Lines of a keyword and its values, as in `sshd_config(5)`, with the same keyword where the meaning is the same. The first line
-with a keyword counts, unless it may be repeated. **An unknown keyword is an error**, and the server does not start: a
+with a keyword counts, unless it may be repeated. Quotes, `=`, comments and capital letters mean what they mean for `sshd`.
+**An unknown keyword is an error**, and the server does not start. So is a value that `sshd` takes and this server does not: a
 setting that is silently ignored may be the one that was meant to protect something. `-f FILE` reads another file.
 
 | Keyword | Default | |
@@ -74,7 +75,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `Port` | 22 | May be repeated. |
 | `ListenAddress` | all | A numeric address, with `:port` if needed. May be repeated. |
 | `HostKey` | `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key` | May be repeated, and replaces the defaults. |
-| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | `%h`, `%u`, `%%` |
+| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | `%h`, `%u`, `%U`, `%%`; `none`. No `~` and no patterns. |
 | `PermitRootLogin` | `prohibit-password` | Or `forced-commands-only`, `no`. For `yes` see `PasswordLoginPrivileged`. |
 | `PasswordLogin` | `until-key` | `until-key`: a password is good until the account has a key (auth.md A2). `always`, `never`. |
 | `PasswordLoginPrivileged` | `no` | Whether that also holds for root. |
@@ -87,11 +88,11 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `MaxStartups` | `10:30:100` | Connections without a login. A server that may only have few open files lowers it to a quarter of them, and says so in the log. The signer needs one open file for each connection and session. |
 | `PerSourceMaxStartups` | 8 | The same for each address (IPv6: each /64), or `none`. |
 | `PerSourcePenalties` | `yes` | Shuts out an address for a while after failures, for as long as `sshd` does by default. Only `yes` and `no`. |
-| `AcceptEnv` | `LANG LC_*` | `*` only at the end. May be repeated. |
+| `AcceptEnv` | `LANG LC_*` | `*` only at the end. May be repeated. As for `sshd`, `none` is only a name, so no variable of any use is taken then. |
 | `PermitUserEnvironment` | `no` | Whether `environment=` in `authorized_keys` counts. |
-| `AllowTcpForwarding` | `yes` | `yes` and `local` mean the same, as there is no remote forwarding yet; or `no`. |
+| `AllowTcpForwarding` | `yes` | `yes`, `all` and `local` mean the same, as there is no remote forwarding yet; or `no`. |
 | `PermitTTY` | `yes` | |
-| `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`. The user's shell runs the program. |
+| `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`, and no `internal-sftp`. The user's shell runs the program. |
 | `HomeDirectory` | | Only without root: a home directory instead of the account's own, for tests. |
 
 In `authorized_keys` these options count: `command=`, `restrict`, `pty`, `no-pty`, `port-forwarding`, `no-port-forwarding`,
