@@ -28,6 +28,13 @@ priv fn menu() -> Escapes {
 test "Ctrl+] and the key after it" {
     assert passed(["ls\r", "\x1dd"], menu()) == "ls\r<Press.Leave>"
     assert passed(["a\x1ds", "b\x1d", "?c"], menu()) == "a<Press.About>b<Press.Keys>c"
+    // The panel beside the shell. While it stands, bssh scrolls back: Page Up and the arrow up after the key. Without it they are the
+    // program's, with the key before them.
+    assert passed(["a\x1dp"], menu()) == "a<Press.Panel>"
+    assert passed(["\x1d\x1b[5~", "\x1d\x1b[A"], menu()) == "\x1d\x1b[5~\x1d\x1b[A"
+    let beside = menu()
+    beside.panel = true
+    assert passed(["\x1d\x1b[5~", "\x1d\x1b[A", "\x1d", "\x1bOAx\x1dp\x1b[5~"], beside) == "<Press.Back><Press.Back><Press.Back>x<Press.Panel>\x1b[5~"
     // Twice is once, and any other key goes on with it: it was meant for the program there.
     assert passed(["\x1d\x1d", "x\x1dj\x1d\x1b[A"], menu()) == "\x1dx\x1dj\x1d\x1b[A"
     assert passed(["\x1d\x1d\x1d\x1dd"], menu()) == "\x1d\x1dd"
@@ -108,8 +115,9 @@ test "the page about the session says what is known" {
     assert page[8] == "│ Host              me@box.example port 22                             │ │                         │"
     assert page[9] == "│ Second factor     set up, 8 recovery codes left                      │ │ If the link drops       │"
     assert page[10] == "│ Sessions there    this one and 2 more                                │ │ shell kept for 24 hours │"
-    assert page[11] == "╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯"
-    assert page[12] == " d Leave it running   ? Keys   Esc Back  " && page.len() == 13
+    assert page[11] == "│ Beside the shell  Ctrl+] p shows the link there, and hides it        │ │                         │"
+    assert page[12] == "╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯"
+    assert page[13] == " d Leave it running   ? Keys   Esc Back  " && page.len() == 14
     // What the server has not said, or what was not asked, is not there; neither is what nobody measures.
     let a = about()
     a.factor = .None
@@ -124,25 +132,27 @@ test "the page about the session says what is known" {
     assert !std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("Latency")
     a.silent = .None
     let link = rows_of(about_page(a, 120, 36, ROUND))
-    assert link[3].ends_with("│ │                         │") && link[4].ends_with("│ │ Latency    38 ms        │") && link[5].ends_with("│ │ Protocol   bssh         │")
+    // The frame about the link names the way, each server with its account.
+    assert link[3].ends_with("│ │ via gate                │") && link[4].ends_with("│ │ via inner               │")
+    assert link[5].ends_with("│ │                         │") && link[6].ends_with("│ │ Latency    38 ms        │") && link[7].ends_with("│ │ Protocol   bssh         │")
     a.trips = [38, 40, 37]
     assert !std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("Jitter")
     // 2, 3, 3 and 4 apart: 3 on average.
     a.trips = [38, 40, 37, 40, 36]
     link = rows_of(about_page(a, 120, 36, ROUND))
-    assert link[4].ends_with("│ Latency    36 ms        │") && link[5].ends_with("│ Jitter     3 ms         │")
+    assert link[6].ends_with("│ Latency    36 ms        │") && link[7].ends_with("│ Jitter     3 ms         │")
     a.trips = [0, 0, 1, 0]
     link = rows_of(about_page(a, 120, 36, ROUND))
-    assert link[4].ends_with("│ Latency    under 1 ms   │") && link[5].ends_with("│ Jitter     1 ms         │")
+    assert link[6].ends_with("│ Latency    under 1 ms   │") && link[7].ends_with("│ Jitter     1 ms         │")
     a.trips = [0, 0, 0, 0]
-    assert rows_of(about_page(a, 120, 36, ROUND))[5].ends_with("│ Jitter     under 1 ms   │")
+    assert rows_of(about_page(a, 120, 36, ROUND))[7].ends_with("│ Jitter     under 1 ms   │")
     // An answer of long ago, as ordinary SSH has it without ServerAliveInterval, stands with its age, and is compared with nothing.
     a.trips = [38, 40, 37, 40, 36]
     a.trip_age = 59
-    assert rows_of(about_page(a, 120, 36, ROUND))[5].contains("Jitter")
+    assert rows_of(about_page(a, 120, 36, ROUND))[7].contains("Jitter")
     a.trip_age = 14 * 60 + 2
     link = rows_of(about_page(a, 120, 36, ROUND))
-    assert link[4].ends_with("│ Latency    36 ms, 14    │") && link[5].ends_with("│            min ago      │") && !std.text.join(link, "\n").contains("Jitter")
+    assert link[6].ends_with("│ Latency    36 ms, 14    │") && link[7].ends_with("│            min ago      │") && !std.text.join(link, "\n").contains("Jitter")
     a.trip_age = 7300
     assert std.text.join(rows_of(about_page(a, 60, 30, ROUND)), "\n").contains("Latency           36 ms, 2 h ago")
     // A key out of a vault: which one. The name is the user's own, and still only text.
@@ -224,4 +234,115 @@ test "text in lines" {
     assert wrapped("one two three", 7) == ["one two", "three"] && wrapped("", 5) == [""] && wrapped("abcdefgh ij", 3) == ["abc", "def", "gh", "ij"]
     assert wrapped("größer als", 6) == ["größer", "als"] && cells("größer") == 6 && cut("größer", 3) == "grö"
     assert clock(5) == "5 s" && clock(65) == "1 min 05 s" && clock(3725) == "1 h 02 min"
+}
+
+/// A line without its colours.
+priv fn bare(line: str) -> str {
+    let b: [u8] = line
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 0x1b { out.push_byte(b[i]); i += 1; continue }
+        i += 2
+        while i < b.len() && b[i] < '@' { i += 1 }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+priv fn beside(a: About, rows: u64) -> Vec<str> { [bare(x) for x in side_panel(a, rows, ROUND)] }
+
+/// The words of a page in one line: without the frames, and with one space where a text is broken.
+priv fn words(page: str) -> str { std.text.join([x.clone() for x in std.text.split(std.text.replace(std.text.replace(page, "│", " "), "\n", " "), " ") if x.len() > 0], " ") }
+/// The same without its frame, which every row has.
+priv fn inside(a: About, rows: u64) -> Vec<str> {
+    let all = beside(a, rows)
+    let out: Vec<str> = []
+    for i in 1..all.len().saturating_sub(1) {
+        assert all[i].starts_with("│ ") && all[i].ends_with(" │")
+        out.push(std.text.trim_end(std.text.replace(std.text.replace(all[i], "│ ", ""), " │", "")))
+    }
+    out
+}
+
+test "the panel beside the shell has the frame about the link, and how to leave and to come back" {
+    let a = about()
+    a.trips = [38, 40, 37, 40, 36]
+    a.panel = true
+    let p = beside(a, 30)
+    assert p[0] == "╭─ Link ────────────────────╮" && p[p.len() - 1] == "╰───────────────────────────╯"
+    assert inside(a, 30) == [
+        "● Connected", "me@box.example port 22", "", "Latency    36 ms", "Jitter     3 ms", "Protocol   bssh", "Here for   14 min", "Shown      142 kB", "Typed      38 bytes", "",
+        "If the link drops", "shell kept for 24 hours", "", "Ctrl+] then", "d     leave it running", "p     hide this panel", "s ?   more, and all keys", "PgUp  scroll back",
+        "Drag selects and copies", "", "Come back with", "bssh attach box 3fa9c2",
+    ]
+    // In its first minute the time counts seconds, like the page; afterwards a panel that stands all day changes once a minute.
+    a.here = 42
+    assert inside(a, 30)[6] == "Here for   42 s"
+    a.here = 4000
+    assert inside(a, 30)[6] == "Here for   1 h 06 min"
+    // A key from a vault, by the vault's name, which is the user's own text.
+    a.key = "work\x1b[2J"
+    assert inside(a, 30)[9] == "Key        vault" && inside(a, 30)[10] == "           work\\033[2J"
+}
+
+test "the panel names the way, and says what is true of it when the link drops" {
+    // The first server on the way speaks bssh's protocol and the host does not: the connection to the host is inside one that comes back.
+    let a = about()
+    a.panel = true
+    a.through = ["me@gate", "ops@inner:2200"]
+    a.way_name = "me@gate"
+    a.way_keeps = 3600
+    a.way_trips = [15, 12]
+    a.trips = [40]
+    a.keeps = 0
+    a.native = false
+    a.name = ""
+    let p = inside(a, 30)
+    assert p.view_of()[0..9] == ["● Connected", "me@box.example port 22", "via me@gate", "via ops@inner:2200", "", "Latency    40 ms", "First hop  12 ms", "Protocol   SSH", "Here for   14 min"]
+    let text = std.text.join(p, "\n")
+    assert text.contains("If the link drops\nthe way through me@gate\ncomes back by itself, for\nup to 60 minutes\n")
+    // No session to leave running, so nothing about that.
+    assert !text.contains("leave it running") && !text.contains("Come back with") && text.contains("p     hide this panel")
+    assert words(std.text.join(rows_of(about_page(a, 80, 40, ROUND)), "\n")).contains("If the network drops, the way through me@gate comes back by itself, for up to 60 minutes.")
+    // The host keeps its session: that is what counts, whatever the way does.
+    a.keeps = 86400
+    a.native = true
+    assert std.text.join(inside(a, 30), "\n").contains("If the link drops\nshell kept for 24 hours\n")
+    // Nobody on the way keeps anything: as with ssh.
+    a.keeps = 0
+    a.native = false
+    a.way_keeps = 0
+    a.way_name = ""
+    assert std.text.join(inside(a, 30), "\n").contains("If the link drops\nthe session ends\n")
+    assert std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("where a session")
+    assert !std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("comes back by itself")
+    // A silent server: in one row, without the times of before.
+    a.silent = .Some(75)
+    let p = inside(a, 30)
+    assert p[0] == "● No answer, 1 min 15 s" && !std.text.join(p, "\n").contains("Latency") && !std.text.join(p, "\n").contains("First hop")
+}
+
+test "the panel says how to move while the shell is scrolled back, and fits every window that it stands in" {
+    let a = about()
+    a.panel = true
+    a.scrolled = 120
+    let text = std.text.join(inside(a, 36), "\n")
+    assert text.contains("Scrolled back 120 rows\nPgUp PgDn, arrows, wheel\nEsc returns\n")
+    for k in [ROUND, Ink { colours: 0, signs: 1 }, Ink { colours: 1, signs: 0, light: true }] {
+        for rows in 3u64..40 {
+            let p = [bare(x) for x in side_panel(a, rows, k)]
+            assert p.len() >= 3 && p.len() <= rows
+            for line in p { assert cells(line) == 29 }
+            // The state is always there, and the keys of the panel as long as there is room.
+            assert p[1].contains("Connected")
+            if rows >= 16 { assert std.text.join(p, "\n").contains("p     hide this panel") && std.text.join(p, "\n").contains("Esc returns") }
+        }
+    }
+    assert side_panel(a, 2, ROUND).len() == 0
+    // Nothing of the server's or the user's text is more than text there.
+    a.through = ["gate\x1b[2J\x07"]
+    a.account = "me@box\x1b]0;x\x07"
+    for line in side_panel(a, 30, ROUND) { assert !bare(line).contains("\x1b") && !line.contains("\x07") }
+    assert no_room_for_panel(80, 30) == "[No panel in a window of 80 columns: it needs 90. It comes when the window is that large; Ctrl+] s shows the same on a page.]"
+    assert no_room_for_panel(120, 6).contains("of 6 rows: it needs 8.")
 }

@@ -54,6 +54,9 @@ pub struct Beside {
     priv work: std.bytes.Bytes
     /// The first row that the real terminal's history does not have, as [[Beside.base_row]] counts.
     priv base: u64
+    /// What stood above that row on the screen when the picture came, row by row, and whether a program has written there since.
+    priv upper: Vec<std.bytes.Bytes> = []
+    priv touched: bool = false
     /// The lines of the panel as they stand there.
     priv shown: Vec<str> = []
     /// Everything is to be painted, whatever stands there.
@@ -81,28 +84,55 @@ pub struct Beside {
 
 priv fn point(row: u64, col: u64) -> vt.AbsPoint { vt.AbsPoint { abs_row: row, col } }
 
-/// Takes the real terminal for the picture. `past`: what the server wrote before, as far as it is known, so the picture begins with what
-/// the window shows. `elsewhere`: the real terminal is on its other screen for a program.
-///
-/// The line with the cursor becomes the first one, in the real terminal and here: what stood above it is history from now on, the real
-/// terminal's own, where it stays.
-pub fn Beside.open(cols: u64, rows: u64, past: [u8], elsewhere: bool) -> Beside {
+/// A terminal that has read `past`, which is what the server wrote before, as far as it is known. `elsewhere`: the real terminal is on its
+/// other screen for a program. Until [[Beside.open]] it only reads along ([[Beside.watch]]).
+pub fn Beside.new(cols: u64, rows: u64, past: [u8], elsewhere: bool) -> Beside {
     let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows, cols }, scrollback: .Bytes(HISTORY) })
     t.feed(past)
     if t.is_alt_screen() != elsewhere { t.feed(if elsewhere { "\x1b[?1049h" } else { "\x1b[?1049l" }) }
     let keys = keys_of(t)
     let b = Beside {
-        t: move t, scan: Scanner.new(), cols, rows, shell: cols - PANEL, out: std.bytes.Bytes.new(), back: std.bytes.Bytes.new(), work: std.bytes.Bytes.new(),
+        t: move t, scan: Scanner.new(), cols, rows, shell: cols, out: std.bytes.Bytes.new(), back: std.bytes.Bytes.new(), work: std.bytes.Bytes.new(),
         base: 0, keys, shape: 0,
     }
+    b.forget()
+    b
+}
+priv fn Beside.forget(mut b: Beside) {
     b.t.drain_events(mut b.events)
     b.events.clear()
+}
+/// The same bytes went to the real terminal as they are: the panel does not stand.
+pub fn Beside.watch(mut b: Beside, data: [u8]) {
+    b.t.feed(data)
+    b.forget()
+}
+/// The window has another size while the panel does not stand.
+pub fn Beside.window(mut b: Beside, cols: u64, rows: u64) {
+    b.cols = cols
+    b.rows = rows
+    b.shell = cols
+    b.t.resize(rows, cols)
+    b.forget()
+}
+
+/// Takes the real terminal for the picture, which begins with what the window shows. What that needs is added to `out`.
+///
+/// In the real terminal the line with the cursor becomes the first one, which needs no question about where the cursor is: what stood
+/// above it is history from now on, the real terminal's own, where it stays. The picture goes on showing those rows, so that nothing
+/// jumps when the panel comes; [[Beside.close]] says what becomes of them.
+pub fn Beside.open(mut b: Beside) {
+    let rows = b.rows
+    let elsewhere = b.t.is_alt_screen()
+    b.keys = keys_of(b.t)
     b.shape = b.shape_now()
+    b.seen = true
+    b.shown.clear()
+    b.top_owed = false
     if elsewhere { b.out.push_bytes("\x1b[?1049l") }
     b.out.push_bytes("\x1b[0m\x1b[4l\x1b[20l\x1b(B\x0f\x1b[?7h\x1b[?69l")
-    let own = b.t.primary
     // A program that has divided the usual screen keeps what it shows: all of it becomes history, and is there twice in the end.
-    let divided = b.t.modes.origin || own.scroll_top != 0 || own.scroll_bottom + 1 != rows
+    let divided = b.t.modes.origin || b.t.primary.scroll_top != 0 || b.t.primary.scroll_bottom + 1 != rows
     if divided {
         b.out.push_bytes("\x1b[?6l\x1b[r\x1b[$rows;1H")
         for _ in 0..rows { b.out.push_byte('\n') }
@@ -110,28 +140,63 @@ pub fn Beside.open(cols: u64, rows: u64, past: [u8], elsewhere: bool) -> Beside 
         // Without a number: bssh's own lines above the session are not counted here, and go up with the rest.
         b.out.push_bytes("\x1b7\x1b[r\x1b8")
         for _ in 1..rows { b.out.push_byte('\n') }
-        b.lift()
     }
     b.out.push_bytes("\x1b[H\x1b[?1049h\x1b[?1002h\x1b[?1006h${if b.keys.any { "\x1b[?1003h" } else { "" }}")
-    b.base = b.t.primary.scrollback_len().wrapping_add(b.t.primary.evicted_rows)
+    b.base = (b.t.primary.scrollback_len() + if divided { 0 } else { b.t.primary.cursor.row }).wrapping_add(b.t.primary.evicted_rows)
     b.thrown = b.t.primary.evicted_rows
+    b.shell = b.cols - PANEL
+    b.upper = b.upper_now()
+    b.touched = false
     b.fit(rows, b.shell)
-    b
 }
 
-/// The line with the cursor of the usual screen becomes its first one.
-priv fn Beside.lift(mut b: Beside) {
+/// The usual screen moves up by so many rows, as the real terminal's did when the picture came.
+priv fn Beside.lift(mut b: Beside, by: u64) {
+    if by == 0 { return }
     let other = b.t.is_alt_screen()
     let at = b.t.primary.cursor
-    if at.row == 0 { return }
     if other { b.t.modes.screen = .Primary }
     b.t.feed("\x1b[${b.rows};1H")
-    for _ in 0..at.row { b.t.feed("\n") }
-    b.t.primary.cursor.row = 0
+    for _ in 0..by { b.t.feed("\n") }
+    b.t.primary.cursor.row = at.row.saturating_sub(by)
     b.t.primary.cursor.col = at.col
     b.t.primary.cursor.pending_wrap = at.pending_wrap
     b.t.primary.invalidate_row_cache()
     if other { b.t.modes.screen = .Alternate }
+    b.forget()
+}
+
+/// How many rows of the usual screen stand above the place where the real terminal's history ends.
+priv fn Beside.above(b: Beside) -> u64 {
+    let had = b.t.primary.evicted_rows
+    if b.base.wrapping_sub(had) > (1 << 62) { return 0 }
+    (b.base - had).saturating_sub(b.t.primary.scrollback_len())
+}
+/// Those rows as they are now.
+priv fn Beside.upper_now(mut b: Beside) -> Vec<std.bytes.Bytes> {
+    let other = b.t.is_alt_screen()
+    if other { b.t.modes.screen = .Primary }
+    let offset = std.mem.replace(mut b.t.primary.scroll_offset, 0)
+    let all: Vec<std.bytes.Bytes> = Vec.with_capacity(b.above())
+    for row in 0..b.above() {
+        let line = std.bytes.Bytes.new()
+        stream_row(b.t, row, .Nothing, mut line)
+        all.push(move line)
+    }
+    b.t.primary.scroll_offset = offset
+    if other { b.t.modes.screen = .Alternate }
+    all
+}
+/// Whether a program has written above that place since the picture came: those rows are not what the real terminal's history has.
+priv fn Beside.note_touched(mut b: Beside) {
+    if b.touched { return }
+    let now = b.upper_now()
+    // Rows that scrolled away meanwhile are history in both, and the rest stands higher by so many.
+    if now.len() > b.upper.len() { b.touched = true; return }
+    let gone = b.upper.len() - now.len()
+    for i in 0..now.len() {
+        if now[i].view_of() != b.upper[i + gone].view_of() { b.touched = true; return }
+    }
 }
 
 /// Which row the real terminal's history ends before, as the terminal counts its rows now.
@@ -139,6 +204,7 @@ priv fn Beside.base_row(b: Beside) -> u64 { b.base.wrapping_sub(b.t.primary.evic
 
 /// Another size for the shell's terminal. Lines are broken anew, and the place where the real terminal's history ends goes with its line.
 priv fn Beside.fit(mut b: Beside, rows: u64, cols: u64) {
+    b.note_touched()
     let had = b.t.primary.evicted_rows
     let from = b.base.wrapping_sub(had)
     // More than was kept has scrolled away since: the history starts with what is left.
@@ -152,6 +218,8 @@ priv fn Beside.fit(mut b: Beside, rows: u64, cols: u64) {
     b.base = now.wrapping_add(b.t.primary.evicted_rows)
     b.thrown = b.t.primary.evicted_rows
     b.all = true
+    // Broken anew, the rows are others.
+    b.upper = b.upper_now()
 }
 
 /// The window has another size.
@@ -165,6 +233,8 @@ pub fn Beside.resize(mut b: Beside, cols: u64, rows: u64) {
     b.out.push_bytes("\x1b[?1002h\x1b[?1006h${if b.keys.any { "\x1b[?1003h" } else { "" }}")
 }
 
+/// The first row was somebody else's, and is the shell's again.
+pub fn Beside.damage_top(mut b: Beside) { b.top_owed = true }
 /// Everything is painted again with the next picture: something else was on the screen.
 pub fn Beside.damage(mut b: Beside) {
     b.all = true
@@ -262,7 +332,8 @@ pub fn Beside.frame(mut b: Beside, panel: [str], top_taken: bool) {
     for i in 0..b.rows {
         let line: str = if i < panel.len() { panel[i] } else { "" }
         if b.shown[i] == line { continue }
-        b.work.push_bytes("\x1b[${i + 1};${b.shell + 1}H\x1b[0m $line\x1b[0m\x1b[K")
+        // The rest of the row is emptied first: after a sign in the last column that would take the sign away.
+        b.work.push_bytes("\x1b[${i + 1};${b.shell + 1}H\x1b[0m\x1b[K $line\x1b[0m")
         b.shown[i] = line.clone()
     }
     b.all = false
@@ -310,13 +381,17 @@ priv fn Beside.mirror(mut b: Beside, k: Keys) {
 pub fn Beside.close(mut b: Beside) {
     b.out.push_bytes("\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25l\x1b[?1049l\r\x1b[J")
     b.t.scroll(.Bottom)
+    b.shell = b.cols
     b.fit(b.rows, b.cols)
     let other = b.t.is_alt_screen()
     if other { b.t.modes.screen = .Primary }
     let length = b.t.primary.scrollback_len()
-    let from = b.base_row()
-    // Rows of before that the terminal here has pulled back onto its screen are in the real one's history, and stay there.
-    let above = from.saturating_sub(length)
+    let divided = b.t.modes.origin || b.t.primary.scroll_top != 0 || b.t.primary.scroll_bottom + 1 != b.rows
+    // Rows that stood above the cursor when the picture came are in the real terminal's history, and stay there: the screen begins below
+    // them now. Where a program has written over them, they are the screen as it is, and stand there once more.
+    let again = b.above() > 0 && (b.touched || divided || b.t.primary.cursor.row < b.above())
+    let above = if again { 0 } else { b.above() }
+    let from = if again { length } else { b.base_row() }
     let last = length + b.rows
     let at = std.num.min(from, last)
     while at < last {
@@ -336,6 +411,9 @@ pub fn Beside.close(mut b: Beside) {
         for row in 0..b.rows { paint_row(b.t, row, row, 0, .None, mut b.out) }
     }
     b.hand_over(if other { 0 } else { above })
+    // From here on this terminal reads what the real one gets, and has to show the same rows.
+    b.lift(above)
+    b.upper = []
 }
 
 /// What the program has set in its terminal, for the real one. `above`: so many rows higher than here everything stands there.

@@ -16,7 +16,7 @@ pub struct Book {
 }
 
 /// Keys that the list does not show. Their lines stay as they are.
-priv const KEPT: [str; 9] = ["protocol", "auth", "credential", "passphrase", "password_fallback", "suggest_key", "totp", "totp_fill", "secret_host_keys"]
+priv const KEPT: [str; 10] = ["protocol", "auth", "credential", "passphrase", "password_fallback", "suggest_key", "totp", "totp_fill", "secret_host_keys", "panel"]
 
 priv fn skip_blanks(b: [u8], mut at: u64) { while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 } }
 priv fn is_bare(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
@@ -124,6 +124,8 @@ pub fn read_book(text: [u8]) -> Book fails { Flaw } {
         v += 1
         skip_blanks(b, mut v)
         if last == 0 {
+            // For all hosts: the panel beside the shell of a session (docs/cli.md section 15). The line stays as it is.
+            if key == "panel" && line[v..line.len()] is "true" | "false" { book.header.push(line.clone()); continue }
             if key != "version" { fail Flaw { line: n, why: "\"$key\" stands in front of the first [host.NAME]" } }
             if number_value(b, v) != .Some(1) { fail Flaw { line: n, why: "this bssh reads version 1 of hosts.toml only" } }
             versioned = true

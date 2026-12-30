@@ -37,8 +37,9 @@ struct Session {
     silent: u64 = 0
     /// Others were in this session before.
     joined: bool = false
-    /// What bssh shows of its own at a terminal (focus.blood).
+    /// What bssh shows of its own at a terminal (focus.blood), and the panel beside the shell (side.blood).
     focus: Focus = Focus {}
+    side: Side = Side {}
 }
 
 /// How far the user's wish to leave the session running has come.
@@ -59,7 +60,8 @@ priv const TURN: u64 = 64
 
 /// Runs until the session and all forwarded connections are over. Returns the exit status.
 /// `trip`: how to get to the servers again. `own`: the program was called as bssh, so it may show what `ssh` does not have.
-priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan.Program>, terminal: bool, trip: Trip, own: bool) -> u8
+/// `panel`: what `--panel` or `--no-panel` said.
+priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan.Program>, terminal: bool, trip: Trip, own: bool, panel: Option<bool>) -> u8
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let f = Forwards { listeners: [], pipes: [] }
@@ -81,6 +83,12 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     x.focus = new_focus(s, trip, own && tells && x.out.shown && x.me.keys)
     // Whoever made Ctrl+] the escape key with `-e` has it for that.
     x.me.escapes.menu = x.focus.on && escape.is_some() && escape != .Some(0x1d)
+    // The panel needs the key that opens and closes it. Until it comes, the last output is kept for it to start from.
+    if x.me.escapes.menu {
+        x.side.home = trip.home.clone()
+        x.side.wanted = panel_wanted(panel, s, trip.home)
+        x.out.keep = true
+    }
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
     defer bssh.os.Os.restore()
@@ -116,6 +124,8 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
             match x.fate {
                 .Kept => {
                     let name = bssh.plan.session_name(w.hops[i].engine.handle())
+                    // On a line of its own, as far as bssh knows where the cursor is: after a prompt it is not at the start of one.
+                    if x.out.shown && !(x.out.last is 0 | '\n' | '\r') { info("") }
                     info(bssh.plan.detached_line(x.me.host, w.hops[i].engine.keeps(), "${x.me.back} $name"))
                     tell_list("left ${w.hops[i].engine.keeps()} $name\n")
                     return 0
@@ -138,7 +148,12 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         // Not until there are no more: output without end must not keep the keyboard waiting.
         let more = for _ in 0..TURN {
             let .Some(e) = w.next()? else { break false }
-            if e is .SessionLost { .. } { if !x.come_back(mut w, mut f, trip)? { x.closed = true; x.code = 255; return }; continue }
+            if e is .SessionLost { .. } {
+                x.pause_panel()
+                if !x.come_back(mut w, mut f, trip)? { x.closed = true; x.code = 255; return }
+                x.resume_panel(w)
+                continue
+            }
             x.handle(mut w, mut f, s, e)?
         } else { true }
         x.write_out(mut w)?
@@ -149,15 +164,16 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
             // Whoever is asked for a password now has a page for that.
             x.close_page(mut w)?
             x.me.elsewhere = x.out.traces.is_elsewhere()
+            x.pause_panel()
             if !w.mend(mut x.me, from, trip)? { x.closed = true; x.code = 255; return }
-            if w.mending.wiped { x.repaint(mut w)? }
+            if w.mending.wiped && !x.side.stands { x.repaint(mut w)? }
+            x.resume_panel(w)
             continue
         }
-        let i = w.last()
         let fds: Vec<i32> = [0, x.out_fd, x.me.err_fd]
         let events: Vec<i32> = [
             if x.me.reading && x.takes(w) > 0 { bssh.os.READ } else { 0 },
-            if x.due() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
+            if x.due() > 0 || x.unpainted() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
         if w.silent_since() is .Some(t) { x.silent = t }
@@ -165,11 +181,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         let next = sooner(sooner(sooner(f.patience(), x.me.find_again(through)), x.tell_silence(mut w)?), x.attend(mut w))
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
-        if x.me.terminal && x.talks() && bssh.os.Os.resized() != 0 {
-            if window() is .Some(size) { w.hops[i].engine.resize(x.ch, size)? }
-            x.focus.stale = true
-            x.focus.wipe = true
-        }
+        if x.me.terminal && x.talks() && bssh.os.Os.resized() != 0 { x.window_changed(mut w)? }
         if events[0] != 0 { if !x.read_in(mut w, f.pipes.len())? { return } }
         f.react(mut w, events, 3)?
     }
@@ -183,14 +195,14 @@ fn Session.come_back(mut x: Session, mut w: Way, mut f: Forwards, trip: Trip) ->
     x.close_page(mut w)?
     // The engine had what was typed first, so the rest would be a text with a hole.
     x.me.typed = new_queue()
-    x.me.elsewhere = x.out.traces.is_elsewhere()
+    x.me.elsewhere = x.side.stands || x.out.traces.is_elsewhere()
     let .Some(.Attached { ch, history }) = w.return_to(mut x.me, x.silent, trip)? else { return false }
     x.ch = ch
     x.joined = true
     x.returned = true
     x.past = bssh.plan.Past.new(history)
     if history == 0 { x.show_past(mut w)? }
-    if w.mending.wiped { x.repaint(mut w)? }
+    if w.mending.wiped && !x.side.stands { x.repaint(mut w)? }
     true
 }
 priv fn window() -> Option<ssh2.Size> needs { bssh.os.Os } {
@@ -210,13 +222,15 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
             if x.program is .Some(.Through { .. }) { info("open failed: $why"); fail wrong("stdio forwarding failed") }
             fail wrong("${x.me.host} refused a session: $why")
         }
-        .NoTerminal => { x.me.terminal = false; x.unname_window(); x.focus.on = false; x.me.escapes.menu = false; bssh.os.Os.restore(); info("PTY allocation request failed") }
+        .NoTerminal => { x.me.terminal = false; x.unname_window(); x.focus.on = false; x.side.wanted = false; x.me.escapes.menu = false; bssh.os.Os.restore(); info("PTY allocation request failed") }
         .Started => x.run(mut w, s)?,
         .NotStarted(why) => fail wrong(why),
         .Gap(n) if x.past.waits && x.past.is_empty() => { x.past.lost = n; if x.past.left == 0 { x.show_past(mut w)? } }
         .Gap(n) => {
             x.show_past(mut w)?
-            info("$n bytes of output were lost: the server could not keep more while there was no connection")
+            let lost = "$n bytes of output were lost: the server could not keep more while there was no connection"
+            // Beside the panel it stands in the shell, where the output would have been.
+            if x.side.stands { x.me.say(lost) } else { info(lost) }
         }
         .Data { ch, .. } if mine && ch == x.ch && x.past.waits => {
             let bytes = w.hops[i].engine.data().to_vec()
@@ -261,6 +275,7 @@ fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.o
     x.me.reading = !s.no_input
     x.me.escapes.detaches = x.me.terminal && w.hops[w.last()].engine.keeps() > 0
     x.me.ended = x.me.ended || s.no_input
+    x.open_panel(mut w)?
     x.pass_on(mut w)?
 }
 /// A console on Windows is one of these, and has no variable that says so.
@@ -275,7 +290,7 @@ fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan
         let modes: [u8; 1024] = [0u8; 1024]
         let n = std.num.max(bssh.os.Os.modes(0, mut modes), 0).to_u64()
         // An empty list is a single 0.
-        screen = .Some(Screen { term: bssh.plan.terminal_name(s, terminal_here()), size: window() ?? ssh2.Size { cols: 0, rows: 0 }, modes: modes[0..std.num.max(n, 1)].to_vec() })
+        screen = .Some(Screen { term: bssh.plan.terminal_name(s, terminal_here()), size: x.shell_size() ?? ssh2.Size { cols: 0, rows: 0 }, modes: modes[0..std.num.max(n, 1)].to_vec() })
     }
     let here = [(std.text.from_utf8_lossy(v.key.view_of()), v.value.view_of().to_vec()) for v in std.sys.Env.vars_bytes()]
     x.ch = w.hops[w.last()].engine.open_session(Wanted { program: p.clone(), screen: move screen, env: bssh.plan.variables(s, here) })?
@@ -309,7 +324,7 @@ fn Session.show_past(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
     let (bytes, skipped) = x.past.shown()
     let missing = x.past.lost + skipped
     let had = x.out.len()
-    if x.out.shown && x.me.tells { if window() is .Some(size) { x.out.push(bssh.plan.clean_page(size.rows.to_u64())) } }
+    if x.out.shown && x.me.tells { if x.shell_size() is .Some(size) { x.out.push(bssh.plan.clean_page(size.rows.to_u64())) } }
     if missing > 0 { if x.out.shown { x.out.push("${bssh.plan.missing_line(missing)}\r\n") } else { info(bssh.plan.missing_line(missing)) } }
     x.out.push(bytes)
     x.replayed += x.out.len() - had
@@ -320,7 +335,7 @@ fn Session.show_past(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
 /// Another size makes a program that fills the screen paint it again.
 fn Session.repaint(x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if !x.talks() || !x.me.terminal { return }
-    let .Some(size) = window() else { return }
+    let .Some(size) = x.shell_size() else { return }
     let i = w.last()
     w.hops[i].engine.resize(x.ch, ssh2.Size { cols: size.cols, rows: std.num.max(size.rows, 2) - 1, width: size.width, height: size.height })?
     w.hops[i].engine.resize(x.ch, size)?
@@ -330,14 +345,16 @@ fn Session.tell_silence(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.
     if !x.me.tells { return .None }
     let time = now()
     let silent = time - (w.silent_since() ?? time)
-    // A page of bssh's own has that line free, whatever waits behind it.
-    let busy = x.out.len() > 0 && x.focus.page == .None
+    // A page of bssh's own has that line free, whatever waits behind it. Beside the panel the line must not land in a picture that the
+    // terminal has only half of.
+    let busy = if x.side.stands { x.unpainted() > 0 } else { x.out.len() > 0 && x.focus.page == .None }
     if silent >= NOTICED && !x.closed {
         // Whatever stood there is gone with the new line.
         x.focus.back = .None
         x.focus.back_until = 0
         let next = x.me.tell(silent, busy)
         if x.me.told is .Some(_) { x.title_silence(true) }
+        x.focus.stale = true
         return next
     }
     if x.me.told is .Some(seconds) {
@@ -359,7 +376,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
     let due = x.due()
     if due == 0 && x.out.len() > 0 { return }
     let had = x.out.len()
-    let n = x.out.write_first(x.out_fd, due)
+    let n = if x.side.stands { x.write_beside(w, due) } else { x.out.write_first(x.out_fd, due) }
     if n < 0 {
         if x.out_fd >= 0 { complain(n) }
         x.lost = true
@@ -371,7 +388,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
         x.out_fd = -1
         return
     }
-    x.follow_title()
+    if !x.side.stands { x.follow_title(); if x.side.shell.len() > 0 && had > x.out.len() { x.watch_shell() } }
     let old = std.num.min(x.replayed, had - x.out.len())
     x.focus.shown += had - x.out.len() - old
     x.focus.owed = x.focus.owed.saturating_sub(had - x.out.len())
@@ -382,6 +399,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
 /// The last output may take its time.
 fn Session.drain(mut x: Session) needs { bssh.os.Os, Say } {
     x.leave_page()
+    x.end_panel()
     while x.out.len() > 0 {
         let n = x.out.write_to(x.out_fd)
         if n < 0 { complain(n); x.lost = true; x.out = new_queue(); break }
@@ -403,7 +421,7 @@ fn Session.takes(x: Session, w: Way) -> u64 {
     if x.me.typed.len() > 0 { 0 } else { std.num.min(w.hops[w.last()].engine.room(x.ch), TYPED) }
 }
 /// Reads stdin once. False if the user ends the connection. `forwards`: how many forwarded connections there are.
-fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
     // There was room when the wait began. New keys may have started since.
     let most = x.takes(w)
     if most == 0 { return true }
@@ -415,6 +433,12 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
         if x.read_page(mut w, got.bytes())? { x.leave(mut w, forwards, true) }
         x.pass_on(mut w)?
         return true
+    }
+    // The mouse is bssh's beside the panel, and so are the keys that move what is scrolled back.
+    if x.side.stands {
+        let rest = x.beside_keys(got.bytes())
+        got = new_queue()
+        got.push(rest)
     }
     x.me.make_room(got.len())
     let at: u64 = 0
@@ -433,10 +457,13 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
             // The rest of what was typed with it was not meant for the shell.
             .Some(.About) => { x.open_page(mut w, .About); break }
             .Some(.Keys) => { x.open_page(mut w, .Keys); break }
+            .Some(.Panel) => x.toggle_panel(mut w)?,
+            .Some(.Back) => x.scroll_back(w),
             .Some(k) => x.me.serve(k),
             .None => {}
         }
     }
+    x.refresh(w)
     x.pass_on(mut w)?
     if !waited && x.detach == .Wanted && x.me.typed.len() > 0 && w.silent_since() is .None { x.me.say(bssh.plan.detach_waits(x.me.escape ?? 0)) }
     true

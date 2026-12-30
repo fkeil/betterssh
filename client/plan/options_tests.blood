@@ -45,6 +45,22 @@ test "words of bssh count only in front" {
     }
 }
 
+test "the panel is asked for in front of everything, and only of bssh" {
+    provide { Files(Map.new<str, str>()) } {
+        assert connect("box")?.panel is .None
+        assert connect("--panel box")?.panel == .Some(true) && connect("--no-panel -p 22 me@box")?.panel == .Some(false)
+        assert connect("--panel box")?.host == "box"
+        // Also for a session that is taken up again; and the list of hosts comes as without it.
+        assert (match move call("bssh", "--panel attach box")? { .Connect(c) => c.panel == .Some(true) && c.host == "box", _ => false })
+        assert call("bssh", "--panel")? is .HostList
+        // Anywhere else it is what it is for `ssh`: an option that nobody knows.
+        assert call("bssh", "box --panel")? is .Usage(_)
+        assert call("bssh", "-p 22 --panel box")? is .Usage(_)
+        assert call("ssh", "--panel box")? is .Usage(_)
+        assert USAGE.contains("usage: bssh [--panel | --no-panel]")
+    }
+}
+
 test "bssh key add takes a server and nothing to run there" {
     provide { Files(Map.new<str, str>()) } {
         let c = connect("key add -p 2222 me@web1")?

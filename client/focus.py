@@ -384,6 +384,310 @@ def the_key_of_the_login_came_from_a_vault():
     shell(w.key(ESC)).key("exit\r").end(0)
 
 
+PANEL = 30
+# What bssh switches on in the terminal for the picture beside the panel.
+PICTURE = {1049, 1002, 1006}
+
+
+def left(w):
+    """What the shell shows beside the panel."""
+    return "\n".join("".join(c.ch for c in row[: w.screen.cols - PANEL]).rstrip() for row in w.screen.grid)
+
+
+def panel(w):
+    return "\n".join("".join(c.ch for c in row[w.screen.cols - PANEL :]).rstrip() for row in w.screen.grid)
+
+
+def panel_flaw(w, *texts):
+    """What is wrong with the panel, if something is: it stands in the last columns, whole, and the shell has the others."""
+    s = w.screen
+    lines = panel(w).split("\n")
+    if s.other is None or not PICTURE <= s.modes:
+        return "no picture on the other screen with the mouse"
+    if not lines[0].startswith(" ╭─ Link ─") or not lines[0].endswith("╮") or len(lines[0]) != PANEL:
+        return "no frame about the link in the first row"
+    ends = [r for r in range(s.rows) if lines[r].startswith(" ╰")]
+    if len(ends) != 1 or not lines[ends[0]].endswith("╯") or any(x for x in lines[ends[0] + 1 :]):
+        return "the frame does not end, or something stands below it"
+    for r in range(1, ends[0]):
+        if not lines[r].startswith(" │ ") or not lines[r].endswith(" │") or len(lines[r]) != PANEL:
+            return f"row {r} of the panel does not begin and end with the frame"
+    if missing := [t for t in texts if t not in panel(w)]:
+        return f"without {missing!r}"
+    return None
+
+
+def stands(w, *texts, seconds=10):
+    """The panel is there, whole."""
+    try:
+        return w.until(lambda: panel_flaw(w, *texts) is None, "the panel", seconds)
+    except Wrong:
+        raise Wrong(f"{panel_flaw(w, *texts)} in\n{w.screen.text()}") from None
+
+
+def beside(w, *texts, seconds=10):
+    """The shell waits beside the panel."""
+    stands(w, *texts, seconds=seconds)
+    return w.until(lambda: panel_flaw(w) is None and w.screen.c > 1 and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the prompt beside the panel", seconds)
+
+
+def alone(w):
+    """No panel: the terminal is the program's, on its usual screen, and the mouse is the terminal's own."""
+    return w.until(lambda: w.screen.other is None and not (w.screen.modes & {1049, 1000, 1002, 1003, 1006}) and "╭─ Link ─" not in w.screen.text(), "the shell without the panel").prompt()
+
+
+@case
+def the_panel_beside_the_shell():
+    port, _ = real_server()
+    home = home_for(port)
+    w = beside(Window(home, "--panel", "box", size=(30, 123)), "● Connected", f"{me}@127.0.0.1", "Latency ", "Protocol   bssh", "Here for ", "Shown ", "Typed ", "If the link drops", "shell kept for 24 hours",
+               "Ctrl+] then", "d     leave it running", "p     hide this panel", "Come back with", f"bssh attach {BOX} ")
+    # The server has the width that is left, from the start: no program there begins with the whole window and is told otherwise later.
+    beside(w.key("stty size; echo it is $((6 * 7))\r").until(lambda: "30 93\nit is 42" in left(w), "the size there"))
+    w.shot("focus-panel")
+    equal(w.screen.title, TITLE)
+    # It is live: the time goes on while nothing happens in the shell.
+    w.until(lambda: re.search(r"Here for +[2-9] s", panel(w)), "the seconds in the panel")
+    # A long line is broken where the shell ends, and nothing of the shell ever stands in the panel's columns.
+    beside(w.key("printf '%0150d\\n' 7; seq 1 20\r").until(lambda: "\n20\n" in left(w), "the numbers"))
+    has(left(w), "\n" + "0" * 93 + "\n" + "0" * 56 + "7\n1\n")
+    # Away: the terminal is the shell's alone, the server hears the whole width, and everything is there once, the long line in one piece.
+    alone(w.key(MENU + "p"))
+    w.key("stty size\r").see("30 123").prompt()
+    lines = w.screen.history().split("\n")
+    at = lines.index("0" * 123)
+    equal(lines[at : at + 5], ["0" * 123, "0" * 26 + "7", "1", "2", "3"], "the long line in the terminal's own history")
+    equal([x for x in lines if re.fullmatch(r"\d+", x) and len(x) < 3], [str(i) for i in range(1, 21)], "every line once")
+    equal(lines.count("it is 42"), 1)
+    # And back, with what the window shows: nothing moves.
+    before = w.screen.text()
+    beside(w.key(MENU + "p"))
+    # (The long line is broken at the shell's edge again.)
+    equal([x for x in left(w).split("\n") if "00" not in x], [x for x in before.split("\n") if "00" not in x], "the shell when the panel comes")
+    beside(w.key("stty size\r").until(lambda: left(w).count("30 93") == 2, "the size there"))
+    # The pages have the whole window, and the picture is there again after them.
+    before = w.screen.text()
+    page(w.key(MENU + "s"), "Session", "Beside the shell  Ctrl+] p shows the link there, and hides it")
+    page(w.key("?"), "Keys", "  p               the link in a panel beside the shell, or away", "  PgUp            scroll back: PgUp PgDn, arrows; Esc returns", "With the panel    the wheel scrolls back, a drag selects and copies")
+    beside(w.key(ESC))
+    w.until(lambda: left(w) == "\n".join(x[:93].rstrip() for x in before.split("\n")), "the shell after the pages")
+    # The end: the terminal is as it was before bssh, and has the session's last lines.
+    w.key("echo by''e\rexit\r")
+    text = w.end(0)
+    equal((w.screen.other is None, w.screen.modes & (ITS_MODES | {7, 25}), w.screen.title, w.screen.titles), (True, {7, 25} & w.screen.modes, "", []), "the terminal after the end")
+    has(w.screen.history(), "\nbye\n")
+    equal(w.screen.history().count("it is 42"), 1)
+
+
+@case
+def the_panel_only_for_who_wants_it_and_where_there_is_room():
+    port, _ = real_server()
+    home = home_for(port)
+    kept = home / ".cache" / "bssh" / "panel"
+    book = home / ".config" / "bssh" / "hosts.toml"
+
+    def starts_with_panel(*args, size=(30, 123)):
+        """Whether a new session has the panel when its shell waits, and the session's end."""
+        w = Window(home, *args, "box", size=size)
+        w.until(lambda: w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$") and w.screen.c > 1, "a prompt")
+        w.more(0.3)
+        there = panel_flaw(w) is None
+        equal(there or (w.screen.other is None and not (w.screen.modes & PICTURE)), True, "a panel, or a terminal that is the shell's")
+        w.key("exit\r").end(0)
+        return there
+
+    def settings(text):
+        book.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        write(book, text)
+        book.chmod(0o600)
+
+    # Out of the box there is none, and nothing of what it needs is written: the session is the terminal's own business, as before.
+    w = Window(home, "box", size=(30, 80)).prompt()
+    w.key("exit\r")
+    text = w.end(0)
+    equal(("\x1b[?1049h" in text, "\x1b[?1002h" in text, kept.exists()), (False, False, False), "without the panel")
+    # In a window with no room for a shell beside it the key says so, and names the page. The shell stays as it is.
+    w = Window(home, "box", size=(30, 80)).prompt()
+    w.key(MENU + "p").until(lambda: "[No panel in a window of 80 columns: it needs 90. It comes when the window is that large; Ctrl+] s shows the same on a page.]" in w.screen.text().replace("\n", ""), "why not")
+    equal((w.screen.other is None, w.screen.modes & PICTURE), (True, set()), "the terminal in a narrow window")
+    w.key("\r").prompt()
+    # It was asked for, so it comes when there is room, goes when there is none, and the server hears each width.
+    beside(w.resize(30, 123))
+    beside(w.key("stty size\r").until(lambda: "\n30 93\n" in left(w), "the narrow size there"))
+    alone(w.resize(30, 89))
+    w.key("stty size\r").see("\n30 89\n").prompt()
+    beside(w.resize(40, 160))
+    beside(w.key("stty size\r").until(lambda: "\n40 130\n" in left(w), "the size there in the wide window"))
+    beside(w.resize(8, 90))
+    alone(w.resize(7, 90))
+    beside(w.resize(30, 123))
+    # Asked for once, it is there in the next session too: a word in bssh's own directory, which only this key writes.
+    equal(text_of(kept), "open\n", "what bssh keeps about the panel")
+    equal(for_the_user_alone(kept), True, "the file is the user's alone")
+    w.key("exit\r").end(0)
+    equal(starts_with_panel(), True, "the panel in the next session")
+    equal(starts_with_panel(size=(30, 80)), False, "the panel in a narrow window")
+    # The option wins over what is kept, for that session, and does not change it.
+    equal(starts_with_panel("--no-panel"), False, "with --no-panel")
+    equal(text_of(kept), "open\n", "what is kept after --no-panel")
+    # hosts.toml wins over what is kept: for this host, and for all of them.
+    host = f'[host.box]\naddress = "127.0.0.1"\nport = {port}\n'
+    settings(host + "panel = false\n")
+    equal(starts_with_panel(), False, "panel = false for the host")
+    equal(starts_with_panel("--panel"), True, "--panel over hosts.toml")
+    settings("panel = false\n\n" + host)
+    equal(starts_with_panel(), False, "panel = false for all hosts")
+    settings("panel = false\n\n" + host + "panel = true\n")
+    equal(starts_with_panel(), True, "the host's own setting over the one for all")
+    unlink(book)
+    # Closed with the key: closed in the next session.
+    w = beside(Window(home, "box", size=(30, 123)))
+    alone(w.key(MENU + "p"))
+    equal(text_of(kept), "closed\n", "what is kept after closing")
+    w.key("exit\r").end(0)
+    equal(starts_with_panel(), False, "no panel after it was closed")
+    settings("panel = true\n")
+    equal(starts_with_panel(), True, "panel = true for all hosts")
+    # Called as ssh, or for a script: no panel, whatever is kept or set.
+    w = Window(home, "--as-ssh", "box", size=(30, 123)).prompt()
+    text = w.key("exit\r").end(0)
+    equal([x for x in OWN if x in text], [], "as ssh")
+
+
+# Orders to a terminal in an order that only the number decides, for a shell on the server: what both terminals of the comparison get.
+NOISE = r"""
+import random, sys
+r = random.Random(int(sys.argv[1]))
+rows, cols = 30, 93
+out = []
+other = False
+words = ["word", "x", "a longer piece of text", "0123456789" * 3, "\u4e2d\u6587", "e\u0301", "\U0001f600", "\u00e4\u00f6", "-" * 20]
+def pen():
+    return r.choice(["0", "1", "3", "4", "7", "22", "23", "24", "27", "39", "49", str(r.randint(30, 37)), str(r.randint(40, 47)), str(r.randint(90, 97)),
+                     "38;5;%d" % r.randint(0, 255), "48;5;%d" % r.randint(0, 255), "38;2;%d;%d;%d" % (r.randint(0, 255), r.randint(0, 255), r.randint(0, 255)),
+                     "48;2;%d;%d;%d" % (r.randint(0, 255), r.randint(0, 255), r.randint(0, 255))])
+for _ in range(int(sys.argv[2])):
+    k = r.randint(0, 99)
+    n = r.randint(1, 12)
+    if k < 30: out.append(r.choice(words))
+    elif k < 40: out.append("\r\n")
+    elif k < 44: out.append(r.choice(["\r", "\n", "\b", "\x1b[C\t"]))
+    elif k < 56: out.append("\x1b[%sm" % ";".join(pen() for _ in range(r.randint(1, 3))))
+    elif k < 66: out.append("\x1b[%d;%dH" % (r.randint(1, rows + 3), r.randint(1, cols + 5)))
+    elif k < 72: out.append("\x1b[%d%s" % (n, r.choice("ABCD")))
+    elif k < 75: out.append("\x1b[%d%s" % (r.randint(1, cols), "G") if r.random() < .5 else "\x1b[%dd" % r.randint(1, rows))
+    elif k < 79: out.append("\x1b[%sJ" % r.choice(["", "0", "1", "2"]))
+    elif k < 83: out.append("\x1b[%sK" % r.choice(["", "0", "1", "2"]))
+    elif k < 85: out.append("\x1b[%dX" % n)
+    elif k < 88: out.append("\x1b[%d%s" % (r.randint(1, 4), r.choice("LM")))
+    elif k < 91: out.append("\x1b[%d%s" % (r.randint(1, 6), r.choice("P@")))
+    # After a step to the right: whether a line that is full still breaks after these is another thing that terminals do not agree on.
+    elif k < 93: out.append("\x1b[C\x1b[%d%s" % (r.randint(1, 3), r.choice("ST")))
+    elif k < 95:
+        top = r.randint(1, rows - 2)
+        out.append("\x1b[%d;%dr" % (top, r.randint(top + 1, rows)))
+    elif k < 96: out.append("\x1b[r")
+    elif k < 98: out.append(r.choice(["\x1bM", "\x1bD", "\x1bE"]))
+    else:
+        # To the other screen and back, never to the one that is shown, and with all rows scrolling there: terminals do not agree on
+        # what becomes of that otherwise.
+        other = not other
+        out.append(("\x1b[?1049h" if other else "\x1b[?1049l") + "\x1b[r")
+sys.stdout.write("".join(out) + "\x1b]2;number %s is through\x07" % sys.argv[1])
+"""
+
+
+def seen(cell):
+    """What the eye can tell of a cell: an empty one has no colour of its own, unless something is drawn over it."""
+    if (cell.ch or " ").strip():
+        return cell.ch, cell.fg, cell.bg, cell.attrs
+    marks = cell.attrs & {"reverse", "underline", "strike"}
+    return " ", cell.fg if marks else None, cell.bg, marks
+
+
+def differs(p, q):
+    """Where the shell beside the panel is not what the terminal of its width shows: the first cell, or the cursor. None: nowhere."""
+    for r in range(q.screen.rows):
+        here, alone = p.screen.signs(r), q.screen.signs(r)
+        for c in range(q.screen.cols):
+            a, b = here[c], alone[c]
+            if "half" in b.attrs and not (a.ch or " ").strip():
+                continue
+            if seen(a) != seen(b):
+                return f"row {r} column {c}: {a.ch!r} {a.fg} on {a.bg} {sorted(a.attrs)} beside the panel, {b.ch!r} {b.fg} on {b.bg} {sorted(b.attrs)} alone"
+    if (p.screen.r, p.screen.c) != (q.screen.r, q.screen.c) and 25 in q.screen.modes:
+        return f"the cursor at {p.screen.r}, {p.screen.c} beside the panel, at {q.screen.r}, {q.screen.c} alone"
+    return None
+
+
+def alike(p, q, what):
+    """Both have come to rest with the same picture."""
+    end = time.time() + 8
+    while differs(p, q) is not None or panel_flaw(p) is not None:
+        if time.time() > end:
+            raise Wrong(f"{what}: {differs(p, q) or panel_flaw(p)}\n--- beside the panel\n{left(p)}\n--- alone\n{q.screen.text()}")
+        p.more(0.05)
+        q.more(0.05)
+    return p
+
+
+@case
+def beside_the_panel_the_shell_is_what_a_terminal_of_its_width_shows():
+    port, _ = real_server()
+    home = home_for(port)
+    (home / "noise.py").write_text(NOISE)
+    p = beside(Window(home, "--panel", "box", size=(30, 123)))
+    q = Window(home, "box", size=(30, 93)).prompt()
+
+    def both(keys, *marks, what, shell=False):
+        """The same keys for both, and then the same picture: with these texts in it, or another one than before; `shell`: with a prompt."""
+        before = left(p), q.screen.text()
+        for w in (p, q):
+            w.key(keys)
+        for mark in marks:
+            p.until(lambda: mark in left(p), f"{mark!r} beside the panel")
+            q.see(mark)
+        if not marks:
+            p.until(lambda: left(p) != before[0], f"{what} beside the panel")
+            q.until(lambda: q.screen.text() != before[1], f"{what} alone")
+        if shell:
+            beside(p)
+            q.until(lambda: q.screen.other is None, "the usual screen").prompt()
+        return alike(p, q, what)
+
+    # Colours of all three kinds, the ways of writing, signs of two cells and of none, a line that is too long, tabs.
+    both(r"""printf '\033[1;31mred\033[0m \033[48;5;22;4mgreen ground\033[0m \033[38;2;200;100;50;3mof all\033[0m \033[7mturned\033[0m \033[2mfaint\033[0m \033[9mstruck\033[0m\n'; echo fi''rst""" + "\r", "first", what="colours")
+    both("printf 'W\\u4e2d\\u6587|e\\u0301|\\U0001f600|\\tb\\tc\\n%0200d\\n' 5; echo sec''ond\r", "second", what="wide signs and a long line")
+    both("seq 1 100; echo thi''rd\r", "third", what="lines that scroll")
+    both("clear; echo fou''rth\r", "fourth", what="an empty screen")
+    # Programs that have the whole screen.
+    both("vi -n -u NONE /etc/services\r", "tcpmux", what="vi")
+    both("\x06", what="vi, a page on")
+    both("G", what="vi, the end")
+    both("ggOnew line here\x1b", "new line here", what="vi, a line typed")
+    both(":q!\r", what="after vi", shell=True)
+    both("less /etc/services\r", "tcpmux", what="less")
+    both(" ", what="less, a page on")
+    both("G", "(END)", what="less, the end")
+    both("q", what="after less", shell=True)
+    both("nano /etc/services\r", "tcpmux", what="nano")
+    both("\x16", what="nano, a page on")
+    both("\x18", what="after nano", shell=True)
+    both("clear; echo fi''fth\r", "fifth", what="an empty screen")
+    # What no program would write, in an order that a number decides.
+    for number in range(1, 13):
+        for w in (p, q):
+            w.key(f"python3 {home}/noise.py {number} 400\r")
+        for w in (p, q):
+            w.until(lambda: f"number {number} is through" in w.screen.title, f"the end of number {number}")
+        alike(p, q, f"number {number}")
+        for w in (p, q):
+            w.key("printf '\\033[?1049l\\033[r\\033[0m\\033[H\\033[2J'; echo cl''ean\r")
+        both("", "clean", what=f"after number {number}")
+    for w in (p, q):
+        w.key("exit\r").end(0)
+
+
 def setup():
     global plain
     plain = sshd("plain")

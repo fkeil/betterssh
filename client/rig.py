@@ -539,7 +539,7 @@ def main(setup):
                 f()
                 return f, None, time.time() - begun
             except Exception as e:
-                return f, shorter(f"{type(e).__name__}: {e}"), time.time() - begun
+                return f, shorter(f"{type(e).__name__}: {e}" + (__import__("traceback").format_exc() if os.environ.get("TRACE") else "")), time.time() - begun
 
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
             for done in concurrent.futures.as_completed([pool.submit(attempt, f) for f in cases if only.search(f.__name__)]):

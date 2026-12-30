@@ -358,11 +358,62 @@ static BOOL the_keyboard(void) {
     run(read_keys, NULL);
     return TRUE;
 }
-/* What was on the screen comes back, and what a question has shown is gone. */
-static volatile LONG covered;
+/* What was on the screen comes back, and what a question or the picture beside the panel (client/panel) has shown is gone. */
+static volatile LONG covered, canvas;
 static void uncover(void) {
     DWORD n;
+    if (InterlockedExchange(&canvas, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l", 50, &n, NULL);
     if (InterlockedExchange(&covered, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?1049l", 8, &n, NULL);
+}
+void bssh_os_canvas(int32_t on) { InterlockedExchange(&canvas, on != 0); }
+/* What was selected beside the panel goes to the clipboard of Windows itself: a console without a terminal around it knows no `OSC 52`. */
+int64_t bssh_os_copy(const uint8_t *text, size_t n) {
+    if (n > INT_MAX) return FAILED;
+    int wide = n == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)n, NULL, 0);
+    if (n > 0 && wide <= 0) return FAILED;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, ((size_t)wide + 1) * sizeof(wchar_t));
+    if (!h) return FAILED;
+    wchar_t *w = GlobalLock(h);
+    if (!w) { GlobalFree(h); return FAILED; }
+    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)n, w, wide);
+    w[wide] = 0;
+    GlobalUnlock(h);
+    /* Another program may have it open for a moment. */
+    BOOL open = FALSE;
+    for (int i = 0; i < 5 && !(open = OpenClipboard(NULL)); i++) Sleep(10);
+    if (!open) { GlobalFree(h); return FAILED; }
+    EmptyClipboard();
+    /* From here on the memory is the clipboard's. */
+    BOOL good = SetClipboardData(CF_UNICODETEXT, h) != NULL;
+    if (!good) GlobalFree(h);
+    CloseClipboard();
+    return good ? 0 : FAILED;
+}
+/* The text that the clipboard has, as UTF-8: its length, 0 if it has none, or FAILED if it is longer than `out`. */
+int64_t bssh_os_pasted(uint8_t *out, size_t n) {
+    int64_t r = 0;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(NULL)) return 0;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *w = h ? GlobalLock(h) : NULL;
+    if (w) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+        if (need <= 1) r = 0;
+        else if ((size_t)need - 1 > n || n > INT_MAX) r = FAILED;
+        else {
+            /* Without the zero at its end. */
+            char *all = malloc((size_t)need);
+            if (!all) r = FAILED;
+            else {
+                WideCharToMultiByte(CP_UTF8, 0, w, -1, all, need, NULL, NULL);
+                memcpy(out, all, (size_t)need - 1);
+                r = need - 1;
+                free(all);
+            }
+        }
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return r;
 }
 int32_t bssh_os_cover(int32_t on) { return InterlockedExchange(&covered, on != 0); }
 static BOOL WINAPI on_end(DWORD what) {

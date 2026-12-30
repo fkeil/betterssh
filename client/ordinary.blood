@@ -67,6 +67,12 @@ fn Ordinary.tick(mut e: Ordinary, name: str) needs { crypto.Sys, bssh.os.Os } fa
     // The answers come in the order of the questions, so only one at a time can be timed.
     if e.timed.asked is .None { e.timed.asked = .Some(time) }
 }
+/// Asks the server for nothing but an answer, with the question of `ServerAliveInterval`, to take the time of it: while a panel or a page
+/// shows that time (docs/cli.md section 15). One at a time, and it counts for nothing else.
+fn Ordinary.probe(mut e: Ordinary) needs { crypto.Sys, bssh.os.Os } {
+    if !e.alive.on || e.alive.paused || e.timed.asked is .Some(_) || e.timed.opened is .Some(_) { return }
+    if (try e.conn.keepalive()) is .Ok(_) { e.timed.asked = .Some(now()) }
+}
 /// How long the last answer took that could be timed, in ms, and which one it was. `.None`: none yet.
 fn Ordinary.last_trip(e: Ordinary) -> Option<(u64, u64)> { if e.timed.count == 0 { .None } else { .Some((e.timed.took, e.timed.count)) } }
 /// The way to the server does not answer, so its silence means nothing.

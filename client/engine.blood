@@ -199,6 +199,8 @@ fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { bssh.os.Os, cr
 /// and the acknowledgements of what is typed; ordinary SSH the opening of the session and the answers to `ServerAliveInterval`. Nothing is
 /// sent to measure it. `.None`: none yet, or no connection.
 fn Engine.last_trip(e: Engine) -> Option<(u64, u64)> { if e.is_native() { e.native[0].client.last_trip() } else { e.ordinary[0].last_trip() } }
+/// An ordinary server is asked for an answer whose time can be taken. bssh's own protocol has its pings for that.
+fn Engine.probe(mut e: Engine) needs { crypto.Sys, bssh.os.Os } { if !e.is_native() { e.ordinary[0].probe() } }
 /// Since when the server is silent although it should answer.
 fn Engine.silent_since(e: Engine) -> Option<u64> needs { bssh.os.Os } { if e.is_native() { e.native[0].client.silent_since(now()) } else { .None } }
 /// When its silence starts to count.

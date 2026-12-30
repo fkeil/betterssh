@@ -58,10 +58,25 @@ class Screen:
     def blank(self):
         return [Cell() for _ in range(self.cols)]
 
+    def erased(self):
+        """A row that an order made empty: as in xterm it has the ground that is set."""
+        return [Cell(bg=self.bg) for _ in range(self.cols)]
+
     # --- what the screen shows ---
 
     def line(self, row, grid=None):
         return "".join(c.ch for c in (grid or self.grid)[row]).rstrip()
+
+    def signs(self, row):
+        """The cells of a row as a terminal shows them: of a sign of two cells that lost one of them, nothing is left. Which colours
+        that place has then is not the same in all terminals, so it is marked as `half`."""
+        cells = self.grid[row]
+        out = []
+        for c, cell in enumerate(cells):
+            first = cell.ch and width_of(cell.ch[0]) == 2 and not (c + 1 < len(cells) and cells[c + 1].ch == "")
+            second = cell.ch == "" and not (c > 0 and cells[c - 1].ch and width_of(cells[c - 1].ch[0]) == 2)
+            out.append(Cell(" ", cell.fg, cell.bg, frozenset({"half"})) if first or second else cell)
+        return out
 
     def text(self):
         return "\n".join(self.line(r) for r in range(self.rows))
@@ -142,12 +157,12 @@ class Screen:
             # As in xterm: a line leaves for the history only from the top of the usual screen.
             if self.top == 0 and self.other is None:
                 self.scrollback.append(gone)
-            self.grid.insert(self.bottom, self.blank())
+            self.grid.insert(self.bottom, self.erased())
 
     def scroll_down(self, n):
         for _ in range(n):
             self.grid.pop(self.bottom)
-            self.grid.insert(self.top, self.blank())
+            self.grid.insert(self.top, self.erased())
 
     def put(self, ch):
         w = width_of(ch)
@@ -190,6 +205,7 @@ class Screen:
         elif kind == b"8":
             self.r, self.c = self.saved
         elif kind == b"M":
+            self.wrap = False
             if self.r == self.top:
                 self.scroll_down(1)
             else:
@@ -236,9 +252,10 @@ class Screen:
             self.r = min(self.rows, max(1, numbers[0] if numbers else 1)) - 1
             self.c = min(self.cols, max(1, numbers[1] if len(numbers) > 1 else 1)) - 1
         elif end == "A":
-            self.r = max(0, self.r - n)
+            # As in xterm: from inside the rows that scroll, the cursor does not leave them this way.
+            self.r = max(self.top if self.r >= self.top else 0, self.r - n)
         elif end == "B":
-            self.r = min(self.rows - 1, self.r + n)
+            self.r = min(self.bottom if self.r <= self.bottom else self.rows - 1, self.r + n)
         elif end == "C":
             self.c = min(self.cols - 1, self.c + n)
         elif end == "D":
@@ -261,19 +278,22 @@ class Screen:
         elif end == "L" and self.top <= self.r <= self.bottom:
             for _ in range(n):
                 self.grid.pop(self.bottom)
-                self.grid.insert(self.r, self.blank())
+                self.grid.insert(self.r, self.erased())
+            # As in xterm and the VT102: the cursor is in the first column afterwards.
+            self.c = 0
         elif end == "M" and self.top <= self.r <= self.bottom:
             for _ in range(n):
                 self.grid.pop(self.r)
-                self.grid.insert(self.bottom, self.blank())
+                self.grid.insert(self.bottom, self.erased())
+            self.c = 0
         elif end == "P":
             row = self.grid[self.r]
             del row[self.c : self.c + n]
-            row.extend(Cell() for _ in range(self.cols - len(row)))
+            row.extend(Cell(bg=self.bg) for _ in range(self.cols - len(row)))
         elif end == "@":
             row = self.grid[self.r]
             for _ in range(n):
-                row.insert(self.c, Cell())
+                row.insert(self.c, Cell(bg=self.bg))
             del row[self.cols :]
         elif end == "b" and self.c > 0:
             for _ in range(n):
@@ -322,12 +342,13 @@ class Screen:
         if m in (47, 1047, 1049):
             if on and self.other is None:
                 if m == 1049:
-                    self.saved_main = (self.r, self.c)
+                    # As in xterm: the place of the cursor and the pen are put aside, and come back.
+                    self.saved_main = (self.r, self.c, self.fg, self.bg, self.attrs)
                 self.other, self.grid = self.main, [self.blank() for _ in range(self.rows)]
             elif not on and self.other is not None:
                 self.grid, self.other = self.main, None
                 if m == 1049:
-                    self.r, self.c = self.saved_main
+                    self.r, self.c, self.fg, self.bg, self.attrs = self.saved_main
             self.top, self.bottom = 0, self.rows - 1
 
     def sgr(self, numbers):

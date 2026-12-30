@@ -29,6 +29,13 @@ struct Person {
     elsewhere: bool = false
     /// The command that leads to the session again.
     back: str = ""
+    /// A panel stands beside the shell, which has so many columns (side.blood); 0 without one. Then what bssh says to the person is text in
+    /// the shell's own terminal and waits in `aside`, and the first row is written up to that column, with the cursor put back to where
+    /// the shell has it.
+    beside: u64 = 0
+    aside: std.bytes.Bytes = std.bytes.Bytes.new()
+    at_row: u64 = 0
+    at_col: u64 = 0
 }
 
 /// A pause that nobody notices is not worth a word.
@@ -41,17 +48,30 @@ priv const KEPT: u64 = 4194304
 priv const QUIET: u64 = 1500
 
 /// An answer to an escape key, whatever the log level is.
-fn Person.say(p: Person, text: str) needs { bssh.os.Os } {
-    put(p.err_fd, "\r\n${std.text.replace(std.text.trim_end(text), "\n", "\r\n")}\r\n")
+fn Person.say(mut p: Person, text: str) needs { bssh.os.Os } {
+    let all = "\r\n${std.text.replace(std.text.trim_end(text), "\n", "\r\n")}\r\n"
+    if p.beside > 0 { p.aside.push_bytes(all) } else { put(p.err_fd, all) }
+}
+/// A line of bssh's own in the first row. Beside a panel it ends where the shell ends.
+fn Person.top_line(p: Person, look: str, line: str) needs { bssh.os.Os } {
+    if p.beside == 0 { put(p.err_fd, "\x1b7\x1b[1;1H\x1b[$look\x1b[2K$line\x1b[0m\x1b8"); return }
+    let free = p.beside - std.num.min(line.len(), p.beside)
+    put(p.err_fd, "\x1b[1;1H\x1b[$look$line\x1b[0m${if free > 0 { "\x1b[${free}X" } else { "" }}\x1b[${p.at_row + 1};${p.at_col + 1}H")
+}
+/// How wide the first row is for such a line.
+fn Person.top_width(p: Person) -> u64 needs { bssh.os.Os } {
+    if p.beside > 0 { return p.beside }
+    let n: [u32; 4] = [0u32; 4]
+    if bssh.os.Os.size(0, mut n) == 0 { n[0].to_u64() } else { 80 }
 }
 /// The escape keys that mean the same everywhere.
-fn Person.serve(p: Person, k: bssh.plan.Press) needs { bssh.os.Os } {
+fn Person.serve(mut p: Person, k: bssh.plan.Press) needs { bssh.os.Os } {
     match k {
         .Suspend if std.os.windows() => p.say("[Windows cannot suspend a program]"),
         .Suspend => { p.say("[suspend bssh]"); bssh.os.Os.suspend() }
         .Help => p.say(bssh.plan.escape_help(p.escape ?? 0, p.escapes.detaches)),
         .Missing(c) => p.say(bssh.plan.escape_missing(p.escape ?? 0, c)),
-        .Detach | .Leave => p.say("[not before there is a connection again]"),
+        .Detach | .Leave | .Panel | .Back => p.say("[not before there is a connection again]"),
         .About | .Keys => p.say("[Ctrl+] d leaves the session running, and Ctrl+] s shows what it is; both once there is a connection again. To come back to it later: ${p.back}]"),
         .Disconnect => p.say("${p.host} cannot be told that this is the end. The session there goes on until the server gives it up. To come back to it: ${p.back}"),
     }
@@ -93,10 +113,8 @@ fn Person.tell(mut p: Person, silent: u64, busy: bool) -> Option<u64> needs { bs
     let next: Option<u64> = .Some(1000 - silent % 1000)
     if busy || p.told == .Some(silent / 1000) { return next }
     p.told = .Some(silent / 1000)
-    let n: [u32; 4] = [0u32; 4]
-    let width = if bssh.os.Os.size(0, mut n) == 0 { n[0].to_u64() } else { 80 }
     // Saves the cursor, goes to the top, clears that line, and comes back.
-    put(p.err_fd, "\x1b7\x1b[1;1H\x1b[0;7m\x1b[2K${bssh.plan.silence_line(p.host, silent / 1000, !p.lost, p.escape, width)}\x1b[0m\x1b8")
+    p.top_line("0;7m", bssh.plan.silence_line(p.host, silent / 1000, !p.lost, p.escape, p.top_width()))
     next
 }
 /// Reads stdin once while there is no session to pass it on to. False if the user gives up.

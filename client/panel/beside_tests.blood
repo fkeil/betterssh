@@ -59,11 +59,11 @@ priv const SIDE: [str; 3] = ["+- Link -+", "| fine   |", "+--------+"]
 
 test "the shell stands in the left columns and the panel beside it" {
     let real = window("bssh: one line of its own\r\n", lines(0, 3))
-    let b = Beside.open(W, R, lines(0, 3), false)
+    let b = opened(lines(0, 3), false)
     show(mut b, mut real, SIDE)
     assert same_picture(b, real, SIDE) == ""
-    // The line with the cursor is the first one now, and what stood above it went into the history.
-    assert b.t.cursor().row == 0
+    // Nothing has moved: the rows above the cursor stand where they stood.
+    assert b.t.cursor().row == 3 && part(real, 0, 0, S) == "line 0 of what the server says"
     b.take("\x1b[1;31mred\x1b[0m and \x1b[48;5;22;4mgreen ground\x1b[0m\r\n\x1b[38;2;1;2;3mW\u{4e2d}\u{6587} e\u{301} \u{1f600}\x1b[0m\r\n")
     b.take(lines(3, 30))
     b.take("\x1b[5;10Hin the middle\x1b[2;1H\x1b[Kgone\x1b[11;1H$ ")
@@ -83,7 +83,7 @@ test "a line too long for the shell is broken there, and is one line again after
     let long = "${std.text.repeat("0123456789", 9)} the end\r\n"
     let control = window("bssh: its own\r\n", "$long${lines(0, 20)}$long$ ")
     let real = window("bssh: its own\r\n", "")
-    let b = Beside.open(W, R, "", false)
+    let b = opened("", false)
     show(mut b, mut real, SIDE)
     b.take(long)
     b.take(lines(0, 20))
@@ -102,7 +102,7 @@ test "a line too long for the shell is broken there, and is one line again after
 test "closing gives the real terminal every line once, with what was there before" {
     let control = window("bssh: its own\r\nand another\r\n", "${lines(0, 5)}${lines(5, 40)}\x1b[32mgreen\x1b[0m$ ")
     let real = window("bssh: its own\r\nand another\r\n", lines(0, 5))
-    let b = Beside.open(W, R, lines(0, 5), false)
+    let b = opened(lines(0, 5), false)
     show(mut b, mut real, SIDE)
     b.take(lines(5, 40))
     b.take("\x1b[32mgreen\x1b[0m$ ")
@@ -112,7 +112,7 @@ test "closing gives the real terminal every line once, with what was there befor
     assert real.format_plain(5000) == control.format_plain(5000)
     assert real.style_at(real.cursor().row, 0).fg() == vt.Color.Indexed(2)
     // Opened and closed at once: nothing is added, nothing lost.
-    let again = Beside.open(W, R, "${lines(0, 40)}\x1b[32mgreen\x1b[0m$ ", false)
+    let again = opened("${lines(0, 40)}\x1b[32mgreen\x1b[0m$ ", false)
     real.feed(again.out.view_of())
     again.out.clear()
     again.close()
@@ -120,10 +120,39 @@ test "closing gives the real terminal every line once, with what was there befor
     assert std.text.trim(real.format_plain(5000)) == std.text.trim(control.format_plain(5000))
 }
 
+test "what stood above the cursor when the panel came is in the history once, or on the screen as a program left it" {
+    let before = "bssh: its own\r\n"
+    // Closed again with nothing or little in between: the screen begins with the line that had the cursor, and nothing is there twice.
+    let control = window(before, "${lines(0, 5)}$ ls\r\nfile\r\n$ ")
+    let real = window(before, "${lines(0, 5)}$ ")
+    let b = opened("${lines(0, 5)}$ ", false)
+    show(mut b, mut real, SIDE)
+    assert same_picture(b, real, SIDE) == "" && b.t.cursor().row == 5
+    b.take("ls\r\nfile\r\n$ ")
+    show(mut b, mut real, SIDE)
+    b.close()
+    real.feed(b.out.view_of())
+    assert std.text.trim(real.format_plain(5000)) == std.text.trim(control.format_plain(5000))
+    assert part(real, 0, 0, W) == "$ ls" && real.cursor().row == 2 && real.cursor().col == 2
+    // The shell's terminal reads on what the real one gets, and has the same rows.
+    assert b.t.cursor().row == 2 && part(b.t, 0, 0, W) == "$ ls"
+    // A program wrote over those rows: the screen is what it left, and the rows of before are in the history as they were.
+    let real = window(before, "${lines(0, 5)}$ ")
+    let b = opened("${lines(0, 5)}$ ", false)
+    show(mut b, mut real, SIDE)
+    b.take("clear\r\n\x1b[H\x1b[2J$ echo new\r\nnew\r\n$ ")
+    show(mut b, mut real, SIDE)
+    assert same_picture(b, real, SIDE) == ""
+    b.close()
+    real.feed(b.out.view_of())
+    assert part(real, 0, 0, W) == "$ echo new" && part(real, 1, 0, W) == "new" && real.cursor().row == 2 && real.cursor().col == 2
+    assert real.format_plain(5000).starts_with("bssh: its own\n${std.text.replace(lines(0, 5), "\r\n", "\n")}$$ echo new\nnew\n$$")
+}
+
 test "a program on its other screen is there again after closing, with its settings" {
     let past = "${lines(0, 3)}\x1b[?1049h\x1b[?1h\x1b=\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[2;10r\x1b[H\x1b[2Jan editor\x1b[3;1Hsecond"
     let real = window("", past)
-    let b = Beside.open(W, R, past, true)
+    let b = opened(past, true)
     show(mut b, mut real, SIDE)
     assert same_picture(b, real, SIDE) == ""
     assert part(real, 0, 0, S) == "an editor"
@@ -143,7 +172,7 @@ test "a program on its other screen is there again after closing, with its setti
 }
 
 test "questions go to the real terminal or are answered for the shell's size" {
-    let b = Beside.open(W, R, "", false)
+    let b = opened("", false)
     b.out.clear()
     b.take("a\x1b[c\x1b[>c\x1b[>q\x1b]11;?\x1b\\\x1bP+q544e\x1b\\\x1b[?u\x1b[?2026$$p")
     assert std.text.from_utf8_lossy(b.out) == "\x1b[c\x1b[>c\x1b[>q\x1b]11;?\x1b\\\x1bP+q544e\x1b\\\x1b[?u\x1b[?2026$$p"
@@ -169,12 +198,19 @@ test "questions go to the real terminal or are answered for the shell's size" {
 }
 
 test "what looks like a question and is none is text for the shell's terminal, which answers nothing" {
-    let b = Beside.open(W, R, "", false)
+    let b = opened("", false)
     b.out.clear()
     // An order inside a string, a string that never ends, a sequence with a control sign in it.
     b.take("\x1b]0;\x1b[c\x07\x1b[\n6n\x1b[6\x1b[n\x1bP+q\x18zz\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31c")
     assert b.back.len() == 0
     assert !std.text.from_utf8_lossy(b.out).contains("\x1b]") && !std.text.from_utf8_lossy(b.out).contains("\x1bP")
+}
+
+/// The panel opens in a window that has shown `past`.
+priv fn opened(past: [u8], elsewhere: bool) -> Beside {
+    let b = Beside.new(W, R, past, elsewhere)
+    b.open()
+    b
 }
 
 /// Bytes that are mostly orders to a terminal, the same every time.
@@ -193,7 +229,7 @@ priv fn noise(seed: u64, n: u64) -> Vec<u8> {
 test "nothing that the server writes reaches the panel or the real terminal's own settings" {
     for seed in 1..40u64 {
         let real = window("", "")
-        let b = Beside.open(W, R, "", false)
+        let b = opened("", false)
         show(mut b, mut real, SIDE)
         let all = noise(seed, 6000)
         assert all.len() >= 6000
@@ -216,7 +252,7 @@ test "nothing that the server writes reaches the panel or the real terminal's ow
 
 test "the wheel scrolls back, the mouse selects in the shell only, and a program that asked gets the mouse" {
     let real = window("", "")
-    let b = Beside.open(W, R, "", false)
+    let b = opened("", false)
     b.take(lines(0, 40))
     b.take("some words here")
     show(mut b, mut real, SIDE)
@@ -261,7 +297,7 @@ test "the wheel scrolls back, the mouse selects in the shell only, and a program
 test "another size of the window keeps every line, and too much history is thrown away from its start" {
     let control = window("", "${lines(0, 30)}$ ")
     let real = window("", "")
-    let b = Beside.open(W, R, "", false)
+    let b = opened("", false)
     b.take(lines(0, 30))
     b.take("$ ")
     b.resize(W + 20, R + 4)

@@ -40,7 +40,7 @@ static struct termios before, during;
 static int terminal = -1;
 static volatile sig_atomic_t changed;
 
-static volatile sig_atomic_t catching, resized, ended, covered;
+static volatile sig_atomic_t catching, resized, ended, covered, canvas;
 static int wake[2] = {-1, -1};
 
 /* At once: waiting for the output would be for ever while Ctrl-S holds it, and a signal handler cannot be interrupted. */
@@ -60,16 +60,41 @@ void bssh_os_restore(void) {
     put_back();
     sigprocmask(SIG_SETMASK, &was, NULL);
 }
-/* What was on the screen comes back, and what a question has shown is gone. */
-static void uncover(void) {
-    int fd;
-    if (!covered) return;
-    covered = 0;
-    fd = open("/dev/tty", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+/* What bssh's own picture of the session has changed in the terminal, and its other screen (client/panel). */
+static const char canvas_off[] = "\033[?2026l\033[?1002l\033[?1003l\033[?1006l\033[0m\033[?25h\033[?1049l";
+static const char canvas_on[] = "\033[?1049h";
+static void to_terminal(const char *text, size_t n) {
+    int fd = open("/dev/tty", O_WRONLY | O_NOCTTY | O_CLOEXEC);
     if (fd < 0) return;
-    if (write(fd, "\033[?1049l", 8) < 0) {}
+    if (write(fd, text, n) < 0) {}
     close(fd);
 }
+/* What was on the screen comes back, and what a question or the picture beside the panel has shown is gone. */
+static void uncover(void) {
+    if (canvas) to_terminal(canvas_off, sizeof canvas_off - 1);
+    if (!covered) return;
+    covered = 0;
+    to_terminal("\033[?1049l", 8);
+}
+/* After the program was stopped and goes on: the picture has its screen again, and is painted as after a new size. */
+static void cover_again(void) {
+    if (!canvas) return;
+    to_terminal(canvas_on, sizeof canvas_on - 1);
+    resized = 1;
+    if (write(wake[1], "", 1) < 0) {}
+}
+/* However the program ends: the terminal is not left on the picture's screen, or without its settings. */
+static void at_exit(void) {
+    uncover();
+    canvas = 0;
+    put_back();
+}
+static void let_happen(int sig);
+static void on_crash(int sig) {
+    at_exit();
+    let_happen(sig);
+}
+void bssh_os_canvas(int32_t on) { canvas = on != 0; }
 int32_t bssh_os_cover(int32_t on) {
     int was = covered;
     covered = on != 0;
@@ -120,6 +145,7 @@ static void on_stop(int sig) {
     let_happen(sig);
     listen_for(sig, on_stop);
     if (again) change_again();
+    cover_again();
     errno = was;
 }
 
@@ -140,6 +166,12 @@ void bssh_os_start(void) {
     listen_for(SIGHUP, on_deadly);
     listen_for(SIGQUIT, on_deadly);
     listen_for(SIGTSTP, on_stop);
+    listen_for(SIGSEGV, on_crash);
+    listen_for(SIGBUS, on_crash);
+    listen_for(SIGABRT, on_crash);
+    listen_for(SIGFPE, on_crash);
+    listen_for(SIGILL, on_crash);
+    atexit(at_exit);
 }
 void bssh_os_catch(void) {
     catching = 1;
@@ -331,6 +363,7 @@ void bssh_os_suspend(void) {
     int again = changed;
     struct sigaction now, usual;
     sigset_t all, was;
+    if (canvas) to_terminal(canvas_off, sizeof canvas_off - 1);
     bssh_os_restore();
     memset(&now, 0, sizeof now);
     now.sa_handler = SIG_DFL;
@@ -340,6 +373,7 @@ void bssh_os_suspend(void) {
     sigfillset(&all);
     sigprocmask(SIG_BLOCK, &all, &was);
     if (again) change_again();
+    cover_again();
     sigprocmask(SIG_SETMASK, &was, NULL);
     resized = 1;
 }
@@ -651,4 +685,7 @@ int32_t bssh_os_network_changed(int32_t fd, int32_t s) {
     network = now;
     return known && !has ? 2 : 1;
 }
+/* The clipboard is the terminal's here: it gets what was selected as `OSC 52`. */
+int64_t bssh_os_copy(const uint8_t *text, size_t n) { (void)text; (void)n; return FAILED; }
+int64_t bssh_os_pasted(uint8_t *out, size_t n) { (void)out; (void)n; return FAILED; }
 #endif

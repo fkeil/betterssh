@@ -6,6 +6,8 @@ pub enum Press {
     Disconnect, Suspend, Help, Detach, Missing(u8),
     /// After Ctrl+]: leave the session running, show what is known about it, show the keys.
     Leave, About, Keys,
+    /// After Ctrl+]: the panel beside the shell, on and off; and, while it stands, a page back in what scrolled away.
+    Panel, Back,
 }
 
 @derive(Copy)
@@ -23,6 +25,8 @@ pub struct Escapes {
     priv holds: u64 = 0
     /// What comes is pasted, as the terminal says, and no key at all.
     priv pasted: bool = false
+    /// The panel stands beside the shell, so scrolling back is bssh's to do.
+    pub panel: bool = false
 }
 /// `.None`: every key goes to the server.
 pub fn Escapes.new(key: Option<u8>) -> Escapes { Escapes { key } }
@@ -75,7 +79,12 @@ pub fn Escapes.read(mut e: Escapes, typed: [u8], mut at: u64, mut out: std.bytes
                         'd' => { at += 1; return .Some(.Leave) }
                         's' => { at += 1; return .Some(.About) }
                         '?' => { at += 1; return .Some(.Keys) }
+                        'p' => { at += 1; return .Some(.Panel) }
                         _ => {}
+                    }
+                    // Page Up, or the arrow up.
+                    if e.panel {
+                        for key in ["\x1b[5~", "\x1b[A", "\x1bOA"] { if std.bytes.starts_with(rest, key) { at += key.len(); return .Some(.Back) } }
                     }
                 }
                 // Any other key shows that it was meant for the program there, which gets both.

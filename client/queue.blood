@@ -7,7 +7,15 @@ struct Queue {
     /// It goes to a terminal, so `traces` reads along.
     shown: bool = false
     traces: bssh.plan.Traces
+    /// The last of what went there is kept, for a panel that may come (side.blood). `cut`: it has lost its start.
+    keep: bool = false
+    past: std.bytes.Bytes = std.bytes.Bytes.new()
+    cut: bool = false
+    /// The last byte that went there, 0 before the first.
+    last: u8 = 0
 }
+/// So much is kept at least, and twice as much at most: what a window shows, and some of what scrolled away.
+priv const PAST: u64 = 524288
 
 priv fn new_queue() -> Queue { Queue { b: std.bytes.Bytes.new(), at: 0, traces: bssh.plan.Traces.new() } }
 fn Queue.len(q: Queue) -> u64 { q.b.len() - q.at }
@@ -16,6 +24,17 @@ fn Queue.push(mut q: Queue, bytes: [u8]) { q.b.push_bytes(bytes) }
 /// The first `n` bytes are dealt with.
 fn Queue.drop(mut q: Queue, n: u64) {
     if q.shown { q.traces.read(q.b.view_range(q.at, q.at + n)) }
+    if q.keep && n > 0 {
+        q.past.push_bytes(q.b.view_range(q.at, q.at + n))
+        if q.past.len() >= 2 * PAST {
+            // From the start of a line on.
+            let from = q.past.len() - PAST
+            let end = std.bytes.find_byte(q.past.view_of(), from, q.past.len(), '\n')
+            q.past.consume(if end < q.past.len() { end + 1 } else { from })
+            q.cut = true
+        }
+    }
+    if n > 0 { q.last = q.b.view_range(q.at + n - 1, q.at + n)[0] }
     q.at += n
     if q.at == q.b.len() { q.b.clear(); q.at = 0 } else if q.at >= 65536 && q.at >= q.len() { q.b.consume(q.at); q.at = 0 }
 }

@@ -68,6 +68,13 @@ pub extern service Os {
     /// Says whether the terminal shows its other screen (`CSI ? 1049 h`) for a question, and returns whether it did. A signal that ends or stops the
     /// program goes back to the usual one.
     fn cover(on: i32) -> i32 = "bssh_os_cover"
+    /// Says whether bssh's own picture of the session stands on the terminal's other screen (client/panel). While it does, a signal that ends or
+    /// stops the program and a crash put the terminal back first; a program that goes on after a stop gets a new size reported.
+    fn canvas(on: i32) = "bssh_os_canvas"
+    /// Puts text on the clipboard of Windows: 0, or [[FAILED]]. Elsewhere it is always [[FAILED]]: there the terminal has the clipboard.
+    fn copy(text: [u8]) -> i64 = "bssh_os_copy"
+    /// The text that the clipboard of Windows has: its length, 0 without one, [[FAILED]] if `out` is too short for it, and always elsewhere.
+    fn pasted(mut out: [u8]) -> i64 = "bssh_os_pasted"
     /// Undoes [[Os.raw]] and [[Os.quiet]].
     fn restore() = "bssh_os_restore"
     /// Stops the program as Ctrl-Z does, and comes back once it goes on.

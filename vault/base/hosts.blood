@@ -10,6 +10,18 @@ priv fn entry_for(tables: Vec<Table>, user: str, host: str, port: u16) -> Option
         std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == std.text.ascii_lower_str(host) &&
         (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }) })
 }
+/// Whether the panel beside the shell of a session is wanted (docs/cli.md section 15): `panel = true` or `false` in the entry of this host,
+/// found by its name or by its address and port, or else in front of the first entry, for all hosts. `.None`: the file does not say.
+pub fn panel_for(file: [u8], name: str, host: str, port: u16) -> Option<bool> fails { Error } {
+    let tables = read_toml(HOSTS_FILE, file)?
+    let (called, at) = (std.text.ascii_lower_str(name), std.text.ascii_lower_str(host))
+    let own = tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && (std.text.ascii_lower_str(t.name[1]) == called || (std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == at &&
+        (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }))) })
+    if own is .Some(i) { if tables[i].get("panel") is .Some(.Bool(wanted)) { return .Some(wanted) } }
+    if tables[0].name.len() == 0 { if tables[0].get("panel") is .Some(.Bool(wanted)) { return .Some(wanted) } }
+    .None
+}
+
 /// What bssh notes about the secrets of a login: where its key is and where its password is, if they are in vaults, and the host keys of the
 /// servers that may get the password without a question (docs/vaults.md section 10.1).
 pub struct Noted { pub key: Option<ResourceId> = .None, pub password: Option<ResourceId> = .None, pub host_keys: Vec<str> = [] }

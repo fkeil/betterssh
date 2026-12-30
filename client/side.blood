@@ -1,0 +1,380 @@
+/// The panel beside the shell of a session (docs/cli.md section 15). While it stands, what the server writes goes through `bssh.panel`, which
+/// paints the shell into the left columns of the terminal and the panel into the right ones; what bssh itself has to say goes the same way
+/// or waits its turn, so that nothing is written into the middle of a picture. Without the panel nothing here is used but a copy of the last
+/// output, from which a panel that comes later starts.
+namespace bssh
+
+struct Side {
+    /// The user wants the panel. It stands while the window has room for it.
+    wanted: bool = false
+    stands: bool = false
+    /// The shell's own terminal, from the first time the panel came. It reads along while the panel is away, so that it can come back.
+    shell: Vec<bssh.panel.Beside> = []
+    /// How much of what the picture needs the terminal has taken.
+    sent: u64 = 0
+    /// The lines of the panel, and when they say something else at the latest.
+    lines: Vec<str> = []
+    due: u64 = 0
+    /// The start of a report of the mouse whose end has not come yet.
+    half: Vec<u8> = []
+    /// When an ordinary server was last asked for an answer to time.
+    probed: u64 = 0
+    /// How long the last answers of the first server on the way took, and which one the last was.
+    way_trips: Vec<u64> = []
+    way_trip: u64 = 0
+    /// The user's home, where the choice is kept.
+    home: str = ""
+}
+
+/// So much of what the server wrote is read between two pictures.
+priv const BITE: u64 = 262144
+/// So often an ordinary server is asked while its time is shown.
+priv const PROBE_EVERY: u64 = 5000
+/// More than this is not copied or pasted with the mouse.
+priv const MOST_COPIED: u64 = 1048576
+
+/// Whether the panel is to stand from the start: what `--panel` or `--no-panel` says, else hosts.toml for this host or for all, else what
+/// the user did the last time with Ctrl+] p.
+priv fn panel_wanted(asked: Option<bool>, s: bssh.plan.Settings, home: str) -> bool needs { bssh.os.Os, std.sys.Env, Say } {
+    if asked is .Some(yes) { return yes }
+    if read_own_file(s.own, vault.base.HOSTS_FILE) is .Bytes(file) {
+        match try vault.base.panel_for(file, s.typed, s.host, s.port) { .Ok(.Some(yes)) => { return yes }, .Ok(.None) => {}, .Err(e) => debug("${vault.base.HOSTS_FILE}: ${e.text}") }
+    }
+    let .Some(file) = own_file(natives_dir(home), PANEL_FILE) else { return false }
+    let buf: [u8; 16] = [0u8; 16]
+    let n = bssh.os.Os.read_file(file, 2, mut buf)
+    n > 0 && std.text.trim(std.text.from_utf8_lossy(buf[0..std.num.min(n.to_u64(), 16)])) == "open"
+}
+/// One word: `open` or `closed`, as the user left the panel with Ctrl+] p.
+priv const PANEL_FILE: str = "panel"
+/// That it cannot be written is no reason to say anything.
+priv fn remember_panel(home: str, open: bool) needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Say } {
+    if home.len() == 0 { return }
+    make_directories(natives_dir(home))
+    if own_file(natives_dir(home), PANEL_FILE) is .Some(file) { rewrite(file, if open { "open\n" } else { "closed\n" }) }
+}
+
+/// The size that the server is told: the window's, or what is left of it beside the panel.
+fn Session.shell_size(x: Session) -> Option<ssh2.Size> needs { bssh.os.Os } {
+    let .Some(size) = window() else { return .None }
+    // Before the session runs the panel is not there yet, and the program starts with the size that it will have.
+    let narrow = if x.running { x.side.stands } else { x.side.wanted && x.focus.on && bssh.panel.fits(size.cols.to_u64(), size.rows.to_u64()) }
+    if !narrow { return .Some(size) }
+    let cols = size.cols - bssh.panel.PANEL.to_u32()
+    .Some(ssh2.Size { cols, rows: size.rows, width: size.width / size.cols * cols, height: size.height })
+}
+fn Session.tell_size(x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if !x.talks() || !x.me.terminal { return }
+    if x.shell_size() is .Some(size) { w.hops[w.last()].engine.resize(x.ch, size)? }
+}
+
+/// Ctrl+] p.
+fn Session.toggle_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+    if !x.focus.on || x.closed { return }
+    if x.side.stands || x.side.wanted {
+        let stood = x.side.stands
+        x.side.wanted = false
+        x.close_panel(mut w)?
+        remember_panel(x.side.home, false)
+        if !stood { x.me.say("[No panel when the window gets wider.]") }
+        return
+    }
+    x.side.wanted = true
+    remember_panel(x.side.home, true)
+    let size = window() ?? ssh2.Size { cols: 0, rows: 0 }
+    if !bssh.panel.fits(size.cols.to_u64(), size.rows.to_u64()) {
+        x.me.say(bssh.plan.no_room_for_panel(size.cols.to_u64(), size.rows.to_u64()))
+        return
+    }
+    x.open_panel(mut w)?
+}
+
+/// The panel comes, if it is wanted and there is room.
+fn Session.open_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if x.side.stands || !x.side.wanted || !x.focus.on || !x.me.terminal || x.out_fd < 0 || x.closed || x.focus.page != .None { return }
+    let .Some(size) = window() else { return }
+    let (cols, rows) = (size.cols.to_u64(), size.rows.to_u64())
+    if !bssh.panel.fits(cols, rows) { return }
+    if x.side.shell.len() == 0 {
+        let past = std.bytes.Bytes.new()
+        // Of what is not kept any more, only the settings are known that it left.
+        if x.out.cut { past.push_bytes(x.out.traces.again()) }
+        past.push_bytes(x.out.past.view_of())
+        x.side.shell.push(bssh.panel.Beside.new(cols, rows, past.view_of(), x.out.traces.is_elsewhere()))
+    }
+    x.out.keep = false
+    x.out.past = std.bytes.Bytes.new()
+    // An order that the server has not finished is broken off: bssh's own would be read as the rest of it.
+    if !x.out.traces.is_whole() { put(x.out_fd, "\x18"); x.out.traces.read("\x18"); x.side.shell[0].watch("\x18") }
+    x.side.shell[0].open()
+    x.side.stands = true
+    x.side.sent = 0
+    x.side.lines = []
+    bssh.os.Os.canvas(1)
+    x.me.beside = cols - bssh.panel.PANEL
+    x.me.escapes.panel = true
+    x.tell_size(mut w)?
+    x.refresh(w)
+}
+/// The panel goes, and the terminal is the program's again.
+fn Session.close_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if !x.side.stands { return }
+    x.leave_panel()
+    x.tell_size(mut w)?
+}
+/// The same without telling the server. Waits until the terminal has all of it.
+fn Session.leave_panel(mut x: Session) needs { bssh.os.Os } {
+    if !x.side.stands { return }
+    x.side.shell[0].close()
+    put(x.out_fd, x.side.shell[0].out.view_range(x.side.sent, x.side.shell[0].out.len()))
+    x.side.shell[0].out.clear()
+    x.side.sent = 0
+    x.side.stands = false
+    x.side.lines = []
+    bssh.os.Os.canvas(0)
+    x.me.beside = 0
+    x.me.escapes.panel = false
+    // From here on the shell's terminal reads what the real one gets (focus.blood).
+    x.out.keep = true
+    x.out.cut = false
+    // The title is what the last program made it, with bssh's words.
+    x.focus.named = x.out.traces.titles()
+}
+/// At the end of the session: everything that the server still sent is in the picture before it goes.
+fn Session.end_panel(mut x: Session) needs { bssh.os.Os } {
+    if !x.side.stands { return }
+    if x.out_fd >= 0 {
+        x.settle_panel()
+        x.side.shell[0].take(x.out.bytes())
+        x.out.drop(x.out.len())
+    }
+    x.take_aside()
+    x.leave_panel()
+}
+
+/// Writes what the picture still needs, as far as the terminal takes it. Below zero: what [[bssh.os.Os.write]] said.
+fn Session.flush_panel(mut x: Session) -> i64 needs { bssh.os.Os } {
+    let all = x.side.shell[0].out.len()
+    while x.side.sent < all {
+        let n = bssh.os.Os.write(x.out_fd, x.side.shell[0].out.view_range(x.side.sent, all))
+        if n == bssh.os.AGAIN { break }
+        if n < 0 { return n }
+        x.side.sent += n.to_u64()
+    }
+    if x.side.sent >= all { x.side.shell[0].out.clear(); x.side.sent = 0 }
+    0
+}
+/// The same, and waits for the terminal: before something else writes there.
+fn Session.settle_panel(mut x: Session) needs { bssh.os.Os } {
+    if !x.side.stands { return }
+    put(x.out_fd, x.side.shell[0].out.view_range(x.side.sent, x.side.shell[0].out.len()))
+    x.side.shell[0].out.clear()
+    x.side.sent = 0
+}
+/// How much the terminal has not taken yet.
+fn Session.unpainted(x: Session) -> u64 { if x.side.stands { x.side.shell[0].out.len() - x.side.sent } else { 0 } }
+
+/// With the panel: up to `due` bytes of what the server wrote go to the shell's terminal, and the picture of that to the real one. Returns
+/// how many were read, or below zero what the write said. Nothing is read before the last picture is out: the terminal sets the pace, as
+/// it does without the panel.
+fn Session.write_beside(mut x: Session, w: Way, due: u64) -> i64 needs { bssh.os.Os } {
+    let n = x.flush_panel()
+    if n < 0 { return n }
+    if x.unpainted() > 0 { return 0 }
+    let take = std.num.min(due, BITE)
+    if take == 0 { return 0 }
+    x.side.shell[0].take(x.out.bytes()[0..take])
+    x.out.drop(take)
+    x.focus.stale = true
+    x.refresh(w)
+    take.to_i64()
+}
+
+/// Paints what has changed: in the shell, and in the panel when what it says is another thing now.
+fn Session.refresh(mut x: Session, w: Way) needs { bssh.os.Os } {
+    if !x.side.stands || x.focus.page != .None { return }
+    x.take_aside()
+    let time = now()
+    if x.focus.stale || time >= x.side.due || x.side.lines.len() == 0 {
+        let about = x.about(w)
+        x.side.lines = bssh.plan.side_panel(about, x.side.shell[0].rows, x.focus.ink)
+        // The time counts seconds in its first minute and while the server is silent, and minutes after that.
+        x.side.due = time + (if about.here < 60 || about.silent is .Some(_) { 1000 - time % 1000 } else { 60000 - (time - x.focus.began) % 60000 })
+        x.focus.stale = false
+    }
+    x.side.shell[0].frame(x.side.lines, x.me.told is .Some(_) || x.focus.back_until > 0)
+    x.pass_back()
+    let c = x.side.shell[0].t.cursor()
+    x.me.at_row = c.row
+    x.me.at_col = c.col
+    // A write that fails is seen by the next one of the session.
+    if x.flush_panel() < 0 { x.side.sent = x.side.shell[0].out.len() }
+}
+/// What the shell's terminal answers to the server, and a title that a program gave the window.
+priv fn Session.pass_back(mut x: Session) {
+    if x.side.shell[0].back.len() > 0 {
+        x.me.typed.push(x.side.shell[0].back.view_of())
+        x.side.shell[0].back.clear()
+    }
+    if std.mem.replace(mut x.side.shell[0].title, .None) is .Some(title) {
+        let ours = if x.focus.titled && !x.focus.silent && x.me.escapes.menu { bssh.plan.title_after(title, x.focus.name) } else { "" }
+        x.side.shell[0].out.push_bytes(if ours.len() > 0 { ours } else { "\x1b]2;${bssh.plan.harmless_line(title, 256)}\x1b\\" })
+    }
+}
+/// What bssh said to the person meanwhile stands in the shell, like what the server writes.
+fn Session.take_aside(mut x: Session) {
+    if x.me.aside.len() == 0 { return }
+    if x.side.stands { x.side.shell[0].say(x.me.aside.view_of()) }
+    x.me.aside.clear()
+}
+/// A text of bssh's own goes to the terminal: after the picture, or at once.
+fn Session.own(mut x: Session, fd: i32, text: str) needs { bssh.os.Os } {
+    if x.side.stands { x.side.shell[0].out.push_bytes(text); if x.flush_panel() < 0 { x.side.sent = x.side.shell[0].out.len() } } else { put(fd, text) }
+}
+
+/// Something else has written over the picture, or will: a page, a question, a line in the first row.
+fn Session.damage(mut x: Session) { if x.side.stands { x.side.shell[0].damage(); x.side.lines = [] } }
+/// Before a question of bssh's own, which reads the keys itself: the mouse says nothing meanwhile.
+fn Session.pause_panel(mut x: Session) needs { bssh.os.Os } {
+    if !x.side.stands { return }
+    x.side.shell[0].mouse_on(false)
+    x.settle_panel()
+    x.me.elsewhere = true
+}
+fn Session.resume_panel(mut x: Session, w: Way) needs { bssh.os.Os } {
+    if !x.side.stands { return }
+    x.side.shell[0].mouse_on(true)
+    x.damage()
+    x.focus.stale = true
+    x.refresh(w)
+}
+
+/// The window has another size. The panel goes when the shell beside it would be too narrow, and comes back when there is room again.
+fn Session.window_changed(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    x.focus.stale = true
+    x.focus.wipe = true
+    let .Some(size) = window() else { return }
+    let (cols, rows) = (size.cols.to_u64(), size.rows.to_u64())
+    let fits = bssh.panel.fits(cols, rows)
+    if x.side.stands && fits {
+        x.side.shell[0].resize(cols, rows)
+        x.side.lines = []
+        x.me.beside = cols - bssh.panel.PANEL
+    } else if x.side.stands {
+        // A page of bssh's own stands on the picture's screen.
+        x.leave_page()
+        x.leave_panel()
+        x.side.shell[0].window(cols, rows)
+    } else {
+        if x.side.shell.len() > 0 { x.side.shell[0].window(cols, rows) }
+        if x.side.wanted && fits && x.focus.page == .None { return x.open_panel(mut w)? }
+    }
+    x.tell_size(mut w)?
+    x.refresh(w)
+}
+
+/// A report of the mouse in the way of `CSI < code ; x ; y M`, from `at` on: its three numbers and whether it ends with `M`, and where it
+/// ends. `.None`: it is none. An end of 0: its end has not come yet.
+priv fn mouse_report(b: [u8], at: u64) -> Option<([u64; 3], bool, u64)> {
+    if !std.bytes.starts_with(b[at..b.len()], "\x1b[<") { return .None }
+    let n: [u64; 3] = [0; 3]
+    let k: u64 = 0
+    let i = at + 3
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c >= '0' && c <= '9' { n[k] = std.num.min(n[k] * 10 + (c - '0').to_u64(), 100000); continue }
+        if c == ';' && k < 2 { k += 1; continue }
+        return if (c is 'M' | 'm') && k == 2 { .Some((n, c == 'M', i)) } else { .None }
+    }
+    if b.len() - at > 24 { .None } else { .Some((n, false, 0)) }
+}
+/// The keys that move a picture which is scrolled back: by how many rows (a page is 1000, the end 100000), up or down.
+priv const MOVES: [(str, i64); 10] = [("\x1b[5~", 1000), ("\x1b[6~", -1000), ("\x1b[A", 1), ("\x1bOA", 1), ("\x1b[B", -1), ("\x1bOB", -1), ("\x1b[H", 100000), ("\x1b[1~", 100000), ("\x1b[F", -100000), ("\x1b[4~", -100000)]
+
+/// With the panel the mouse is bssh's: what it reports is taken out of what was typed, and so are the keys that move a picture which is
+/// scrolled back. The rest is what the session gets as typed.
+fn Session.beside_keys(mut x: Session, typed: [u8]) -> Vec<u8> needs { bssh.os.Os } {
+    let all = std.mem.replace(mut x.side.half, [])
+    for c in typed { all.push(c) }
+    let out: Vec<u8> = Vec.with_capacity(all.len())
+    let i: u64 = 0
+    while i < all.len() {
+        if mouse_report(all, i) is .Some((n, down, end)) {
+            if end == 0 { x.side.half = all.view_of()[i..].to_vec(); break }
+            i = end
+            match move x.side.shell[0].mouse(n[0], n[1], n[2], down, now()) {
+                .Copy(text) => x.to_clipboard(text),
+                .Paste => x.paste(),
+                .Nothing => {}
+            }
+            continue
+        }
+        if x.side.shell[0].scrolled() > 0 {
+            let rest = all.view_of()[i..]
+            let moved = for m in MOVES {
+                if !std.bytes.starts_with(rest, m.0) { continue }
+                match m.1 { 1000 => x.side.shell[0].scroll_page(true), -1000 => x.side.shell[0].scroll_page(false), 100000 => x.side.shell[0].scroll_end(true), -100000 => x.side.shell[0].scroll_end(false), by => x.side.shell[0].scroll(by) }
+                i += m.0.len()
+                break true
+            } else { false }
+            if moved { continue }
+            x.side.shell[0].scroll_end(false)
+            // Esc alone and `q` lead back and are nothing else.
+            if (all[i] == 0x1b && i + 1 == all.len()) || all[i] == 'q' { i += 1; continue }
+        }
+        x.side.shell[0].forget_chosen()
+        out.push(all[i])
+        i += 1
+    }
+    x.focus.stale = true
+    out
+}
+/// What was selected goes to the clipboard: as `OSC 52` to the terminal, and on Windows to the system's own, for a console that knows no
+/// `OSC 52`.
+priv fn Session.to_clipboard(mut x: Session, text: str) needs { bssh.os.Os } {
+    if text.len() == 0 || text.len() > MOST_COPIED { return }
+    if std.os.windows() && bssh.os.Os.copy(text) == 0 { return }
+    x.side.shell[0].out.push_bytes("\x1b]52;c;${std.enc.base64_str(text, .Standard)}\x07")
+}
+/// The right button types what the clipboard of Windows has, marked as pasted if the program asked for that. Elsewhere only the terminal
+/// can read the clipboard, and does so with its own keys.
+priv fn Session.paste(mut x: Session) needs { bssh.os.Os } {
+    if !std.os.windows() { return }
+    let buf = Vec.filled<u8>(MOST_COPIED, 0)
+    let n = bssh.os.Os.pasted(mut buf)
+    if n <= 0 { return }
+    x.me.typed.push(x.side.shell[0].t.encode_paste(std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))).view_of())
+}
+
+/// Ctrl+] and Page Up: the picture moves into what scrolled away.
+fn Session.scroll_back(mut x: Session, w: Way) needs { bssh.os.Os } {
+    if !x.side.stands || !x.side.shell[0].has_past() { return }
+    x.side.shell[0].scroll_page(true)
+    x.focus.stale = true
+    x.refresh(w)
+}
+
+/// While the time of an answer is shown, an ordinary server is asked for one now and then, and so is an ordinary first server on the way.
+/// Returns after how many ms to look again.
+fn Session.probe(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os, crypto.Sys } {
+    if !x.side.stands && x.focus.page == .None { return .None }
+    let time = now()
+    if time < x.side.probed + PROBE_EVERY { return .Some(x.side.probed + PROBE_EVERY - time) }
+    x.side.probed = time
+    let i = w.last()
+    w.hops[i].engine.probe()
+    if i > 0 { w.hops[0].engine.probe() }
+    .Some(PROBE_EVERY)
+}
+/// Keeps the time of an answer of the first server on the way.
+fn Session.note_way(mut x: Session, w: Way) {
+    if w.hops.len_linear() < 2 { return }
+    let .Some((took, which)) = w.hops[0].engine.last_trip() else { x.side.way_trips = []; x.side.way_trip = 0; return }
+    if which == x.side.way_trip { return }
+    if which < x.side.way_trip { x.side.way_trips = [] }
+    x.side.way_trip = which
+    x.side.way_trips.push(took)
+    if x.side.way_trips.len() > 8 { x.side.way_trips = x.side.way_trips.view_of()[1..].to_vec() }
+    x.focus.stale = true
+}

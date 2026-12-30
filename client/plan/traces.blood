@@ -118,6 +118,18 @@ priv fn Traces.control(mut t: Traces, end: u8) {
         else if end == 'p' && args == "!" { t.modes.retain({ x => !(x is 1 | 6 | 7 | 25) }); t.others.retain({ x => !(x == MARGINS || x is "\x1b>" | "\x1b[0m" | "\x1b(B") }) }
 }
 
+/// What gives a terminal that has seen none of it the same settings, as far as they are known here: for one that starts to read along
+/// late (client/panel).
+pub fn Traces.again(t: Traces) -> str {
+    let out = ""
+    for n in t.modes { out.push("\x1b[?$n${if is_usual(n) { "l" } else { "h" }}") }
+    for x in t.others {
+        match x { "\x1b>" => out.push("\x1b="), "\x1b[>4m" => out.push("\x1b[>4;2m"), "\x1b(B" => out.push("\x1b(0"), "\x1b[=0u" => out.push("\x1b[=1u"), _ => {} }
+    }
+    for _ in 0..t.pushed[t.elsewhere()] { out.push("\x1b[>1u") }
+    out
+}
+
 /// Puts all of it back. Nothing if there is nothing to do.
 pub fn Traces.undo(t: Traces) -> str {
     // The end of a title or of something to copy may be missing. Then all that comes would belong to it.
