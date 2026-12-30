@@ -17,7 +17,7 @@ fn Way.list_sessions(mut w: Way) -> Vec<bssh.plan.Visit> needs { bssh.os.Os, cry
 priv fn show_sessions(mut w: Way, host: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
     let all = w.list_sessions()?
     tell_list("sessions\n${bssh.plan.session_table(all)}")
-    if all.len() == 0 { info(none_there(w, host, all)) } else { put(1, bssh.plan.session_table(all)) }
+    if all.len() == 0 { info(none_there(w, host, all)) } else { print_out(bssh.plan.session_table(all)) }
 }
 priv fn none_there(w: Way, host: str, all: Vec<bssh.plan.Visit>) -> str {
     "There is no ${if all.any({ v => v.here }) { "other " } else { "" }}session on $host to come back to.${if w.hops[w.last()].engine.keeps() == 0 { " This server keeps none that nobody is in." } else { "" }}"

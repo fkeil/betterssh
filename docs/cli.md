@@ -121,7 +121,9 @@ hosts.toml keeps its place: command line first, then hosts.toml, then ssh_config
   asked: bssh fails with a message.
 - A server that wants a code of a second factor cannot let a program in without a person. bssh says so and ends with 255. The administrator can
   exempt an account (auth.md A7.2).
-- Exit status: that of the remote command, or 255 if bssh itself failed.
+- Exit status: that of the remote command, or 255 if bssh itself failed. If some of the output did not get to the file or pipe where it should go,
+  the status is 255, whatever the command's own was: the disk is full, or whoever reads the pipe has left before the end. That holds for stdout and
+  stderr, and for what `sessions`, `mfa status`, `vault list` and `-G` print. bssh says so for stdout, unless the reader has left.
 - A message with text from the server takes one line of at most 1024 characters, so on a narrow terminal it can wrap.
 
 These calls were recorded from the real programs on 2026-12-30 and must work unchanged:

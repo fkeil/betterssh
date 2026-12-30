@@ -40,7 +40,8 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 
 `run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of
 `against_openssh.py` and `native.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
-shell, the exact text of a screen that the console paints again, `LD_PRELOAD`.
+shell, the exact text of a screen that the console paints again, `LD_PRELOAD`, `/dev/full`. "forward to a slow reader" fails there because the helper
+stops passing bytes on when `bssh.exe` ends; with a reader inside the VM all 12 MB arrive.
 
 A large paste is slow there, and not because of bssh: the console of the VM gives a program about 7 KB per second, also one that only counts
 the keys. `attach.py` skips one case on Windows for that reason.

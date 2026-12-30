@@ -701,6 +701,11 @@ def the_end_does_not_take_long():
 
 
 @case
+def output_that_is_lost():
+    lost_output(home_for(good), good)
+
+
+@case
 def another_host_at_the_reconnect():
     """It gets nothing, and the session goes on once the right one is back."""
     net = Net(good)

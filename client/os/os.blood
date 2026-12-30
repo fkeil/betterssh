@@ -77,6 +77,9 @@ pub extern service Os {
     fn read(fd: i32, mut out: [u8]) -> i64 = "bssh_os_read"
     /// Bytes written, [[AGAIN]], [[GONE]] when nobody reads any more, or [[FAILED]]. Never waits.
     fn write(fd: i32, b: [u8]) -> i64 = "bssh_os_write"
+    /// Waits until everything that was written to stdout or stderr is out. 0: it is. [[FAILED]]: some of it is not, and no write has said so. [[GONE]]: the
+    /// same, but nobody has to be told: a write has said it, or whoever read it has left.
+    fn landed(fd: i32) -> i64 = "bssh_os_landed"
     /// The other end of a socket is told that no more comes.
     fn shut(fd: i32) = "bssh_os_shut"
     /// Whoever reads this output sees its end. The number stays taken.

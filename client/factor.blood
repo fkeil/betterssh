@@ -39,7 +39,7 @@ priv fn second_factor(mut w: Way, s: bssh.plan.Settings, home: str, wish: bssh.p
     let f = w.factor()?
     if f.policy > 2 { info("The second factor of $account is ${f.words()}."); return false }
     if wish == .Status {
-        put(1, "$account: ${f.words()}\n")
+        print_out("$account: ${f.words()}\n")
         if f.runs_low() { info("For new recovery codes: bssh mfa codes") }
         return true
     }

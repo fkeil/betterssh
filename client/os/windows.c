@@ -30,6 +30,7 @@ struct flow {
     uint8_t *b;
     size_t at, len, most;
     int32_t over; /* 0; GONE or FAILED; for a reader 1 is the end */
+    int32_t lost; /* The same for a writer, if not all of it got out. GONE once a write has said so. */
     CONDITION_VARIABLE moved;
 };
 /* What stands behind the numbers 0 to 2, and behind those from FIRST on. */
@@ -204,7 +205,7 @@ static DWORD WINAPI write_all(void *arg) {
         EnterCriticalSection(&lock);
         /* Until now it counted as waiting. */
         take_out(f, NULL, n);
-        if (!good) { f->over = e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA || e == ERROR_PIPE_NOT_CONNECTED || f->screen ? GONE : FAILED; take_out(f, NULL, f->len); }
+        if (!good) { f->over = e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA || e == ERROR_PIPE_NOT_CONNECTED || f->screen ? GONE : FAILED; f->lost = f->over; take_out(f, NULL, f->len); }
         WakeAllConditionVariable(&f->moved);
         rouse();
         if (!good) break;
@@ -538,9 +539,18 @@ int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) {
     }
     EnterCriticalSection(&lock);
     int64_t r = f->over ? f->over : (int64_t)put_in(f, b, n);
+    if (r < 0) f->lost = GONE;
     WakeAllConditionVariable(&f->moved);
     LeaveCriticalSection(&lock);
     return r == 0 && n > 0 ? AGAIN : r;
+}
+int64_t bssh_os_landed(int32_t fd) {
+    struct flow *f = writer(fd);
+    drain(f, INFINITE);
+    EnterCriticalSection(&lock);
+    int64_t r = !f ? 0 : f->lost ? f->lost : f->len > 0 ? GONE : 0;
+    LeaveCriticalSection(&lock);
+    return r;
 }
 void bssh_os_shut(int32_t fd) { if (!place_of(fd)) shutdown((SOCKET)fd, SD_SEND); }
 void bssh_os_end_output(int32_t fd) {

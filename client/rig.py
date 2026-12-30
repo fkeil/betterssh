@@ -311,6 +311,30 @@ def run(home, *args, input=b"", env={}, timeout=20, program=None, text=True):
     return (p.stdout.decode(errors="replace") if text else p.stdout), p.stderr.decode(errors="replace"), p.returncode
 
 
+def lost_output(home, port):
+    """Output that cannot be written never ends with 0. A server may say that the command was a good one before the last output comes; so do these."""
+    # There the program that stands for bssh.exe would write to these files: see files_and_pipes in client/windows/own.py.
+    if "FAR_PORT" in os.environ:
+        return
+
+    def gone():
+        r, w = os.pipe()
+        os.close(r)
+        return w
+
+    full = lambda: os.open("/dev/full", os.O_WRONLY)
+    complaint = b"bssh: cannot write to stdout\n"
+    for name, out, err, to, said in (("full", full, None, "", complaint), ("closed", gone, None, "", b""), ("stderr", None, full, ">&2", None)):
+        for command in (f"echo in {to}", f"(sleep 0.3; echo in {to}) & exit 0"):
+            files = [f and f() for f in (out, err)]
+            p = subprocess.run([bssh, "-p", str(port), "127.0.0.1", command], stdin=subprocess.DEVNULL, stdout=files[0] or subprocess.PIPE, stderr=files[1] or subprocess.PIPE,
+                               env=home_env(home), cwd=home, timeout=10, start_new_session=True)
+            for f in files:
+                if f:
+                    os.close(f)
+            equal((name, command, p.returncode, p.stderr), (name, command, 255, said))
+
+
 class Terminal:
     """A program that sits at a terminal of its own."""
 
