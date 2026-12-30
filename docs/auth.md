@@ -153,7 +153,7 @@ only after the client verified the server (protocol.md §4.6).
 | --- | --- | --- |
 | msg | u8 | `0x08` |
 | text | opaque16 | Information for the user, up to 1024 bytes, may be empty |
-| n | u8 | 0 to 4 prompts. With 0 the message only informs; the next Auth message from the server follows without an answer. |
+| n | u8 | 0 to 4 prompts. With 0 the message only informs; the client answers it all the same, with `n` = 0. Every prompt has an answer, so the server always knows which of the client's early frames (A3.4) came before the prompt and which after. |
 | per prompt: kind | u8 | 0: free text from the system. 1: the account password. 2: one-time code (TOTP code, recovery code or enrolment ticket, A8). 3: new password. |
 | per prompt: echo | u8 | 0: hide the input. 1: show it. |
 | per prompt: label | opaque8 | Text shown before the input |
@@ -204,7 +204,7 @@ protocol.md §13 and the push towards a key.
 
 - `AuthPassword` counts as an attempt: at most 3 per connection, within the 6 of protocol.md §5.2.
 - The answer to `AuthPassword` is `AuthSuccess`, `AuthFailure` or `AuthPrompt`. After `AuthPrompt`
-  with `n > 0` the only valid client message is `AuthAnswer` (state S4D, protocol.md §12.1).
+  the only valid client message is `AuthAnswer` (state S4D, protocol.md §12.1).
 - At most 8 `AuthPrompt` rounds per attempt.
 - Pipelining is as for keys (protocol.md §5.2): the client MAY send Data or Session frames behind
   `AuthPassword`; they take effect only if the very next Auth message from the server is
