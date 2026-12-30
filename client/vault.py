@@ -611,7 +611,7 @@ def a_configuration_of_openssl():
     (home / ".ssh/known_hosts").write_text(line_for(port))
     conf, mark = home / "openssl.cnf", home / "loaded"
     if WINDOWS:
-        module, env = "C:/nothing/there.dll", {"OPENSSL_CONF": f"C:/Users/bssh/AppData/Local/Temp/{dir.name}/{home.name}/openssl.cnf"}
+        module, env = "C:/nothing/there.dll", {"OPENSSL_CONF": f"{os.environ['FAR_THERE']}/{dir.name}/{home.name}/openssl.cnf"}
     else:
         module, env = home / "module.so", {"OPENSSL_CONF": str(conf)}
         (home / "module.c").write_text(f'#include <stdio.h>\n__attribute__((constructor)) static void hello(void) {{ FILE *f = fopen("{mark}", "a"); if (f) fclose(f); }}\n')
