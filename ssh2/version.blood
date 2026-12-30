@@ -30,7 +30,7 @@ priv fn send_line(mut c: Conn) {
     c.tx.buf.push_str("\r\n")
 }
 
-/// Reads the peer's version line and answers with the own KEXINIT. False if more input is needed.
+/// Reads the peer's version line. A client answers with its KEXINIT; a server first waits for the client's. False if more input is needed.
 priv fn read_version(mut c: Conn) -> bool needs { crypto.Sys } fails { Error } {
     while true {
         let from = c.rx.at
@@ -53,7 +53,12 @@ priv fn read_version(mut c: Conn) -> bool needs { crypto.Sys } fails { Error } {
         if c.server || c.early_lines > 32 || c.early_bytes > 4096 { fail Error.Version }
         c.rx.at = from + lf + 1
     }
-    if !c.server { send_line(mut c) }
-    begin_exchange(mut c)?
+    if c.server {
+        c.kex.step = .Hold
+        c.kex.started = c.now
+    } else {
+        send_line(mut c)
+        begin_exchange(mut c)?
+    }
     true
 }

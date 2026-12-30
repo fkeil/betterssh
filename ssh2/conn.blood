@@ -179,12 +179,14 @@ pub fn Conn.tick(mut c: Conn, now: u64) needs { crypto.Sys } fails { Error } {
     if c.over is .Some(e) { fail e }
     c.now = std.num.max(c.now, now)
     if patience(c) is .Some(at) { if c.now >= at { fail stopped(mut c, Error.Timeout) } }
+    if c.kex.step == .Hold && c.now >= c.kex.started + HOLD_MS { begin_exchange(mut c) catch { e => fail stopped(mut c, e) } }
     if c.peer_line.len() > 0 { rekey_if_due(mut c) catch { e => fail stopped(mut c, e) } }
 }
 /// When [[Conn.tick]] must be called next, on the caller's clock.
 pub fn Conn.deadline(c: Conn) -> Option<u64> {
     if c.over is .Some(_) { return .None }
     let end = patience(c)
+    if c.kex.step == .Hold { return .Some(std.num.min(end ?? c.kex.started + HOLD_MS, c.kex.started + HOLD_MS)) }
     if !c.login.done || c.kex.step != .Idle { return end }
     .Some(std.num.min(end ?? c.kex.since + c.limits.rekey_ms, c.kex.since + c.limits.rekey_ms))
 }

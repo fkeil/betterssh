@@ -9,7 +9,10 @@ pub enum Error {
     Native,
     /// No algorithm in common.
     NoCommon(Need),
-    /// Without strict key exchange, the negotiated cipher and MAC are open to CVE-2023-48795.
+    /// Without strict key exchange, the negotiated cipher and MAC are open to CVE-2023-48795. A client may connect once
+    /// more with [[Algorithms.without_strict_kex]]. That is safe even if somebody provoked the error: what is left is
+    /// not open to the attack, and the host's signature covers both offers. Once is enough: with these lists this
+    /// error cannot come back.
     Terrapin,
     /// The host key does not fit the algorithm, or its signature is wrong, or it changed during the connection.
     HostKey,

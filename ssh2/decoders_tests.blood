@@ -152,9 +152,7 @@ test "the messages of a key exchange" {
             o.server.ciphers = [.Aes256Gcm, .Aes128Ctr]
             let d = at_kexinit(move o)?
             defer close_duo(move d)
-            let line = d.c.line.len() + 2
-            assert carry(mut d.c, mut d.s, line)
-            assert d.s.next()? is .None
+            send_first(mut d)?
             let ours = d.c.kex.own_init.clone()
             let theirs = d.s.kex.own_init.clone()
             if kex == .Curve25519 {

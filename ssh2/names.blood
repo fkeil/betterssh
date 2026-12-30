@@ -131,6 +131,14 @@ pub fn Algorithms.standard() -> Algorithms {
     }
 }
 
+/// The same lists without what CVE-2023-48795 breaks when a side has no strict key exchange: chacha20-poly1305 and the
+/// `-etm` MACs. See [[Error.Terrapin]].
+pub fn Algorithms.without_strict_kex(a: Algorithms) -> Algorithms {
+    let macs = [m for m in a.macs if !is_etm(m)]
+    let ciphers = [x for x in a.ciphers if x != .ChaCha20Poly1305 && (macs.len() > 0 || !uses_mac(x))]
+    Algorithms { ciphers, macs, ..a.clone() }
+}
+
 /// RFC 4251 section 5: names separated by commas, each of 1 to 64 printable characters without spaces. An empty
 /// list is valid.
 priv fn is_name_list(s: [u8]) -> bool {

@@ -35,9 +35,8 @@ test "terrapin: a peer without strict key exchange gets no cipher the attack wor
                     defer close_duo(move d)
                     // The marker goes from one side's list, on the wire and in the hash: an old peer.
                     if old_server {
-                        // Only the version line, so that its KEXINIT is there but nothing is agreed.
-                        assert carry(mut d.c, mut d.s, d.c.line.len() + 2)
-                        assert d.s.next()? is .None
+                        // Only the version line, until the server's patience ends: its KEXINIT is there but nothing is agreed.
+                        send_first(mut d)?
                         unmark(mut d.s)
                     } else { unmark(mut d.c) }
                     talk(mut d)?
@@ -45,11 +44,19 @@ test "terrapin: a peer without strict key exchange gets no cipher the attack wor
                     if safe {
                         assert d.c_error is .None && d.s_error is .None && !d.c.kex.strict && !d.s.kex.strict
                         assert std.text.contains(heard(mut d), "LoginReady")
-                    } else { assert (if old_server { c_failed(d, .Terrapin) } else { s_failed(d, .Terrapin) }) }
+                    } else if old_server { assert c_failed(d, .Terrapin) }
+                    // The server leaves them out, and this client has nothing else.
+                    else { assert s_failed(d, .NoCommon(if uses_mac(x) { .Mac } else { .Cipher })) }
                 }
             }
         }
     }
+}
+/// The server does not wait for the client's KEXINIT any longer and sends its own.
+priv fn send_first(mut d: Duo) needs { crypto.Sys, std.test.Asserts } fails { Error } {
+    assert carry(mut d.c, mut d.s, d.c.line.len() + 2)
+    assert d.s.next()? is .None
+    d.s.tick(1000 + HOLD_MS)?
 }
 /// Spoils `kex-strict-` in the KEXINIT that waits in the output, and where the exchange hash takes it from.
 priv fn unmark(mut c: Conn) {
@@ -57,6 +64,11 @@ priv fn unmark(mut c: Conn) {
     if i < c.kex.own_init.len() { c.kex.own_init[i] = 'x' }
     let at = std.bytes.find(c.tx.buf.view_of(), 0, c.tx.buf.len(), "kex-strict")
     if at < c.tx.buf.len() { c.tx.buf.set(at, 'x') }
+}
+/// The same, only on its way: neither side knows.
+priv fn strip(mut c: Conn) -> bool {
+    let at = std.bytes.find(c.tx.buf.view_of(), 0, c.tx.buf.len(), "kex-strict")
+    if at < c.tx.buf.len() { c.tx.buf.set(at, 'x'); true } else { false }
 }
 
 test "terrapin: strict key exchange takes no extra message, and a removed one is noticed" {

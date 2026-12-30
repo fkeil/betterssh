@@ -6,6 +6,8 @@ namespace ssh2
 @derive(Copy, Eq, Show)
 priv enum Step {
     Idle,
+    /// Server, first exchange: the client's KEXINIT decides what the own one offers. See [[HOLD_MS]].
+    Hold,
     /// The peer's KEXINIT; the own one is out.
     Init,
     /// Server: the client's share.
@@ -28,6 +30,8 @@ priv linear struct Exchange {
     /// The own KEXINIT is out and the own NEWKEYS is not: nothing else may be sent.
     busy: bool = false
     strict: bool = false
+    /// The peer has no strict key exchange, so the own KEXINIT offers only what [[Algorithms.without_strict_kex]] leaves.
+    narrow: bool = false
     /// The client understands EXT_INFO.
     wants_ext: bool = false
     /// The peer guessed wrong; its next exchange message is void.
@@ -64,6 +68,9 @@ priv fn close_exchange(move x: Exchange) needs { crypto.Sys } {
 /// Before the login a peer may start this many exchanges, the first included.
 priv const EARLY_ROUNDS: u32 = 4
 
+/// How long a server waits for the client's KEXINIT before it sends its own. A client may wait, too.
+priv const HOLD_MS: u64 = 1000
+
 /// Asks for new keys now. The limits do so by themselves.
 pub fn Conn.rekey(mut c: Conn) needs { crypto.Sys } fails { Error } {
     if c.over is .Some(_) || !c.login.done || c.kex.step != .Idle { fail Error.Misuse }
@@ -87,18 +94,21 @@ priv fn begin_exchange(mut c: Conn) needs { crypto.Sys } fails { Error } {
         c.kex.rounds += 1
         if c.kex.rounds > EARLY_ROUNDS { fail Error.Protocol }
     }
+    let algs = if c.kex.narrow { c.algs.without_strict_kex() } else { c.algs.clone() }
+    // Nothing is left that would be safe with this peer.
+    if algs.ciphers.len() == 0 { fail Error.Terrapin }
     let kex: Vec<u8> = []
-    for k in c.algs.kex { add_name(mut kex, k.name()) }
+    for k in algs.kex { add_name(mut kex, k.name()) }
     if c.kex.first {
         add_name(mut kex, if c.server { "ext-info-s" } else { "ext-info-c" })
         add_name(mut kex, if c.server { "kex-strict-s-v00@openssh.com" } else { "kex-strict-c-v00@openssh.com" })
     }
     let hosts: Vec<u8> = []
-    for a in c.algs.host_keys { add_name(mut hosts, a.name()) }
+    for a in algs.host_keys { add_name(mut hosts, a.name()) }
     let ciphers: Vec<u8> = []
-    for x in c.algs.ciphers { add_name(mut ciphers, x.name()) }
+    for x in algs.ciphers { add_name(mut ciphers, x.name()) }
     let macs: Vec<u8> = []
-    for m in c.algs.macs { add_name(mut macs, m.name()) }
+    for m in algs.macs { add_name(mut macs, m.name()) }
     let cookie: [u8; 16] = [0u8; 16]
     crypto.random(mut cookie) catch { _ => fail Error.Backend }
     let m = message(KEXINIT, 1200)
@@ -154,9 +164,10 @@ priv fn pick_suite(cipher_name: Option<[u8]>, mac_name: Option<[u8]>) -> Suite f
 
 /// The peer's KEXINIT: answers with the own one if that is not out, then agrees on the algorithms.
 priv fn on_init(mut c: Conn, p: [u8]) needs { crypto.Sys } fails { Error } {
-    if c.kex.step == .Idle { begin_exchange(mut c)? }
-    if c.kex.step != .Init { fail Error.Protocol }
+    if c.kex.step != .Idle && c.kex.step != .Hold && c.kex.step != .Init { fail Error.Protocol }
     let theirs = read_init(p)?
+    if c.kex.step == .Hold { c.kex.narrow = !has_name(p[theirs.lists[0].from..theirs.lists[0].to], "kex-strict-c-v00@openssh.com") }
+    if c.kex.step != .Init { begin_exchange(mut c)? }
     let own = std.mem.take(mut c.kex.own_init)
     let ours = read_init(own)?
     let client: [u8] = if c.server { p } else { own }
@@ -166,6 +177,7 @@ priv fn on_init(mut c: Conn, p: [u8]) needs { crypto.Sys } fails { Error } {
     if c.kex.first {
         let marks = p[theirs.lists[0].from..theirs.lists[0].to]
         c.kex.strict = has_name(client[a[0].from..a[0].to], "kex-strict-c-v00@openssh.com") && has_name(server[b[0].from..b[0].to], "kex-strict-s-v00@openssh.com")
+        c.kex.narrow = !c.kex.strict
         c.kex.wants_ext = has_name(marks, "ext-info-c")
         // Strict key exchange, rule 1: nothing came before this message.
         if c.kex.strict && c.rx.count.seq != 1 { fail Error.Protocol }
