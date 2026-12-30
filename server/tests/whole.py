@@ -529,6 +529,25 @@ def native_protocol():
         write("/etc/shadow", shadow, mode=0o640)
         d.quit()
 
+    def password_changed_before():
+        """A login that waited, and asks for a session only now."""
+        a = begin("ben", password=OLD)
+        a.run("exec cat", 2, pty=1)
+        a.wait("open 2")
+        handle = next(l.split()[1] for l in a.said if l.startswith("opened"))
+        d = drive.Drive(s, user="ben")
+        d.wait("ready 0")
+        d.do("password " + text(OLD))
+        d.wait("success .*")
+        shadow = open("/etc/shadow").read()
+        other = run(["openssl", "passwd", "-6", NEW])[1].decode().strip()
+        for new, said in ((re.sub(r"(?m)^ben:[^:]*:", lambda _: "ben:%s:" % other, shadow), "attachfail 1"), (shadow, "attached .*")):
+            write("/etc/shadow", new, mode=0o640)
+            d.do("attach %s 1 80 24 100000" % handle)
+            check("native: attaching after the password has changed, and has changed back", re.fullmatch(said, d.wait("attached .*|attachfail .*") or ""), (d.said, s.log()[-1000:]))
+        a.quit()
+        d.quit()
+
     def listed(d):
         since = len(d.said)
         d.do("list")
@@ -595,6 +614,7 @@ def native_protocol():
 
     account_closed()
     password_changed()
+    password_changed_before()
     refused()
     # Alone again: it looks at all processes too.
     attaching()

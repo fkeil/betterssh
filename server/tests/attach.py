@@ -407,6 +407,39 @@ def rights():
         s.clear()
 
 
+def meanwhile():
+    """The key's line changes while a login waits. What counts is what the file says when it asks."""
+    s = server()
+    try:
+        a = start(s)
+        a.do("detach")
+        a.wait("ended .*Detached.*")
+        other = keygen(s.dir + "/other")
+
+        def write(*lines):
+            with open(s.authorized, "w") as f:
+                f.write("\n".join([s.key, *lines]) + "\n")
+
+        write(other)
+        d = login(s, "other")
+        for name, line in (("without its line", ""), ("with a restriction", "no-port-forwarding " + other), ("with another option", 'environment="A=b" ' + other)):
+            write(line)
+            check("meanwhile: a key %s does not attach any more" % name, attach(d, a.handle) == "attachfail 1", d.said)
+        write(other)
+        check("meanwhile: with its line as it was it does", attach(d, a.handle).startswith("attached"), d.said)
+        talks("meanwhile", d, "on")
+        d.do("detach")
+        d.wait("ended .*")
+        # Each question starts a process of root.
+        c, e = login(s), start(s)
+        said = [attach(c, e.handle) for _ in range(12)]
+        check("meanwhile: ten questions in ten seconds", said == ["attachfail 2"] * 10 + ["attachfail 3"] * 2, said)
+        for x in (a, c, d, e):
+            x.quit()
+    finally:
+        s.clear()
+
+
 def races():
     s = server()
 
@@ -542,6 +575,6 @@ def broken():
         t.clear()
 
 
-PARTS = {f.__name__: f for f in (ring, leave, take, rights, races, broken)}
+PARTS = {f.__name__: f for f in (ring, leave, take, rights, meanwhile, races, broken)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 4)
 finish("attach")

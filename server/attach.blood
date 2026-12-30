@@ -4,6 +4,7 @@
 /// An attach in the order of its steps, with A for the process of the new login and T for that of the session it asks for:
 ///
 ///     A -> helper  Attach      which session, by its handle
+///     checker -> helper        whether A's key or password would still let it in now: the login may have waited for days
 ///     helper -> T  Visit       after the rules of 8.8.5; with one end of a new channel, and A's AuthSuccess
 ///     T -> helper  Welcome     yes, or why not: only T knows for sure whether somebody is in it
 ///     helper -> A  Welcome     the same; a yes with the other end of the channel
@@ -79,9 +80,23 @@ fn Helper.on_about(mut h: Helper, k: u64, handle: [u8], terminals: u8, size: (u1
 /// The login behind `k`, which has no session of its own yet, asks for one. Every no that says which sessions there are is the same.
 fn Helper.on_attach(mut h: Helper, k: u64, handle: [u8], force: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
     if h.lives[k].listed || h.lives[k].asks { return false }
-    let found: Option<u64> = .None
-    for i in 0u64..h.lives.len() { if std.bytes.eq(h.lives[i].handle, handle) && h.may_have(k, i) { found = .Some(i) } }
-    let .Some(t) = found else { return h.answer_attach(k, NOT_FOUND, -1) }
+    if h.wanted(k, handle) is .None { return h.answer_attach(k, NOT_FOUND, -1) }
+    if !h.lives[k].may_move(now) { return h.answer_attach(k, TOO_OFTEN, -1) }
+    h.lives[k].moves.push(now)
+    let from = h.lives[k].pass.address.clone()
+    if !h.check_again(k, .Attach { handle: handle.to_vec(), force }, from, now + THINKING) { return h.answer_attach(k, NOT_FOUND, -1) }
+    h.lives[k].asks = true
+    true
+}
+priv fn Helper.wanted(h: Helper, k: u64, handle: [u8]) -> Option<u64> {
+    let t = h.lives.find_index({ v => std.bytes.eq(v.handle, handle) })?
+    if h.may_have(k, t) { .Some(t) } else { .None }
+}
+/// What the checker says about the login behind `k`.
+fn Helper.may_attach(mut h: Helper, k: u64, m: Option<server.rules.Msg>, handle: [u8], force: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let same = match m { .Some(.Allowed { line, .. }) => h.lives[k].pass.key.len() == 0 || hash_of(line) == h.lives[k].pass.line, _ => false }
+    if !same { return h.answer_attach(k, NOT_FOUND, -1) }
+    let .Some(t) = h.wanted(k, handle) else { return h.answer_attach(k, NOT_FOUND, -1) }
     // One after the other: whoever is about to get in is in.
     if h.lives[t].visit is .Some(v) { return h.answer_attach(k, if now >= v.until { NOT_FOUND } else if force { TOO_OFTEN } else { IN_USE }, -1) }
     let .Some((its, door)) = server.os.pair() else { return h.answer_attach(k, NOT_FOUND, -1) }
@@ -90,7 +105,6 @@ fn Helper.on_attach(mut h: Helper, k: u64, handle: [u8], force: bool, now: u64) 
     server.os.Os.close(its)
     if !sent { server.os.Os.close(door); return h.answer_attach(k, NOT_FOUND, -1) }
     h.lives[t].visit = .Some(Visit { from: h.lives[k].held.id, pass, door, until: now + THINKING })
-    h.lives[k].asks = true
     true
 }
 /// Of a SessionAttachFail (protocol.md 8.8.1). 0 is a yes.

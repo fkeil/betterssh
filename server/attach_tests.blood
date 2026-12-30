@@ -10,6 +10,15 @@ fn Helper.settle(mut h: Helper, b: u8) -> i32 needs { server.os.Os, crypto.Sys, 
     assert h.say(k, its, about(b, 0)) && h.say(k, its, new_id(b)) && next_parcel(its) == [11u8, 0] && h.say(k, its, about(b, 1))
     its
 }
+/// `k` asks for a session, and the checker finds its login as good as ever.
+fn Helper.wants(mut h: Helper, k: u64, its: i32, handle: [u8], force: bool) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false })))
+}
+/// As if the checker had said this.
+fn Helper.finds(mut h: Helper, k: u64, m: Option<server.rules.Msg>) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    server.os.Os.kill(h.lives[k].pid, KILL)
+    h.checked(k, m, server.os.Os.ms())
+}
 /// What waits on a channel, and whether a descriptor came with it.
 priv fn next_message(fd: i32) -> (server.rules.Msg, bool) needs { server.os.Os, crypto.Sys } {
     let fds: [i32; 2] = [-1; 2]
@@ -101,14 +110,14 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
         for m in [server.rules.Msg.Welcome { reason: 0 }, .Welcome { reason: 1 }, .NoVisit, .Visit { granted: [], force: true }, .Sessions { serial: 0, entries: [] }] { assert !h.say(0, t, m) }
         // One that has a session cannot want another.
         assert !h.say(0, t, .Attach { handle: name(2), force: true })
-        for wrong in [name(9), Vec<u8>.new(), b"short"] { assert h.say(2, a, .Attach { handle: wrong.clone(), force: true }) && why_not(a) == 1 }
+        for wrong in [name(9), Vec<u8>.new(), b"short"] { assert h.wants(2, a, wrong.clone(), true) && why_not(a) == 1 }
 
-        assert h.say(2, a, .Attach { handle: name(1), force: true })
+        assert h.wants(2, a, name(1), true)
         let (m, door) = next_message(t)
         assert m is .Visit { granted, force: true } && door && std.bytes.eq(granted, "granted") && next_message(a).0 is .Left
         // The next ones hear at once that somebody was faster.
-        assert h.say(3, b, .Attach { handle: name(1), force: true }) && why_not(b) == 3
-        assert h.say(3, b, .Attach { handle: name(1), force: false }) && why_not(b) == 2
+        assert h.wants(3, b, name(1), true) && why_not(b) == 3
+        assert h.wants(3, b, name(1), false) && why_not(b) == 2
         assert !h.say(2, a, .Attach { handle: name(2), force: true }) && !h.say(0, t, .NoVisit) && !h.say(0, t, .Welcome { reason: 4 })
         // Before its yes the id cannot change.
         assert !h.say(0, t, new_id(5)) && h.lives[0].current == .Some([1u8; 16])
@@ -120,8 +129,9 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
 
         // Once more, to the end. An id that somebody else has does not become the session's, and the other keeps it.
         h.lives[2].pass.key = b"new"
+        h.lives[2].pass.line = hash_of("")
         for (id, said) in [(2u8, 2u8), (5, 0)] {
-            assert h.say(2, a, .Attach { handle: name(1), force: true }) && next_message(t).1
+            assert h.wants(2, a, name(1), true) && next_message(t).1
             assert h.say(0, t, .Welcome { reason: 0 }) && next_message(a).1
             h.lives[0].held.alone = .Some(5)
             assert h.say(0, t, new_id(id)) && next_parcel(t) == [11u8, said]
@@ -134,13 +144,36 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
     }
 }
 
+test "a login that waited gets to a session only if it would still be let in" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let line = server.rules.Msg.Allowed { line: b"line", waive_touch: false, need_verified: false, restricted: false }
+        let other = server.rules.Msg.Allowed { line: b"restrict line", waive_touch: false, need_verified: false, restricted: true }
+        let h = empty_helper()?
+        let (t, a) = (h.settle(1), h.begin())
+        h.lives[1].pass.key = b"key"
+        h.lives[1].pass.line = hash_of("line")
+        // Nothing, no, another line, a session that is gone meanwhile, and all as before.
+        for how in 0u32..5 {
+            assert h.say(1, a, .Attach { handle: name(1), force: true }) && h.lives[1].child >= 0 && h.lives[1].asks && next_message(t).0 is .Left
+            // One after the other.
+            assert !h.say(1, a, .Attach { handle: name(1), force: true })
+            if how == 3 { h.lives[0].terminals = 0 }
+            assert h.finds(1, match how { 0 => .None, 1 => .Some(.Denied { why: "gone", known: true }), 2 => .Some(other.clone()), _ => .Some(line.clone()) })
+            if how == 4 { assert next_message(t).0 is .Visit { .. } && h.lives[1].asks && next_message(a).0 is .Left }
+            else { assert why_not(a) == 1 && !h.lives[1].asks && next_message(t).0 is .Left }
+            h.lives[0].terminals = 1
+        }
+        server.os.close_all([t, a])
+    }
+}
+
 test "whoever waits for a session that does not answer, or ends, hears a no" {
     provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
         for ends in [false, true] {
             let h = empty_helper()?
             let t = h.settle(1)
             let a = h.begin()
-            assert h.say(1, a, .Attach { handle: name(1), force: false }) && next_message(t).1
+            assert h.wants(1, a, name(1), false) && next_message(t).1
             assert h.lives[0].thinks_until() < server.os.Os.ms() + 6000
             if ends { h.bury(0) } else {
                 let v = h.lives[0].visit.clone() ?? { assert false; return }
@@ -149,7 +182,7 @@ test "whoever waits for a session that does not answer, or ends, hears a no" {
                 // Nothing waits here for it, and the next ones hear the same, at once.
                 assert h.lives[0].visit is .Some(Visit { door: -1, .. })
                 let b = h.begin()
-                for force in [false, true] { assert h.say(2, b, .Attach { handle: name(1), force }) && why_not(b) == 1 }
+                for force in [false, true] { assert h.wants(2, b, name(1), force) && why_not(b) == 1 }
                 server.os.Os.close(b)
             }
             assert why_not(a) == 1 && !h.lives[1].asks
@@ -160,19 +193,19 @@ test "whoever waits for a session that does not answer, or ends, hears a no" {
         // A session that has said yes and then nothing.
         let h = empty_helper()?
         let (t, a, b) = (h.settle(1), h.begin(), h.begin())
-        assert h.say(1, a, .Attach { handle: name(1), force: true }) && h.say(0, t, .Welcome { reason: 0 }) && next_message(a).0 is .Welcome { reason: 0 }
-        assert h.say(2, b, .Attach { handle: name(1), force: true }) && why_not(b) == 3
+        assert h.wants(1, a, name(1), true) && h.say(0, t, .Welcome { reason: 0 }) && next_message(a).0 is .Welcome { reason: 0 }
+        assert h.wants(2, b, name(1), true) && why_not(b) == 3
         let v = h.lives[0].visit.clone() ?? { assert false; return }
         h.lives[0].visit = .Some(Visit { until: 0, ..v })
-        assert h.say(2, b, .Attach { handle: name(1), force: true }) && why_not(b) == 1
+        assert h.wants(2, b, name(1), true) && why_not(b) == 1
         // It goes on after all.
-        assert h.say(0, t, .NoVisit) && h.say(2, b, .Attach { handle: name(1), force: true }) && h.say(0, t, .Welcome { reason: 0 }) && next_message(b).0 is .Welcome { reason: 0 }
+        assert h.say(0, t, .NoVisit) && h.wants(2, b, name(1), true) && h.say(0, t, .Welcome { reason: 0 }) && next_message(b).0 is .Welcome { reason: 0 }
         server.os.close_all([t, a, b])
         // The other way round: nobody waits any more.
         let h = empty_helper()?
         let t = h.settle(1)
         let a = h.begin()
-        assert h.say(1, a, .Attach { handle: name(1), force: false }) && next_message(t).1
+        assert h.wants(1, a, name(1), false) && next_message(t).1
         h.bury(1)
         assert h.say(0, t, .Welcome { reason: 0 }) && h.say(0, t, .NoVisit)
         server.os.close_all([t, a])

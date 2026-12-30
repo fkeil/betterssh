@@ -1544,6 +1544,12 @@ react. After any of these answers the client may try again on the same connectio
 until then it does not know in which session it is. The answer can take 10 s. If the connection ends
 without one, §8.8.1 says what to do.
 
+A connection can wait in SELECT for days. So at every `SessionAttach` the server asks again whether the
+login behind it still counts, as at a resume (§8.3 items 4 and "Checks that decline"): the key is still in
+`authorized_keys`, on a line with the same options, and lets in from this address; the password has not been
+changed since; the account is open. If not, the answer is NOT_FOUND, too, and the connection stays in SELECT.
+At most 10 such checks in 10 s for one connection; then the answer is LIMIT.
+
 Otherwise it does all of the following as one step:
 
 1. **Previous client.** A connection that carries the session gets `Close(TAKEN_OVER)` and is dropped.
