@@ -83,7 +83,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     }
     // Only a session with a terminal can be found again.
     if terminal && w.hops[w.last()].engine.keeps() > 0 { w.hint = "\nTo see what goes on there: ${bssh.plan.again("sessions", trip.way)}" }
-    w.returns = terminal && w.hops[w.last()].coded && w.hops[w.last()].engine.keeps() > 0
+    w.returns = terminal && w.hops[w.last()].doubly && w.hops[w.last()].engine.keeps() > 0
     let done = try x.loop_until_over(mut w, mut f, s, trip)
     x.drain()
     bssh.os.Os.restore()

@@ -16,6 +16,7 @@ linear struct Keyring {
     offers: Vec<bssh.plan.Offer>
     /// The key that was offered last, and its private half if that was in a file: the server may want it again with another code.
     last: Option<bssh.plan.Offer>
+    device: bool = false
     open: Vec<keys.PrivateKey>
 }
 
@@ -164,6 +165,7 @@ fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan
             if !(e is .KeyWelcome) { return .Some(move e) }
         }
         let device = alg is .SkEd25519 | .SkEcdsa
+        r.device = device
         if o.agent is .Some(_) {
             let message = w.hops[i].engine.key_message(alg, blob)?
             if device { w.tell(bssh.plan.touch_line(source)) }

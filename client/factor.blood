@@ -217,7 +217,7 @@ priv fn show_codes(mut w: Way, s: bssh.plan.Settings, home: str, codes: Vec<Vec<
         let path = std.text.trim(name.text())
         name.close()
         if path.len() == 0 { break }
-        if path.starts_with("~/") { path = "$home${path[1..path.len()]}" }
+        if path.starts_with("~/") || (std.os.windows() && path.starts_with("~\\")) { path = "$home${path[1..path.len()]}" }
         let text = bssh.plan.recovery_file(codes, account)
         let done = bssh.os.Os.create_private(path, text)
         crypto.cleanse(mut text)

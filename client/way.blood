@@ -33,6 +33,8 @@ linear struct Hop {
     key: Option<keys.PublicKey> = .None
     /// The login has shown a code.
     coded: bool = false
+    /// It has shown a code, or a security key that may be as good as one (auth.md A11.3).
+    doubly: bool = false
     /// Why it is over, while the one inside still has something to read.
     over: Option<bssh.plan.Wrong> = .None
     /// The hop before it does not answer.

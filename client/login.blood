@@ -8,6 +8,8 @@ struct Entry {
     typed: bool = false
     /// They have shown a code.
     coded: bool = false
+    /// The key was on a security key.
+    device: bool = false
     /// They have set up a second factor on the way.
     enrolled: bool = false
 }
@@ -145,6 +147,7 @@ priv fn log_in(mut w: Way, s: bssh.plan.Settings, home: str) -> Entry
     let entry = Entry {}
     if pass(mut w, s, who, mut entry)? { entry = enrol_now(mut w, s, home, entry)? }
     w.hops[w.last()].coded = entry.coded
+    w.hops[w.last()].doubly = entry.coded || entry.device
     info_verbose("Authenticated to ${w.hops[w.last()].name}.")
     entry
 }
@@ -164,7 +167,7 @@ priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> b
     let e = w.reply()?
     while true {
         e = match move e {
-            .LoggedIn => { entry.typed = login.by_typing(); return false }
+            .LoggedIn => { entry.typed = login.by_typing(); entry.device = ring.device; return false }
             .MayEnrol => { entry.typed = login.by_typing(); return true }
             .LoginFailed { last, methods, why } => {
                 if why.len() > 0 { w.tell(why) }

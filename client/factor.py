@@ -10,7 +10,7 @@ WHO = f"{me}@{AT}"
 WINDOWS = "FAR_PORT" in os.environ
 TERM = {"TERM": "xterm-256color", "LC_ALL": "C.UTF-8"}
 TICKET, CODE = "A second factor can be set up for this account with an enrolment code of the administrator.", "Verification code: "
-APP, WORDS, KEPT = "The first code that the app shows: ", "Code from the app (only Enter: ", "type the name of a new file for them: "
+APP, WORDS, KEPT = "The first code that the app shows:", "Code from the app (only Enter: ", "type the name of a new file for them:"
 
 
 class Server:
@@ -60,8 +60,9 @@ def wrong(seed):
 
 
 def page(t):
-    """What came since the last page began, without the colours."""
-    return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", t.out.decode(errors="replace").replace("\r\n", "\n").split("\x1b[H\x1b[2J")[-1])
+    """What came since the last page began, without the colours. A Windows console clears first, and jumps over blanks."""
+    text = re.split(r"\x1b\[H\x1b\[2J|\x1b\[2J\x1b\[\?25l\x1b\[H", t.out.decode(errors="replace").replace("\r\n", "\n"))[-1]
+    return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", re.sub(r"\x1b\[(\d+)X", lambda m: " " * int(m[1]), text))
 
 
 def secret(t):
@@ -129,6 +130,7 @@ def the_first_login():
     t = s.terminal(more=["-v"]).expect(TICKET).expect(CODE)
     equal(t.echoes(), False)
     t.send("AAAA-BBBB-CCCC-DDDD\r").expect("does not take that enrolment code").end(255)
+    (s.home / "mine").write_text("old")
     t = s.terminal(more=["-v"]).expect(CODE).send(ticket.lower().replace("-", " ") + "\r").expect("\x1b[?1049h").expect(APP)
     seed = secret(t)
     first = totp(seed)
@@ -136,8 +138,7 @@ def the_first_login():
     equal(secret(t), seed)
     t.send("\r").expect(APP).send(first + "\r").expect("Each one gets you in once").expect(KEPT)
     codes = recovery(t)
-    (s.home / "mine").write_text("old")
-    t.send("mine\r").expect("There is a file mine already").expect(KEPT).send("no/where\r").expect("cannot be written").expect(KEPT)
+    t.send("~/mine\r").expect("There is a file ").expect("mine already").expect(KEPT).send("no/where\r").expect("cannot be written").expect(KEPT)
     equal(recovery(t), codes)
     t.send("~/recovery codes\r").expect("\x1b[?1049l").expect("which only you can read").expect("The second factor is set up").expect("$ ").send("echo i''n; exit\r").expect("in\r\n")
     out = t.end(0)
@@ -253,10 +254,10 @@ def all_of_bssh_mfa():
     s.rewind()
     s.terminal("mfa", "setup", size=(29, 90)).expect(CODE).send(totp(seed) + "\r").expect(WORDS).send("\x04").expect("\x1b[?1049l").end(1)
     s.rewind()
-    t = s.terminal("mfa", "setup", size=(29, 90)).expect(CODE).send(totp(seed) + "\r").expect(WORDS + "the secret to type): ")
+    t = s.terminal("mfa", "setup", size=(29, 90)).expect(CODE).send(totp(seed) + "\r").expect(WORDS + "the secret to type):")
     address = picture(page(t))
     equal("secret=" in page(t), False)
-    other = secret(t.send("\r").expect(WORDS + "the QR code): "))
+    other = secret(t.send("\r").expect(WORDS + "the QR code):"))
     has(address, base64.b32encode(other).decode())
     t.send("\r").expect(WORDS + "the secret").send(totp(other) + "\r").expect(KEPT).send("\r").end(0)
     s.rewind()
@@ -295,6 +296,8 @@ def no_picture():
 @case
 def nothing_stays_in_memory():
     """Of an enrolment at the login, and of the codes after that."""
+    if WINDOWS:
+        return  # The search is a library for Linux.
     s = Server()
     home, ticket = s.home, s.ticket()
 
@@ -372,7 +375,7 @@ def a_code_in_the_middle_of_a_session():
     t.send("echo $x\r").expect("42").expect("$ ")
     text = o.after()
     equal("What you typed" in t.out.decode(), False)
-    equal((text.count("|"), text.count("between"), "begin" in text, "\x1b[2J" in text), (1, 1, False, False), text)
+    equal((text.count("|"), text.count("between"), "begin" in text and not WINDOWS, "\x1b[2J" in text), (1, 1, False, False), text)  # A console paints by itself.
     equal(forwarded(), True)
     # And once more, a while after that.
     o.cut("echo la''te\r")
@@ -400,6 +403,18 @@ def no_code_in_the_middle_of_a_session():
     again = re.search(r"was not touched. To come back to it: bssh attach (.*?)\r?\n", out.split("\x1b[?1049l")[-1])[1]
     t = Terminal(o.home, "attach", *shlex.split(again), env=TERM, size=(30, 100)).expect(CODE).send(totp(o.seed) + "\r")
     t.expect("gone").send("echo $x\r").expect("42").expect("$ ").send("exit 0\r").end(0)
+
+
+@case
+def the_session_has_ended_meanwhile():
+    o = Old("echo go''ne", "gone")
+    o.asked()
+    # In another window.
+    o.s.terminal("attach").expect(CODE).send(totp(o.seed) + "\r").expect("gone").expect("$ ").send("exit 0\r").end(0)
+    o.s.rewind()
+    out = o.t.send(totp(o.seed) + "\r").end(255)
+    has(out.split("\x1b[?1049l")[-1], "There is no session on 127.0.0.1 to come back to.")
+    equal("was not touched" in out, False)
 
 
 @case
@@ -433,7 +448,7 @@ def security_keys():
     """In an agent, played by a library: a touch is one factor, with a PIN it is two (auth.md A11.3)."""
     if WINDOWS:
         return  # No agent there has such a library.
-    s = Server()
+    s = Server("Mfa required\nMfaMaxAge 2s\n")
     provider = dir / "soft_key.so"
     sh("cc", "-shared", "-fPIC", "-O1", "-o", provider, root / "hostfiles/testdata/soft_key.c", "-lcrypto")
     env = home_env(dir / "home")
@@ -454,6 +469,12 @@ def security_keys():
         if more:
             t.expect(CODE).send(totp(seed) + "\r")
         t.expect("in\r\n").end(0)
+    # A touch and a PIN lead back into a session, too, where the server wants another login.
+    net = Net(s.port)
+    t = Terminal(new_home([net.port], key=None), "-p", net.port, WHO, env={**TERM, "SSH_AUTH_SOCK": str(dir / "sk-agent5")}, size=(30, 100)).expect("$ ").send("x=4\"\"2; echo rea''dy\r").expect("ready")
+    time.sleep(2.1)
+    net.cut()
+    t.expect("wants another login").expect("Touch the security key").expect("\x1b[?1049l").send("echo $x\r").expect("42").expect("$ ").send("exit 0\r").end(0)
     # The file alone is of no use.
     out, err, code = run(home, "-p", s.port, "-i", dir / "sk", WHO, "echo in")
     has(err, "is on a security key. bssh reaches that only through ssh-agent: ssh-add")
