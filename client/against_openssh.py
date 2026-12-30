@@ -658,6 +658,9 @@ def slow_or_closed_output():
     p.stdout.read(10)
     p.stdout.close()
     equal((p.wait(10), p.stderr.read()), (255, b""))
+    # It cannot be written for another reason, and that is said.
+    p = subprocess.run([*argv, "echo in"], stdin=subprocess.DEVNULL, stdout=open("/dev/full", "wb"), stderr=subprocess.PIPE, env=home_env(home), timeout=10)
+    equal((p.stderr, p.returncode), (b"bssh: cannot write to stdout\n", 255))
     # A forwarded connection stays, whatever else comes from stdin.
     echo, _ = raw_server(lambda c, n: copy_back(c))
     port = free_port()
@@ -1101,6 +1104,9 @@ def servers_that_refuse():
         has(t.end(255), message)
     for mode in ("cut", "bye"):
         t = Terminal(home, "-oPreferredAuthentications=password", "-p", nasty[mode], "127.0.0.1", "-t", "x").expect("password: ").send("right answer\r").expect("first").end(255)
+    # The command had ended, but nobody can say whether everything came.
+    t = Terminal(home, "-oPreferredAuthentications=password", "-p", nasty["exitcut"], "127.0.0.1", "x").expect("password: ").send("right answer\r").expect("first")
+    has(t.end(0), f"Connection closed by [127.0.0.1]:{nasty['exitcut']}")
     # What comes on a new channel with an old number does not end up in the old one's output.
     port = free_port()
     t = Terminal(home, "-oPreferredAuthentications=password", "-L", f"{port}:127.0.0.1:1", "-p", nasty["reuse"], "127.0.0.1", "x").expect("password: ").send("right answer\r").expect("last")

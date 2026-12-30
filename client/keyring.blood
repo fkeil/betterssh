@@ -67,7 +67,7 @@ fn Keyring.talk(mut r: Keyring, mut w: Way, message: [u8]) -> Option<Vec<u8>> ne
     let reply = new_queue()
     out.push(message)
     while true {
-        if out.write_to(r.agent) is .None { break }
+        if out.write_to(r.agent) < 0 { break }
         w.idle()?
         let events: Vec<i32> = [if out.len() > 0 { bssh.os.WRITE } else { bssh.os.READ }]
         w.wait([r.agent], mut events, .None)?

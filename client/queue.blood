@@ -13,17 +13,17 @@ fn Queue.drop(mut q: Queue, n: u64) {
     if q.at == q.b.len() { q.b.clear(); q.at = 0 } else if q.at >= 65536 && q.at >= q.len() { q.b.consume(q.at); q.at = 0 }
 }
 
-/// Writes what the descriptor takes and returns how much that was, or `.None` if nobody reads there any more.
-fn Queue.write_to(mut q: Queue, fd: i32) -> Option<u64> needs { bssh.os.Os } {
-    let done: u64 = 0
+/// Writes what the descriptor takes and returns how much that was, or below zero what [[bssh.os.Os.write]] said.
+fn Queue.write_to(mut q: Queue, fd: i32) -> i64 needs { bssh.os.Os } {
+    let done: i64 = 0
     while q.len() > 0 {
         let n = bssh.os.Os.write(fd, q.bytes())
         if n == bssh.os.AGAIN { break }
-        if n < 0 { return .None }
+        if n < 0 { return n }
         q.drop(n.to_u64())
-        done += n.to_u64()
+        done += n
     }
-    .Some(done)
+    done
 }
 /// Reads once. 0: the end. `.None`: nothing there yet.
 fn Queue.read_from(mut q: Queue, fd: i32, most: u64) -> Option<i64> needs { bssh.os.Os } {

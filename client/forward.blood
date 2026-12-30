@@ -116,8 +116,9 @@ fn Forwards.serve(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypt
     let ch = f.pipes[i].ch
     if f.pipes[i].fd < 0 || !f.pipes[i].open { return }
     let fd = f.pipes[i].fd
-    let .Some(n) = f.pipes[i].out.write_to(fd) else { f.give_up(mut w, i)?; return }
-    if f.pipes[i].gone { if n > 0 { f.pipes[i].since = now() } } else { w.hops[w.last()].engine.consumed(ch, n)? }
+    let n = f.pipes[i].out.write_to(fd)
+    if n < 0 { f.give_up(mut w, i)?; return }
+    if f.pipes[i].gone { if n > 0 { f.pipes[i].since = now() } } else { w.hops[w.last()].engine.consumed(ch, n.to_u64())? }
     if f.pipes[i].their_end && f.pipes[i].out.len() == 0 && !f.pipes[i].told { f.pipes[i].told = true; bssh.os.Os.shut(fd) }
     if f.pipes[i].told && f.pipes[i].our_end { f.give_up(mut w, i)? }
 }

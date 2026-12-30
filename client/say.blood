@@ -18,17 +18,20 @@ priv fn info(text: str) needs { Say } { Say.say(.Info, text) }
 priv fn info_verbose(text: str) needs { Say } { Say.say(.Verbose, text) }
 priv fn debug(text: str) needs { Say } { Say.say(.Debug, "debug: $text") }
 
-/// Writes all of it, and waits if it has to. Gives up when nobody reads any more.
-priv fn put(fd: i32, text: [u8]) needs { bssh.os.Os } {
+/// Writes all of it, and waits if it has to. Gives up when that is not possible.
+priv fn put(fd: i32, text: [u8]) needs { bssh.os.Os } { let _ = put_all(fd, text) }
+/// The same, and returns 0 or what [[bssh.os.Os.write]] said. After a deadly signal it does not wait: [[bssh.os.AGAIN]].
+priv fn put_all(fd: i32, text: [u8]) -> i64 needs { bssh.os.Os } {
     let at: u64 = 0
     while at < text.len() {
         match bssh.os.Os.write(fd, text[at..text.len()]) {
             bssh.os.AGAIN => {
                 let events = [bssh.os.WRITE]
                 bssh.os.Os.poll([fd], mut events, 1000)
-                if bssh.os.Os.ended() != 0 { return }
+                if bssh.os.Os.ended() != 0 { return bssh.os.AGAIN }
             }
-            n => { if n < 0 { return }; at += n.to_u64() }
+            n => { if n < 0 { return n }; at += n.to_u64() }
         }
     }
+    0
 }

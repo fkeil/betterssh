@@ -68,7 +68,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         .Ok(_) => {}
         .Err(e) => {
             // The command had ended, and only the goodbye was missing.
-            if x.code != 255 { return x.code }
+            if x.code != 255 { info(e.text); return x.code }
             fail e
         }
     }
@@ -170,14 +170,16 @@ fn Session.start(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh
 }
 
 /// Writes what stdout and stderr take. The server may send as much again.
-fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     let i = w.last()
     let had = x.err.len()
-    if x.err.write_to(x.err_fd) is .None { x.err = new_queue(); x.err_fd = -1 }
+    if x.err.write_to(x.err_fd) < 0 { x.err = new_queue(); x.err_fd = -1 }
     // Once the channel is gone, its number may be another one's.
     if !x.closed { w.hops[i].engine.consumed(x.ch, had - x.err.len())? }
     let had = x.out.len()
-    if x.out.write_to(x.out_fd) is .None {
+    let n = x.out.write_to(x.out_fd)
+    if n < 0 {
+        if x.out_fd >= 0 { complain(n) }
         // Nobody reads what the command writes, so there is no use for the command: `bssh host yes | head`.
         x.out = new_queue()
         if x.out_fd >= 0 && !x.closed { x.closing = true; w.hops[i].engine.close_channel(x.ch)? }
@@ -187,9 +189,12 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys 
     if !x.closed { w.hops[i].engine.consumed(x.ch, had - x.out.len())? }
     if x.ends && x.out.len() == 0 { x.ends = false; bssh.os.Os.end_output(x.out_fd) }
 }
+/// Whoever reads stdout may leave when they have enough. Anything else, such as a full disk, has to be told.
+priv fn complain(why: i64) needs { Say } { if why == bssh.os.FAILED { error("bssh: cannot write to stdout") } }
 /// The last output may take its time.
-fn Session.drain(mut x: Session) needs { bssh.os.Os } {
-    put(x.out_fd, x.out.bytes())
+fn Session.drain(mut x: Session) needs { bssh.os.Os, Say } {
+    let n = put_all(x.out_fd, x.out.bytes())
+    if n < 0 { x.code = 255; complain(n) }
     put(x.err_fd, x.err.bytes())
 }
 
