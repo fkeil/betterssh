@@ -71,3 +71,15 @@ test "a connection that went with its session is not touched again in the same r
         server.os.close_all([a, one, two, there, back])
     }
 }
+
+test "the number of a process that has ended is forgotten" {
+    provide { server.os.Os } {
+        let h = empty_helper()?
+        let fds = [h.begin(), h.begin(), h.connect(1), h.connect(2)]
+        for i in 0u64..2 { h.links[i].pid = 100 + i.to_i32(); h.lives[i].pid = 200 + i.to_i32() }
+        h.lates = [(300, 0u64), (301, 0u64)]
+        for pid in [100i32, 201, 301] { h.ended(pid) }
+        assert h.links[0].pid == 0 && h.links[1].pid == 101 && h.lives[0].pid == 200 && h.lives[1].pid == 0 && h.lates.len() == 1 && h.lates[0].0 == 300
+        server.os.close_all(fds)
+    }
+}

@@ -124,7 +124,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         loop {
             let pid = server.os.Os.reap(-1, mut how)
             if pid <= 0 { break }
-            h.lates.retain { p => p.0 != pid }
+            h.ended(pid)
         }
         h.end_lates(server.os.Os.ms())
         let (old, lives) = (h.links.len(), h.lives.len())
@@ -144,6 +144,12 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         h.links.retain { l => l.id != 0 }
         h.lives.retain { v => v.steady >= 0 }
     }
+}
+/// A child has ended. Its number is free for any other process now, which nobody here may kill.
+fn Helper.ended(mut h: Helper, pid: i32) {
+    h.lates.retain { p => p.0 != pid }
+    for i in 0u64..h.links.len() { if h.links[i].pid == pid { h.links[i].pid = 0 } }
+    for k in 0u64..h.lives.len() { if h.lives[k].pid == pid { h.lives[k].pid = 0 } }
 }
 /// The server stops. Whoever has no connection now can never get back.
 fn Helper.say_goodbye(h: Helper) needs { std.sys.Stdio } {
