@@ -122,22 +122,26 @@ int32_t bssh_os_is_locked(const uint8_t *name, size_t nn) {
     const struct spwd *p = getspnam(s);
     return p && p->sp_pwdp && p->sp_pwdp[0] == '!';
 }
-/* Becomes the account for good. With `groups` its groups are set as well, otherwise there are none but `gid`. */
-int32_t bssh_os_become(uint32_t uid, uint32_t gid, const uint8_t *groups, size_t gn) {
-    char s[256];
+/* Becomes the account for good. Its groups come before that. */
+int32_t bssh_os_become(uint32_t uid, uint32_t gid) {
     uid_t r, e, x;
     gid_t gr, ge, gx;
-    if (gn > 0) {
-        if (!text(s, sizeof s, groups, gn) || initgroups(s, gid) != 0) return 0;
-    } else if (setgroups(0, NULL) != 0) return 0;
     if (setresgid(gid, gid, gid) != 0 || setresuid(uid, uid, uid) != 0) return 0;
     if (getresuid(&r, &e, &x) != 0 || getresgid(&gr, &ge, &gx) != 0) return 0;
     if (r != uid || e != uid || x != uid || gr != gid || ge != gid || gx != gid) return 0;
     return uid == 0 || (setuid(0) != 0 && seteuid(0) != 0);
 }
+/* The groups of an account, or none but `gid` for an empty name. */
 int32_t bssh_os_join_groups(const uint8_t *name, size_t nn, uint32_t gid) {
     char s[256];
-    return text(s, sizeof s, name, nn) && setgid(gid) == 0 && initgroups(s, gid) == 0;
+    return text(s, sizeof s, name, nn) && setgid(gid) == 0 && (nn > 0 ? initgroups(s, gid) : setgroups(0, NULL)) == 0;
+}
+/* As many descriptors as the system lets this process have. */
+void bssh_os_raise_files(void) {
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return;
+    files.rlim_cur = files.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &files);
 }
 
 /* Keeps this process out of the swap space, if it may. Only without a limit: with one, a later allocation would fail. */

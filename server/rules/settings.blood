@@ -1,0 +1,225 @@
+/// `/etc/bssh/server.conf`: lines of a keyword and its values, as in `sshd_config(5)`, and with the same keywords where the
+/// meaning is the same. The first line with a keyword counts, unless it may be repeated. What is unknown is an error.
+namespace server.rules
+
+@derive(Copy, Eq, Show)
+pub enum PasswordLogin { UntilKey, Always, Never }
+@derive(Copy, Eq, Show)
+pub enum RootLogin { WithoutPassword, ForcedCommands, No }
+@derive(Copy, Eq, Show)
+pub struct Startups { pub begin: u32, pub rate: u32, pub full: u32 }
+@derive(Eq, Show)
+pub struct Listen { pub address: str, pub port: u32 }
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub listen: Vec<Listen>
+    pub host_keys: Vec<str>
+    pub authorized_keys: Vec<str>
+    pub root_login: RootLogin
+    pub password_login: PasswordLogin
+    pub password_login_privileged: bool
+    pub password_change: bool
+    pub use_pam: bool
+    pub pam_service: str
+    pub net_user: str
+    pub login_ms: u64
+    pub attempts: u32
+    pub startups: Startups
+    pub per_source: u32
+    pub penalties: bool
+    pub accept_env: Vec<str>
+    pub key_environment: bool
+    pub tcp_forwarding: bool
+    pub terminals: bool
+    /// Empty: there is no such subsystem.
+    pub sftp: str
+    /// Not a setting: `sshd_config` has none of these names, but the defaults of HostKey depend on it.
+    pub has_host_key: bool
+}
+
+pub fn Settings.standard() -> Settings {
+    Settings {
+        listen: [], host_keys: ["/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_rsa_key"],
+        authorized_keys: [".ssh/authorized_keys", ".ssh/authorized_keys2"], root_login: .WithoutPassword, password_login: .UntilKey,
+        password_login_privileged: false, password_change: true, use_pam: true, pam_service: "bssh", net_user: "bssh", login_ms: 120000,
+        attempts: 6, startups: Startups { begin: 10, rate: 30, full: 100 }, per_source: 8, penalties: true, accept_env: ["LANG", "LC_*"],
+        key_environment: false, tcp_forwarding: true, terminals: true, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
+    }
+}
+
+pub struct Mistake { pub line: u64, pub text: str }
+
+/// The words of a line. Quotes keep blanks together; a `#` at the start of a word ends the line.
+priv fn words(line: str) -> Option<Vec<str>> {
+    let all: Vec<str> = []
+    let word: Vec<u8> = []
+    let inside = false
+    let quoted = false
+    for c in std.bytes.of_str(line) {
+        if quoted { if c == '"' { quoted = false } else { word.push(c) }; continue }
+        if c == '#' && !inside { break }
+        // `Keyword=value` is allowed as well.
+        let gap = c == ' ' || c == '\t' || c == '\r' || (c == '=' && all.len() == 0 && inside)
+        if gap {
+            if inside { all.push(std.text.from_utf8_lossy(word)); word.clear(); inside = false }
+            continue
+        }
+        inside = true
+        if c == '"' { quoted = true } else { word.push(c) }
+    }
+    if quoted { return .None }
+    if inside { all.push(std.text.from_utf8_lossy(word)) }
+    .Some(all)
+}
+
+pub fn Settings.parse(text: str) -> Settings fails { Mistake } {
+    let s = Settings.standard()
+    let seen: Vec<str> = []
+    let ports: Vec<u32> = []
+    let addresses: Vec<Listen> = []
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        let .Some(w) = words(line) else { fail Mistake { line: n, text: "a quote is missing" } }
+        if w.len() == 0 { continue }
+        let name = std.text.ascii_lower_str(w[0])
+        if w.len() == 1 { fail Mistake { line: n, text: "${w[0]} needs a value" } }
+        let first = !seen.any { x => x == name }
+        seen.push(name.clone())
+        let value = w[1].clone()
+        let several = name == "subsystem" || name == "authorizedkeysfile" || name == "acceptenv"
+        if w.len() > 2 && !several { fail Mistake { line: n, text: "${w[0]} takes one value" } }
+        // Only these add up. Any other keyword is checked, but the first line has decided.
+        let kept = s.clone()
+        set(mut s, mut ports, mut addresses, name, value, w, first) catch { e => fail Mistake { line: n, text: "${w[0]}: ${e.text}" } }
+        if !first && !(name == "hostkey" || name == "acceptenv" || name == "port" || name == "listenaddress") { s = kept }
+    }
+    if ports.len() == 0 { ports.push(22) }
+    if addresses.len() == 0 { addresses = [Listen { address: "0.0.0.0", port: 0 }, Listen { address: "::", port: 0 }] }
+    for a in addresses {
+        if a.port != 0 { s.listen.push(a.clone()); continue }
+        for p in ports { s.listen.push(Listen { address: a.address.clone(), port: p }) }
+    }
+    s
+}
+
+priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, name: str, value: str, w: Vec<str>, first: bool) fails { Mistake } {
+    match name {
+        "port" => ports.push(whole(value, 1, 65535)?),
+        "listenaddress" => addresses.push(listen_address(value)?),
+        "hostkey" => { if !s.has_host_key { s.host_keys = []; s.has_host_key = true }; s.host_keys.push(value.clone()) }
+        "authorizedkeysfile" => {
+            s.authorized_keys = []
+            for x in w.view_of()[1..] { s.authorized_keys.push(x.clone()) }
+        }
+        "permitrootlogin" => {
+            s.root_login = match value {
+                "prohibit-password" | "without-password" => .WithoutPassword,
+                "forced-commands-only" => .ForcedCommands,
+                "no" => .No,
+                "yes" => fail wrong("a password for root is a matter of PasswordLoginPrivileged; say prohibit-password here"),
+                _ => fail wrong("one of prohibit-password, forced-commands-only, no"),
+            }
+        }
+        "passwordlogin" => {
+            s.password_login = match value { "until-key" => .UntilKey, "always" => .Always, "never" => .Never, _ => fail wrong("one of until-key, always, never") }
+        }
+        "passwordloginprivileged" => { s.password_login_privileged = yes(value)? }
+        "passwordchange" => { s.password_change = yes(value)? }
+        "usepam" => { s.use_pam = yes(value)? }
+        "pamservicename" => { s.pam_service = value.clone() }
+        "netuser" => { s.net_user = value.clone() }
+        "logingracetime" => { s.login_ms = seconds(value)? * 1000 }
+        "maxauthtries" => { s.attempts = whole(value, 1, 64)? }
+        "maxstartups" => { s.startups = startups(value)? }
+        "persourcemaxstartups" => { s.per_source = if value == "none" { 0xffff_ffff } else { whole(value, 1, 65535)? } }
+        "persourcepenalties" => { s.penalties = yes(value)? }
+        "acceptenv" => {
+            if first { s.accept_env = [] }
+            for x in w.view_of()[1..] {
+                let star = std.bytes.find_byte_opt(x, '*')
+                if star is .Some(i) { if i + 1 != x.len() { fail wrong("a * may only stand at the end") } }
+                if std.text.contains(x, "?") { fail wrong("only * at the end is a pattern here") }
+                s.accept_env.push(x.clone())
+            }
+        }
+        "permituserenvironment" => { s.key_environment = yes(value)? }
+        "allowtcpforwarding" => { s.tcp_forwarding = match value { "yes" | "local" => true, "no" => false, _ => fail wrong("yes, local or no; there is no remote forwarding yet") } }
+        "permittty" => { s.terminals = yes(value)? }
+        "subsystem" => {
+            if value != "sftp" { fail wrong("only sftp") }
+            let words: Vec<str> = [x.clone() for x in w.view_of()[2..]]
+            s.sftp = std.text.join(words, " ")
+        }
+        _ => fail wrong("there is no such keyword"),
+    }
+}
+priv fn wrong(text: str) -> Mistake { Mistake { line: 0, text: text.clone() } }
+priv fn yes(v: str) -> bool fails { Mistake } { match v { "yes" => true, "no" => false, _ => fail wrong("yes or no") } }
+priv fn whole(v: str, least: u32, most: u32) -> u32 fails { Mistake } {
+    let n = std.text.parse_u64(v) catch { _ => fail wrong("a number is needed") }
+    if n < least.to_u64() || n > most.to_u64() { fail wrong("a number from $least to $most") }
+    n.to_u32()
+}
+/// `120`, or numbers with one of `s m h d w` behind them, as in sshd_config.
+priv fn seconds(v: str) -> u64 fails { Mistake } {
+    let total: u64 = 0
+    let n: Option<u64> = .None
+    for c in std.bytes.of_str(v) {
+        if c >= '0' && c <= '9' { n = .Some((n ?? 0) * 10 + (c - '0').to_u64()); if (n ?? 0) > 10000000 { fail wrong("that is too long") }; continue }
+        let .Some(k) = n else { fail wrong("a time like 120, 90s or 2m") }
+        let unit: u64 = match std.text.ascii_lower(c) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, _ => fail wrong("a time like 120, 90s or 2m") }
+        total += k * unit
+        n = .None
+    }
+    total += n ?? 0
+    // sshd's 0 means for ever, which nobody should want.
+    if total == 0 || total > 86400 { fail wrong("from one second to one day") }
+    total
+}
+priv fn startups(v: str) -> Startups fails { Mistake } {
+    let p = std.text.split(v, ":")
+    if p.len() == 1 { let n = whole(p[0], 1, 4000)?; return Startups { begin: n, rate: 100, full: n } }
+    if p.len() != 3 { fail wrong("a number, or begin:rate:full") }
+    let all = Startups { begin: whole(p[0], 1, 4000)?, rate: whole(p[1], 1, 100)?, full: whole(p[2], 1, 4000)? }
+    if all.begin > all.full { fail wrong("begin must not be more than full") }
+    all
+}
+priv fn listen_address(v: str) -> Listen fails { Mistake } {
+    let host = v.clone()
+    let port: u32 = 0
+    if std.text.starts_with(v, "[") {
+        let .Some(end) = std.bytes.find_byte_opt(v, ']') else { fail wrong("a ] is missing") }
+        host = v[1..end].clone()
+        if end + 1 < v.len() {
+            if std.text.byte(v, end + 1) != ':' { fail wrong("an address, or [address]:port") }
+            port = whole(v[end + 2..v.len()], 1, 65535)?
+        }
+    } else if std.text.count(v, ":") == 1 {
+        let colon = std.bytes.find_byte(v, 0, v.len(), ':')
+        host = v[0..colon].clone()
+        port = whole(v[colon + 1..v.len()], 1, 65535)?
+    }
+    let _ = std.sys.IpAddr.parse(host) catch { _ => fail wrong("a numeric address is needed") }
+    Listen { address: host, port }
+}
+
+/// Whether a client may set this variable.
+pub fn Settings.accepts_env(s: Settings, name: str) -> bool {
+    s.accept_env.any { p => if std.text.ends_with(p, "*") { std.text.starts_with(name, p[0..p.len() - 1]) } else { p == name } }
+}
+/// The files of AuthorizedKeysFile for an account: `%h`, `%u` and `%%` as in sshd, relative ones from the home directory.
+pub fn Settings.key_files(s: Settings, user: str, home: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for f in s.authorized_keys {
+        if f == "none" { continue }
+        let path = std.text.join([expand(part, user, home) for part in std.text.split(f, "%%")], "%")
+        all.push(if std.text.starts_with(path, "/") { path } else { "$home/$path" })
+    }
+    all
+}
+priv fn expand(s: str, user: str, home: str) -> str {
+    // The name last: it may have a percent sign in it, a home directory may too, but that is root's choice.
+    s.replace("%h", home).replace("%u", user)
+}

@@ -1,0 +1,255 @@
+namespace server.rules
+
+priv fn key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+priv fn every_message() -> Vec<Msg> {
+    let some: Vec<Vec<u8>> = [b"one", b""]
+    [
+        Msg.Key { user: "ann", alg: "ssh-ed25519", blob: b"blob", message: b"message", signature: b"signature" },
+        .Password { user: "ann", password: b"pass\nword" }, .Dialog { user: "ann" }, .Answers { all: some.clone() }, .Parcel { size: 70000 },
+        .Yes { waive_touch: true, need_verified: false }, .No { text: "no\n\tway" },
+        .Ask { name: "n", instruction: "i\n", questions: [Question { text: b"Password: ", echo: false }, Question { text: b"Code: ", echo: true }] },
+        .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker,
+        .Client { id: 9, address: "192.0.2.1", port: 4711 }, .Ended { id: 9, how: .Failed }, .Request { address: "192.0.2.1", what: b"what" },
+        .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true }, .Denied { why: "wrong key", known: true },
+        .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77 }, .Ready, .Refused { text: "t\n", why: "w" },
+        .Start { user: "ann", line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" },
+    ]
+}
+
+test "every message arrives as it was sent, and nothing but whole messages does" {
+    let kinds: Vec<u8> = []
+    for m in every_message() {
+        let b = m.pack()
+        kinds.push(b[0])
+        assert std.bytes.eq(Msg.unpack(b)?.pack(), b)
+        for n in 0u64..b.len() { assert (try Msg.unpack(b.view_of()[0..n])) is .Err(_) }
+        b.push(0)
+        assert (try Msg.unpack(b)) is .Err(_)
+    }
+    // Each kind once, and none missing.
+    assert kinds.len() == 21
+    for i in 0u64..21 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([22u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
+}
+
+test "damaged messages never trap, and names and texts cannot steer a terminal" {
+    let r: u64 = 88172645463325252
+    let taken: u64 = 0
+    for round in 0u64..200 {
+        for m in every_message() {
+            let b = m.pack()
+            for i in 0u64..3 {
+                r = r ^ (r << 13)
+                r = r ^ (r >> 7)
+                r = r ^ (r << 17)
+                b[r % b.len()] = (r >> 32).to_u8()
+            }
+            if (try Msg.unpack(b)) is .Ok(x) { taken += 1; assert std.bytes.eq(x.pack(), b) }
+        }
+    }
+    assert taken > 0
+    for bad in ["a\nb", "a\x1bb", "a\x7f"] { assert (try Msg.unpack(Msg.Dialog { user: bad.clone() }.pack())) is .Err(_) }
+    assert (try Msg.unpack(Msg.Dialog { user: "x".repeat(256) }.pack())) is .Err(_)
+    assert (try Msg.unpack(Msg.No { text: "a\x1b[2J" }.pack())) is .Err(_)
+    assert printable(b"a\x1b[2J\r\nb\xff\t", true) == "a[2J\nb\u{fffd}\t" && printable(b"a\nb", false) == "ab"
+}
+
+test "the signer signs exchange hashes and session ids and nothing else" {
+    for n in 0u64..200 { assert may_sign(Vec.filled<u8>(n, 'x')) == (n == 32 || n == 48 || n == 64) }
+    let file = Vec.filled<u8>(64, 'x')
+    for i in 0u64..6 { file[i] = std.text.byte("SSHSIG", i) }
+    assert !may_sign(file)
+    let native = Vec.filled<u8>(40, 'x')
+    for i in 0u64..7 { native[i] = std.text.byte("bssh-v1", i) }
+    assert !may_sign(native)
+    native[7] = 0
+    assert may_sign(native)
+    native.push(0)
+    assert !may_sign(native)
+}
+
+priv fn request(user: str, service: str, method: str, signed: u8, alg: str, blob: [u8], host: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    keys.push_string(mut m, Vec.filled<u8>(32, 'h'))
+    m.push(50)
+    keys.push_string(mut m, user)
+    keys.push_string(mut m, service)
+    keys.push_string(mut m, method)
+    m.push(signed)
+    keys.push_string(mut m, alg)
+    keys.push_string(mut m, blob)
+    if host.len() > 0 { keys.push_string(mut m, host) }
+    m
+}
+
+test "only a signed login of this user with this key at this server counts" {
+    let hosts: Vec<Vec<u8>> = [b"host one", b"host two"]
+    let bound = "publickey-hostbound-v00@openssh.com"
+    let good = request("ann", "ssh-connection", "publickey", 1, "alg", "blob", "")
+    assert is_login_request(good, "ann", "alg", "blob", hosts)
+    assert is_login_request(request("ann", "ssh-connection", bound, 1, "alg", "blob", "host two"), "ann", "alg", "blob", hosts)
+    let bad: Vec<Vec<u8>> = [
+        request("bob", "ssh-connection", "publickey", 1, "alg", "blob", ""),
+        request("ann", "ssh-userauth", "publickey", 1, "alg", "blob", ""),
+        request("ann", "ssh-connection", "password", 1, "alg", "blob", ""),
+        request("ann", "ssh-connection", "publickey", 0, "alg", "blob", ""),
+        request("ann", "ssh-connection", "publickey", 1, "other", "blob", ""),
+        request("ann", "ssh-connection", "publickey", 1, "alg", "other", ""),
+        request("ann", "ssh-connection", "publickey", 1, "alg", "blob", "host one"),
+        request("ann", "ssh-connection", bound, 1, "alg", "blob", ""),
+        request("ann", "ssh-connection", bound, 1, "alg", "blob", "host three"),
+    ]
+    for m in bad { assert !is_login_request(m, "ann", "alg", "blob", hosts) }
+    for n in 0u64..good.len() { assert !is_login_request(good.view_of()[0..n], "ann", "alg", "blob", hosts) }
+    // Another length of the session id, and another kind of message.
+    let short: Vec<u8> = []
+    keys.push_string(mut short, Vec.filled<u8>(20, 'h'))
+    short.push_bytes(good.view_of()[36..])
+    good[36] = 51
+    assert !is_login_request(short, "ann", "alg", "blob", hosts) && !is_login_request(good, "ann", "alg", "blob", hosts)
+}
+
+test "settings: the defaults, every keyword, and mistakes" {
+    let d = Settings.parse("")?
+    assert d.listen.len() == 2 && d.listen[0] == Listen { address: "0.0.0.0", port: 22 } && d.listen[1] == Listen { address: "::", port: 22 }
+    assert d.host_keys.len() == 3 && d.password_login == .UntilKey && !d.password_login_privileged && d.root_login == .WithoutPassword
+    let s = Settings.parse("""
+        # A comment
+        Port 2222   # and one behind a value
+        port=2223
+        ListenAddress 127.0.0.1
+        ListenAddress [::1]:2224
+        HostKey /a
+        HostKey "/b c"
+        AuthorizedKeysFile %h/.ssh/keys /etc/keys/%u %%x none
+        PermitRootLogin forced-commands-only
+        PasswordLogin never
+        PasswordLogin always
+        PasswordLoginPrivileged yes
+        PasswordChange no
+        UsePAM no
+        PAMServiceName sshd
+        NetUser sshd
+        LoginGraceTime 1m30s
+        MaxAuthTries 3
+        MaxStartups 5:50:20
+        PerSourceMaxStartups none
+        PerSourcePenalties no
+        AcceptEnv A B_*
+        AcceptEnv C
+        PermitUserEnvironment yes
+        AllowTcpForwarding no
+        PermitTTY no
+        Subsystem sftp /bin/x -l INFO
+        """)?
+    assert s.listen == [Listen { address: "127.0.0.1", port: 2222 }, Listen { address: "127.0.0.1", port: 2223 }, Listen { address: "::1", port: 2224 }]
+    assert s.host_keys == ["/a", "/b c"] && s.root_login == .ForcedCommands && s.password_login == .Never && s.password_login_privileged
+    assert !s.password_change && !s.use_pam && s.pam_service == "sshd" && s.net_user == "sshd" && s.login_ms == 90000 && s.attempts == 3
+    assert s.startups == Startups { begin: 5, rate: 50, full: 20 } && !s.penalties && s.key_environment && !s.tcp_forwarding && !s.terminals
+    assert s.sftp == "/bin/x -l INFO"
+    assert s.accepts_env("A") && s.accepts_env("B_x") && s.accepts_env("C") && !s.accepts_env("AB") && !s.accepts_env("LANG") && !s.accepts_env("B")
+    assert s.key_files("ann", "/home/ann") == ["/home/ann/.ssh/keys", "/etc/keys/ann", "/home/ann/%x"]
+    assert d.accepts_env("LC_ALL") && d.accepts_env("LANG") && !d.accepts_env("LD_PRELOAD")
+
+    for (line, bad) in [
+        (1u64, "Nonsense 1"), (2, "\nPort 0"), (1, "Port 65536"), (1, "Port"), (1, "Port 1 2"), (1, "Port x"), (1, "ListenAddress example.org"),
+        (1, "PermitRootLogin yes"), (1, "PasswordLogin yes"), (1, "UsePAM maybe"), (1, "LoginGraceTime 0"), (1, "LoginGraceTime 2x"),
+        (1, "LoginGraceTime 99999999999999999999s"), (1, "MaxStartups 20:30:10"), (1, "MaxStartups 1:2"), (1, "AcceptEnv *_X"), (1, "HostKey \"/a"),
+        (1, "Subsystem other /bin/x"), (1, "AllowTcpForwarding remote"), (3, "UsePAM yes\n\nUsePAM maybe"), (1, "ListenAddress [::1"), (1, "ListenAddress [::1]x"),
+    ] {
+        match try Settings.parse(bad) {
+            .Ok(_) => { let _ = dbg(bad.clone()); assert false }
+            .Err(e) => { assert e.line == line && e.text.len() > 0 }
+        }
+    }
+}
+
+test "connections: total, early drop, each source, and penalties as in OpenSSH" {
+    let s = Settings { per_source: 3, startups: Startups { begin: 10, rate: 30, full: 20 }, ..Settings.standard() }
+    let g = Gate.new(s, key())
+    for i in 0u32..3 { assert g.enter(i, "a", 0, 0) is .None }
+    assert g.enter(3, "a", 0, 99) == .Some(.Source)
+    for i in 3u32..10 { assert g.enter(i, "b$i", 0, 0) is .None }
+    // From here on chance decides: 30 % at 10 connections, 65 % at 15, all at 20.
+    assert g.enter(10, "c", 0, 29) == .Some(.Total) && g.enter(10, "c", 0, 30) is .None
+    for i in 11u32..15 { assert g.enter(i, "d$i", 0, 99) is .None }
+    assert g.enter(15, "e", 0, 64) == .Some(.Total)
+    for i in 15u32..20 { assert g.enter(i, "e$i", 0, 99) is .None }
+    assert g.enter(20, "f", 0, 99) == .Some(.Total)
+    // Logged in: the place is free, and nobody is punished.
+    g.leave(0, .LoggedIn, false, 0)
+    assert g.enter(20, "a", 0, 99) is .None
+    for i in 1u32..21 { g.leave(i, .LoggedIn, false, 0) }
+
+    // Failures add up, and shut the door from 15 s on.
+    for i in 0u32..2 { assert g.enter(i, "x", 0, 0) is .None; g.leave(i, .Failed, false, 0) }
+    assert g.enter(2, "x", 0, 0) is .None
+    g.leave(2, .Failed, false, 0)
+    assert g.enter(3, "x", 14999, 0) == .Some(.Penalty) && g.enter(3, "y", 0, 0) is .None && g.enter(4, "x", 15000, 0) is .None
+    g.leave(4, .NoTry, true, 15000)
+    assert g.enter(5, "x", 15000 + 89999, 0) == .Some(.Penalty) && g.enter(5, "x", 15000 + 90000, 0) is .None
+    // Never more than ten minutes.
+    for i in 10u32..40 { g.leave(5, .NoTry, true, 0); g.penalties.remove("y"); g.open.push((5, "z")) }
+    assert g.enter(50, "z", 599999, 0) == .Some(.Penalty) && g.enter(50, "z", 600000, 0) is .None
+    let off = Gate.new(Settings { penalties: false, ..Settings.standard() }, key())
+    for i in 0u32..100 { assert off.enter(i, "x", 0, 0) is .None; off.leave(i, .Failed, true, 0) }
+}
+
+test "a source is an IPv4 address or half an IPv6 address" {
+    for (ip, want) in [("192.0.2.7", "192.0.2.7"), ("::ffff:192.0.2.7", "192.0.2.7"), ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"), ("::1", "::")] {
+        assert source_of(std.sys.IpAddr.parse(ip)?) == want
+    }
+}
+
+test "passwords: ten failures shut a source out, longer each time, and nobody else" {
+    let g = Guesses.new(key())
+    let now: u64 = 1000000
+    for i in 0u64..9 { assert g.may_try("n$i", "a", now); g.failed("a", now) }
+    assert g.may_try("n9", "a", now)
+    g.failed("a", now)
+    assert !g.may_try("m", "a", now + 599999) && g.may_try("m", "b", now)
+    now += 600000
+    assert g.may_try("m2", "a", now)
+    for i in 0u64..10 { g.failed("a", now) }
+    assert !g.may_try("m3", "a", now + 1199999) && g.may_try("m3", "a", now + 1200000)
+    // Failures further apart than ten minutes do not add up.
+    for i in 0u64..30 { now += 90000; g.failed("slow", now) }
+    assert g.may_try("m4", "slow", now)
+    // Never more than a day, and forgotten after a quiet one.
+    for i in 0u64..20 { for k in 0u64..10 { g.failed("c", now) } }
+    assert g.may_try("m5", "c", now + 86400000)
+    g.tidy(now + 2 * 86400000)
+    assert g.sources.len() == 0
+}
+
+test "passwords: a name has five tries and one more every 30 s, and a known source its own" {
+    let g = Guesses.new(key())
+    let now: u64 = 5000000
+    g.logged_in("ann", "home", now)
+    for i in 0u64..5 { assert g.may_try("ann", "bad$i", now) }
+    assert !g.may_try("ann", "bad", now) && !g.may_try("ann", "bad", now + 29999) && g.may_try("ann", "bad", now + 30000) && !g.may_try("ann", "bad", now + 30000)
+    // The flood does not touch the owner's place, which has the same limit.
+    for i in 0u64..5 { assert g.may_try("ann", "home", now) }
+    assert !g.may_try("ann", "home", now)
+    // Thirty days later the place is not known any more, and the general bucket counts.
+    let later = now + 31 * 86400000
+    for i in 0u64..5 { assert g.may_try("ann", "bad", later) }
+    assert !g.may_try("ann", "home", later)
+    // Eight places at most; the one that was not used for longest goes.
+    for i in 0u64..9 { g.logged_in("bob", "p$i", now + i) }
+    assert (g.known.get_cloned("bob") ?? []).len() == 8
+    for i in 0u64..5 { let _ = g.may_try("bob", "x", now) }
+    assert !g.may_try("bob", "p0", now) && g.may_try("bob", "p1", now) && g.may_try("bob", "p8", now)
+    assert g.may_try("somebody else", "x", now)
+}
+
+test "a full table forgets what would end first" {
+    let m = std.SecureMap.with_key<str, u64>(key())
+    for i in 0u64..10 { m.insert("$i", 100 + i) }
+    forget_first(mut m, 0) { v => v }
+    assert m.len() == 9 && !m.contains("0")
+    forget_first(mut m, 104) { v => v }
+    assert m.len() == 5 && m.contains("5")
+}

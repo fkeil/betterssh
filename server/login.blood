@@ -1,0 +1,71 @@
+/// Lets one person in: the account's side of a login (auth.md A4.2), and then the parent of the session, as root, until that
+/// ends. Its descriptors: the helper, the connection, the net process, the way to the signer, the settings.
+namespace server
+
+/// A yes, with what the session has to know.
+priv struct Welcome { texts: Vec<u8>, environment: Vec<u8> }
+priv struct Refusal { text: str, why: str }
+
+priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
+    let helper = FIRST
+    let net = FIRST + 2
+    let .Some(s) = read_shared(FIRST + 4) else { return 1 }
+    let _ = crypto.harden()
+    let .Some(m) = wait_for(helper, server.os.Os.ms() + 5000) else { return 1 }
+    let .Login { user, address, line, blob, password, dialog, until } = m else { return 1 }
+    let .Some(a) = server.os.account(user) else { return 1 }
+    let order = Order { user: user.clone(), address: address.clone(), key: blob.len() > 0, dialog, until: server.os.Os.ms() + until.to_u64() }
+    let result: Result<Welcome, Refusal> = .Ok(Welcome { texts: [], environment: [] })
+    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) }
+    let grant = (line.clone(), blob.clone())
+    wipe(move m)
+    match result {
+        .Err(r) => { let _ = tell(helper, .Refused { text: r.text.clone(), why: r.why.clone() }) }
+        .Ok(w) => {
+            // If the helper has given up on this connection meanwhile, nobody is let in.
+            if tell(helper, .Ready) {
+                server.os.Os.close(helper)
+                run_session(.Start { user: order.user.clone(), line: grant.0.clone(), blob: grant.1.clone(), texts: w.texts.clone(), environment: w.environment.clone() })
+            }
+        }
+    }
+    if s.settings.use_pam { server.os.Pam.end() }
+    0
+}
+
+priv struct Order { user: str, address: str, key: bool, dialog: bool, until: u64 }
+
+priv const EXPIRED: str = "Your password has expired."
+
+priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: i32) -> Result<Welcome, Refusal> needs { server.os.Os, server.os.Pam } {
+    let questions = server.os.Questions { channel: net, ask: server.rules.ASK, answers: server.rules.ANSWERS, until: o.until }
+    let t = server.os.Transaction { service: s.settings.pam_service.clone(), user: o.user.clone(), from: o.address.clone() }
+    if !server.os.pam_begin(t, if o.dialog { .Some(questions) } else { .None }) { return refused("PAM does not start") }
+    if !o.key && server.os.Pam.authenticate(password) != server.os.PAM_SUCCESS { return refused(server.os.pam_reason()) }
+    let rc = server.os.Pam.account()
+    if rc == server.os.PAM_NEW_PASSWORD {
+        if !s.settings.password_change { return refused_with("$EXPIRED\n", "the password has expired, and PasswordChange is no") }
+        // A key login has no dialog in SSH-2, and neither has the plain password method (protocol.md 13).
+        if !o.dialog { return refused_with("$EXPIRED Log in with keyboard-interactive to change it.\n", "the password has expired") }
+        if server.os.Pam.new_password() != server.os.PAM_SUCCESS { return refused_with("$EXPIRED It was not changed.\n", server.os.pam_reason()) }
+    } else if rc != server.os.PAM_SUCCESS {
+        return refused_with(server.rules.printable(server.os.pam_texts(), true), server.os.pam_reason())
+    }
+    // A module may change the name. The checks before this were for the name that the client gave.
+    if server.os.Pam.is_for(o.user) == 0 { return refused("PAM has changed the user name") }
+    if server.os.Os.join_groups(a.name, a.gid) == 0 { return refused("the groups of the account cannot be set") }
+    if server.os.Pam.open() != server.os.PAM_SUCCESS { return refused("the PAM session does not open: ${server.os.pam_reason()}") }
+    .Ok(Welcome { texts: server.os.pam_texts(), environment: server.os.pam_environment() })
+}
+priv fn refused(why: str) -> Result<Welcome, Refusal> { refused_with("", why) }
+priv fn refused_with(text: str, why: str) -> Result<Welcome, Refusal> { .Err(Refusal { text: text.clone(), why: server.rules.printable(why, false) }) }
+
+/// Starts the session with the connection and waits for its end.
+priv fn run_session(start: server.rules.Msg) needs { server.os.Os, crypto.Sys } {
+    let .Some((mine, its)) = server.os.pair() else { return }
+    let pid = server.os.Os.spawn("=session", [its, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4])
+    server.os.close_all([its, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4])
+    if pid < 0 { return }
+    if !tell(mine, start) { server.os.Os.kill(pid, KILL) }
+    let _ = server.os.Os.wait(pid)
+}

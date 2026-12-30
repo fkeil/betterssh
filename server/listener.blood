@@ -1,0 +1,144 @@
+/// Takes connections and starts the other processes (auth.md A4.1). It never reads a byte from a client.
+namespace server
+
+/// A net process. `id` is what the helper calls the connection.
+@derive(Copy)
+priv struct Net { pid: i32, id: u32 }
+
+priv struct Listener { s: Shared, shared: i32, gate: server.rules.Gate, signer: i32, helper: i32, signer_pid: i32, helper_pid: i32, nets: Vec<Net>, last: u32 }
+
+priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
+    let .Some(text) = read_config(path) else { return 1 }
+    let settings = read_settings(text) catch { e => { log("$path line ${e.line}: ${e.text}"); return 1 } }
+    if !is_possible(settings, path) { return 1 }
+    if only_test { return 0 }
+    server.os.Os.raise_files()
+
+    let first = share(text, [])
+    let .Some((signer, its)) = server.os.pair() else { return 1 }
+    let signer_pid = server.os.Os.spawn("=sign", [its, first])
+    server.os.close_all([its, first])
+    let .Some(.HostKeys { blobs }) = wait_for(signer, server.os.Os.ms() + 10000) else { log("the signer does not start"); return 1 }
+    if blobs.len() == 0 { log("there is no host key; see HostKey in $path"); return 1 }
+    let shared = share(text, blobs)
+    let .Some((helper, its)) = server.os.pair() else { return 1 }
+    let helper_pid = server.os.Os.spawn("=help", [its, shared])
+    server.os.Os.close(its)
+    if shared < 0 || helper_pid < 0 { log("the helper does not start"); return 1 }
+
+    let sockets: Vec<i32> = []
+    for a in settings.listen {
+        let fd = server.os.Os.listen(a.address, a.port)
+        if fd < 0 { log("cannot listen on ${a.address} port ${a.port}: ${server.os.reason()}"); continue }
+        log("Server listening on ${a.address} port ${a.port}.")
+        sockets.push(fd)
+    }
+    if sockets.len() == 0 { return 1 }
+    let .Some(key) = random_key() else { return 1 }
+    let gate = server.rules.Gate.new(settings, key)
+    let l = Listener { s: Shared { settings, host_keys: blobs.clone() }, shared, gate, signer, helper, signer_pid, helper_pid, nets: [], last: 0 }
+    l.run(sockets)
+}
+priv fn read_config(path: str) -> Option<str> needs { server.os.Os, std.sys.Stdio } {
+    let .Ok(b) = try server.os.read_file(path, 262144) else { log("$path cannot be read"); return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(b) else { log("$path is not UTF-8"); return .None }
+    .Some(text)
+}
+/// What only this machine can tell about the settings.
+priv fn is_possible(s: server.rules.Settings, path: str) -> bool needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
+    if server.os.Os.uid() == 0 {
+        let known = match server.os.account(s.net_user) { .Some(a) => a.uid != 0, .None => false }
+        if !known { log("$path: NetUser ${s.net_user}: there is no such account, or it is root"); return false }
+        let places: [str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"]
+        if s.use_pam && !places.any({ d => (try server.os.read_file("$d/${s.pam_service}", 65536)) is .Ok(_) }) {
+            log("there is no /etc/pam.d/${s.pam_service}: PAM will refuse every login")
+        }
+    } else if !s.has_host_key { log("$path: HostKey is needed, because the system's host keys are for root only"); return false }
+    let usable: u64 = 0
+    for k in s.host_keys {
+        let loaded: Option<keys.PrivateKey> = try keys.PrivateKey.load(k, .None)
+        if move loaded is .Some(x) { x.close(); usable += 1 }
+    }
+    if usable == 0 { log("$path: none of the host keys can be used"); return false }
+    true
+}
+
+priv fn Listener.run(mut l: Listener, sockets: Vec<i32>) -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let none: [i32; 0] = []
+    let fds: Vec<i32> = [l.signer, l.helper]
+    for s in sockets { fds.push(s) }
+    let ready: Vec<i32> = []
+    loop {
+        ready.clear()
+        for fd in fds { ready.push(1) }
+        if server.os.Os.poll(fds, mut ready, -1) < 0 { return 1 }
+        let how: i32 = 0
+        loop {
+            let pid = server.os.Os.reap(-1, mut how)
+            if pid <= 0 { break }
+            // Without these two nobody can log in. Whoever watches over the server starts it again; sessions go on.
+            if pid == l.signer_pid || pid == l.helper_pid { log("the ${if pid == l.helper_pid { "helper" } else { "signer" }} has ended"); return 1 }
+            l.ended(pid, how)
+        }
+        if ready[1] != 0 {
+            match move hear(l.helper, mut none) { .Msg(.Ended { id, how }) => l.over(id, how), .Nothing => {}, _ => { log("the helper has ended"); return 1 } }
+        }
+        if ready[0] != 0 { log("the signer has ended"); return 1 }
+        for i in 2u64..fds.len() { if ready[i] != 0 { l.accept(fds[i]) } }
+    }
+}
+priv fn Listener.accept(mut l: Listener, socket: i32) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let fd = server.os.Os.accept(socket)
+    if fd < 0 { return }
+    defer server.os.Os.close(fd)
+    let .Some(from) = server.os.place(fd, false) else { return }
+    l.last = if l.last == 0xffff_ffff { 1 } else { l.last + 1 }
+    if l.gate.enter(l.last, server.rules.source_of(from.address), server.os.Os.ms(), dice(100)) is .Some(why) {
+        let reason = match why { .Penalty => "too many failures from there", .Source => "too many connections from there without a login", .Total => "too many connections without a login" }
+        log("refused ${from.address.text()} port ${from.port}: $reason")
+        return
+    }
+    if !l.start_net(fd, from) {
+        log("cannot start a process for ${from.address.text()} port ${from.port}: ${server.os.reason()}")
+        l.gate.leave(l.last, .LoggedIn, false, server.os.Os.ms())
+    }
+}
+/// The net process, and its other ends with the signer and the helper.
+priv fn Listener.start_net(mut l: Listener, client: i32, from: server.os.Place) -> bool needs { server.os.Os, crypto.Sys } {
+    let .Some((net_side, helper_side)) = server.os.pair() else { return false }
+    defer server.os.close_all([net_side, helper_side])
+    let .Some((asker, signer_side)) = server.os.pair() else { return false }
+    defer server.os.close_all([asker, signer_side])
+    let hello: server.rules.Msg = .Client { id: l.last, address: from.address.text(), port: from.port.to_u32() }
+    if !tell_with(l.signer, .Asker, [signer_side]) || !tell_with(l.helper, hello, [client, helper_side, asker]) { return false }
+    let pid = server.os.Os.spawn("=net", [client, net_side, asker, l.shared])
+    // Without the process its channel is closed, and the helper sees that.
+    if pid < 0 { return false }
+    l.nets.push(Net { pid, id: l.last })
+    true
+}
+/// The helper is through with a connection.
+priv fn Listener.over(mut l: Listener, id: u32, how: server.rules.How) needs { server.os.Os, std.sys.Stdio } {
+    let crashed = false
+    // After a login the net process packs the connection and ends by itself. Any other has nothing more to do.
+    if how != .LoggedIn {
+        if l.nets.find_index({ n => n.id == id }) is .Some(i) {
+            server.os.Os.kill(l.nets[i].pid, KILL)
+            crashed = is_crash(server.os.Os.wait(l.nets[i].pid))
+            if crashed { log("a net process has crashed") }
+            l.nets.retain { n => n.id != id }
+        }
+    }
+    l.gate.leave(id, how, crashed, server.os.Os.ms())
+}
+/// A net process has ended by itself.
+priv fn Listener.ended(mut l: Listener, pid: i32, how: i32) needs { server.os.Os, std.sys.Stdio } {
+    let .Some(i) = l.nets.find_index({ n => n.pid == pid }) else { return }
+    if is_crash(how) {
+        log("a net process has crashed")
+        l.gate.leave(l.nets[i].id, .Failed, true, server.os.Os.ms())
+    }
+    l.nets.retain { n => n.pid != pid }
+}
+/// By a signal, but not by this process's own.
+priv fn is_crash(how: i32) -> bool { how > 256 && how != 256 + KILL }

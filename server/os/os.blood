@@ -21,9 +21,9 @@ pub extern service Os {
     priv fn account(name: [u8], mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account"
     priv fn account_of(uid: u32, mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account_of"
     fn is_locked(name: [u8]) -> i32 = "bssh_os_is_locked"
-    /// `groups` is the account whose groups are taken, or empty for none.
-    fn become(uid: u32, gid: u32, groups: [u8]) -> i32 = "bssh_os_become"
+    fn become(uid: u32, gid: u32) -> i32 = "bssh_os_become"
     fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
+    fn raise_files() = "bssh_os_raise_files"
     fn lock_memory() -> i32 = "bssh_os_lock_memory"
     /// `fds` is how many descriptors a poll may take from now on; 0 leaves that as it is.
     fn confine(fds: u32) -> i32 = "bssh_os_confine"
@@ -162,9 +162,10 @@ pub fn terminal(modes: [u8]) -> Option<Terminal> needs { Os } {
 @derive(Copy)
 pub struct Questions { pub channel: i32, pub ask: u8, pub answers: u8, pub until: u64 }
 /// `rules` replaces /etc/pam.d, for tests.
-pub fn pam_begin(service: str, user: str, from: str, rules: str, q: Option<Questions>) -> bool needs { Pam } {
+pub struct Transaction { pub service: str, pub user: str, pub from: str, pub rules: str = "" }
+pub fn pam_begin(t: Transaction, q: Option<Questions>) -> bool needs { Pam } {
     let x = q ?? Questions { channel: -1, ask: 0, answers: 0, until: 0 }
-    Pam.begin_with(service, user, from, rules, x.channel, (x.ask.to_u32() << 8) | x.answers.to_u32(), x.until) == 1
+    Pam.begin_with(t.service, t.user, t.from, t.rules, x.channel, (x.ask.to_u32() << 8) | x.answers.to_u32(), x.until) == 1
 }
 pub fn pam_texts() -> Vec<u8> needs { Pam } { let out = Vec.filled<u8>(16384, 0); let n = Pam.texts_into(mut out); out.truncate(n.to_u64()); out }
 pub fn pam_environment() -> Vec<u8> needs { Pam } { let out = Vec.filled<u8>(32768, 0); let n = Pam.environment_into(mut out); out.truncate(n.to_u64()); out }

@@ -1,0 +1,8 @@
+/// What the server decides, apart from the processes that carry it out: its settings, the messages between its processes,
+/// who may connect how often, and what counts as a request to log in. No calls to the system, so it is the same everywhere.
+Package {
+    name: "server.rules"
+    caps: []
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [Dep { name: "ssh2", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+}

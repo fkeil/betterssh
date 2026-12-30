@@ -327,3 +327,19 @@ priv fn net_contains(net: Net, ip: std.sys.IpAddr) -> bool {
         (.V4(_), .V6(_)) | (.V6(_), .V4(_)) => false,
     }
 }
+
+/// Whether the file has a **closing key** (auth.md A2.2), with which an account has moved from passwords to keys: a usable,
+/// unrestricted line for a key that has been used. Addresses and expiry do not count. `.None`: too long to tell.
+pub fn has_closing_key(text: [u8]) -> Option<bool> needs { std.sys.Clock } {
+    if text.len() > MAX_AUTHORIZED_KEYS { return .None }
+    let at: u64 = 0
+    let lines: u64 = 0
+    while next_line(text, mut at) is .Some(line) {
+        lines += 1
+        if lines > MAX_AUTHORIZED_LINES { return .None }
+        if says_nothing(line) { continue }
+        let .Some(rule) = parse_rule(line) else { continue }
+        if rule.grant.is_unrestricted() && !std.bytes.starts_with(rule.grant.comment, "bssh-new:") { return .Some(true) }
+    }
+    .Some(false)
+}

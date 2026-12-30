@@ -1,0 +1,62 @@
+/// Owns the host's private keys (auth.md A4.1). Its descriptors: the listener, the settings.
+namespace server
+
+priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
+    let listener = FIRST
+    let .Some(s) = read_shared(FIRST + 1) else { return 1 }
+    server.os.Os.close(FIRST + 1)
+    server.os.Os.raise_files()
+    let hosts = Vec.new_linear<keys.PrivateKey>()
+    defer std.Vec.drain_with(move hosts) { move k => k.close() }
+    if server.os.Os.uid() == 0 { let _ = server.os.Os.lock_memory() }
+    let _ = crypto.harden()
+    for path in s.settings.host_keys {
+        try { hosts.push_linear(keys.PrivateKey.load(path, .None)?) } catch {
+            keys.FileError.NotFound => log("host key $path: there is no such file"),
+            keys.FileError.BadOwner | keys.FileError.BadMode => log("host key $path: its owner or its permissions let others read or change it"),
+            _ => log("host key $path: it is not a private key without a passphrase, or cannot be read"),
+        }
+    }
+    if !leave_root(s.settings.net_user) || server.os.Os.confine(0) == 0 { log("the signer cannot give up its privileges"); return 1 }
+    if !tell(listener, .HostKeys { blobs: [hosts[i].public().blob().to_vec() for i in 0..hosts.len_linear()] }) { return 1 }
+
+    // The listener first, then everybody who may ask.
+    let fds: Vec<i32> = [listener]
+    let ready: Vec<i32> = []
+    while fds.len() > 1 || fds[0] >= 0 {
+        ready.clear()
+        for fd in fds { ready.push(1) }
+        if server.os.Os.poll(fds, mut ready, -1) < 0 { return 1 }
+        if ready[0] != 0 {
+            let asker: [i32; 1] = [-1]
+            match move hear(fds[0], mut asker) {
+                .Msg(m) => if m is .Asker { if asker[0] >= 0 { fds.push(asker[0]) } } else { return 1 },
+                .Nothing => {}
+                // Sessions go on without the listener, and need new keys now and then.
+                .Gone => { server.os.Os.close(fds[0]); fds[0] = -1 }
+            }
+        }
+        for i in 1u64..ready.len() { if ready[i] != 0 { if !answer(fds[i], hosts) { server.os.Os.close(fds[i]); fds[i] = -2 } } }
+        fds.retain { fd => fd != -2 }
+    }
+    0
+}
+priv fn answer(fd: i32, hosts: Vec<keys.PrivateKey>) -> bool needs { server.os.Os, crypto.Sys } {
+    let none: [i32; 0] = []
+    let m = match move hear(fd, mut none) { .Msg(m) => move m, .Nothing => return true, .Gone => return false }
+    let .Sign { alg, hash } = m else { return false }
+    let .Some(a) = keys.SigAlg.from_name(alg) else { return false }
+    if !server.rules.may_sign(hash) { return false }
+    for i in 0..hosts.len_linear() {
+        if hosts[i].public().kind() != a.kind() { continue }
+        let signed: Option<Vec<u8>> = try hosts[i].sign(a, hash)
+        return tell(fd, .Signature { bytes: signed ?? [] })
+    }
+    false
+}
+/// Becomes the account that owns nothing, if this process is root.
+priv fn leave_root(user: str) -> bool needs { server.os.Os } {
+    if server.os.Os.uid() != 0 { return true }
+    let .Some(a) = server.os.account(user) else { return false }
+    a.uid != 0 && server.os.Os.join_groups("", a.gid) == 1 && server.os.Os.become(a.uid, a.gid) == 1
+}

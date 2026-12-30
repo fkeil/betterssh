@@ -1,0 +1,217 @@
+/// What the server's processes say to each other. A message is a byte for its kind and then its fields in a fixed order:
+/// strings behind their length, numbers in 4 bytes, both as in SSH. [[Msg.unpack]] takes nothing else, because the sender may
+/// be a process that an attacker controls. Each receiver has its own short list of kinds that make sense at that moment.
+namespace server.rules
+
+/// The largest message. A login request of the engine has at most 35000 bytes, a line of `authorized_keys` that may be used
+/// [[MAX_LINE]].
+pub const MAX_MESSAGE: u64 = 98304
+pub const MAX_LINE: u64 = 65536
+
+pub struct Question { pub text: Vec<u8>, pub echo: bool }
+
+pub enum Msg {
+    /// Net process to helper: may this key log in? Without `message` and `signature` the client only asks.
+    Key { user: str, alg: str, blob: Vec<u8>, message: Vec<u8>, signature: Vec<u8> },
+    Password { user: str, password: Vec<u8> },
+    Dialog { user: str },
+    /// The answers to [[Msg.Ask]].
+    Answers { all: Vec<Vec<u8>> },
+    /// The connection itself, after [[Msg.Yes]]: this many bytes follow in messages of their own.
+    Parcel { size: u32 },
+
+    /// To the net process. `waive_touch` and `need_verified` are options of the key's line.
+    Yes { waive_touch: bool, need_verified: bool },
+    /// `text` is for the person at the client.
+    No { text: str },
+    Ask { name: str, instruction: str, questions: Vec<Question> },
+
+    /// To the signer, and back; the signature is empty if it refuses.
+    Sign { alg: str, hash: Vec<u8> },
+    Signature { bytes: Vec<u8> },
+    /// The signer's first message, to the listener.
+    HostKeys { blobs: Vec<Vec<u8>> },
+    /// Listener to signer: with one descriptor, over which another process asks for signatures.
+    Asker,
+
+    /// Listener to helper, with the connection's socket, the net process's channel and its channel to the signer.
+    Client { id: u32, address: str, port: u32 },
+    /// Helper to listener: nobody waits for a login on this connection any more.
+    Ended { id: u32, how: How },
+
+    /// Helper to checker: a [[Msg.Key]] or a [[Msg.Password]] without password, and where it comes from.
+    Request { address: str, what: Vec<u8> },
+    /// The key's line, whose options count. Empty if a password was the question.
+    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool },
+    /// `why` is for the log. `known`: there is such an account, so its name may be written there.
+    Denied { why: str, known: bool },
+
+    /// Helper to login process. A key has been checked, a password has not; `until` is how many milliseconds are left.
+    Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32 },
+    /// Everything is ready for the session.
+    Ready,
+    /// `text` is for the person at the client, `why` for the log.
+    Refused { text: str, why: str },
+
+    /// Login process to session process.
+    Start { user: str, line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8> },
+}
+
+/// How a connection's time without a login ended.
+@derive(Copy, Eq, Show)
+pub enum How { LoggedIn, Failed, NoTry, TooLate }
+
+priv fn push_bool(mut b: Vec<u8>, v: bool) { b.push(if v { 1 } else { 0 }) }
+priv fn push_list(mut b: Vec<u8>, all: Vec<Vec<u8>>) { b.push_u32_be(all.len().to_u32()); for x in all { keys.push_string(mut b, x) } }
+
+/// The kinds that PAM's part in C has to know.
+pub const ASK: u8 = 8
+pub const ANSWERS: u8 = 4
+
+/// The receiver wipes what it unpacks, the sender what it packs, where that may hold a password.
+pub fn Msg.pack(m: Msg) -> Vec<u8> {
+    // Room for everything: a buffer that grows leaves copies behind.
+    let b = Vec.with_capacity<u8>(match m { .Password { .. } | .Answers { .. } | .Login { .. } => MAX_MESSAGE, _ => 256 })
+    match m {
+        .Key { user, alg, blob, message, signature } => {
+            b.push(1)
+            keys.push_string(mut b, user)
+            keys.push_string(mut b, alg)
+            keys.push_string(mut b, blob)
+            keys.push_string(mut b, message)
+            keys.push_string(mut b, signature)
+        }
+        .Password { user, password } => { b.push(2); keys.push_string(mut b, user); keys.push_string(mut b, password) }
+        .Dialog { user } => { b.push(3); keys.push_string(mut b, user) }
+        .Answers { all } => { b.push(ANSWERS); push_list(mut b, all) }
+        .Parcel { size } => { b.push(5); b.push_u32_be(size) }
+        .Yes { waive_touch, need_verified } => { b.push(6); push_bool(mut b, waive_touch); push_bool(mut b, need_verified) }
+        .No { text } => { b.push(7); keys.push_string(mut b, text) }
+        .Ask { name, instruction, questions } => {
+            b.push(ASK)
+            keys.push_string(mut b, name)
+            keys.push_string(mut b, instruction)
+            b.push_u32_be(questions.len().to_u32())
+            for q in questions { keys.push_string(mut b, q.text); push_bool(mut b, q.echo) }
+        }
+        .Sign { alg, hash } => { b.push(9); keys.push_string(mut b, alg); keys.push_string(mut b, hash) }
+        .Signature { bytes } => { b.push(10); keys.push_string(mut b, bytes) }
+        .HostKeys { blobs } => { b.push(11); push_list(mut b, blobs) }
+        .Asker => b.push(12),
+        .Client { id, address, port } => { b.push(13); b.push_u32_be(id); keys.push_string(mut b, address); b.push_u32_be(port) }
+        .Ended { id, how } => { b.push(14); b.push_u32_be(id); b.push(match how { .LoggedIn => 0, .Failed => 1, .NoTry => 2, .TooLate => 3 }) }
+        .Request { address, what } => { b.push(15); keys.push_string(mut b, address); keys.push_string(mut b, what) }
+        .Allowed { line, waive_touch, need_verified } => { b.push(16); keys.push_string(mut b, line); push_bool(mut b, waive_touch); push_bool(mut b, need_verified) }
+        .Denied { why, known } => { b.push(17); keys.push_string(mut b, why); push_bool(mut b, known) }
+        .Login { user, address, line, blob, password, dialog, until } => {
+            b.push(18)
+            keys.push_string(mut b, user)
+            keys.push_string(mut b, address)
+            keys.push_string(mut b, line)
+            keys.push_string(mut b, blob)
+            keys.push_string(mut b, password)
+            push_bool(mut b, dialog)
+            b.push_u32_be(until)
+        }
+        .Ready => b.push(19),
+        .Refused { text, why } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why) }
+        .Start { user, line, blob, texts, environment } => {
+            b.push(21)
+            keys.push_string(mut b, user)
+            keys.push_string(mut b, line)
+            keys.push_string(mut b, blob)
+            keys.push_string(mut b, texts)
+            keys.push_string(mut b, environment)
+        }
+    }
+    b
+}
+
+@derive(Copy, Eq, Show)
+pub enum Bad { Message }
+
+priv fn bytes_at(b: [u8], mut at: u64) -> Vec<u8> fails { Bad } {
+    let .Some(s) = keys.read_string(b, mut at) else { fail Bad.Message }
+    // Not `to_vec` of a growing buffer: this has its size from the start.
+    s.to_vec()
+}
+priv fn number_at(b: [u8], mut at: u64) -> u32 fails { Bad } {
+    let .Some(n) = keys.read_u32(b, mut at) else { fail Bad.Message }
+    n
+}
+priv fn byte_at(b: [u8], mut at: u64) -> u8 fails { Bad } {
+    let .Some(x) = keys.read_bytes(b, mut at, 1) else { fail Bad.Message }
+    x[0]
+}
+priv fn bool_at(b: [u8], mut at: u64) -> bool fails { Bad } { let x = byte_at(b, mut at)?; if x > 1 { fail Bad.Message }; x == 1 }
+/// UTF-8 for a log or a terminal: no control characters but, with `lines`, line ends and tabs.
+priv fn text_at(b: [u8], mut at: u64, lines: bool) -> str fails { Bad } {
+    let .Some(s) = keys.read_string(b, mut at) else { fail Bad.Message }
+    for c in s { if (c < ' ' && !(lines && (c == '\n' || c == '\t'))) || c == 0x7f { fail Bad.Message } }
+    std.text.from_utf8_slice(s) catch { _ => fail Bad.Message }
+}
+priv fn list_at(b: [u8], mut at: u64) -> Vec<Vec<u8>> fails { Bad } {
+    let n = number_at(b, mut at)?
+    if n > 32 { fail Bad.Message }
+    let all: Vec<Vec<u8>> = []
+    for i in 0u32..n { all.push(bytes_at(b, mut at)?) }
+    all
+}
+priv fn user_at(b: [u8], mut at: u64) -> str fails { Bad } {
+    let user = text_at(b, mut at, false)?
+    if user.len() > 255 { fail Bad.Message }
+    user
+}
+
+pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
+    if b.len() == 0 || b.len() > MAX_MESSAGE { fail Bad.Message }
+    let at: u64 = 1
+    let m: Msg = match b[0] {
+        1 => .Key { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, message: bytes_at(b, mut at)?, signature: bytes_at(b, mut at)? },
+        2 => .Password { user: user_at(b, mut at)?, password: bytes_at(b, mut at)? },
+        3 => .Dialog { user: user_at(b, mut at)? },
+        ANSWERS => .Answers { all: list_at(b, mut at)? },
+        5 => .Parcel { size: number_at(b, mut at)? },
+        6 => .Yes { waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)? },
+        7 => .No { text: text_at(b, mut at, true)? },
+        ASK => {
+            let name = text_at(b, mut at, false)?
+            let instruction = text_at(b, mut at, true)?
+            let n = number_at(b, mut at)?
+            if n > 32 { fail Bad.Message }
+            let questions: Vec<Question> = []
+            for i in 0u32..n { questions.push(Question { text: bytes_at(b, mut at)?, echo: bool_at(b, mut at)? }) }
+            .Ask { name, instruction, questions }
+        }
+        9 => .Sign { alg: text_at(b, mut at, false)?, hash: bytes_at(b, mut at)? },
+        10 => .Signature { bytes: bytes_at(b, mut at)? },
+        11 => .HostKeys { blobs: list_at(b, mut at)? },
+        12 => .Asker,
+        13 => .Client { id: number_at(b, mut at)?, address: text_at(b, mut at, false)?, port: number_at(b, mut at)? },
+        14 => .Ended { id: number_at(b, mut at)?, how: match byte_at(b, mut at)? { 0 => How.LoggedIn, 1 => .Failed, 2 => .NoTry, 3 => .TooLate, _ => fail Bad.Message } },
+        15 => .Request { address: text_at(b, mut at, false)?, what: bytes_at(b, mut at)? },
+        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)? },
+        17 => .Denied { why: text_at(b, mut at, false)?, known: bool_at(b, mut at)? },
+        18 => .Login {
+            user: user_at(b, mut at)?, address: text_at(b, mut at, false)?, line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?,
+            password: bytes_at(b, mut at)?,
+            dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?,
+        },
+        19 => .Ready,
+        20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)? },
+        21 => .Start {
+            user: user_at(b, mut at)?, line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?, texts: bytes_at(b, mut at)?,
+            environment: bytes_at(b, mut at)?,
+        },
+        _ => fail Bad.Message
+    }
+    if at != b.len() { fail Bad.Message }
+    m
+}
+
+/// Raw text, as PAM's modules write it, for a [[Msg]] and then a terminal.
+pub fn printable(raw: [u8], lines: bool) -> str {
+    let clean: Vec<u8> = []
+    for c in raw { if (c >= ' ' && c != 0x7f) || (lines && (c == '\n' || c == '\t')) { clean.push(c) } }
+    std.text.from_utf8_lossy(clean)
+}
