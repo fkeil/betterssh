@@ -498,7 +498,7 @@ def what_a_dead_connection_leaves():
     net.cut()
     equal(t.end(255).split("AAAA")[1][0], "\x18")
     # The program came to its own end, and may have meant it.
-    equal("\x1b" in Terminal(home, "-p", plain, "127.0.0.1", "-t", on + "exit 3").end(3).split("go")[1], False)
+    equal("\x1b" in OWN_TITLE.sub("", Terminal(home, "-p", plain, "127.0.0.1", "-t", on + "exit 3").end(3).split("go")[1]), False)
     out, _, _ = run(home, "-tt", "-p", plain, "127.0.0.1", on + "kill -9 $$")
     equal(out.split("go")[1], "", "a file")
 

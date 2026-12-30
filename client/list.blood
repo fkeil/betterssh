@@ -8,8 +8,8 @@ priv fn list_note() -> Option<str> needs { std.sys.Env } {
 }
 
 /// Before the shell of a session that the server keeps: how to leave it running. Ctrl+D would end it.
-priv fn remind_of_leaving(escape: Option<u8>) needs { std.sys.Env, Say } {
-    if list_note() is .Some(_) && escape is .Some(key) { info(bssh.plan.leaving_reminder(key)) }
+priv fn remind_of_leaving(escape: Option<u8>, menu: bool) needs { std.sys.Env, Say } {
+    if list_note() is .Some(_) && escape is .Some(key) { info(bssh.plan.leaving_reminder(key, menu)) }
 }
 
 /// `left SECONDS NAME`: the session NAME goes on without a client, for so long at most. `sessions` and the table of `bssh sessions`: what

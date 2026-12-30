@@ -1,0 +1,335 @@
+/// What bssh shows of its own during a session at a terminal (docs/cli.md section 14): the window's title, and two pages on the terminal's other
+/// screen, one with the keys and one about the session. Only the text; the session decides when. The output of the programs on the server is never
+/// touched, so copying, the mouse and scrolling back stay the terminal's own.
+namespace bssh.plan
+
+/// How much the terminal is known to show.
+@derive(Copy)
+pub struct Ink {
+    /// 0: none. 1: the 16 of the terminal's scheme. 2: 256. 3: any.
+    pub colours: u8 = 0
+    /// The ground is a light one.
+    pub light: bool = false
+    /// As in the list of hosts: 2 round corners, 1 the signs every Windows font has, 0 only `+ - |`.
+    pub signs: u8 = 0
+}
+@derive(Copy, Eq)
+priv enum Tone { Plain, Accent, Good, Amber, Dim, Edge, Strong }
+
+/// The colours of the list of hosts (client/cockpit/look.blood). Text and ground stay the terminal's own.
+priv fn tone(k: Ink, t: Tone) -> str {
+    if t == .Plain { return "" }
+    if t == .Strong { return "\x1b[1m" }
+    if k.colours < 2 {
+        // The grey of a scheme can be its ground, so dim text is the terminal's faint one.
+        if t is .Dim | .Edge { return "\x1b[2m" }
+        if k.colours == 0 { return if t == .Accent { "\x1b[1m" } else { "" } }
+        let n: u64 = match t { .Accent => 5, .Good => 2, _ => 3 }
+        return if k.light { "\x1b[3${n}m" } else { "\x1b[9${n}m" }
+    }
+    let rgb: u32 = if k.light { match t { .Accent => 0xb8233a, .Good => 0x2a7218, .Amber => 0x8a5a00, .Dim => 0x5f6673, _ => 0xa3a9b5 } }
+        else { match t { .Accent => 0xff7b86, .Good => 0x9ed47a, .Amber => 0xefbd63, .Dim => 0x8b93a3, _ => 0x4a5160 } }
+    let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+    if k.colours >= 3 { "\x1b[38;2;$r;$g;${b}m" } else { "\x1b[38;5;${of_256(r, g, b)}m" }
+}
+/// The nearest of the 216 colours and 24 greys that every terminal with 256 has in the same place.
+priv fn of_256(r: u32, g: u32, b: u32) -> u32 {
+    let (cr, cg, cb) = (step(r), step(g), step(b))
+    let grey = std.num.min((r + g + b) / 3, 238)
+    let n = if grey < 8 { 0u32 } else { (grey - 8 + 5) / 10 }
+    let v = 8 + 10 * n
+    let cube = far(r, LEVELS[cr.to_u64()]) + far(g, LEVELS[cg.to_u64()]) + far(b, LEVELS[cb.to_u64()])
+    if far(r, v) + far(g, v) + far(b, v) < cube { 232 + n } else { 16 + 36 * cr + 6 * cg + cb }
+}
+priv const LEVELS: [u32; 6] = [0, 95, 135, 175, 215, 255]
+priv fn far(x: u32, y: u32) -> u32 { if x > y { (x - y) * (x - y) } else { (y - x) * (y - x) } }
+priv fn step(v: u32) -> u32 { if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 } }
+
+priv fn sign(k: Ink, round: str, square: str, plain: str) -> str { if k.signs >= 2 { round.clone() } else if k.signs == 1 { square.clone() } else { plain.clone() } }
+
+/// What the title of the window says besides the server's name: nothing, that Ctrl+] works, or that the server does not answer.
+@derive(Copy, Eq)
+pub enum Title { Plain, WithKeys, Silent }
+/// The title of the window while the session is there.
+pub fn window_title(host: str, says: Title) -> str {
+    let name = harmless_line(host, 64)
+    "\x1b]2;${match says { .Silent => "$name: no answer - bssh", .WithKeys => "$name - bssh (Ctrl+] ? for keys)", .Plain => "$name - bssh" }}\x1b\\"
+}
+/// The terminal keeps the title that it had, where it can, and takes it out again.
+pub const KEEP_TITLE: str = "\x1b[22;2t"
+pub const OLD_TITLE: str = "\x1b[23;2t"
+
+/// What is known about the session. Nothing here is a guess: what was not measured or said is not there.
+pub struct About {
+    /// As the user named it, and the account there.
+    pub host: str
+    pub account: str
+    /// The servers on the way to it.
+    pub through: Vec<str> = []
+    /// The server speaks bssh's own protocol.
+    pub native: bool
+    /// For how many seconds it keeps a session that nobody is in.
+    pub keeps: u32
+    /// Seconds without an answer that was due.
+    pub silent: Option<u64> = .None
+    /// Seconds since this program came into the session, and the bytes it has shown and sent since.
+    pub here: u64
+    pub shown: u64
+    pub typed: u64
+    pub forwards: u64 = 0
+    /// What the server says about the account's second factor, once it has said it.
+    pub factor: Option<Factor> = .None
+    /// The session's name there, and how many sessions the account has there in all.
+    pub name: str = ""
+    pub sessions: Option<u64> = .None
+    /// The commands that lead back to it, and to the list of what is there.
+    pub back: str
+    pub list: str
+    /// The key after which `d` leaves as well, at the start of a line.
+    pub escape: Option<u8> = .None
+}
+
+priv struct Fact {
+    label: str
+    text: str
+    tone: Tone = .Plain
+    /// The first to go where the window is too small for everything.
+    extra: bool = false
+}
+priv fn fact(label: str, text: str) -> Fact { Fact { label: label.clone(), text: text.clone() } }
+priv fn gap() -> Fact { fact("", "") }
+/// A frame with a title, and how wide the column of its labels is.
+priv struct Frame { title: str, labels: u64, facts: Vec<Fact> }
+
+/// How to leave and how to come back, first on both pages: it is what people forget.
+priv fn way_out(a: About, mut facts: Vec<Fact>) {
+    if a.keeps == 0 {
+        let why = if a.native { "${a.host} keeps no session that nobody is in" } else { "${a.host} speaks ordinary SSH, where a session ends with its connection" }
+        facts.push(Fact { label: "Leave it running", text: "not here: $why.", tone: .Dim })
+        return
+    }
+    let also = match a.escape { .Some(k) => ", or Enter ${shown_key(k)} d", .None => "" }
+    facts.push(Fact { label: "Leave it running", text: "Ctrl+] d$also", tone: .Strong })
+    facts.push(Fact { label: "Come back", text: if a.name.len() > 0 { "${a.back} ${a.name}" } else { a.back.clone() }, tone: .Strong })
+    facts.push(Fact { label: "See what runs", text: a.list.clone(), extra: true })
+    let lost = match a.forwards { 0 => "", 1 => " The forwarded connection ends.", n => " The $n forwarded connections end." }
+    facts.push(Fact { label: "Kept for", text: "${duration(a.keeps)} without bssh, also if the connection is lost: bssh connects again by itself.$lost", extra: true })
+}
+priv fn state_of(a: About) -> (str, Tone) { match a.silent { .Some(s) => ("No answer for ${clock(s)}", .Amber), .None => ("Connected", .Good) } }
+
+/// The frame of the drawing (docs/design/tui-final.html) with what is measured here. What is not, such as the time an answer takes, is not there.
+priv fn link(a: About, k: Ink) -> Frame {
+    let state = state_of(a)
+    let facts: Vec<Fact> = [Fact { label: "", text: "${sign(k, "●", "●", "*")} ${state.0}", tone: state.1 }, gap()]
+    facts.push(fact("Protocol", if a.native { "bssh" } else { "SSH" }))
+    facts.push(fact("Here for", clock(a.here)))
+    facts.push(fact("Shown", amount(a.shown)))
+    facts.push(fact("Typed", amount(a.typed)))
+    facts.push(gap())
+    facts.push(Fact { label: "", text: "If the link drops", tone: .Dim })
+    facts.push(fact("", if a.keeps > 0 { "shell kept for ${duration(a.keeps)}" } else { "the session ends" }))
+    Frame { title: "Link", labels: 9, facts }
+}
+
+/// The page about the session, for a terminal of `cols` by `lines`. It leaves the first line as it is.
+pub fn about_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
+    let facts: Vec<Fact> = []
+    way_out(a, mut facts)
+    facts.push(gap())
+    facts.push(fact("Host", a.account))
+    if a.through.len() > 0 { facts.push(fact("Through", std.text.join(a.through, ", "))) }
+    if a.factor is .Some(f) { facts.push(fact("Second factor", f.words())) }
+    if a.sessions is .Some(n) { facts.push(fact("Sessions there", if n <= 1 { "this one" } else { "this one and ${n - 1} more" })) }
+    let keys: Vec<(str, str, str)> = if a.keeps > 0 { [("d", "Leave it running", "Leave")] } else { [] }
+    keys.push(("?", "Keys", "Keys"))
+    keys.push(("Esc", "Back", "Back"))
+    page(a, Frame { title: "Session", labels: 16, facts }, keys, cols, lines, k)
+}
+
+/// The page with the keys.
+pub fn keys_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
+    let facts: Vec<Fact> = []
+    way_out(a, mut facts)
+    facts.push(gap())
+    facts.push(Fact { label: "Ctrl+] then", text: "", tone: .Dim })
+    if a.keeps > 0 { facts.push(fact("  d", "leave the session running")) }
+    facts.push(fact("  s", "the session: host, connection, second factor"))
+    facts.push(fact("  ?", "these keys"))
+    facts.push(fact("  Ctrl+]", "Ctrl+] itself, for the program there"))
+    if a.escape is .Some(e) {
+        let t = shown_key(e)
+        facts.push(Fact { label: "Enter then", text: "as in ssh", tone: .Dim })
+        facts.push(fact("  $t .", "end the connection"))
+        if a.keeps > 0 { facts.push(fact("  $t d", "leave the session running")) }
+        if !std.os.windows() { facts.push(fact("  $t Ctrl+Z", "suspend bssh")) }
+        facts.push(fact("  $t ?", "these, as a list"))
+        facts.push(fact("  $t $t", "$t itself"))
+    }
+    let keys: Vec<(str, str, str)> = if a.keeps > 0 { [("d", "Leave it running", "Leave")] } else { [] }
+    keys.push(("s", "Session", "Session"))
+    keys.push(("Esc", "Back", "Back"))
+    page(a, Frame { title: "Keys", labels: 16, facts }, keys, cols, lines, k)
+}
+
+/// Hours, minutes and seconds as a clock shows them: nobody reads `863 s`.
+priv fn clock(seconds: u64) -> str {
+    if seconds < 60 { "$seconds s" } else if seconds < 3600 { "${seconds / 60} min ${two(seconds % 60)} s" } else { "${seconds / 3600} h ${two(seconds / 60 % 60)} min" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The columns that a text takes, as far as this can be known without the terminal's own table: one for each character.
+priv fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    for c in std.bytes.of_str(s) { if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+/// At most `width` columns of it.
+priv fn cut(s: str, width: u64) -> str {
+    let b: [u8] = s
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] & 0xc0 == 0x80 { continue }
+        if n == width { return std.text.from_utf8_lossy(b[0..i]) }
+        n += 1
+    }
+    s.clone()
+}
+/// The text in lines of `width` columns at most, broken between words. A word that is longer is cut.
+priv fn wrapped(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in std.text.split(text, " ") {
+        let rest = word.clone()
+        while true {
+            let need = cells(rest) + (if line.len() > 0 { 1 } else { 0 })
+            if cells(line) + need <= width { if line.len() > 0 { line.push(" ") }; line.push(rest); break }
+            if line.len() > 0 { out.push(line.clone()); line = ""; continue }
+            out.push(cut(rest, width))
+            rest = rest[cut(rest, width).len()..rest.len()].clone()
+            if rest.len() == 0 { break }
+        }
+    }
+    if line.len() > 0 || out.len() == 0 { out.push(line) }
+    out
+}
+
+/// One page: a line for the server's silence that stays free, a head, a frame with the rows, and the keys below it. Every line is written whole,
+/// so painting it again changes only what is different.
+/// A whole line of the page at row `at`, which moves on. `full`: it reaches the last column, where nothing may be erased after it.
+priv fn line(mut out: str, mut at: u64, text: str, full: bool) { out.push("\x1b[$at;1H\x1b[0m$text\x1b[0m${if full { "" } else { "\x1b[K" }}"); at += 1 }
+
+/// A line in a frame: the label, the text, the tone of the text, and whether it is the first to go.
+priv struct Inside { label: str, text: str, tone: Tone, extra: bool }
+
+/// What stands in a frame of `width` columns.
+priv fn lines_of(f: Frame, width: u64) -> Vec<Inside> {
+    let inner = width - 4
+    let out: Vec<Inside> = []
+    // Too narrow for two columns: the label stands above its text.
+    let labels = if inner >= f.labels + 28 || f.labels < 12 { f.labels } else { 0 }
+    for r in f.facts {
+        if r.label.len() == 0 {
+            for t in wrapped(r.text, inner) { out.push(Inside { label: "", text: t.clone(), tone: r.tone, extra: r.extra }) }
+        } else if labels == 0 {
+            out.push(Inside { label: cut(std.text.trim(r.label), inner), text: "", tone: r.tone, extra: r.extra })
+            if r.text.len() > 0 { for t in wrapped(r.text, inner - 2) { out.push(Inside { label: "", text: "  $t", tone: r.tone, extra: r.extra }) } }
+        } else {
+            let parts = wrapped(r.text, inner - labels - 2)
+            for i in 0..parts.len() {
+                let label = if i == 0 { cut(r.label, labels) } else { "" }
+                out.push(Inside { label: "$label${std.text.repeat(" ", labels + 2 - cells(label))}", text: parts[i].clone(), tone: r.tone, extra: r.extra })
+            }
+        }
+    }
+    out
+}
+/// The frame as lines of exactly `width` columns, `high` of them between its first and its last.
+priv fn in_frame(title: str, body: Vec<Inside>, width: u64, high: u64, k: Ink) -> Vec<str> {
+    let off = "\x1b[0m"
+    let edge = tone(k, .Edge)
+    let (flat, side) = (sign(k, "─", "─", "-"), sign(k, "│", "│", "|"))
+    let out: Vec<str> = ["$edge${sign(k, "╭", "┌", "+")}$flat$off \x1b[1m$title$off $edge${std.text.repeat(flat, width.saturating_sub(5 + cells(title)))}${sign(k, "╮", "┐", "+")}$off"]
+    for i in 0..high {
+        let (label, text, ink): (str, str, Tone) = if i < body.len() { (body[i].label.clone(), body[i].text.clone(), body[i].tone) } else { ("", "", .Plain) }
+        let free = (width - 4).saturating_sub(cells(label) + cells(text))
+        out.push("$edge$side$off ${tone(k, .Dim)}$label$off${tone(k, ink)}$text$off${std.text.repeat(" ", free)} $edge$side$off")
+    }
+    out.push("$edge${sign(k, "╰", "└", "+")}${std.text.repeat(flat, width - 2)}${sign(k, "╯", "┘", "+")}$off")
+    out
+}
+
+/// A window with less has room for a name and a key.
+priv const SMALLEST: (u64, u64) = (24, 7)
+
+/// One page: a line for the server's silence that stays free, a head, the frame with `main` and beside it the one about the link where there is
+/// room, and the keys below. Every line is written whole, so painting it again changes only what is different.
+priv fn page(a: About, main: Frame, keys: Vec<(str, str, str)>, cols: u64, lines: u64, k: Ink) -> str {
+    let off = "\x1b[0m"
+    let out = ""
+    let at: u64 = 2
+    let state = state_of(a)
+    let width = std.num.min(cols, 100)
+    if cols < SMALLEST.0 || lines < SMALLEST.1 {
+        line(mut out, mut at, cut(" bssh  ${harmless_line(a.host, 64)}", cols.saturating_sub(1)), false)
+        line(mut out, mut at, cut(" ${state.0}", cols.saturating_sub(1)), false)
+        line(mut out, mut at, cut(" Esc Back", cols.saturating_sub(1)), false)
+        out.push("\x1b[J")
+        return out
+    }
+    // The first line, the head, the frame's two, and the keys.
+    let room = lines - 5
+    let beside = width >= 90 && room >= 9
+    let side = link(a, k)
+    let wide = if beside { width - 28 } else { width }
+    let all = main.facts.clone()
+    if !beside {
+        // In one frame, then, and without what the head says already.
+        all.push(gap())
+        for f in side.facts.view_of()[2..] { if f.label.len() > 0 { all.push(Fact { label: f.label.clone(), text: f.text.clone(), extra: true }) } }
+    }
+    let body = lines_of(Frame { title: main.title.clone(), labels: main.labels, facts: all }, wide)
+    // Too many: the free lines go first, then what is good to know, and then the end.
+    if body.len() > room { body.retain({ b => std.text.trim(b.label).len() > 0 || b.text.len() > 0 }) }
+    let spare = [i for i in 0..body.len() if body[i].extra]
+    let over = body.len().saturating_sub(room)
+    if over > 0 {
+        // From the end, so many of them as there are too many.
+        let from = spare.len().saturating_sub(over)
+        let kept: Vec<Inside> = []
+        for i in 0..body.len() { if !spare.view_of()[from..].any({ x => x == i }) { kept.push(body[i].clone()) } }
+        body = kept
+    }
+    if body.len() > room {
+        body.truncate(room)
+        // A label whose text is cut off says nothing.
+        if room > 0 && body[room - 1].text.len() == 0 { body.truncate(room - 1) }
+    }
+    let right = if beside { lines_of(side, 27) } else { [] }
+    let high = std.num.min(std.num.max(body.len(), right.len()), room)
+    let left = in_frame(main.title, body, wide, high, k)
+    let panel = if beside { in_frame(side.title, right, 27, high, k) } else { [] }
+
+    let name = cut(harmless_line(a.host, 64), width.saturating_sub(10 + cells(state.0)))
+    let free = width.saturating_sub(9 + cells(name) + cells(state.0) + 1)
+    line(mut out, mut at, " ${tone(k, .Accent)}${sign(k, "●", "●", "*")}$off \x1b[1mbssh$off  $name${std.text.repeat(" ", free)}${tone(k, state.1)}${state.0}", false)
+    for i in 0..left.len() { line(mut out, mut at, if beside { "${left[i]} ${panel[i]}" } else { left[i].clone() }, width == cols) }
+    // The keys with their whole names, or with short ones where those do not fit; the last one leads out, and is there in any case.
+    let long: u64 = 0
+    for key in keys { long += cells(key.0) + cells(key.1) + 4 }
+    let short = long >= width
+    let from = keys.len()
+    let used: u64 = 0
+    while from > 0 {
+        let need = cells(keys[from - 1].0) + cells(if short { keys[from - 1].2 } else { keys[from - 1].1 }) + (if short { 3 } else { 4 })
+        if used + need >= width { break }
+        used += need
+        from -= 1
+    }
+    let foot = ""
+    for key in keys.view_of()[from..] { foot.push(" \x1b[1m${key.0}$off ${tone(k, .Dim)}${if short { key.2 } else { key.1 }}$off${if short { " " } else { "  " }}") }
+    line(mut out, mut at, foot, false)
+    // Nothing below it, and the cursor where it disturbs least.
+    out.push("\x1b[J\x1b[$at;1H")
+    out
+}

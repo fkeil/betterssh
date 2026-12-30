@@ -129,7 +129,7 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
         .Sessions => { show_sessions(mut w, s.host)?; return 0 }
         .Attach(name) => { program = .Some(attach(mut w, s, me.home, name, bssh.plan.again("attach", c.way))?) }
     }
-    run_session(mut w, s, program, terminal, trip)?
+    run_session(mut w, s, program, terminal, trip, !c.as_ssh)?
 }
 /// The file of `-E`, which messages are added to.
 priv fn open_log(path: str) -> i32 needs { bssh.os.Os } fails { bssh.plan.Wrong } {

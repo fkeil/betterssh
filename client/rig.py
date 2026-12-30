@@ -379,9 +379,13 @@ class Terminal:
         return self.out.decode(errors="replace").replace("\r\n", "\n")
 
 
+# What bssh itself writes for the title of the window (docs/cli.md section 14): at the start of a session at a terminal, and at its end.
+OWN_TITLE = re.compile(r"\x1b\[22;2t\x1b\]2;[^\x1b\x07]* - bssh[^\x1b\x07]*\x1b\\|\x1b\]2;\x1b\\\x1b\[23;2t")
+
+
 def clean(text):
     """No character that a terminal acts on, except what bssh itself needs."""
-    for c in text:
+    for c in OWN_TITLE.sub("", text):
         if ord(c) < 32 and c not in "\r\n\t" or 0x7F <= ord(c) < 0xA0 or 0x202A <= ord(c) <= 0x202E:
             raise Wrong(f"{c!r} reached the terminal: {text!r}")
 

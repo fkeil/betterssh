@@ -1,0 +1,234 @@
+/// A session at a terminal, as bssh shows it (docs/cli.md section 14): the window's title, Ctrl+] with the keys after it, and two pages on the
+/// terminal's other screen. bssh has no terminal of its own between the server and the real one: what the programs there write goes on as it
+/// is, so copying, the mouse and scrolling back work as without bssh. While a page is open, their output waits.
+namespace bssh
+
+@derive(Copy, Eq, Show)
+enum Page { None, Keys, About }
+
+struct Focus {
+    /// A terminal on both sides, and the program was not called as `ssh`.
+    on: bool = false
+    ink: bssh.plan.Ink = bssh.plan.Ink {}
+    page: Page = .None
+    /// A page that waits until the terminal has everything that came before it, and since when.
+    wanted: Page = .None
+    wanted_at: u64 = 0
+    /// The terminal was on its usual screen when the page came, so the other one is the page's alone.
+    covered: bool = false
+    /// It shows something that is not so any more; when it was painted. `wipe`: the window has another size, and with it what is left of
+    /// the old picture.
+    stale: bool = false
+    wipe: bool = false
+    painted: u64 = 0
+    /// Since when Ctrl+] waits for the key after it.
+    menu_at: Option<u64> = .None
+    /// When this program came into the session, and the bytes that it has shown and sent since.
+    began: u64 = 0
+    shown: u64 = 0
+    typed: u64 = 0
+    /// What the server said when it was asked, and when that was.
+    factor: Option<bssh.plan.Factor> = .None
+    sessions: Option<u64> = .None
+    asked: u64 = 0
+    /// The server answers again after so many seconds, which is still to be said; until when it stands there.
+    back: Option<u64> = .None
+    back_until: u64 = 0
+    /// The window has a title of bssh's, and the one for a silent server.
+    titled: bool = false
+    silent: bool = false
+    /// The server as the user named it, and the account there.
+    name: str = ""
+    account: str = ""
+    through: Vec<str> = []
+    list: str = ""
+}
+
+/// After so long without a second key, Ctrl+] shows what the keys are.
+priv const MENU_WAIT: u64 = 700
+/// A program that stopped in the middle of a colour or a title gets so long to finish it.
+priv const HALF_WAIT: u64 = 300
+/// So long the line stays that says the server answers again.
+priv const BACK_SHOWN: u64 = 4000
+/// The server is asked again for what a page shows if the last answer is so old.
+priv const FRESH: u64 = 10000
+
+/// `wanted`: the program was called as bssh, and there is a terminal for the session.
+priv fn new_focus(s: bssh.plan.Settings, trip: Trip, wanted: bool) -> Focus needs { bssh.os.Os, std.sys.Env } {
+    // What bssh shows goes where the keys come from. With stdout or stdin somewhere else there is nobody to show it to.
+    if !wanted || bssh.os.Os.sits_here() == 0 { return Focus {} }
+    let ink = bssh.plan.Ink {
+        colours: match terminal.caps_from_env().color { .Mono => 0, .C16 => 1, .C256 => 2, _ => 3 },
+        light: bssh.cockpit.theme_named(std.sys.Env.var("BSSH_THEME") ?? "") ?? (bssh.cockpit.light_by_colorfgbg(std.sys.Env.var("COLORFGBG") ?? "") ?? false),
+        signs: bssh.cockpit.signs_here(),
+    }
+    let through: Vec<str> = []
+    for i in 0..trip.route.len().saturating_sub(1) { through.push(trip.route[i].host.clone()) }
+    Focus { on: true, ink, began: now(), name: s.typed.clone(), account: "${s.user}@${s.host} port ${s.port}", through, list: bssh.plan.again("sessions", trip.way) }
+}
+
+/// The window says where it is. The title that was there comes back at the end, where the terminal keeps it.
+fn Session.name_window(mut x: Session) needs { bssh.os.Os } {
+    if !x.focus.on || x.focus.titled || x.out_fd < 0 { return }
+    x.focus.titled = true
+    put(x.out_fd, "${bssh.plan.KEEP_TITLE}${bssh.plan.window_title(x.focus.name, if x.me.escapes.menu { .WithKeys } else { .Plain })}")
+}
+fn Session.unname_window(mut x: Session) needs { bssh.os.Os } {
+    if !x.focus.titled || x.out_fd < 0 { return }
+    x.focus.titled = false
+    // An empty one first, for a terminal that keeps none: better than the name of a server that is not there any more.
+    put(x.out_fd, "\x1b]2;\x1b\\${bssh.plan.OLD_TITLE}${if x.focus.silent { bssh.plan.OLD_TITLE } else { "" }}")
+}
+/// The title while the server is silent, and the one before it again: that of a program there, where the terminal keeps it.
+fn Session.title_silence(mut x: Session, silent: bool) needs { bssh.os.Os } {
+    if !x.focus.titled || x.focus.silent == silent { return }
+    x.focus.silent = silent
+    x.focus.stale = true
+    let title = bssh.plan.window_title(x.focus.name, if silent { .Silent } else if x.me.escapes.menu { .WithKeys } else { .Plain })
+    put(x.me.err_fd, if silent { "${bssh.plan.KEEP_TITLE}$title" } else { "$title${bssh.plan.OLD_TITLE}" })
+}
+
+/// What is known about the session now.
+priv fn Session.about(x: Session, w: Way) -> bssh.plan.About needs { bssh.os.Os } {
+    let i = w.last()
+    let keeps = if x.me.terminal { w.hops[i].engine.keeps() } else { 0 }
+    let time = now()
+    bssh.plan.About {
+        host: x.focus.name.clone(), account: x.focus.account.clone(), through: x.focus.through.clone(), native: w.hops[i].engine.is_native(), keeps,
+        silent: match w.silent_since() { .Some(t) if time >= t + NOTICED => .Some((time - t) / 1000), _ => .None },
+        here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, factor: x.focus.factor, sessions: x.focus.sessions,
+        name: if keeps > 0 { bssh.plan.session_name(w.hops[i].engine.handle()) } else { "" },
+        back: x.me.back.clone(), list: x.focus.list.clone(), escape: x.me.escape,
+    }
+}
+
+/// Shows the page, as soon as the terminal has everything that the server sent before.
+fn Session.open_page(mut x: Session, mut w: Way, page: Page) needs { bssh.os.Os, crypto.Sys } {
+    if !x.focus.on || x.out_fd < 0 || x.closed { return }
+    if x.focus.page == .None {
+        let half = !x.out.traces.is_whole()
+        if x.focus.wanted == .None { x.focus.wanted_at = now() }
+        x.focus.wanted = page
+        if x.out.len() > 0 || (half && now() < x.focus.wanted_at + HALF_WAIT) { return }
+        // A program on the other screen has to give its place, and paints again afterwards.
+        x.focus.covered = !x.out.traces.is_elsewhere()
+        let own = if x.focus.covered && bssh.os.Os.cover(1) == 0 { "\x1b[?1049h" } else { "" }
+        put(x.out_fd, "${if half { "\x18" } else { "" }}$own\x1b[0m\x1b[H\x1b[2J")
+        x.ask_about(mut w)
+    }
+    x.focus.wanted = .None
+    x.focus.page = page
+    x.paint(w)
+}
+/// What only the server knows. The answers come when they come, and the page shows them then.
+priv fn Session.ask_about(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } {
+    let i = w.last()
+    if !w.hops[i].engine.is_native() || now() < x.focus.asked + FRESH && x.focus.asked > 0 { return }
+    // The server of this machine has no login to ask about.
+    let put = (try w.hops[i].engine.list_sessions()) is .Ok(_) && (w.hops[i].engine.is_here() || (try w.hops[i].engine.change_factor(.MfaStatus)) is .Ok(_))
+    // A question that could not be put is a line less on the page, and is put again the next time.
+    x.focus.asked = if put { now() } else { 0 }
+}
+priv fn Session.paint(mut x: Session, w: Way) needs { bssh.os.Os } {
+    let .Some(size) = window() else { return }
+    let about = x.about(w)
+    let text = if x.focus.page == .Keys { bssh.plan.keys_page(about, size.cols.to_u64(), size.rows.to_u64(), x.focus.ink) } else { bssh.plan.about_page(about, size.cols.to_u64(), size.rows.to_u64(), x.focus.ink) }
+    put(x.out_fd, if x.focus.wipe { "\x1b[0m\x1b[H\x1b[2J$text" } else { text })
+    x.focus.wipe = false
+    x.focus.stale = false
+    x.focus.painted = now()
+}
+/// The terminal is the program's again. Without a session there is nobody to paint it.
+fn Session.leave_page(mut x: Session) needs { bssh.os.Os } {
+    x.focus.wanted = .None
+    if x.focus.page == .None { return }
+    x.focus.page = .None
+    if !x.focus.covered { put(x.out_fd, "\x1b[0m\x1b[H\x1b[2J") } else if bssh.os.Os.cover(0) != 0 { put(x.out_fd, "\x1b[?1049l") }
+}
+fn Session.close_page(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let open = x.focus.page != .None
+    x.leave_page()
+    if open && !x.focus.covered { x.repaint(mut w)? }
+}
+
+/// What is typed while a page is open is for the page. Nothing of it goes to the server but a Ctrl+], and what the mouse says is not heard.
+/// True if the session is to be left running.
+fn Session.read_page(mut x: Session, mut w: Way, typed: [u8]) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let at: u64 = 0
+    while at < typed.len() && x.focus.page != .None {
+        let c = typed[at]
+        at += 1
+        if c == 0x1b && at < typed.len() {
+            // Esc itself, as a program on the other screen may have asked for it; or an arrow, the wheel, a click.
+            if std.bytes.starts_with(typed[at..typed.len()], "[27u") || std.bytes.starts_with(typed[at..typed.len()], "[27;1u") { x.close_page(mut w)?; break }
+            let first = typed[at]
+            at += 1
+            if first == '[' || first == 'O' {
+                let from = at
+                while at < typed.len() && typed[at] < '@' { at += 1 }
+                // The oldest way to report the mouse has three bytes after its letter.
+                if at < typed.len() && first == '[' && typed[at] == 'M' && at == from { at += 3 }
+                at += 1
+            }
+            continue
+        }
+        match c {
+            0x1b | 'q' | '\r' | '\n' | ' ' | 0x03 => x.close_page(mut w)?,
+            0x1d => { x.close_page(mut w)?; x.me.typed.push([c]) }
+            's' => { x.focus.page = .About; x.paint(w) }
+            '?' => { x.focus.page = .Keys; x.paint(w) }
+            'd' => { x.close_page(mut w)?; return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What is due now: the keys after a Ctrl+] that nothing followed, a page that waited, and a page that shows the time. Returns after how
+/// many ms to look again.
+fn Session.attend(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os, crypto.Sys } {
+    if !x.focus.on { return .None }
+    let time = now()
+    let next: Option<u64> = .None
+    x.focus.menu_at = if x.me.escapes.in_menu() { .Some(x.focus.menu_at ?? time) } else { .None }
+    if x.focus.menu_at is .Some(t) {
+        if time >= t + MENU_WAIT { x.me.escapes.leave_menu(); x.focus.menu_at = .None; x.open_page(mut w, .Keys) } else { next = .Some(t + MENU_WAIT - time) }
+    }
+    if x.focus.wanted != .None {
+        let page = x.focus.wanted
+        x.open_page(mut w, page)
+        if x.focus.wanted != .None && x.out.len() == 0 { next = sooner(next, .Some(HALF_WAIT)) }
+    }
+    if x.focus.page != .None {
+        if x.closed { x.leave_page(); return next }
+        if x.focus.stale || time >= x.focus.painted + 1000 { x.paint(w) }
+        next = sooner(next, .Some(1000 - std.num.min(now() - x.focus.painted, 999)))
+    }
+    next
+}
+
+/// Says in the first line that the server answers again, and takes that away after a while. `busy`: not now, or it lands in the middle of
+/// something. Returns after how many ms to look again.
+fn Session.tell_back(mut x: Session, mut w: Way, busy: bool) -> Option<u64> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let time = now()
+    if x.focus.back is .Some(seconds) {
+        if busy { return .None }
+        x.focus.back = .None
+        x.focus.back_until = time + BACK_SHOWN
+        x.title_silence(false)
+        let n: [u32; 4] = [0u32; 4]
+        let width = if bssh.os.Os.size(0, mut n) == 0 { n[0].to_u64() } else { 80 }
+        put(x.me.err_fd, "\x1b7\x1b[1;1H\x1b[0;1m\x1b[2K${bssh.plan.back_line(x.me.host, seconds, width)}\x1b[0m\x1b8")
+    }
+    if x.focus.back_until == 0 { return .None }
+    if time < x.focus.back_until { return .Some(x.focus.back_until - time) }
+    if busy { return .None }
+    x.focus.back_until = 0
+    x.clear_first_line(mut w)?
+    .None
+}
+/// The line of bssh's own is gone. What a program had there it paints again; a shell has it no more.
+fn Session.clear_first_line(x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    put(x.me.err_fd, "\x1b7\x1b[1;1H\x1b[0m\x1b[2K\x1b8")
+    x.repaint(mut w)?
+}

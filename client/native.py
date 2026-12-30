@@ -446,7 +446,8 @@ def a_long_pause():
     t.expect("no answer from 127.0.0.1 for 3 s").expect("for 4 s").expect("for 5 s")
     quick.expect("no answer").send("\r~.").expect("cannot be told").end(255)
     net.open()
-    t.expect("\x1b[2K\x1b8", 20).expect("echo ty''ped\r\n").expect("typed\r\n").expect("$ ")
+    # The line says for a moment that the server is back, and then it is gone.
+    t.expect("127.0.0.1 answers again, after ", 20).expect("echo ty''ped\r\n").expect("typed\r\n").expect("$ ").expect("\x1b[2K\x1b8")
     equal(t.out.count(b"for 4 s"), 1, "how often one second is told")
     t.send("stty size\r").expect("30 100").expect("$ ").send("exit 8\r").end(8)
     equal(finish(p), ("".join(f"{i}\n" for i in range(1, 41)).encode(), "", 3))

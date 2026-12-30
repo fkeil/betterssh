@@ -48,12 +48,10 @@ priv fn var(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "
 /// list is shown (`on_event`), and until it answers, or if it never does, `COLORFGBG` counts, and then a dark ground. `NO_COLOR` and a
 /// terminal without colours give none.
 priv fn choose_look(mut s: State) needs { std.sys.Env } {
-    // Windows Terminal says who it is; the console before it shows only the signs of its font.
-    let signs: u8 = if std.os.windows() { if var("WT_SESSION").len() > 0 { 2 } else { 1 } } else if utf8_named(var("LC_ALL"), var("LC_CTYPE"), var("LANG")) { 2 } else { 0 }
     s.depth = terminal.caps_from_env().color
     let set = theme_named(var("BSSH_THEME"))
     s.look_set = set is .Some(_)
-    s.look = look_for(s.depth, set ?? (light_by_colorfgbg(var("COLORFGBG")) ?? false), signs)
+    s.look = look_for(s.depth, set ?? (light_by_colorfgbg(var("COLORFGBG")) ?? false), signs_here())
 }
 
 /// One picture of the list until the user leaves it. What it is left for is in `s.leave`.

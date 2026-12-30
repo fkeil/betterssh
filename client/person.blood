@@ -51,7 +51,8 @@ fn Person.serve(p: Person, k: bssh.plan.Press) needs { bssh.os.Os } {
         .Suspend => { p.say("[suspend bssh]"); bssh.os.Os.suspend() }
         .Help => p.say(bssh.plan.escape_help(p.escape ?? 0, p.escapes.detaches)),
         .Missing(c) => p.say(bssh.plan.escape_missing(p.escape ?? 0, c)),
-        .Detach => p.say("[not before there is a connection again]"),
+        .Detach | .Leave => p.say("[not before there is a connection again]"),
+        .About | .Keys => p.say("[Ctrl+] d leaves the session running, and Ctrl+] s shows what it is; both once there is a connection again. To come back to it later: ${p.back}]"),
         .Disconnect => p.say("${p.host} cannot be told that this is the end. The session there goes on until the server gives it up. To come back to it: ${p.back}"),
     }
 }
