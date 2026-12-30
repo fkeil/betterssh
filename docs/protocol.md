@@ -2172,6 +2172,9 @@ likes ChaCha20 best, so with the full lists the table would refuse it by default
   `KEXINIT` messages are in the signed exchange hash, so removing the marker on the way fails the
   host key check. If the client's `KEXINIT` has not come 1 s after its version line, the server sends the full
   lists; the table above still applies.
+  A client whose version line says OpenSSH 9.6 or later gets the full lists at once, because those versions always send
+  the marker and waiting costs a round trip. The version line is in the signed hash too, and a false claim only leads
+  to the refusal of the table.
 - **Client:** it does not wait, or two waiting sides would never start. When the table ends a connection, it
   connects **once** more with the reduced lists.
 
