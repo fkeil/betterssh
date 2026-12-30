@@ -27,7 +27,7 @@ fixtures() {
 wait_for_fixtures() { for _ in $(seq 300); do [ -e "$keys/.done" ] && return; sleep 0.1; done; echo "no test keys"; return 1; }
 smoke() { blood build smoke.main -o out/smoke && out/smoke; }
 apart() { blood build smoke.apart.main -o out/apart && out/apart; } # the server's processes, over socketpairs
-server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it as root, in 45 s
+server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it as root, in 90 s
     blood build server.main -o out/bssh-server || return 1
     local all=() bad=0 p
     server/tests/pam/run.sh & all+=($!)

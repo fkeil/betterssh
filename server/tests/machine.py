@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The server as root, with accounts and PAM of its own: in small virtual machines, because that needs root and must not touch this
 one. `machine.py PROGRAM [PART...]` packs programs of this machine and whole.py into a file system in memory and boots it with a
-kernel; BSSH_TEST_KERNEL says which. It needs qemu, busybox and what whole.py runs. Three machines side by side take 45 s."""
+kernel; BSSH_TEST_KERNEL says which. It needs qemu, busybox and what whole.py runs. Three machines side by side take a minute and a half."""
 import concurrent.futures, glob, os, re, shutil, subprocess, sys, sysconfig, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
