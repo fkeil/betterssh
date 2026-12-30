@@ -14,6 +14,8 @@ blood = {**os.environ, "PATH": f"{os.environ['HOME']}/.blood/bin:{os.environ['PA
 me = subprocess.check_output(["id", "-un"], text=True).strip()
 dir = pathlib.Path(tempfile.mkdtemp(prefix="bssh-e2e-"))
 bssh, drive, hostile = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver"))
+# In the Windows VM: see client/windows/run.py.
+bssh = os.environ.get("BSSH_PROGRAM", bssh)
 look, names = str(dir / "look.so"), str(dir / "names.so")
 SFTP = next((p for p in ("/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server", "/usr/libexec/openssh/sftp-server") if os.path.exists(p)), "")
 SECRETS = ["right answer", "secret words", "another secret", "123456789012"]
@@ -257,6 +259,8 @@ class Net:
 
 def home_env(home, **more):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "USER", "LOGNAME", "LANG")}
+    if "FAR_PORT" in os.environ:
+        env |= {k: v for k, v in os.environ.items() if k.startswith("FAR_")} | {"FAR_DIR": str(dir)}
     return {**env, "HOME": str(home), "BSSH_TEST_HOME": str(home), "HISTFILE": "/dev/null", "TERM": "xterm-test", **more}
 
 

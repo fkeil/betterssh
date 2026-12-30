@@ -14,8 +14,10 @@ priv fn read_known(s: bssh.plan.Settings) -> Known needs { bssh.plan.Place, Say 
     let k = Known { all: hostfiles.KnownHosts.new(), files: [], host: match s.alias { .Some(a) => a.clone(), .None => s.host.clone() }, port: if s.alias is .Some(_) { 22 } else { s.port } }
     let files = s.user_known.clone()
     files.append_cloned(s.system_known)
-    for f in files {
-        match move bssh.plan.Place.read(f, false) {
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        // Every user of Windows may make a directory where the system's files are.
+        match move bssh.plan.Place.read(f, std.os.windows() && i >= s.user_known.len()) {
             .Bytes(text) => {
                 let bad = k.all.add(text) catch { e => fail wrong("$f: $e") }
                 k.files.push(f.clone())
@@ -61,7 +63,7 @@ fn Known.judge(k: Known, s: bssh.plan.Settings, key: keys.PublicKey, address: Op
 }
 
 /// Whether a person accepts the key.
-priv fn ask_about(mut w: Way, host: str, question: str, key: keys.PublicKey) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+priv fn ask_about(mut w: Way, host: str, question: str, key: keys.PublicKey) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let print = key.fingerprint() catch { e => fail wrong("internal error ($e)") }
     let prompt = "$question${w.asker(host)}${bssh.plan.REALLY}"
     while true {

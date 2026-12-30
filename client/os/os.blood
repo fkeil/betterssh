@@ -1,4 +1,4 @@
-/// The calls in `os.c`. A result below zero is one of the constants.
+/// The calls in `os.c` and `windows.c`. A result below zero is one of the constants.
 namespace bssh.os
 
 pub const AGAIN: i64 = -1
@@ -23,7 +23,8 @@ pub extern service Os {
     fn resized() -> i32 = "bssh_os_resized"
 
     fn uid() -> u32 = "bssh_os_uid"
-    /// The user's name (`what` 0) or home directory (1), from the system's list of users.
+    /// The user's name (`what` 0) or home directory (1), from the system's list of users. On Windows also where programs keep what is for all
+    /// users (2).
     fn account(what: i32, mut out: [u8]) -> i64 = "bssh_os_account"
     /// The path without links of a directory that belongs to this user and that nobody else may write to.
     fn own_directory(path: [u8], mut out: [u8]) -> i64 = "bssh_os_own_directory"
@@ -32,6 +33,9 @@ pub extern service Os {
     fn read_file(path: [u8], checked: i32, mut out: [u8]) -> i64 = "bssh_os_read_file"
     /// Adds a line to the end of a text file, and a line end before it if one is missing. `own` 1: as `checked` 2.
     fn append(path: [u8], line: [u8], own: i32) -> i64 = "bssh_os_append"
+
+    /// A file that is written to at its end, or -1.
+    fn open_log(path: [u8]) -> i32 = "bssh_os_open_log"
 
     fn is_terminal(fd: i32) -> i32 = "bssh_os_is_terminal"
     /// The terminal the user sits at, whatever stdin and stdout are.
@@ -69,6 +73,20 @@ pub extern service Os {
     /// Waits until a descriptor is ready, a signal came, or the time is over; `ms` below 0 waits for ever. `events` is replaced by
     /// what is ready. A descriptor whose events are 0 is left out. The time goes on while the computer sleeps.
     fn poll(fds: [i32], mut events: [i32], ms: i32) = "bssh_os_poll"
+    /// What was written has really gone out before the program ends.
+    fn finish() = "bssh_os_finish"
+
+    /// Starts a connection to `port` at an address, from the address `from` if there is one. Nobody waits. The socket can be written to when
+    /// that is over. Below zero: an errno with the sign changed; so do the next three.
+    fn connect(to: [u8], scope: u32, port: u16, from: [u8]) -> i32 = "bssh_os_connect"
+    /// How it went: 0 is good.
+    fn connected(fd: i32) -> i32 = "bssh_os_connected"
+    /// Listens there.
+    fn listen(at: [u8], scope: u32, port: u16) -> i32 = "bssh_os_listen"
+    /// The next connection that somebody made there. Never waits.
+    fn accept(fd: i32) -> i32 = "bssh_os_accept"
+    /// The ssh-agent at this path. [[INSECURE]]: it belongs to somebody else, and was told nothing.
+    fn agent(path: [u8]) -> i32 = "bssh_os_agent"
     /// For a socket that carries a connection: small pieces go out at once, and the system asks now and then whether the other
     /// computer is still there.
     fn tune(fd: i32) = "bssh_os_tune"

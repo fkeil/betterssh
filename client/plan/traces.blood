@@ -1,0 +1,105 @@
+/// What the programs on the server have changed in this terminal and not put back yet. When the connection dies for good they never will, and
+/// the user's own shell would get garbage at every move of the mouse. So bssh reads along, and changes nothing in what it passes on.
+namespace bssh.plan
+
+pub struct Traces {
+    /// Private modes (`CSI ? n h` and `l`) that are not as a terminal starts.
+    priv modes: Vec<u64> = []
+    /// What puts the rest back.
+    priv others: Vec<str> = []
+    /// How many times the keyboard was changed with `CSI > u`, on the usual screen and on the other one.
+    priv pushed: [u64; 2] = [0; 2]
+    priv at: Part = .Text
+    priv args: Vec<u8> = []
+}
+@derive(Copy, Eq)
+priv enum Part { Text, Escape, Control, Quoted, Letters, Skipped }
+
+/// Those that a terminal starts with. Of the others below none is on.
+priv fn is_usual(n: u64) -> bool { n is 7 | 25 }
+/// Keys and the screen; the other screen; the mouse, focus, pasting; reports of the size and the colours; the keys of a Windows console.
+priv fn is_watched(n: u64) -> bool { is_other_screen(n) || n is 1 | 5 | 6 | 7 | 9 | 25 | 1000 | 1002 | 1003 | 1004 | 1005 | 1006 | 1015 | 1016 | 2004 | 2031 | 2048 | 9001 }
+priv fn is_other_screen(n: u64) -> bool { n is 47 | 1047 | 1049 }
+priv const MARGINS: str = "\x1b[r"
+priv const MAX_ARGS: u64 = 256
+
+pub fn Traces.new() -> Traces { Traces {} }
+priv fn Traces.set(mut t: Traces, back: str, needed: bool) {
+    if t.others.contains(back) == needed { return }
+    if needed { t.others.push(back.clone()) } else { t.others.retain({ x => x != back }) }
+}
+priv fn Traces.elsewhere(t: Traces) -> u64 { if t.modes.any({ m => is_other_screen(m) }) { 1 } else { 0 } }
+
+/// This goes to the terminal.
+pub fn Traces.read(mut t: Traces, out: [u8]) {
+    let i: u64 = 0
+    while i < out.len() {
+        if t.at == .Text {
+            i = std.bytes.find_byte(out, i, out.len(), 0x1b)
+            if i < out.len() { t.at = .Escape; i += 1 }
+            continue
+        }
+        let c = out[i]
+        i += 1
+        if c == 0x1b { t.at = .Escape; continue }
+        if c == 0x18 || c == 0x1a { t.at = .Text; continue }
+        match t.at {
+            .Escape => {
+                t.at = match c {
+                    '[' => { t.args.clear(); .Control }
+                    ']' | 'P' | '_' | '^' | 'X' => .Quoted,
+                    '(' => .Letters,
+                    _ => if c >= ' ' && c < '0' { .Skipped } else { .Text }
+                }
+                if c == '=' || c == '>' { t.set("\x1b>", c == '=') }
+                if c == 'c' { t.modes.clear(); t.others.clear(); t.pushed = [0; 2] }
+            }
+            .Control => {
+                if c >= '@' && c < 0x7f { t.at = .Text; t.control(c) } else if c >= ' ' && c < '@' && t.args.len() < MAX_ARGS { t.args.push(c) }
+            }
+            .Quoted => { if c == 0x07 { t.at = .Text } }
+            .Letters => { t.at = .Text; t.set("\x1b(B", c != 'B') }
+            .Skipped => { t.at = .Text }
+            .Text => {}
+        }
+    }
+}
+/// `CSI args end`.
+priv fn Traces.control(mut t: Traces, end: u8) {
+    let args = std.text.from_utf8_lossy(t.args)
+    let first: u8 = if t.args.len() > 0 { t.args[0] } else { 0 }
+    let numbers: Vec<u64> = [whole(w, 65535) ?? 0 for w in std.text.split(std.text.trim_matches(args, "?<=>"), ";")]
+    if first == '?' && (end == 'h' || end == 'l') {
+        for n in numbers {
+            if !is_watched(n) { continue }
+            t.modes.retain({ x => x != n })
+            if (end == 'h') != is_usual(n) { t.modes.push(n) }
+        }
+    } else if end == 'u' && (first is '>' | '<' | '=') {
+        let here = t.elsewhere()
+        match first {
+            '>' => { t.pushed[here] += 1 }
+            '<' => { t.pushed[here] = t.pushed[here].saturating_sub(std.num.max(numbers[0], 1)) }
+            _ => t.set("\x1b[=0u", numbers[0] != 0),
+        }
+    } else if end == 'm' {
+        if first == '>' { if args == ">" || args.starts_with(">4") { t.set("\x1b[>4m", args.starts_with(">4;") && args != ">4;0") } }
+            else { t.set("\x1b[0m", !(args is "" | "0")) }
+    } else if end == 'r' && first != '?' { t.set(MARGINS, !(args is "" | ";")) }
+        else if end == 'q' && args.ends_with(" ") { t.set("\x1b[0 q", !(args is " " | "0 ")) }
+        else if end == 'p' && args == "!" { t.modes.retain({ x => !(x is 1 | 6 | 7 | 25) }); t.others.retain({ x => !(x == MARGINS || x is "\x1b>" | "\x1b[0m" | "\x1b(B") }) }
+}
+
+/// Puts all of it back. Nothing if there is nothing to do.
+pub fn Traces.undo(t: Traces) -> str {
+    // The end of a title or of something to copy may be missing. Then all that comes would belong to it.
+    let out = if t.at == .Text { "" } else { "\x18" }
+    let elsewhere = t.elsewhere()
+    // It moves the cursor. That of the usual screen comes back with the screen.
+    if t.others.contains(MARGINS) { out.push(if elsewhere == 1 { MARGINS } else { "\x1b7$MARGINS\x1b8" }) }
+    if elsewhere == 1 && t.pushed[1] > 0 { out.push("\x1b[<${t.pushed[1]}u") }
+    for n in t.modes { out.push("\x1b[?$n${if is_usual(n) { "h" } else { "l" }}") }
+    if t.pushed[0] > 0 { out.push("\x1b[<${t.pushed[0]}u") }
+    for x in t.others { if x != MARGINS { out.push(x) } }
+    out
+}

@@ -3,34 +3,46 @@
 | Platform | Blood target | Client | Server | State |
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
-| Windows x64 | `windows-x64` | v1 | v1 | All tests pass in the VM, except the four below |
-| Windows on Arm | `windows-arm64` | **v1, required** | not requested | Test programs build; not run on an Arm computer yet |
+| Windows x64 | `windows-x64` | v1 | v1 | The client works, tested in the VM. No server yet |
+| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. The first test programs ran on a real laptop; the client itself has not yet |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
 
-## Windows x64
+## The client on Windows
 
-Checked on 2026-12-30 in the Windows VM, with a static OpenSSL 3.5.10:
+One source for both processors. What it does differently from `ssh` there is in cli.md section 9.
 
-- The program that uses every package runs: key exchange, key files and host files.
-- The feasibility relay runs: one thread owns the Windows console (ConPTY) and wakes the socket loop.
-- Tests: `crypto` 17, `spike` 19, `keys` 9 and `hostfiles` 8 passed. Four are skipped:
-  - three in `keys`, which are written for Linux and macOS. The permission check of a key file does not exist
-    for Windows yet, so **bssh refuses every key file there**. It is needed before the client works.
-  - one in `hostfiles`, because it starts `ssh-keygen`. Microsoft's version 10.4 hangs when started with a hidden
-    console, even for `ssh-keygen -?`. Microsoft's `ssh` and our program do not.
+**Parts.** All calls to the system are in `client/os`: `sockets.c` for both kinds of system, `os.c` for Linux and macOS,
+`windows.c` for Windows. The check of who may use a file is in `keys/c/files.c`.
 
-To repeat it: `windows/openssl.ps1` once, then the parts of `windows/test.ps1`.
+- Threads own what cannot be waited for together with sockets: the console, standard input and output, and the agent's pipe. They
+  wake the loop through a socket.
+- The settings of the console are put back at every end, and so is what a remote program had switched on in the terminal and
+  could not switch off any more: mouse reports, bracketed paste, the alternate screen, a hidden cursor (`client/plan/traces.blood`,
+  on Linux too).
+- **Secrets in memory.** The pages with keys are locked (`VirtualLock`; the working set is raised first, because the usual one is too
+  small). Windows Error Reporting is told to leave the heap out of a crash report. That does not stop an administrator who
+  sets up full dumps of programs (`LocalDumps`) or of the whole computer, and hibernation writes all memory to the disk. Only disk
+  encryption helps against the last.
 
-**The client** (`client/`) compiles for `windows-x64` and `windows-arm64` in every test run, but does nothing useful there yet.
-Its calls to the operating system are all in `client/os/os.c`, and the Windows half of that file only answers "failed".
-Windows still needs:
+**For others.** `windows/release.sh` builds `out/bssh-windows-arm64.zip` and `out/bssh-windows-x86_64.zip` in the VM. It needs
+`BLOOD_CPU=generic`: otherwise the x64 program needs AVX2, and the Arm one needs ARMv8.1, which the oldest computers
+with Windows 11 for Arm may lack. The script stops if a program in the zip is for another processor, or a mixed one (ARM64EC). Microsoft's
+`vcruntime140.dll` for Arm is ARM64X: native ARM64 for our programs, with a second half for ARM64EC that is not used.
 
-- the console: raw input and output, its size, questions without echo, and putting it back. A console cannot be waited for
-  together with sockets, so one thread owns it and wakes the loop, as the feasibility relay does;
-- waiting, reading and writing for sockets, and for standard input and output that are files or pipes;
-- the agent: OpenSSH's named pipe `\\.\pipe\openssh-ssh-agent` in place of a socket file;
-- files: the check of who may write `config`, adding to `known_hosts` under a lock, and the key files' check in `keys`;
-- the user's name and home directory, and the end of the program by Ctrl-C or a closed window.
+**Tests**
+
+| What | How |
+| --- | --- |
+| Unit tests | `windows/test.ps1` in the VM |
+| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py` or `native.py` |
+| A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
+
+`run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of
+`against_openssh.py` and `native.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
+shell, the exact text of a screen that the console paints again, `LD_PRELOAD`.
+
+Microsoft's `ssh-keygen` and `ssh-add` 10.4 hang without a visible console, even for `ssh-keygen -?`. Microsoft's `ssh` and
+our program do not. The test that starts `ssh-keygen` is skipped on Windows for this reason.
 
 On macOS, check first whether `poll` works on `/dev/tty`: older versions did not support it.
 
@@ -42,15 +54,14 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   one Arm laptop on which version 0.0.22 passed the ABI checks and built Blood, but it is not part of their
   automatic tests, and 0.0.26 has no ready-made compiler for Windows on Arm. We build on another machine and
   must do the running tests ourselves.
-- **Checked on 2026-12-30:** on the x64 Windows VM, the program that uses every package and the ConPTY relay
-  build and link as native ARM64 programs, C shims and a static OpenSSL 3.5.10 included (`windows/test.ps1 arm`).
-  The `tui` library compiles for Arm as well; nothing that uses it was linked yet.
-- **First run:** copy `smoke.exe`, `relay.exe`, `vcruntime140.dll` (ARM64) and `windows/try.cmd` into one folder on
-  the Arm computer and start `try.cmd`.
+- **First run, 2026-12-30**, on a real laptop, with `windows/try.cmd`: both test programs ended with 0. So these work on a
+  real Arm computer: Blood's code, the C shims, the static OpenSSL 3.5.10 (records, hashes, key exchange, keys and host files), the
+  ConPTY, and a thread that owns it and wakes the socket loop.
+- **Next:** unpack `bssh-windows-arm64.zip` there, start `check.cmd`, send back `bssh-check.txt`, then log in to a server.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on
   x86's strong memory order.
 - **Every test run** also generates code for `windows-arm64`, so that a break shows at once.
-- **Release condition:** the client's tests pass on a real Windows on Arm computer. The x64 test VM is
-  meant to build the program; it cannot run it.
+- **Release condition:** `check.cmd` passes and a login works on a real Windows on Arm computer. The x64 test VM
+  builds the program; it cannot run it.

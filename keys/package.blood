@@ -8,5 +8,6 @@ Package {
     ffi: Ffi {
         symbols: ["bssh_file_*"]
         common: Link { c_sources: ["c/files.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+        windows: Link { libs: ["advapi32"] }
     }
 }

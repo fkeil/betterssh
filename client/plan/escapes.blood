@@ -46,8 +46,7 @@ pub fn escape_help(key: u8, detaches: bool) -> str {
     """
     Supported escape sequences:
      $k.   - terminate connection$more
-     $k^Z  - suspend bssh
-     $k?   - this message
+     ${if std.os.windows() { "" } else { "$k^Z  - suspend bssh\n " }}$k?   - this message
      $k$k   - send the escape character by typing it twice
     (Note that escapes are only recognized immediately after newline.)
     """

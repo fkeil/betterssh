@@ -95,7 +95,14 @@ pub fn Options.read_files(mut o: Options, file: Option<str>, host: str, local: L
     let user = Spot { host: host.clone(), personal: true, path: "${local.home}/.ssh/config" }
     let _ = read_file(mut o, mut user, true, local)?
     let system = Spot { host: host.clone(), personal: false, path: "${local.system}/ssh_config" }
-    let _ = read_file(mut o, mut system, false, local)?
+    // Every user of Windows may make a directory where this one is.
+    let _ = read_file(mut o, mut system, std.os.windows(), local)?
+}
+/// On Windows few people know how to change who may use a file.
+pub fn put_right(path: str, user: str) -> str {
+    if !std.os.windows() { return "" }
+    let file = std.text.replace(path, "/", "\\")
+    "\nIt must belong to you, SYSTEM or the Administrators, and nobody else may change it, or read a private key. These commands do that:\n  takeown /f \"$file\"\n  icacls \"$file\" /reset\n  icacls \"$file\" /inheritance:r /grant:r \"$user:F\""
 }
 
 priv const MAX_DEPTH: u64 = 16
@@ -106,10 +113,11 @@ priv fn read_file(mut o: Options, mut spot: Spot, checked: bool, local: Local) -
     let text: Vec<u8> = match move Place.read(spot.path, checked) {
         .Bytes(b) => b,
         .Missing => { return false }
-        .Insecure => fail wrong("Bad owner or permissions on ${spot.path}"),
+        .Insecure => fail wrong("Bad owner or permissions on ${spot.path}${put_right(spot.path, local.user)}"),
         .Unreadable => fail wrong("Can't read the config file ${spot.path}"),
     }
-    let at: u64 = 0
+    // Some editors on Windows start a file with a mark that says it is UTF-8.
+    let at: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
     while at < text.len() {
         let start = at
         let end = std.bytes.next_line(text, mut at)
@@ -323,7 +331,8 @@ priv fn include(mut o: Options, args: Vec<str>, mut spot: Spot, local: Local) ne
         if word.len() == 0 { fail wrong("$at: keyword include empty argument") }
         if word.starts_with("~") && !spot.personal { fail wrong("$at: bad include path $word.") }
         let path = expand(word, tokens(o, spot.host, local)?, local) catch { Wrong { text, .. } => fail wrong("$at: $text") }
-        if !path.starts_with("/") && !(std.os.windows() && path.contains(":")) {
+        if std.os.windows() { path = std.text.replace(path, "\\", "/") }
+        if !is_absolute(path) {
             path = if spot.personal { "${local.home}/.ssh/$path" } else { "${local.system}/$path" }
         }
         for found in Place.find(path) {

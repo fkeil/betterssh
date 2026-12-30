@@ -43,6 +43,7 @@ fn Person.say(p: Person, text: str) needs { bssh.os.Os } {
 /// The escape keys that mean the same everywhere.
 fn Person.serve(p: Person, k: bssh.plan.Press) needs { bssh.os.Os } {
     match k {
+        .Suspend if std.os.windows() => p.say("[Windows cannot suspend a program]"),
         .Suspend => { p.say("[suspend bssh]"); bssh.os.Os.suspend() }
         .Help => p.say(bssh.plan.escape_help(p.escape ?? 0, p.escapes.detaches)),
         .Missing(c) => p.say(bssh.plan.escape_missing(p.escape ?? 0, c)),
