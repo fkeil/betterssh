@@ -364,7 +364,7 @@ def after_an_attach():
     net.cut(closed=True)
     u = attach(home, port).expect("$ ")
     net.open()
-    has(t.send("x").end(255, 20), "does not let this client back into the session: it has ended, or another client has it", f"bssh sessions -p {net.port} {WHO}")
+    has(t.send("x").end(255, 20), "does not let this client back into the session: it has ended, another client has it, or it wants another login first", f"bssh sessions -p {net.port} {WHO}")
     u.send("exit 2\r").end(2)
 
 

@@ -74,7 +74,7 @@ fn run_native(listener: i32, move setup: Setup, move host: keys.PrivateKey) need
         banner: native.banner("0.1") ?? [], suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups: [crypto.Group.X25519, crypto.Group.X25519MlKem768],
         host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }],
     }
-    let enrolled = setup.factor == "on"
+    let enrolled = (setup.factor is "on" | "unsure")
     let v = Srv { enrolled, setup, config, host: move host, peers: Vec.new_linear<Peer>(), lives: Vec.new_linear<Life>(), ids: 0 }
     defer v.close()
     while true {
@@ -343,7 +343,7 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
         }
     }
 }
-/// Auth.md A10. `factor=on`: there is one, and its code is always 123456. Otherwise one can be set up, but the answer to the first code does not
+/// Auth.md A10. `factor=on`: there is one, and its code is always 123456. `unsure`: the same, and the server cannot say so. Otherwise one can be set up, but the answer to the first code does not
 /// come: `lost` (the connection is gone, and it counts), `gone` (the same, and it does not count, but only the first time) or `late` (it counts,
 /// and the server says that it cannot tell).
 fn Srv.on_factor(mut v: Srv, k: u64, m: native.SessionMsg, now: u64) needs { bssh.os.Os, crypto.Sys } {
@@ -352,6 +352,7 @@ fn Srv.on_factor(mut v: Srv, k: u64, m: native.SessionMsg, now: u64) needs { bss
     for c in codes { let _ = native.push_code(mut raw, c) }
     let all: native.SessionMsg = .MfaCodes { status: 0, codes: native.List { n: 2, raw } }
     let answer: native.SessionMsg = match m {
+        .MfaStatus if v.setup.factor == "unsure" => .MfaStatusReply { policy: 3, totp: false, recovery_left: 0, fresh: false },
         .MfaStatus => .MfaStatusReply { policy: 2, totp: v.enrolled, recovery_left: 2, fresh: v.enrolled },
         .MfaEnrolStart { .. } => .MfaEnrolChallenge { status: 0, seed: "12345678901234567890", digits: 6, period: 30, label: "me@test", issuer: "test" },
         .MfaNewRecovery => all,

@@ -434,6 +434,13 @@ def an_answer_gets_lost():
 
 
 @case
+def the_server_does_not_know():
+    port = with_port_file("factor-unsure", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized", "factor=unsure"])
+    for wish in ("status", "setup"):
+        Terminal(new_home([port]), "mfa", wish, "-p", port, WHO, env=TERM).expect(CODE).send("123456\r").expect("is not known now, try again later").end(1)
+
+
+@case
 def a_key_needs_a_new_code():
     """Status 9 at the registration of a key: a new login with a code, and then it goes on by itself."""
     port = with_port_file("factor-key", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized", "factor=on", "register=9,add", "flags=6"])

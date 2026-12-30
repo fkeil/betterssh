@@ -391,7 +391,7 @@ codes, once. Enter goes on; the name of a new file writes them there, for the us
 this, the shell begins, or the command runs.
 
 - The page is on the terminal's other screen, like that of a full-screen program, so nothing of it stays in the scrollback.
-- The QR code needs a terminal with UTF-8 and about 29 rows, or 40 together with the text. If there is no room for both, Enter changes between the two. If there is
+- The QR code needs a terminal with UTF-8 and about 25 rows, or 35 together with the text. If there is no room for both, Enter changes between the two. If there is
   no room for the QR code at all, bssh says so and shows the text.
 - bssh draws the QR code itself. The secret goes to no other program and no other computer.
 - If the server's answer to the first code is lost, bssh logs in again: that shows whether the new app counts. Then it gets new recovery codes, because the
@@ -401,7 +401,7 @@ this, the shell begins, or the command runs.
 
 | | |
 | --- | --- |
-| `status` | One line on stdout, such as `anna@web1: set up, 8 recovery codes left` |
+| `status` | One line on stdout, such as `anna@web1: set up, 8 recovery codes left`. If the server cannot say it now: a message and status 1 |
 | `setup` | Sets one up, or puts another app in the place of the one there is |
 | `codes` | Ten new recovery codes. The old ones are worth nothing then |
 | `remove` | Takes it away, after a question. Not where the server requires one |

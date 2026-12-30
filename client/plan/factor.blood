@@ -5,7 +5,7 @@ namespace bssh.plan
 /// What the server says about the account.
 @derive(Copy)
 pub struct Factor {
-    /// 0: nobody is asked for one here. 1: whoever has set one up. 2: everybody.
+    /// 0: nobody is asked for one here. 1: whoever has set one up. 2: everybody. 3: the server cannot say it now.
     pub policy: u8
     pub set_up: bool
     pub recovery_left: u8
@@ -15,6 +15,7 @@ pub struct Factor {
 /// In a few words, for `bssh mfa status` and any other place that has room for a line.
 pub fn Factor.words(f: Factor) -> str {
     if f.policy == 0 { return "not used on this server" }
+    if f.policy > 2 { return "not known now, try again later" }
     if !f.set_up { return if f.policy == 2 { "required, and not set up yet" } else { "not set up" } }
     "set up, ${match f.recovery_left { 0 => "no recovery codes", 1 => "1 recovery code", n => "$n recovery codes" }} left"
 }

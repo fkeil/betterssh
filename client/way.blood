@@ -112,7 +112,7 @@ fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys,
             // Nothing has begun yet.
             .SessionLost { untouched: true, .. } => { return .Some(.SessionLost { maybe_started: false, untouched: true }) }
             .SessionLost { .. } if w.returns && i == w.last() => { return .Some(.SessionLost { maybe_started: false, untouched: false }) }
-            .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not let this client back into the session: it has ended, or another client has it.${w.hint}"),
+            .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not let this client back into the session: it has ended, another client has it, or it wants another login first.${w.hint}"),
             other => if w.keep_for_aside(i, other) {} else if i == w.last() { return .Some(move other) } else { w.relay(i, other) },
         }
     }

@@ -6,6 +6,7 @@ test "the state in a few words" {
     assert Factor { policy: 1, set_up: false, recovery_left: 0, fresh: false }.words() == "not set up"
     assert Factor { policy: 2, set_up: false, recovery_left: 0, fresh: false }.words() == "required, and not set up yet"
     assert Factor { policy: 2, set_up: true, recovery_left: 10, fresh: true }.words() == "set up, 10 recovery codes left"
+    assert Factor { policy: 3, set_up: false, recovery_left: 0, fresh: false }.words() == "not known now, try again later"
     let one = Factor { policy: 1, set_up: true, recovery_left: 1, fresh: true }
     assert one.words() == "set up, 1 recovery code left" && one.runs_low()
 }
@@ -54,4 +55,13 @@ test "recovery codes are shown in groups, and can do nothing to the terminal" {
     let page = std.text.from_utf8_lossy(recovery_page(codes, "anna@web1", ""))
     assert page.contains("    ABCD-EFGH-IJKL    2345-67AB-CDEF\n    AB?[-2JCD\n") && !page.contains("\x1b")
     assert std.text.from_utf8_lossy(recovery_file(codes, "anna@web1")) == "Recovery codes for anna@web1. Each one works once.\n\nABCD-EFGH-IJKL\n2345-67AB-CDEF\nAB?[-2JCD\n"
+}
+
+test "why a server refuses a login" {
+    let (key, code) = (Given { key: true }, Given { key: true, code: true })
+    assert login_refused(0, key, "anna", "web1") == "" && login_refused(0, code, "anna", "web1").starts_with("web1 does not take that code")
+    // After a password nobody hears which of the two was wrong.
+    assert login_refused(0, Given { code: true }, "anna", "web1").contains("The password is wrong, or the code is")
+    assert login_refused(1, code, "anna", "web1").contains("bssh-server mfa unlock anna") && !login_refused(1, Given {}, "anna", "web1").contains("code")
+    assert login_refused(4, key, "anna", "web1").contains("bssh-server mfa ticket anna") && login_refused(4, code, "anna", "web1").contains("has expired")
 }
