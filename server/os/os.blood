@@ -49,10 +49,13 @@ pub extern service Os {
     fn shut(fd: i32, both: i32) = "bssh_os_shut"
     /// Events: 1 to read, 2 to write, 3 both, 0 to skip it. Afterwards what is ready. It ends early when a child does.
     fn poll(fds: [i32], mut events: [i32], ms: i64) -> i32 = "bssh_os_poll"
+    /// The same for one descriptor and one event: whether it is ready in time. It does not hear of children.
+    fn wait_for(fd: i32, what: i32, ms: i64) -> i32 = "bssh_os_wait_for"
     fn listen(address: [u8], port: u32) -> i32 = "bssh_os_listen"
     fn accept(s: i32) -> i32 = "bssh_os_accept"
     priv fn name(s: i32, own: i32, mut out: [u8]) -> i64 = "bssh_os_name"
-    fn dial(host: [u8], port: u32, skip: u32) -> i32 = "bssh_os_dial"
+    fn dial(address: [u8], port: u32) -> i32 = "bssh_os_dial"
+    priv fn addresses(host: [u8], mut out: [u8]) -> i64 = "bssh_os_addresses"
     fn is_connected(s: i32) -> i32 = "bssh_os_is_connected"
     priv fn reason(mut out: [u8]) -> i64 = "bssh_os_reason"
 
@@ -163,6 +166,12 @@ pub fn place(socket: i32, own: bool) -> Option<Place> needs { Os } {
     let .Ok(address) = try std.sys.IpAddr.parse_bytes(s[0..gap]) else { return .None }
     let port: Option<u64> = try std.text.parse_u64(std.text.from_utf8_lossy(s[gap + 1..]))
     .Some(Place { address, port: (port ?? 0).to_u16() })
+}
+/// The numeric addresses of a host, in the order in which they should be tried. This may take a minute and more.
+pub fn addresses(host: str) -> Vec<str> needs { Os } {
+    let out: [u8; 1024] = [0u8; 1024]
+    let n = Os.addresses(host, mut out)
+    split_zero(out[0..n.to_u64()])
 }
 pub fn reason() -> str needs { Os } {
     let out: [u8; 200] = [0u8; 200]

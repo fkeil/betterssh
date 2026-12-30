@@ -4,8 +4,8 @@
 namespace server.rules
 
 /// The largest message. A login request of the engine has at most 35000 bytes, a line of `authorized_keys` that may be used
-/// [[MAX_LINE]].
-pub const MAX_MESSAGE: u64 = 98304
+/// [[MAX_LINE]], and what PAM's modules say and set another 48 KiB. A channel takes 208 KiB.
+pub const MAX_MESSAGE: u64 = 163840
 pub const MAX_LINE: u64 = 65536
 
 pub struct Question { pub text: Vec<u8>, pub echo: bool }
@@ -59,6 +59,9 @@ pub enum Msg {
     /// Login process to session process: who it has to become before it looks at anything else.
     Become { user: str },
     Start { line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8> },
+    /// Session process to a process that looks up a name, and the numeric addresses that it found, in their order.
+    Find { host: str },
+    Found { addresses: Vec<str> },
 }
 
 /// How a connection's time without a login ended.
@@ -128,6 +131,8 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         }
         .Signed { id, input } => { b.push(22); b.push_u32_be(id); keys.push_string(mut b, input) }
         .Become { user } => { b.push(23); keys.push_string(mut b, user) }
+        .Find { host } => { b.push(24); keys.push_string(mut b, host) }
+        .Found { addresses } => { b.push(25); b.push_u32_be(addresses.len().to_u32()); for a in addresses { keys.push_string(mut b, a) } }
     }
     b
 }
@@ -211,6 +216,14 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         },
         22 => .Signed { id: number_at(b, mut at)?, input: bytes_at(b, mut at)? },
         23 => .Become { user: user_at(b, mut at)? },
+        24 => .Find { host: text_at(b, mut at, false)? },
+        25 => {
+            let n = number_at(b, mut at)?
+            if n > 32 { fail Bad.Message }
+            let addresses: Vec<str> = []
+            for i in 0u32..n { addresses.push(text_at(b, mut at, false)?) }
+            .Found { addresses }
+        }
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

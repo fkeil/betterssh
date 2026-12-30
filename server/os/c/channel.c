@@ -102,6 +102,13 @@ int32_t bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, i
     return r < 0 && errno != EINTR ? GONE : 0;
 }
 
+/* Waits until one descriptor can be read (1) or written (2). 1: it can, 0: not in time. Other than bssh_os_poll it hears of no
+   child, so it does not swallow the news of one either. */
+int32_t bssh_os_wait_for(int32_t fd, int32_t what, int64_t ms) {
+    struct pollfd p = {.fd = fd, .events = what == 1 ? POLLIN : POLLOUT};
+    return poll(&p, 1, ms > INT32_MAX ? INT32_MAX : (int)ms) > 0;
+}
+
 int32_t bssh_os_listen(const uint8_t *address, size_t an, uint32_t port) {
     char host[128], service[16];
     struct addrinfo hints = {.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE, .ai_socktype = SOCK_STREAM}, *a;
@@ -142,21 +149,33 @@ int64_t bssh_os_name(int32_t s, int32_t own, uint8_t *out, size_t n) {
     int r = snprintf((char *)out, n, "%s %s", host, port);
     return r > 0 && (size_t)r < n ? r : GONE;
 }
-/* Starts to connect to the address number `skip` of a host. -2: there is none, or it fails at once. -3: no such address at all. */
-int32_t bssh_os_dial(const uint8_t *host, size_t hn, uint32_t port, uint32_t skip) {
-    char h[1025], service[16];
-    struct addrinfo hints = {.ai_flags = AI_NUMERICSERV, .ai_socktype = SOCK_STREAM}, *all, *a;
-    snprintf(service, sizeof service, "%u", port);
-    if (!text(h, sizeof h, host, hn) || getaddrinfo(h, service, &hints, &all) != 0) return -3;
-    for (a = all; a && skip > 0; a = a->ai_next) skip--;
-    int s = -3;
-    if (a) {
-        s = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        if (s >= 0 && connect(s, a->ai_addr, a->ai_addrlen) != 0 && errno != EINPROGRESS) { close(s); s = GONE; }
-        else if (s >= 0) prompt(s);
-        else s = GONE;
+/* The addresses of a host as numbers, each with a zero byte behind it, as many as fit. This may take long. */
+int64_t bssh_os_addresses(const uint8_t *host, size_t hn, uint8_t *out, size_t n) {
+    char h[1025], one[INET6_ADDRSTRLEN + 32];
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *all;
+    size_t at = 0;
+    if (!text(h, sizeof h, host, hn) || getaddrinfo(h, NULL, &hints, &all) != 0) return 0;
+    for (struct addrinfo *a = all; a; a = a->ai_next) {
+        if (getnameinfo(a->ai_addr, a->ai_addrlen, one, sizeof one, NULL, 0, NI_NUMERICHOST) != 0) continue;
+        size_t l = strlen(one) + 1;
+        if (at + l > n) break;
+        memcpy(out + at, one, l);
+        at += l;
     }
     freeaddrinfo(all);
+    return (int64_t)at;
+}
+/* Starts to connect to a numeric address. -2: that fails at once. */
+int32_t bssh_os_dial(const uint8_t *address, size_t an, uint32_t port) {
+    char h[128], service[16];
+    struct addrinfo hints = {.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV, .ai_socktype = SOCK_STREAM}, *a;
+    snprintf(service, sizeof service, "%u", port);
+    if (!text(h, sizeof h, address, an) || getaddrinfo(h, service, &hints, &a) != 0) return GONE;
+    int s = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (s >= 0 && connect(s, a->ai_addr, a->ai_addrlen) != 0 && errno != EINPROGRESS) { close(s); s = GONE; }
+    freeaddrinfo(a);
+    if (s < 0) return GONE;
+    prompt(s);
     return s;
 }
 int32_t bssh_os_is_connected(int32_t s) {

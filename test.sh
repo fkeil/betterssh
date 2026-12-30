@@ -35,7 +35,7 @@ server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it 
     # Not out/bssh, which another job builds meanwhile.
     { blood build bssh.main -o out/bssh-for-server && server/tests/daily.py out/bssh-server --client out/bssh-for-server; } & all+=($!)
     server/tests/liar.py out/bssh-server & all+=($!)
-    server/tests/attack.py out/bssh-server cuts crowds files memory kills & all+=($!) # `strangers` waits 11 s for time limits
+    server/tests/attack.py out/bssh-server cuts crowds files waiting memory kills & all+=($!) # `strangers` waits 11 s for time limits
     for p in "${all[@]}"; do wait "$p" || bad=1; done
     [ "$bad" = 0 ] && echo "the server: all good"
 }

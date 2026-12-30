@@ -1,5 +1,5 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import os, pwd, re, subprocess, sys, threading, time
+import os, pwd, re, socket, subprocess, sys, threading, time
 import common
 from common import *
 import daily
@@ -220,6 +220,33 @@ def pam_sessions(s):
     check("every session is closed", eventually(lambda: open("/var/log/pam").read().count("open_session") == open("/var/log/pam").read().count("close_session"), 10), log)
 
 
+def names(s):
+    """A name server that never answers holds up nobody but whoever asked for the name."""
+    write("/etc/nsswitch.conf", "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n")
+    write("/etc/resolv.conf", "nameserver 127.0.0.1\noptions timeout:30 attempts:3\n")
+    deaf = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    deaf.bind(("127.0.0.1", 53))
+    p = subprocess.Popen(["ssh", *s.options("key"), "-p", str(s.port), "-L", "127.0.0.1:7001:nobody.test:80", "-L", "127.0.0.1:7002:localhost:%d" % s.port, "anna@127.0.0.1", "echo in; cat"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.readline()
+    began = time.monotonic()
+    c = socket.create_connection(("127.0.0.1", 7001))
+    check("the name server is asked", deaf.recv(512) != b"")
+    time.sleep(0.5)
+    p.stdin.write(b"x\n")
+    p.stdin.flush()
+    good = p.stdout.readline() == b"x\n"
+    other = socket.create_connection(("127.0.0.1", 7002))
+    good = good and other.recv(4) == b"SSH-"
+    check("the session goes on without the name", good and time.monotonic() - began < 5, time.monotonic() - began)
+    c.settimeout(30)
+    check("and gives up on it after 20 s", c.recv(1) == b"" and 19 < time.monotonic() - began < 23, time.monotonic() - began)
+    check("nobody looks for it any more", eventually(lambda: not s.role("=find")), s.processes())
+    other.close()
+    said = p.communicate(timeout=10)[1]
+    check("the client hears that there is no connection", b"open failed: connect failed" in said, said)
+
+
 def finds(pid, secret):
     """How often a process has it in its memory."""
     found = 0
@@ -348,7 +375,7 @@ def main():
     os.unlink("/home/ivan/.ssh/authorized_keys")
     os.symlink("/etc/shadow", "/home/ivan/.ssh/authorized_keys")
     s.start(root_with_groups)
-    for f in (secrets, passwords, keys_of_accounts, owners, pam_sessions):
+    for f in (secrets, passwords, keys_of_accounts, owners, pam_sessions, names):
         if not parts or f.__name__ in parts:
             began = time.monotonic()
             f(s)

@@ -71,9 +71,7 @@ priv fn wait_until(fd: i32, what: i32, until: u64) -> bool needs { server.os.Os 
     loop {
         let now = server.os.Os.ms()
         if now >= until { return false }
-        let ready: [i32; 1] = [what]
-        if server.os.Os.poll([fd], mut ready, (until - now).to_i64()) < 0 { return false }
-        if ready[0] != 0 { return true }
+        if server.os.Os.wait_for(fd, what, (until - now).to_i64()) == 1 { return true }
     }
 }
 /// False if the other side is gone, or does not read what it has got already.
@@ -116,6 +114,17 @@ pub fn Wire.push(w: Wire, mut c: ssh2.Conn) -> bool needs { server.os.Os } {
         c.sent(n.to_u64())
     }
     true
+}
+@derive(Copy)
+pub enum Next { Again, Done, Gone }
+/// After [[ssh2.Conn.next]] has nothing more: sends, and hands the engine the rest of what was read. `Again`: that may have made
+/// something possible, so ask it once more before waiting. It stops while its output is full, for example.
+pub fn Wire.go_on(mut w: Wire, mut c: ssh2.Conn) -> Next needs { server.os.Os, crypto.Sys } {
+    let before = c.output().len()
+    if !w.push(mut c) { return .Gone }
+    if c.output().len() < before { return .Again }
+    if w.at == w.end || c.is_deciding() { return .Done }
+    match w.pull(mut c) { -1 => .Gone, 0 => .Done, _ => .Again }
 }
 /// What the engine should be told about: more input only if there is a use for it.
 pub fn Wire.events(w: Wire, c: ssh2.Conn) -> i32 { (if w.at == w.end && !c.is_deciding() { 1 } else { 0 }) | (if c.output().len() > 0 { 2 } else { 0 }) }

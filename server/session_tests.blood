@@ -7,7 +7,7 @@ priv const HOST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1
 priv fn wires() -> (Wire, Wire) needs { server.os.Os } {
     let door = server.os.Os.listen("127.0.0.1", 0)
     let port = if server.os.place(door, true) is .Some(p) { p.port } else { 0 }
-    let near = server.os.Os.dial("127.0.0.1", port.to_u32(), 0)
+    let near = server.os.Os.dial("127.0.0.1", port.to_u32())
     let far: i32 = -1
     while far < 0 { far = server.os.Os.accept(door) }
     server.os.Os.close(door)
@@ -59,13 +59,15 @@ priv fn round(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) -
 
 /// What is tried on a connection with a terminal on one channel and `cat` on another.
 @derive(Copy, Eq)
-priv enum Course { Quiet, NewKeys, Closing }
+priv enum Course { Quiet, NewKeys, Closing, Behind, Full, Children, Reset }
 
 priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys } fails { ssh2.Error, keys.Error, server.rules.Mistake } {
+    // As the program does.
+    server.os.Os.begin()
     let host = keys.PrivateKey.parse(HOST_KEY, .None)?
     defer host.close()
     let (near, far) = wires()
-    let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: ssh2.Algorithms.standard() }, server.os.Os.ms())?
+    let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: ssh2.Algorithms.standard(), limits: ssh2.Limits { window: if course == .Full { 1 << 28 } else { ssh2.Limits {}.window } } }, server.os.Os.ms())?
     defer c.close()
     let limits = if course == .NewKeys { ssh2.Limits { rekey_ms: 30 } } else { ssh2.Limits {} }
     let s = ssh2.Conn.server(ssh2.ServerOptions { version: VERSION, host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(), methods: ssh2.Methods { password: true }, limits }, server.os.Os.ms())?
@@ -106,6 +108,10 @@ priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys } fails { s
         }
         .NewKeys => change_keys(mut x, mut s, mut c, mut near, ch, data, signer, host)?,
         .Closing => close_early(mut x, mut s, mut c, mut near)?,
+        .Behind => read_slowly(mut x, mut s, mut c, mut near)?,
+        .Full => fill_up(mut x, mut s, mut c, mut near)?,
+        .Children => lose_no_child(mut x, mut s, mut c, mut near)?,
+        .Reset => reset(mut x, mut s, mut c, mut near)?,
     }
     for t in x.tasks { t.stop() }
     server.os.close_all([near.fd, x.wire.fd, signer, its])
@@ -202,6 +208,123 @@ priv fn close_early(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: W
     server.os.Os.close(door)
 }
 
+/// A listening socket and its port.
+priv fn door() -> (i32, u16) needs { server.os.Os } {
+    let fd = server.os.Os.listen("127.0.0.1", 0)
+    (fd, if server.os.place(fd, true) is .Some(p) { p.port } else { 0 })
+}
+/// A forwarded connection: its channel and its other end.
+priv fn forwarded(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) -> (u32, i32) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let (at, port) = door()
+    let ch = c.open_tcp("127.0.0.1", port, "127.0.0.1", 1)?
+    let open = false
+    while !open { for e in round(mut x, mut s, mut c, mut w)? { if e is .Opened { .. } { open = true } } }
+    let fd: i32 = -1
+    while fd < 0 { fd = server.os.Os.accept(at) }
+    server.os.Os.close(at)
+    (ch, fd)
+}
+
+/// Whoever takes the data is always a little behind, so there is never a moment at which nothing waits.
+priv fn read_slowly(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let (ch, target) = forwarded(mut x, mut s, mut c, mut w)?
+    let data = Vec.filled<u8>(32768, 'x')
+    let b = Vec.filled<u8>(65536, 0)
+    let sent: u64 = 0
+    let most: u64 = 0
+    let waited = 0u32
+    while sent < 20000000 {
+        if c.room(ch) > 0 { sent += c.send_data(ch, false, data)? }
+        let _ = round(mut x, mut s, mut c, mut w)?
+        let .Some(i) = x.tasks.find_index({ t => t.ch == ch }) else { assert false; return }
+        most = std.num.max(most, x.tasks[i].input.len())
+        if x.tasks[i].input.len() - x.tasks[i].at > 100000 { waited += 1; let _ = server.os.Os.read(target, mut b) }
+    }
+    assert waited > 100
+    assert most < 1000000
+    server.os.Os.close(target)
+}
+
+/// The network takes nothing for a while, so the output fills up and the engine leaves the rest of its input for later. Once
+/// the network has taken everything nothing else happens that could remind the session of it.
+priv fn fill_up(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let ch = c.open_session()?
+    let ready = false
+    while !ready {
+        for e in round(mut x, mut s, mut c, mut w)? {
+            if e is .Opened { .. } { c.start_exec(ch, "cat /dev/zero; sleep 60")? }
+            if e is .Reply { .. } { ready = true }
+        }
+    }
+    let .Some(i) = x.tasks.find_index({ t => t.ch == ch }) else { assert false; return }
+    while s.output().len() < 200000 { assert turn(mut x, mut s, 0)? }
+    server.os.Os.close(x.tasks[i].fds[1])
+    x.tasks[i].fds[1] = -1
+    // Each gets a no, because something runs already.
+    let asked: u64 = 0
+    while asked < 5000 {
+        c.start_exec(ch, "x")?
+        asked += 1
+        if asked % 500 == 0 { assert w.push(mut c) && turn(mut x, mut s, 0)? }
+    }
+    while c.output().len() > 0 { assert w.push(mut c) && turn(mut x, mut s, 0)? }
+    for k in 0u64..20 { assert turn(mut x, mut s, 0)? }
+    let full = s.output().len()
+    assert full > 300000
+    let answers: u64 = 0
+    let idle = false
+    while answers < asked {
+        while w.pull(mut c) > 0 { while c.next()? is .Some(e) { if e is .Reply { .. } { answers += 1 } } }
+        // Once the session waits for something to happen it must have answered everything.
+        assert answers == asked || !idle
+        let began = server.os.Os.ms()
+        assert turn(mut x, mut s, 500)?
+        idle = server.os.Os.ms() >= began + 500
+    }
+}
+
+/// A program ends while a connection is still on its way.
+priv fn lose_no_child(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    // Nobody opens this door, so that it takes no more at some point.
+    let (at, port) = door()
+    let crowd: Vec<i32> = [server.os.Os.dial("127.0.0.1", port.to_u32()) for i in 0u32..200]
+    let _ = c.open_tcp("127.0.0.1", port, "127.0.0.1", 1)?
+    let ch = c.open_session()?
+    let ready = false
+    while !ready {
+        for e in round(mut x, mut s, mut c, mut w)? {
+            if e is .Opened { ch: n } { assert n == ch; c.start_exec(ch, "sleep 0.1; exit 3")? }
+            if e is .Reply { .. } { ready = true }
+        }
+    }
+    assert x.tasks.any({ t => t.dialing })
+    let _ = server.os.Os.wait_for(-1, 1, 400)
+    let began = server.os.Os.ms()
+    assert turn(mut x, mut s, 3000)?
+    assert server.os.Os.ms() < began + 2500 && x.tasks.any({ t => t.ended is .Some(_) })
+    server.os.close_all(crowd)
+    server.os.Os.close(at)
+}
+
+/// The other end of a forwarded connection is reset. The client sends once more, and then the channel is over.
+priv fn reset(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let (ch, target) = forwarded(mut x, mut s, mut c, mut w)?
+    let _ = c.send_data(ch, false, "never read")?
+    assert w.push(mut c) && turn(mut x, mut s, 100)?
+    let _ = server.os.Os.wait_for(target, 1, 1000)
+    server.os.Os.close(target)
+    let until = server.os.Os.ms() + 3000
+    let eof = false
+    let closed = false
+    while !closed && server.os.Os.ms() < until {
+        for e in round(mut x, mut s, mut c, mut w)? {
+            if e is .Eof { ch: n } { if n == ch { eof = true; let _ = c.send_data(ch, false, "more")? } }
+            if e is .Closed { ch: n } { if n == ch { closed = true } }
+        }
+    }
+    assert eof && closed
+}
+
 test "a session's data allocates nothing: to a program and back, with a terminal beside it" {
     provide { server.os.Os, crypto.Sys } { try_session(.Quiet)? }
 }
@@ -210,4 +333,16 @@ test "new keys at any time lose nothing and end nothing" {
 }
 test "what a client sent before it closed the channel still arrives" {
     provide { server.os.Os, crypto.Sys } { try_session(.Closing)? }
+}
+test "what waits for a slow reader does not grow without end" {
+    provide { server.os.Os, crypto.Sys } { try_session(.Behind)? }
+}
+test "after a full output the rest of the input is handled at once" {
+    provide { server.os.Os, crypto.Sys } { try_session(.Full)? }
+}
+test "the end of a program is not lost while a connection is on its way" {
+    provide { server.os.Os, crypto.Sys } { try_session(.Children)? }
+}
+test "a forwarded connection that was reset does not stay open" {
+    provide { server.os.Os, crypto.Sys } { try_session(.Reset)? }
 }

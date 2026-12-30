@@ -14,6 +14,7 @@ priv fn every_message() -> Vec<Msg> {
         .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true }, .Denied { why: "wrong key", known: true },
         .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77 }, .Ready, .Refused { text: "t\n", why: "w" },
         .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
+        .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] },
     ]
 }
 
@@ -28,9 +29,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 23
-    for i in 0u64..23 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([24u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 25
+    for i in 0u64..25 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([26u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 

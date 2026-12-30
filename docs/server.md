@@ -111,6 +111,7 @@ One program, which starts itself again for each role (auth.md A4.1). `ps` shows 
 | `=check`, one per question | root, then the account | Reads the account's key files and checks a signature. |
 | `=login`, one per login | root | PAM. Stays as the parent of the session and closes PAM's at its end. |
 | `=session`, one per login | the account | The connection from then on: programs, terminals, forwarding. |
+| `=find`, one per name | the account | Looks up the host name of a forwarded connection, because that may wait for the network. After 20 s the session gives up on it. |
 
 Without root all of them run as the one account, and are confined just the same.
 
@@ -133,6 +134,8 @@ Without root all of them run as the one account, and are confined just the same.
   keyboard-interactive, as long as `PasswordLogin` lets it in with a password.
 - A connection that ends sends a hang-up signal to its programs, also to those without a terminal. `nohup`, `setsid` and
   programs in the background of a shell that has ended behave as usual.
+- A client that sends more than 35 KB behind a login request, without waiting for the answer, is cut off when that request lets
+  it in. The protocol allows only more login requests there, which nobody needs then.
 - `~/.ssh/rc` and `/etc/ssh/sshrc` are not run. `utmp` and `lastlog` are left to PAM's modules.
 
 ## 6. Not there yet
