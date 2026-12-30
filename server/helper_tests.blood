@@ -83,3 +83,24 @@ test "the number of a process that has ended is forgotten" {
         server.os.close_all(fds)
     }
 }
+
+test "a session gets ten connections in ten seconds, and the next client may try again" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+        let fds: Vec<i32> = [a]
+        for i in 0u64..12 {
+            let net = h.connect(i.to_u32() + 1)
+            fds.push(net)
+            // As if that time had passed.
+            if i == 11 { h.lives[0].moves[0] = 0 }
+            assert h.asks(i, net, ask_for(1))
+            if i == 10 { assert next_parcel(net) == [6u8, 1, 0] && next_parcel(a) == [0u8] && h.links[i].id != 0; continue }
+            assert next_parcel(a).len() > 100 && h.say(0, a, step(native.Verdict.Good { index: 0 }.pack())) && next_parcel(a) == [5u8, 0]
+        }
+        assert h.over.len() == 11
+        h.bury(0)
+        server.os.close_all(fds)
+    }
+}

@@ -1996,6 +1996,7 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | Sessions per user (attached and detached) | 32, of which at most 8 created by any one restricted key (§8.8.5). A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
 | Detached sessions | §8.6, with the rule who gives way |
 | Resume handshakes in progress per session | 1. A newer accepted one aborts the older (§8.3). |
+| Resumes per session whose binder was right | 10 in 10 s; until then further ones get `Close(BUSY)` in clear and the client tries again. Only whoever has `resume_psk` can bring this about. |
 | `SessionList` requests | 1 per second per connection |
 | Forced attaches | 1 per second per session |
 | Local attach (§8.8.8) | 4 connections per uid, 16 unverified in total, hello within 2 s, 6 attaches per minute per session, 8 s write stall |

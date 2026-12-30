@@ -5,6 +5,10 @@ namespace server
 
 /// How long a client waits for an answer to its resume; after that it has given up (protocol.md 11.2).
 priv const TURN: u64 = 20000
+/// How many connections one session may get in how long (protocol.md 11.3). They no longer count as connections without a login, and
+/// the session, which is the account's, says itself which ones are good.
+priv const MOVES: u64 = 10
+priv const MOVES_IN: u64 = 10000
 
 struct Life {
     held: server.rules.Held
@@ -31,6 +35,8 @@ struct Life {
     asking: Option<u32> = .None
     /// Where the connection is that may take over now.
     coming: Option<(str, u32)> = .None
+    /// When it last got connections.
+    moves: Vec<u64> = []
     /// The id it will have, and the process that makes the last checks for that.
     next: [u8; 16] = [0u8; 16]
     pid: i32 = 0
@@ -159,12 +165,21 @@ fn Helper.look_up(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os,
     }
     let .Some(k) = found else { return h.decline(i) }
     if h.s.settings.resume_ms == 0 { return h.decline(i) }
+    h.lives[k].moves.retain { t => now < t + MOVES_IN }
+    if h.lives[k].moves.len() >= MOVES { return h.not_now(i) }
     h.links[i].life = h.lives[k].held.id
     if h.lives[k].asking is .Some(_) || h.lives[k].child >= 0 { h.links[i].step = .Turn; return true }
     if !tell(h.lives[k].steady, .Step { parcel: h.links[i].ask.clone() }) { return h.decline(i) }
     h.lives[k].asking = .Some(h.links[i].id)
     h.links[i].step = .Asked
     true
+}
+/// The client may try again later. The net process says so and ends by itself.
+fn Helper.not_now(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    h.links[i].step = .Request
+    h.links[i].life = 0
+    if h.links[i].late { return false }
+    tell_parcel(h.links[i].net, native.ResumeAnswer.Busy.pack())
 }
 /// No session: a login may follow on this connection.
 fn Helper.decline(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys } {
@@ -207,10 +222,7 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
         }
         .Repeated => {
             h.lives[k].asking = .None
-            // The net process says so to the client and ends by itself.
-            h.links[i].step = .Request
-            h.links[i].life = 0
-            if h.links[i].late || !tell_parcel(h.links[i].net, native.ResumeAnswer.Busy.pack()) { h.drop(i) }
+            if !h.not_now(i) { h.drop(i) }
         }
         .Good { .. } => {
             let .Some(asked) = opened(.Ask, h.links[i].ask) else { return false }
@@ -265,6 +277,7 @@ fn Helper.go_on(mut h: Helper, i: u64, k: u64, now: u64) -> bool needs { server.
     h.lives[k].asking = .None
     if !tell_with(h.lives[k].steady, m, [l.client, l.net]) { return false }
     h.lives[k].coming = .Some((h.links[i].address.clone(), h.links[i].port))
+    h.lives[k].moves.push(now)
     if !l.late { h.over.push(Over { id: h.links[i].id, how: .LoggedIn }) }
     h.links[i].let_go()
     h.next_turn(k, now)
