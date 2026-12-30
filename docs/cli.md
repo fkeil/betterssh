@@ -21,7 +21,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 | Known servers | `~/.ssh/known_hosts` and the system file (protocol.md 4.9). A server `ssh` knows gives no question. |
 | Home directory | that of the account, as in `ssh`, whatever `$HOME` says. For bssh's own tests `BSSH_TEST_HOME` names another one. It must belong to the user, and nobody else may write to it, or bssh does not start; for root it is ignored |
 | Host aliases | `~/.ssh/config`, then `/etc/ssh/ssh_config` (section 4) |
-| Keys | the ssh-agent, then `IdentityFile` or the usual files in the order of `ssh` (`~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`) |
+| Keys | the key that bssh made or saved for exactly this login, in a vault (section 11) or in `~/.ssh`, then the ssh-agent, then `IdentityFile` or the usual files in the order of `ssh` (`~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`) |
 | Port | 22, or what the config or `-p` says |
 
 - The server decides the rest: a bssh server gets the bssh protocol with resume, any other server ordinary SSH
@@ -187,6 +187,7 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
   the Windows client.
+- Vaults: `client/vault.py`, with servers of its own that behave like Infisical and Vaultwarden (platforms.md).
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
@@ -228,7 +229,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | `~` | `%USERPROFILE%`, so `%USERPROFILE%\.ssh\config`, `known_hosts` and the keys. `/` and `\` both work in paths |
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
-| Accounts never to ask about (section 11) | `%APPDATA%\bssh\no_key_offer` |
+| Accounts never to ask about (section 11), the registered vaults, and which login has its key in one | `%APPDATA%\bssh\no_key_offer`, `vaults.toml`, `hosts.toml` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
 | `TERM` | `xterm-256color`, unless the variable is set |
@@ -331,7 +332,29 @@ nobody to ask.
 **Which key.** If there are keys that fit, in files or in the agent, bssh lists them, and `new` makes another one. After a login with a
 password Enter takes the first of the list; after one with a key it means `new`, because one of them is there already.
 
-**A new key** is an Ed25519 key in OpenSSH's format, encrypted if there is a passphrase. Its file is `~/.ssh/id_ed25519_USER@HOST`, with `_PORT` at the
+**Into a vault.** If a vault is registered (`bssh vault add`, vaults.md section 7), a new key goes there instead of into a file, Enter means `new`, and bssh asks which one:
+
+```
+Use a key for anna@web1 from now on? (yes/no/never) [no] yes
+Where should it be kept?
+  1  the vault "lab" (Infisical, infisical.example.lan)
+  2  the vault "home" (Vaultwarden, vw.example.lan), your favourite
+  3  a file in ~/.ssh
+The number, or the name of a vault [home]:
+API client_secret of the vault "home":
+master password of the vault "home":
+The new key is in the vault "home", and came back from there as it was.
+Trying the key on a connection of its own.
+The key works. From now on web1 takes no password for anna any more, only the key in the vault "home". Take good care of it: without it only the administrator of
+web1 can let you in.
+```
+
+This key is never on the disk. It has no passphrase, because the vault encrypts it. bssh notes in `hosts.toml` where it is, for this user, host and port, and takes it from there at the next login. For other
+logins no vault is asked. The login of the vault comes from the keychain or is typed. If the vault cannot be reached, or does not have the key any more, bssh says so and goes on with the other
+keys and the password. If the vault does not take the new key, the server has heard nothing of it yet, and bssh asks again where to keep it. If the server does not take it, bssh takes it out of the vault
+again.
+
+**A new key in a file** is an Ed25519 key in OpenSSH's format, encrypted if there is a passphrase. Its file is `~/.ssh/id_ed25519_USER@HOST`, with `_PORT` at the
 end for another port than 22, and `.2` to `.9` if there is one already: no file is ever written over. Only the user may read it (0600; on Windows the user,
 SYSTEM and Administrators). bssh finds these files by their names, for the user, host and port they were made for, and offers them first. `ssh` does
 not, and needs `-i` or an `IdentityFile` line.
@@ -346,7 +369,7 @@ first. If bssh does not know the system, it changes nothing and shows the line a
 
 **The proof** is a second login that offers only this key, to a server with the same host key. If it works, the session goes on over that
 connection, and only then does bssh say that the password is closed, if it is. If it does not work, bssh takes the line off the server
-again, deletes the new key, says that the password works as before, and goes on with the first connection.
+again, deletes the new key, also in the vault, says that the password works as before, and goes on with the first connection.
 
 | What happens | What bssh does |
 | --- | --- |

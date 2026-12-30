@@ -187,7 +187,8 @@ priv fn test_vault(mut w: Way, p: vault.base.Profile) needs { bssh.os.Os, crypto
 priv fn remove_vault(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
     let v = read_vaults(me.own)?
     let p = find_vault(v, name)?
-    if !confirm(mut w, "Remove \"$name\" from bssh, and its login from the keychain? What is in the vault stays there, but bssh does not find it any more.")? { info("Everything is as it was."); return false }
+    let login = if p.login == .Keychain { ", and its login from the keychain" } else { "" }
+    if !confirm(mut w, "Remove \"$name\" from bssh$login? What is in the vault stays there, but bssh does not find it any more.")? { info("Everything is as it was."); return false }
     write_own(me.own, vault.base.VAULTS_FILE, read_vaults(me.own)?.without(name)?)?
     if p.login == .Keychain { drop_login(mut w, p)? }
     info("The vault \"$name\" is not registered any more.")

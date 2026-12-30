@@ -167,7 +167,7 @@ def a_vault_is_added():
         equal(run(home, "vault", "favourite", "work")[2], 0)
         has(settings(home, "vaults.toml"), 'favourite = "work"', "[vault.lab]", "[vault.work]")
         has(run(home, "vault", "list")[0], "\nwork *")
-        vault(home, "remove", "work").expect("(yes/no): ").send("no\r").expect("Everything is as it was").end(1)
+        equal("keychain" in vault(home, "remove", "work").expect("(yes/no): ").send("no\r").expect("Everything is as it was").end(1), False)
         vault(home, "remove", "work").expect("(yes/no): ").send("yes\r").end(0)
         equal(settings(home, "vaults.toml"), toml)
         has(run(home, "vault", "favourite", "work")[1], 'There is no vault with the name "work"')
@@ -672,7 +672,7 @@ def a_login_in_the_keychain():
         t = there("vault", "test", name).expect("in the keychain does not work any more")
         unlock(t, s, name).expect("Keep this login in the keychain?").expect("[yes] ").send("\r").expect("are fine").end(0)
         there("vault", "test", name).expect("are fine").end(0)
-        there("vault", "remove", name).expect("(yes/no): ").send("yes\r").expect("not registered any more").end(0)
+        there("vault", "remove", name).expect("and its login from the keychain?").expect("(yes/no): ").send("yes\r").expect("not registered any more").end(0)
         f = home / OWN / "vaults.toml"
         f.write_text(toml)
         t = there("vault", "test", name).expect("The keychain does not give the login")
