@@ -61,8 +61,16 @@ Which library does the encryption of the connection, and why, is in vaults.md se
 | Which certificates count | The list of the distribution | What Windows trusts | The list of OpenSSL. Not tried |
 | Keychain (`client/os/keychain.c`) | `libsecret-1.so.0` if it is there, over D-Bus. It is no dependency of a package | Credential Manager | None yet |
 | Locked memory (`crypto/c/vault.c`) | `mlock`, `MADV_DONTDUMP` | `VirtualLock` | `mlock` |
+| Keeper (`bssh-ksm`, `ksm/`) | `ksm/build.sh`, 5.2 MB, glibc 2.34 | `windows/helper.ps1`, x64 5.2 MB, Arm 4.6 MB, needs no other DLL | The same source. Not tried |
+| How bssh starts it (`client/os/`) | A socket pair, a session of its own, ends with bssh | Two pipes, a job object, no window | Like Linux, but it does not end with bssh by itself. Not tried |
 
-**Tests.** `client/vault.py` and `client/saved.py` start servers of their own on 127.0.0.1 (`client/vault_servers.py`), and for the keychain a `gnome-keyring` on a D-Bus of its own. It never touches the
+**Rust** is needed for `bssh-ksm` only, 1.88 or newer. `ksm/rust.sh` puts one into `.rust/` of the repository, `windows/rust.ps1` into the directory in `BSSH_RUST`, and neither touches a Rust that is there already.
+Without Rust, `release.sh` and `windows/release.ps1` make packages without Keeper and say so. The first build takes long on Windows, five to seven minutes for each processor in the VM, because of the C part of
+the library for TLS. `windows/release.sh` puts a Rust into `C:/bssh-rust` of the VM the first time.
+**Checked** on Windows x64 in the VM, 2026-12-31: `keeper.py`, `vault.py`, `saved.py` and `cockpit.py`. **Not checked:** the program for Arm was only built and has never been started; a configuration in the
+Credential Manager, which a login over the network does not have (below); nothing of this on macOS.
+
+**Tests.** `client/vault.py`, `client/saved.py` and `client/keeper.py` start servers of their own on 127.0.0.1 (`client/vault_servers.py`), and for the keychain a `gnome-keyring` on a D-Bus of its own. It never touches the
 keychain of whoever runs it: with `BSSH_TEST_HOME` bssh uses none, unless `BSSH_TEST_KEYCHAIN` names it. On Windows it runs through `run.py` like the others.
 The case with the Credential Manager is skipped there, because a login over the network has none (error 1312). To try it by hand, at the screen of a Windows computer: `bssh vault add`, answer yes to the question about the
 keychain, then `bssh vault test` must ask for nothing.

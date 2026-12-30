@@ -13,7 +13,7 @@ common = [v.passwords_and_api_keys, v.keys_go_into_a_vault, v.a_new_key_goes_int
 cases[:] = common
 HELPER = pathlib.Path(bssh).with_name("bssh-ksm")
 TOKEN = "One-time token, or a configuration in base64: "
-SHOWN = "Type yes when you have it, and it goes away from this screen: "
+SHOWN = "Type yes when you have it, and it goes away from this screen:"
 
 
 class Vault(Keeper):
@@ -239,9 +239,10 @@ def with_helper(name, text=None):
     """A bssh of its own, with this beside it."""
     d = dir / f"beside-{name}-{uuid4()}"
     d.mkdir()
-    shutil.copy(bssh, d / "bssh")
+    # Other programs make these files: whatever another thread starts at this moment would have a file of ours open for writing, and then nobody can start it ("Text file busy").
+    subprocess.run(["cp", bssh, d / "bssh"], check=True)
     if text is not None:
-        (d / "bssh-ksm").write_text(text)
+        subprocess.run(["tee", d / "bssh-ksm"], input=text.encode(), stdout=subprocess.DEVNULL, check=True)
         (d / "bssh-ksm").chmod(0o755)
     yield d / "bssh"
     shutil.rmtree(d)
@@ -536,7 +537,7 @@ def the_page_of_the_vaults():
     w.key("\x07").in_session().see("bssh: bssh vault scan").expect("  2  work").expect(": ").send("2\r").expect("For which login is it?").expect(": ").send("me@box1\r").expect("another one").expect(": ").send("\r")
     s.unlock(w.expect("The key: ssh-"), "office").expect("Name in the vault").expect(": ").send("\r").expect("came back from there as it was").expect("(yes/no): ").send("yes\r").expect("is deleted.")
     page.back_to_vaults(w).see("1 more host of the list has a key or a password in a vault.", "box1")
-    equal((len(v.kept(s)), (home / ".ssh/work").exists()), (1, False))
+    equal((len(v.kept(s)), is_there(home / ".ssh/work")), (1, False))
     w.key("\x12").in_session().see("bssh: bssh vault remove office").expect("(yes/no): ").send("yes\r")
     page.back_to_vaults(w).see("The vault office is not registered any more.")
     w.quit()
