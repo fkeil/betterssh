@@ -26,10 +26,11 @@ static struct sockaddr_in local(uint32_t port) {
     return a;
 }
 void drive_start(void) { signal(SIGPIPE, SIG_IGN); }
+/* A long queue: the test server also connects to itself, and with a full one it would wait for itself. */
 int32_t drive_listen(void) {
     struct sockaddr_in a = local(0);
     int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    return bind(s, (void *)&a, sizeof a) == 0 && listen(s, 8) == 0 ? s : -2;
+    return bind(s, (void *)&a, sizeof a) == 0 && listen(s, 500) == 0 ? s : -2;
 }
 int32_t drive_port(int32_t s) {
     struct sockaddr_in a;

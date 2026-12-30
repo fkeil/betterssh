@@ -866,25 +866,30 @@ def detach():
 @case
 def only_forwards_and_a_cut():
     """With -N there is a session only as long as something is open."""
-    for busy in (True, False):
+
+    def start(*args):
         net, own = Net(good), free_port()
-        p = begin(home_for(net.port), "-N", "-L", f"{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1")
-        wait_for(lambda: listens(own), "the listener")
-        if busy:
-            with socket.create_connection(("127.0.0.1", own)) as s:
-                time.sleep(0.3)
-                net.cut()
-                s.sendall(b"SSH-2.0-somebody\r\n")
-                has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
-            p.terminate()
-            equal(finish(p), (b"", "", 255))
-        else:
-            # The look whether it listens was a forwarded connection, too.
-            time.sleep(0.5)
-            net.cut()
-            out, err, code = finish(p)
-            equal((out, code), (b"", 255), err)
-            has(err, "was lost")
+        return begin(home_for(net.port), *args, "-N", "-L", f"127.0.0.1:{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1"), net, own
+
+    p, net, own = start()
+    wait_for(lambda: listens(own), "the listener")
+    with socket.create_connection(("127.0.0.1", own)) as s:
+        time.sleep(0.3)
+        net.cut()
+        s.sendall(b"SSH-2.0-somebody\r\n")
+        has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
+    p.terminate()
+    equal(finish(p), (b"", "", 255))
+
+    # Here a connection to see whether it listens would be something open.
+    p, net, own = start("-v")
+    while b"listening on" not in (line := p.stderr.readline()):
+        assert line, "no listener"
+    time.sleep(0.5)
+    net.cut()
+    out, err, code = finish(p)
+    equal((out, code), (b"", 255), err)
+    has(err, "Connection closed by")
 
 
 # --- jump hosts ---

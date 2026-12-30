@@ -225,9 +225,9 @@ class Net:
         """Ends all connections. `closed`: new ones do not come through either, until open()."""
         self.closed = closed
         self.cuts += 1
-        for link in self.links:
+        links, self.links = self.links, []  # The client may be back before the last one has ended.
+        for link in links:
             self.end(link)
-        self.links.clear()
 
     def end(self, link):
         for s in link["ends"]:
