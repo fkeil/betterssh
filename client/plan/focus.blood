@@ -154,7 +154,8 @@ pub fn keys_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
     let facts: Vec<Fact> = []
     way_out(a, mut facts)
     facts.push(gap())
-    facts.push(Fact { label: "Ctrl+] then", text: "", tone: .Dim })
+    // For keyboards where ] needs AltGr. The terminal sends the same for both, so nothing here can tell which was pressed.
+    facts.push(Fact { label: "Ctrl+] then", text: "also Ctrl+5, where ] is hard to reach", tone: .Dim })
     if a.keeps > 0 { facts.push(fact("  d", "leave the session running")) }
     facts.push(fact("  s", "the session: host, connection, second factor"))
     facts.push(fact("  ?", "these keys"))
@@ -168,6 +169,9 @@ pub fn keys_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
         facts.push(fact("  $t ?", "these, as a list"))
         facts.push(fact("  $t $t", "$t itself"))
     }
+    // bssh cannot see whether the terminal there holds its output, so it says what helps and not that it happened. bssh.exe asks for a
+    // terminal that never does.
+    if !std.os.windows() { facts.push(Fact { label: "Ctrl+Q", text: "lets the output go on, if Ctrl+S has stopped it", extra: true }) }
     let keys: Vec<(str, str, str)> = if a.keeps > 0 { [("d", "Leave it running", "Leave")] } else { [] }
     keys.push(("s", "Session", "Session"))
     keys.push(("Esc", "Back", "Back"))

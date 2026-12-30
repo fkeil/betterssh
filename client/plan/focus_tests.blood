@@ -49,6 +49,9 @@ test "Ctrl+] as terminals send it to programs that asked for more" {
     // With Caps Lock and Num Lock, with the kind of event, and with other keys of the same place.
     assert passed(["\x1b[93;69us", "\x1b[93;133u?", "\x1b[93;197ud", "\x1b[93;5:1us", "\x1b[93:125;5u?"], menu()) == "<Press.About><Press.Keys><Press.Leave><Press.About><Press.Keys>"
     assert passed(["\x1b[27;5;93~s"], menu()) == "<Press.About>"
+    // Ctrl+5 is the same key, also where the terminal says more than one byte for it. Shift+5 and Page Up are not.
+    assert passed(["\x1b[53;5ud", "\x1b[27;5;53~s", "\x1b[53;5:1u?"], menu()) == "<Press.Leave><Press.About><Press.Keys>"
+    for other in ["\x1b[53;2ud", "\x1b[5~d", "\x1b[5;5~d", "\x1b[53~d"] { assert passed([other], menu()) == other }
     // Held and let go say nothing; once more down is the key itself, as the terminal sent it.
     assert passed(["\x1b[93;5u", "\x1b[93;5:2u\x1b[93;5:3u", "d"], menu()) == "<Press.Leave>"
     assert passed(["\x1b[93;5u\x1b[93;5:3u\x1b[93;5u\x1b[93;5:3u"], menu()) == "\x1b[93;5u\x1b[93;5:3u"

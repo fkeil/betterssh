@@ -111,6 +111,8 @@ def keys():
     down = [
         ("Ctrl-Space", win32(17, 0, 1, 8) + win32(32, 0, 1, 8) + win32(32, 0, 0, 8) + win32(17, 0, 0), "\0"), ("Ctrl-C", win32(67, 3, 1, 8) + win32(67, 3, 0, 8), "\x03"),
         ("AltGr", win32(18, 0, 1, 9) + win32(81, 64, 1, 9) + win32(81, 64, 0, 9) + win32(18, 0, 0), "@"), ("Alt", win32(18, 0, 1, 2) + win32(88, 120, 1, 2) + win32(88, 120, 0, 2) + win32(18, 0, 0), "\x1bx"),
+        # Ctrl with the key that has ] on it, as the console says it, and Ctrl-5, which bssh.exe takes for the same.
+        ("Ctrl-]", win32(17, 0, 1, 8) + win32(221, 29, 1, 8) + win32(221, 29, 0, 8) + win32(17, 0, 0), "\x1d"), ("Ctrl-5", win32(17, 0, 1, 8) + win32(53, 0, 1, 8) + win32(53, 0, 0, 8) + win32(17, 0, 0), "\x1d"),
         ("an arrow", win32(38, 0, 1, 256) + win32(38, 0, 0, 256), "\x1b[A"), ("Backspace", win32(8, 8, 1) + win32(8, 8, 0), "\x7f"), ("Shift", win32(16, 0, 1, 16) + win32(65, 65, 1, 16) + win32(65, 65, 0, 16) + win32(16, 0, 0), "A"),
     ]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:

@@ -144,7 +144,7 @@ def the_two_pages():
     equal([x for x in ("Latency", "Jitter", "Key ") if x in w.screen.text()], [], "what nobody has measured")
     # The time goes on while it is open.
     w.until(lambda: re.search(r"Here for +[1-9]\d* s", w.screen.text()), "the seconds")
-    page(w.key("?"), "Keys", "Ctrl+] then", "  d               leave the session running", "  s               the session", "  Ctrl+]          Ctrl+] itself", "Enter then        as in ssh",
+    page(w.key("?"), "Keys", "Ctrl+] then       also Ctrl+5, where ] is hard to reach", *(() if WINDOWS else ("Ctrl+Q            lets the output go on, if Ctrl+S has stopped it",)), "  d               leave the session running", "  s               the session", "  Ctrl+]          Ctrl+] itself", "Enter then        as in ssh",
          "  ~ .             end the connection", "  ~ d             leave the session running", "  ~ ~             ~ itself", f"bssh attach {BOX} {name}", "s Session").shot("keys")
     # What the mouse says, an arrow and letters are not for the shell, and close nothing.
     w.key("\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<65;10;5M" + UP + "lx-l" + "\x1b[M !!")

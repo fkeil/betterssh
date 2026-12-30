@@ -33,13 +33,15 @@ pub fn Escapes.in_menu(e: Escapes) -> bool { e.holds > 0 }
 pub fn Escapes.leave_menu(mut e: Escapes) { e.holds = 0 }
 
 /// What a terminal sends for Ctrl+]. Programs can ask for more than the one byte: `CSI 93 ; 5 u` (the keyboard protocol of kitty) and
-/// `CSI 27 ; 5 ; 93 ~` (xterm's modifyOtherKeys).
+/// `CSI 27 ; 5 ; 93 ~` (xterm's modifyOtherKeys). Ctrl+5 is the same key since the VT220, for keyboards where `]` needs AltGr: terminals
+/// send the one byte for it, and 53 in place of 93 where a program asked for more.
 priv const MENU_KEY: u8 = 0x1d
 /// How many bytes at `at` are that key, and whether it went down there (1), is held (2) or came up (3). 0 bytes: it is something else.
 priv fn menu_key(typed: [u8], at: u64) -> (u64, u8) {
     if typed[at] == MENU_KEY { return (1, 1) }
-    if std.bytes.starts_with(typed[at..typed.len()], "\x1b[27;5;93~") { return (10, 1) }
-    if !std.bytes.starts_with(typed[at..typed.len()], "\x1b[93") { return (0, 0) }
+    let rest = typed[at..typed.len()]
+    if std.bytes.starts_with(rest, "\x1b[27;5;93~") || std.bytes.starts_with(rest, "\x1b[27;5;53~") { return (10, 1) }
+    if !std.bytes.starts_with(rest, "\x1b[93") && !std.bytes.starts_with(rest, "\x1b[53") { return (0, 0) }
     // `CSI 93 [: other keys] ; modifiers [: event] [; text] u`. Caps Lock (64) and Num Lock (128) are modifiers there, and change nothing.
     let i = at + 4
     let end = std.num.min(typed.len(), at + 16)

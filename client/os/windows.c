@@ -288,10 +288,17 @@ static BOOL edit_line(WCHAR c) {
     line_len = 0;
     return TRUE;
 }
+/* Ctrl-5 is Ctrl-] (29), as in xterm and the terminals after it: on keyboards where ] needs AltGr it is the one easy way to that code,
+   which bssh's own keys in a session begin with (docs/cli.md section 15). The console has no character for it. */
+static BOOL is_ctrl_5(const KEY_EVENT_RECORD *k) {
+    DWORD s = k->dwControlKeyState;
+    return k->wVirtualKeyCode == '5' && k->uChar.UnicodeChar == 0 && (s & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && !(s & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED | SHIFT_PRESSED));
+}
 /* What this record types. Alt with digits on the number pad gives its character when Alt is let go. */
 static BOOL types(const KEY_EVENT_RECORD *k) {
     if (!k->bKeyDown) return k->wVirtualKeyCode == VK_MENU && k->uChar.UnicodeChar != 0;
     if (k->uChar.UnicodeChar != 0) return TRUE;
+    if (raw && is_ctrl_5(k)) return TRUE;
     /* Ctrl-Space sends a 0. The console says that with the key that this keyboard has for it, which is mostly the 2. Other keys without a
        character are Shift and the like. */
     return raw && (k->wVirtualKeyCode == 0 || ((k->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && (k->wVirtualKeyCode == VK_SPACE || k->wVirtualKeyCode == LOBYTE(VkKeyScanW(0)))));
@@ -317,7 +324,7 @@ static DWORD WINAPI read_keys(void *arg) {
                 if (all[at].EventType == WINDOW_BUFFER_SIZE_EVENT) rouse();
                 if (all[at].EventType != KEY_EVENT || !types(k)) continue;
                 for (int i = k->wRepeatCount > 1 ? k->wRepeatCount : 1; i > 0; i--) {
-                    if (raw) add_text(k->uChar.UnicodeChar, add_raw);
+                    if (raw) add_text(is_ctrl_5(k) ? 29 : k->uChar.UnicodeChar, add_raw);
                     else if (edit_line(k->uChar.UnicodeChar)) { wanted = FALSE; break; }
                 }
             }

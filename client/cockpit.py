@@ -456,6 +456,18 @@ def a_host_whose_key_is_in_a_vault():
 
 
 @case
+def the_keys_of_the_list_stop_no_shell():
+    """A key of the list that is pressed a moment late, or by habit, lands in the shell of a session. After each of them the next command
+    still runs and is seen: Ctrl+G, Q, R, T, W, U, E, A, O and L. (Ctrl+S, which the list had for the sessions, stopped the output.)"""
+    port, _ = real_server()
+    w = Window(home_with(f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n", [port]), "box").prompt()
+    for n, key in enumerate("\x07\x11\x12\x14\x17\x15\x05\x01\x0f\x0c"):
+        # Ctrl+R begins a search in what was typed before, and Ctrl+G leaves it.
+        w.key(key + ("\x07" if key == "\x12" else "") + f"echo st''ill {n}\r").see(f"still {n}")
+    w.key("exit\r").end(0)
+
+
+@case
 def a_session_is_left_running_and_found_again():
     port, _ = real_server()
     home = home_with(f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\nHost old\n  HostName 127.0.0.1\n  Port {plain}\n  HostKeyAlias [127.0.0.1]:{plain}\n", [port, plain])
