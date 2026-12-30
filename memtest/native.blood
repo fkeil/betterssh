@@ -139,7 +139,7 @@ priv fn use_resumption(seed: u64) -> u64 needs { crypto.Sys, Probe } fails { cry
         state.push_bytes(native.encode_state(0))
         let finished = Vec.filled<u8>(6, 0)
         finished.push_bytes(native.encode_finished(native.MSG_CLIENT_FINISHED, native.NO_PSK))
-        if r.finish(t, state, finished)? { fail crypto.Error.Backend }
+        if r.finish(t, state, finished)? is .Some(_) { fail crypto.Error.Backend }
     }
     let _ = r.wipe()
     seen
@@ -190,4 +190,74 @@ priv fn use_session(seed: u64, how: u32) -> u64 needs { crypto.Sys, Probe } fail
     crypto.cleanse(mut b.got)
     if b.sessions[0].resumption.id() is .None || (how == 3 && Probe.copies() > 0) { fail crypto.Error.Backend }
     seen
+}
+
+/// A connection and its credentials on their way through three processes, and the handshake keys of a resume.
+/// `how` 0: all of it. 1: every receiver refuses, or gets only a part.
+@inline(never)
+priv fn use_handover(alg: crypto.Alg, seed: u64, how: u32) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let shared: [u8; 32] = [0u8; 32]
+    let th: [u8; 32] = [7u8; 32]
+    Probe.fresh(seed, mut shared)
+    learn_schedule(native.NO_PSK, shared, th)?
+    let hs = native.HandshakeSecrets.derive(native.NO_PSK, shared, th)?
+    defer hs.close()
+    crypto.cleanse(mut shared)
+
+    let k = native.Secret.zeros(2 * native.KEY_IV_LEN)
+    defer k.close()
+    let room = k.room()
+    hs.key_iv(.Client, mut room[0..native.KEY_IV_LEN])?
+    hs.key_iv(.Server, mut room[native.KEY_IV_LEN..])?
+    let flight = native.Flight { state: native.encode_state(0), finished: native.encode_finished(native.MSG_SERVER_FINISHED, native.NO_PSK) }
+    let keys = passed(.Keys, native.ResumeKeys { keys: k.bytes(), flight }.pack(), how)
+    defer keys.close()
+    if (keys.content() is .Some(_)) != (how == 0) { fail crypto.Error.Backend }
+
+    let app = native.AppSecrets.derive(hs, th)?
+    defer app.close()
+    let client = native.Link.new(.Client)
+    defer client.close()
+    client.open_up()
+    client.write_with(0, app.traffic(alg, .Client, true)?)
+    let link = native.Link.new(.Server)
+    errdefer link.close()
+    link.open_up()
+    link.read_with(.Open, app.traffic(alg, .Client, false)?)
+    link.write_with(0, app.traffic(alg, .Server, true)?)
+    let pair = app.pair(th)?
+    let grant = native.AuthSuccess { max_channels: 10, resume_timeout: 60, replay_buffer: 0, idle_timeout: 90, flags: 0, failed_logins: 0 }
+    let from_net = passed(.Login, native.Admitted.new(move link, move pair, grant, 0, native.session_id(th)).pack_login(0), how)
+    defer from_net.close()
+    let seen = Probe.copies()
+    let believed = grant
+    if how == 1 { believed.flags = 1 }
+    let got = native.session.open_login(from_net.content() ?? "", believed, 0)
+    let .Some(a) = move got else { return if how == 1 { seen } else { 0 } }
+
+    let s = native.session.ServerSession.new(move a, 0, 0)
+    let request = native.SessionMsg.Attach { handle: "0123456789abcdef", force: false, window: 1, cols: 1, rows: 1, xpixel: 0, ypixel: 0 }
+    let sent: Option<bool> = try client.put_session(0, request)
+    let room = s.room()
+    s.filled(std.slice.copy_bytes(mut room[0..client.output().len()], client.output()))
+    let asked = s.next(0) == .Some(.Session)
+    let from_session = passed(.Attach, s.hand_over(0), 0)
+    defer from_session.close()
+    let got = native.session.open_attach(from_session.content() ?? "", grant, 0)
+    let .Some(a) = move got else { return 0 }
+    a.close()
+    if sent == .Some(true) && asked { seen } else { 0 }
+}
+/// `how` 1: the channel ends before the last bytes.
+priv fn passed(kind: native.Parcel, move parcel: Option<native.Secret>, how: u32) -> native.Inbox needs { crypto.Sys } {
+    if how == 0 { return smoke.both.passed(kind, move parcel) }
+    let box = native.Inbox.new(kind)
+    if move parcel is .Some(p) {
+        for part in [p.bytes()[0..6], p.bytes()[6..p.bytes().len() - 1]] {
+            let room = box.room()
+            let _ = box.filled(std.slice.copy_bytes(mut room[0..part.len()], part))
+        }
+        p.close()
+    }
+    move box
 }

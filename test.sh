@@ -13,7 +13,7 @@ run() { local name=$1; shift; "$@" >"out/$name.log" 2>&1 & job[$name]=$!; }
 c_warnings() { # COMPILER
     local flags=(-std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only)
     "$1" "${flags[@]}" -Icrypto/c -Icrypto/vendor/compat -Icrypto/vendor/openssh crypto/c/*.c crypto/vendor/openssh/*.c &&
-        "$1" "${flags[@]}" keys/c/*.c memtest/probe.c ssh2drive/drive.c hostfiles/testdata/soft_key.c
+        "$1" "${flags[@]}" keys/c/*.c memtest/probe.c ssh2drive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c
 }
 memory() { # NAME MODE: looks for key material left in memory
     blood build memtest.main "$2" -o "out/memtest-$1" && wait_for_fixtures && MEMTEST_DIR=$keys "out/memtest-$1" &&
@@ -25,6 +25,7 @@ fixtures() {
 }
 wait_for_fixtures() { for _ in $(seq 300); do [ -e "$keys/.done" ] && return; sleep 0.1; done; echo "no test keys"; return 1; }
 smoke() { blood build smoke.main -o out/smoke && out/smoke; }
+apart() { blood build smoke.apart.main -o out/apart && out/apart; } # the server's processes, over socketpairs
 windows() { # ARCH: compiles, but does not link or run
     rm -rf "out/windows-$1" && mkdir "out/windows-$1" && blood build smoke.main --target "windows-$1" --emit ir -o "out/windows-$1/smoke.ll"
 }
@@ -36,13 +37,14 @@ run test-release blood test --release
 run memory-dev memory dev --dev
 run memory-release memory release --release
 run smoke smoke
+run apart apart
 run windows-x64 windows x64
 run windows-arm64 windows arm64
 run c-clang c_warnings clang
 run c-gcc c_warnings gcc
 
 failed=0
-for name in fixtures lint c-clang c-gcc smoke windows-x64 windows-arm64 test-dev test-release memory-dev memory-release; do
+for name in fixtures lint c-clang c-gcc smoke apart windows-x64 windows-arm64 test-dev test-release memory-dev memory-release; do
     if wait "${job[$name]}"; then
         echo "ok   $name: $(tail -n 1 "out/$name.log")"
     else

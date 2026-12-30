@@ -1,0 +1,226 @@
+namespace native
+
+/// Content of a parcel after a way that cut it into pieces of `step` bytes.
+priv fn arrive(kind: Parcel, b: [u8], step: u64) -> Option<Vec<u8>> needs { crypto.Sys } {
+    let box = Inbox.new(kind)
+    defer box.close()
+    let at: u64 = 0
+    while at < b.len() {
+        let room = box.room()
+        let n = std.num.min(std.num.min(room.len(), step), b.len() - at)
+        if n == 0 { return .None }
+        let _ = std.slice.copy_bytes(mut room[0..n], b[at..at + n])
+        if !box.filled(n) { return .None }
+        at += n
+    }
+    .Some(box.content()?.to_vec())
+}
+
+priv const KINDS: [Parcel; 10] = [.Ask, .Verdict, .Decision, .Answer, .Hello, .Keys, .Last, .NewId, .Recheck, .Result]
+
+/// Decodes the content and packs it again.
+priv fn again(kind: Parcel, b: [u8], group: crypto.Group) -> Option<Secret> needs { crypto.Sys } {
+    match kind {
+        .Ask => ResumeAsk.unpack(b)?.pack(),
+        .Verdict => Verdict.unpack(b)?.pack(),
+        .Decision => Decision.unpack(b)?.pack(),
+        .Answer => ResumeAnswer.unpack(b, group)?.pack(),
+        .Hello => pack_hello(unpack_hello(b, group)?),
+        .Keys => ResumeKeys.unpack(b)?.pack(),
+        .Last => LastFrames.unpack(b)?.pack(),
+        .NewId => pack_id(unpack_id(b)?),
+        .Recheck | .Result => pack_flag(kind, unpack_flag(b)?),
+        .Login | .Attach => .None,
+    }
+}
+
+priv struct Packed { kind: Parcel, group: crypto.Group, b: Vec<u8> }
+priv fn add(mut v: Vec<Packed>, kind: Parcel, group: crypto.Group, move parcel: Option<Secret>) needs { crypto.Sys } {
+    let .Some(p) = move parcel else { assert false; return }
+    v.push(Packed { kind, group, b: p.bytes().to_vec() })
+    p.close()
+}
+priv fn parcels() -> Vec<Packed> needs { crypto.Sys } {
+    let v: Vec<Packed> = Vec.new<Packed>()
+    let share = Vec.filled<u8>(1216, 5)
+    for group in [crypto.Group.X25519, .X25519MlKem768] {
+        for n in [1u8, 2] {
+            let hello = Vec.filled<u8>(HEADER_LEN + 40 + n.to_u64() * 52, 7)
+            let a = ResumeAsk { banner: "SSH-2.0-x\r\n", hello, n, group, share: share.view_of()[0..group.client_share_len()], alg: if n == 1 { .Aes256Gcm } else { .ChaCha20Poly1305 } }
+            add(mut v, .Ask, group, a.pack())
+        }
+        for a in [ResumeAnswer.Declined, .Busy, .Accepted { index: 1, share: share.view_of()[0..group.server_share_len()] }] { add(mut v, .Answer, group, a.pack()) }
+        let hello = handshake_header(false, 45 + group.server_share_len()).to_vec()
+        hello.push_bytes(share.view_of()[0..45 + group.server_share_len()])
+        add(mut v, .Hello, group, pack_hello(hello))
+    }
+    for x in [Verdict.Unknown, .Repeated, .Good { index: 0 }, .Good { index: 1 }] { add(mut v, .Verdict, .X25519, x.pack()) }
+    for x in [Decision.GoOn, .OptionsChanged, .TooOld] { add(mut v, .Decision, .X25519, x.pack()) }
+    for yes in [true, false] { add(mut v, .Recheck, .X25519, pack_flag(.Recheck, yes)); add(mut v, .Result, .X25519, pack_flag(.Result, yes)) }
+    add(mut v, .NewId, .X25519, pack_id([9u8; 16]))
+    let flight = Flight { state: encode_state(3), finished: encode_finished(MSG_SERVER_FINISHED, [8u8; 32]) }
+    add(mut v, .Keys, .X25519, ResumeKeys { keys: share.view_of()[0..88], flight }.pack())
+    let state = handshake_header(true, STATE_LEN).to_vec()
+    state.push_bytes(encode_state(3))
+    let finished = handshake_header(true, FINISHED_LEN).to_vec()
+    finished.push_bytes(encode_finished(MSG_CLIENT_FINISHED, [8u8; 32]))
+    add(mut v, .Last, .X25519, LastFrames { state, finished, round_trip: 70 }.pack())
+    move v
+}
+
+test "parcels: sizes, there and back in pieces, nothing shorter or longer, no other kind or version" {
+    provide { crypto.Sys } {
+        let all = parcels()
+        for p in all {
+            let want: [u64; 2] = match p.kind {
+                .Ask => [14 + 11 + 98 + p.group.client_share_len(), 14 + 11 + 150 + p.group.client_share_len()], .Verdict => [8, 8],
+                .Answer => [8, 8 + p.group.server_share_len()], .Hello => [51 + 6 + p.group.server_share_len(), 0], .Keys => [136, 136], .Last => [64, 64],
+                .NewId => [22, 22], _ => [7, 7],
+            }
+            assert p.b.len() == want[0] || p.b.len() == want[1]
+            for step in [1u64, 5, 7, 5000] {
+                let got = arrive(p.kind, p.b, step) ?? Vec.new<u8>()
+                assert std.bytes.eq(got, p.b.view_of()[PARCEL_HEADER..])
+            }
+            let content = p.b.view_of()[PARCEL_HEADER..]
+            let .Some(back) = again(p.kind, content, p.group) else { assert false; return }
+            assert std.bytes.eq(back.bytes(), p.b)
+            back.close()
+            for n in 0..content.len() {
+                let short = again(p.kind, content[0..n], p.group)
+                if move short is .Some(s) { s.close(); assert false }
+                assert arrive(p.kind, p.b.view_of()[0..n], 5000) is .None
+            }
+            let longer = content.to_vec()
+            longer.push(0)
+            let long = again(p.kind, longer, p.group)
+            if move long is .Some(s) { s.close(); assert false }
+            for other in KINDS { assert (arrive(other, p.b, 5000) is .Some(_)) == (other == p.kind) }
+            let newer = p.b.clone()
+            newer[0] = 2
+            assert arrive(p.kind, newer, 5000) is .None
+        }
+    }
+}
+
+test "inbox: a length beyond the limits is refused before anything is reserved, and no byte behind a parcel is read" {
+    provide { crypto.Sys } {
+        for kind in [Parcel.Login, .Attach, .Ask, .Verdict, .Decision, .Answer, .Hello, .Keys, .Last, .NewId, .Recheck, .Result] {
+            let (min, max) = sizes(kind)
+            for (len, good) in [(min, true), (max, true), (min - 1, false), (max + 1, false), (0xFFFF_FFFF, false)] {
+                let box = Inbox.new(kind)
+                defer box.close()
+                let head: [u8; 6] = [1, number(kind), (len >> 24).to_u8(), (len >> 16).to_u8(), (len >> 8).to_u8(), len.to_u8()]
+                let room = box.room()
+                assert room.len() == 6
+                let _ = std.slice.copy_bytes(mut room[0..], head)
+                assert box.filled(6) == good
+                assert box.room().len() == (if good { len } else { 0 })
+                assert box.content() is .None
+                assert box.filled(5) == good
+                assert box.filled(0xFFFF_FFFF) == good && box.room().len() == 0 && (box.content() is .Some(_)) == good
+            }
+        }
+    }
+}
+
+test "parcels: what a sender must not say is not packed" {
+    provide { crypto.Sys } {
+        let state = handshake_header(true, STATE_LEN).to_vec()
+        state.push_bytes(encode_state(3))
+        let finished = handshake_header(true, FINISHED_LEN).to_vec()
+        finished.push_bytes(encode_finished(MSG_CLIENT_FINISHED, [8u8; 32]))
+        let server = handshake_header(true, FINISHED_LEN).to_vec()
+        server.push_bytes(encode_finished(MSG_SERVER_FINISHED, [8u8; 32]))
+        let hello = Vec.filled<u8>(3000, 1)
+        let flight = Flight { state: encode_state(3), finished: encode_finished(MSG_SERVER_FINISHED, [8u8; 32]) }
+        let ask = ResumeAsk { banner: "b", hello: hello.view_of()[0..200], n: 1, group: .X25519, share: hello.view_of()[0..32], alg: .Aes256Gcm }
+        let (none, many, big, thin) = (ask, ask, ask, ask)
+        none.n = 0
+        many.n = 3
+        big.hello = hello
+        thin.share = hello.view_of()[0..31]
+        for p in 0..11u32 {
+            let made: Option<Secret> = match p {
+                0 => LastFrames { state: finished, finished, round_trip: 0 }.pack(),
+                1 => LastFrames { state, finished: state, round_trip: 0 }.pack(),
+                2 => LastFrames { state, finished: server, round_trip: 0 }.pack(),
+                3 => pack_hello("short"),
+                4 => ResumeKeys { keys: "short", flight }.pack(),
+                5 => pack_flag(.Decision, true),
+                6 => none.pack(),
+                7 => many.pack(),
+                8 => big.pack(),
+                9 => thin.pack(),
+                _ => ResumeAnswer.Accepted { index: 0, share: hello }.pack(),
+            }
+            if move made is .Some(s) { s.close(); assert false }
+        }
+        // A round trip that a slow net process measured is cut to the longest there can be.
+        let last = LastFrames { state, finished, round_trip: 90_000 }.pack()
+        let .Some(last) = move last else { assert false; return }
+        defer last.close()
+        assert LastFrames.unpack(last.bytes()[PARCEL_HEADER..]) is .Some(l) && l.round_trip == FINISHED_LIMIT
+    }
+}
+
+test "parcels: what looks right in size but is not what the step is about" {
+    provide { crypto.Sys } {
+        for p in parcels() {
+            let c = p.b.view_of()[PARCEL_HEADER..].to_vec()
+            match p.kind {
+                // Every byte of the frame's header.
+                .Hello => for i in 0..HEADER_LEN { let d = c.clone(); d[i] = d[i] ^ 4; assert unpack_hello(d, p.group) is .None },
+                // Both headers and both message types.
+                .Last => for i in [0u64, 1, 2, 3, 4, 5, 6, 15, 16, 17, 18, 19, 20, 21] { let d = c.clone(); d[i] = d[i] ^ 4; assert LastFrames.unpack(d) is .None },
+                .Keys => for i in [88u64, 97] { let d = c.clone(); d[i] = d[i] ^ 4; assert ResumeKeys.unpack(d) is .None },
+                // No identity, three, more than the hello has room for; a banner that takes the rest; the other group.
+                .Ask => for (i, x) in [(4u64, 0u8), (4, 3), (4, 255), (5, 255), (5, 0), (2, 0x11), (3, 0xEC), (1, 0)] { let d = c.clone(); d[i] = x; assert ResumeAsk.unpack(d) is .None || c[i] == x },
+                _ => (),
+            }
+        }
+        // Two identities in a hello that has room for one.
+        let short = Vec.filled<u8>(HEADER_LEN + 90, 7)
+        let a = ResumeAsk { banner: "b", hello: short, n: 1, group: .X25519, share: short.view_of()[0..32], alg: .Aes256Gcm }
+        let p = a.pack()
+        let .Some(p) = move p else { assert false; return }
+        defer p.close()
+        let c = p.bytes()[PARCEL_HEADER..].to_vec()
+        assert ResumeAsk.unpack(c) is .Some(_)
+        c[4] = 2
+        assert ResumeAsk.unpack(c) is .None
+    }
+}
+
+@tag("fuzz")
+test "damaged parcels never trap, and what is accepted is packed back unchanged" (seed: u64) {
+    provide { crypto.Sys } {
+        let rng = std.rand.seeded(seed)
+        for p in parcels() {
+            for _ in 0..300u32 {
+                let b = p.b.clone()
+                for _ in 0..1 + rng.below(3) {
+                    if b.len() == 0 { break }
+                    // Mostly where the fields are.
+                    let i = rng.below(if rng.below(2) == 0 { std.num.min(b.len(), 40) } else { b.len() })
+                    match rng.below(5) {
+                        0 => b[i] = rng.next().to_u8(),
+                        1 => b[i] = b[i] ^ (1u8 << rng.below(8).to_u8()),
+                        2 => b.truncate(i),
+                        3 => b.push(rng.next().to_u8()),
+                        _ => b[i] = [0u8, 1, 0x7F, 0xFF][rng.below(4)],
+                    }
+                }
+                let _ = arrive(p.kind, b, 1 + rng.below(3000))
+                if b.len() < PARCEL_HEADER { continue }
+                for kind in KINDS {
+                    let back = again(kind, b.view_of()[PARCEL_HEADER..], p.group)
+                    if move back is .Some(s) {
+                        assert std.bytes.eq(s.bytes()[PARCEL_HEADER..], b.view_of()[PARCEL_HEADER..])
+                        s.close()
+                    }
+                }
+            }
+        }
+    }
+}

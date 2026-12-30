@@ -93,7 +93,7 @@ priv enum Asked {
     Methods,
     /// Success, failure or a prompt.
     Verdict,
-    /// Prompts wait for this many answers.
+    /// A prompt waits for this many answers, perhaps none.
     Dialog { n: u8 },
 }
 
@@ -519,7 +519,7 @@ priv fn Client.frame(mut c: Client, now: u64, f: Frame) -> Option<ClientEvent> n
             if !m.answers(c.asked) { fail .Protocol }
             match m {
                 .Success { grant } => c.logged_in(now, grant),
-                .Prompt { n, .. } => { c.not_yet(); if n > 0 { c.asked = .Dialog { n } } }
+                .Prompt { n, .. } => { c.not_yet(); c.asked = .Dialog { n } }
                 .Failure { .. } => { c.not_yet(); c.asked = .Nothing }
                 _ => c.asked = .Nothing,
             }
@@ -619,9 +619,8 @@ pub fn Client.send_auth(mut c: Client, now: u64, m: AuthMsg) -> bool needs { cry
             if !sent { return false }
             c.asked = next
             if m is .Methods { c.methods_asked = true }
-            // Not behind a password, though section 5.2 allows it: a prompt without questions may follow one, and
-            // then the server cannot tell frames from before it from later ones.
-            c.early = next == .Verdict && m is .Request { .. }
+            // Not behind an answer: auth.md section A3.4 allows it only behind a signature or a password.
+            c.early = next == .Verdict && !(m is .Answer { .. })
             true
         }
         .Err(e) => { c.fail_with(now, e.code()); false }

@@ -61,7 +61,7 @@ priv fn Duo.serve(mut d: Duo) -> Option<ServerEvent> needs { crypto.Sys } {
 }
 
 @derive(Copy, Eq, Show)
-priv enum At { ServerHello, HostKey, Login, Dialog, Informed, Ready, EnrolOnly, Select, Open, Resumed }
+priv enum At { ServerHello, HostKey, Login, Dialog, Notice, Ready, EnrolOnly, Select, Open, Resumed }
 
 /// A pair in which the handshake is complete and, from `Dialog` on, a login is under way.
 priv fn Duo.at(at: At) -> Duo needs { crypto.Sys } fails { keys.Error } {
@@ -81,8 +81,8 @@ priv fn Duo.at(at: At) -> Duo needs { crypto.Sys } fails { keys.Error } {
     let ask = AuthRequest { user: "me", sig_alg: "alg", pubkey: "key", signature: .Some("sig") }
     assert d.c.send_auth(0, .Request { ask })
     assert d.serve() == .Some(.Auth)
-    let n: u8 = if at == .Dialog { 2 } else { 0 }
-    if at is .Dialog | .Informed {
+    if at is .Dialog | .Notice {
+        let n: u8 = if at == .Dialog { 2 } else { 0 }
         assert d.s.reply(0, .Prompt { text: "", n, prompts: [Prompt.blank(); 4] })
         d.down()
         assert d.c.next(0) == .Some(.Auth)
@@ -191,6 +191,23 @@ test "server, waiting for ClientFinished: everything else closes the connection 
     }
 }
 
+test "server: an index that was not offered or a key share of the wrong size from a session process ends it" {
+    provide { crypto.Sys } {
+        let long = Vec.filled<u8>(1120, 9)
+        for (index, len, good) in [(0u8, 32u64, true), (1, 32, true), (2, 32, false), (NO_INDEX, 32, false), (0, 31, false), (0, 0, false), (0, 1120, false)] {
+            let d = Duo.new(.Native)?
+            defer d.close()
+            let l = Link.new(.Client)
+            defer l.close()
+            l.put(0, .Handshake, 0, hello_bytes())?
+            assert hand_over(mut d.s, d.config, mut l) == .Some(.Resume)
+            d.s.wrote(d.s.output().len())
+            assert (d.s.resume_accepted(0, index, long.view_of()[0..len]) is .Some(_)) == good
+            if !good { assert d.s.next(0, d.config) == .Some(.Ended { why: .Dropped }) && d.s.output().len() == 0 }
+        }
+    }
+}
+
 test "server, waiting for the end of a resume: two handshake frames get through, and it never says a word" {
     provide { crypto.Sys } {
         for before in 0..2u32 {
@@ -214,8 +231,8 @@ test "server, waiting for the end of a resume: two handshake frames get through,
                 if s.codec == .Close { assert e == .Some(.Ended { why: .Closed { code: .Busy } }) }
                 else if kind_of(s.codec) != .Handshake { assert e == .Some(.Ended { why: .Dropped }) }
                 // What a handshake frame says is for the session process, which gets it as it came.
-                else if before == 0 { assert e is .None && std.bytes.eq(d.s.state_frame()[HEADER_LEN..], s.bytes) }
-                else { assert e == .Some(.ResumeFinish) && std.bytes.eq(d.s.finished_frame()[HEADER_LEN..], s.bytes) && d.s.room().len() == 0 }
+                else if before == 0 { assert e is .None && std.bytes.eq(d.s.last().state[HEADER_LEN..], s.bytes) }
+                else { assert e == .Some(.ResumeFinish) && std.bytes.eq(d.s.last().finished[HEADER_LEN..], s.bytes) && d.s.room().len() == 0 }
             }
         }
     }
@@ -223,7 +240,7 @@ test "server, waiting for the end of a resume: two handshake frames get through,
 
 test "server, login and dialog: every message" {
     provide { crypto.Sys } {
-        for at in [At.Login, .Dialog, .Informed] {
+        for at in [At.Login, .Dialog, .Notice] {
             for s in samples() {
                 let d = Duo.at(at)?
                 defer d.close()
@@ -238,9 +255,9 @@ test "server, login and dialog: every message" {
                         let good = match (at, s.bytes[0]) {
                             // Request, Methods, Password.
                             (.Login, 1) | (.Login, 5) | (.Login, 7) => true,
-                            // Only the right number of answers, and none to a prompt without questions.
+                            // Only the right number of answers.
                             (.Dialog, 9) => s.bytes[1] == 2,
-                            // What the client asked before it saw the prompt was discarded; the server speaks next.
+                            (.Notice, 9) => s.bytes[1] == 0,
                             _ => false,
                         }
                         if good { assert e == .Some(.Auth) && said is .None && d.s.room().len() == 0 }
@@ -706,33 +723,50 @@ test "client: what may be sent when" {
         let d = Duo.at(.HostKey)?
         defer d.close()
         assert !d.c.send_auth(0, .Methods) && !d.c.send_session(0, .List)
-        // Nothing may follow a login that is not one: a query, a password, no login at all.
+        // Before a login nothing goes out, and nothing behind an answer.
         let d = Duo.at(.Login)?
         defer d.close()
         assert !d.c.send(1, .Eof) && d.c.send(1, open)
         assert d.c.next(0) is .None && d.c.output(1).len() == 0
         assert !d.c.send_session(0, .List)
         assert !d.c.send_auth(0, .Answer { n: 0, answers: [""; 4] })
-        assert d.c.send_auth(0, .Password { user: "me", password: "x" })
-        let n = d.c.output(1).len()
-        assert d.c.next(0) is .None && d.c.output(1).len() == n
-        assert !d.c.send_session(0, .List) && !d.c.send_auth(0, .Methods)
+        for at in [At.Dialog, .Notice] {
+            let d = Duo.at(at)?
+            defer d.close()
+            assert d.c.send(1, open)
+            let n: u8 = if at == .Dialog { 2 } else { 0 }
+            assert !d.c.send_auth(0, .Answer { n: 1, answers: [""; 4] }) && !d.c.send_auth(0, .Methods)
+            assert d.c.send_auth(0, .Answer { n, answers: [""; 4] })
+            let before = d.c.output(1).len()
+            assert d.c.next(0) is .None && d.c.output(1).len() == before
+            assert !d.c.send_session(0, .List) && !d.c.send_auth(0, .Answer { n, answers: [""; 4] })
+        }
 
-        // Behind a signature: at once, but at most 16 frames.
-        let d = Duo.at(.Login)?
-        defer d.close()
-        assert d.c.send(1, open)
-        for _ in 0..30u32 { assert d.c.send(1, .Data { stderr: false, bytes: "x" }) }
-        assert d.c.send_auth(0, .Request { ask: AuthRequest { user: "me", sig_alg: "alg", pubkey: "key", signature: .Some("sig") } })
-        assert d.c.next(0) is .None
-        assert d.c.main.link.frames_out == 17
-        assert !d.c.send_session(0, .List)
-        // The server refuses the login: nothing of it was ever sent.
-        assert d.serve() == .Some(.Auth)
-        assert d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
-        d.down()
-        assert d.c.next(0) == .Some(.Auth)
-        assert d.c.stream.sent == 0 && d.c.stream.high == 0
+        // Behind a signature or a password: at once, but at most 16 frames.
+        for signed in [true, false] {
+            for prompt in [true, false] {
+                let d = Duo.at(.Login)?
+                defer d.close()
+                assert d.c.send(1, open)
+                for _ in 0..30u32 { assert d.c.send(1, .Data { stderr: false, bytes: "x" }) }
+                let ask = AuthRequest { user: "me", sig_alg: "alg", pubkey: "key", signature: .Some("sig") }
+                assert d.c.send_auth(0, if signed { AuthMsg.Request { ask } } else { AuthMsg.Password { user: "me", password: "x" } })
+                assert d.c.next(0) is .None
+                assert d.c.main.link.frames_out == 17
+                assert !d.c.send_session(0, .List)
+                // No success at once: nothing of it was ever sent, and nothing goes out until there is one.
+                assert d.serve() == .Some(.Auth)
+                let said = if prompt { AuthMsg.Prompt { text: "", n: 0, prompts: [Prompt.blank(); 4] } } else { AuthMsg.Failure { attempts_left: 1, methods: 0, reason: 0 } }
+                assert d.s.reply(0, said)
+                d.down()
+                assert d.c.next(0) == .Some(.Auth)
+                assert d.c.stream.sent == 0 && d.c.stream.high == 0
+                // The server drops what came ahead and still takes the answer.
+                assert d.serve() is .None
+                if prompt { assert d.c.send_auth(0, .Answer { n: 0, answers: [""; 4] }); assert d.c.next(0) is .None && d.serve() == .Some(.Auth) }
+                assert d.c.main.link.frames_out == (if prompt { 18 } else { 17 })
+            }
+        }
     }
 }
 

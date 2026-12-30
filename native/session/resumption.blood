@@ -12,15 +12,6 @@ namespace native.session
 @derive(Copy, Eq, Show)
 pub struct Ticket { priv serial: u64 }
 
-@derive(Copy, Eq, Show)
-pub enum Verdict {
-    /// Not our identity, or a wrong binder: a full handshake follows and nothing changed here.
-    Unknown,
-    /// Our identity and a good binder, but not a higher attempt: `Close(BUSY)`, and nothing changed here.
-    Repeated,
-    Good { index: u8 },
-}
-
 /// A resume handshake between ServerHello and ClientFinished.
 priv linear struct Pending {
     priv ticket: Ticket,
@@ -30,13 +21,23 @@ priv linear struct Pending {
     priv transcript: native.Transcript,
     /// The secret of the key exchange, until the ServerHello is hashed.
     priv shared: Option<native.Secret>,
+    /// Until the ClientFinished verified.
     priv secrets: Option<native.HandshakeSecrets>,
     priv th2: [u8; 32],
-    /// The client's `recv_next`, once its ClientFinished verified.
-    priv peer_next: Option<u64>,
+    /// From then on.
+    priv ready: Option<Ready>,
+}
+/// All that a takeover needs. It is made before the helper hears of the new id, so that nothing can fail between
+/// the helper's table and the switch.
+priv linear struct Ready { priv switch: Switch, priv pair: native.Pair }
+priv fn Ready.close(move r: Ready) needs { crypto.Sys } {
+    let Ready { switch, pair } = move r
+    switch.close()
+    pair.close()
 }
 priv fn Pending.close(move p: Pending) needs { crypto.Sys } {
-    let Pending { shared, secrets, .. } = move p
+    let Pending { shared, secrets, ready, .. } = move p
+    if move ready is .Some(r) { r.close() }
     if move shared is .Some(s) { s.close() }
     if move secrets is .Some(s) { s.close() }
 }
@@ -58,6 +59,13 @@ pub fn Resumption.close(move r: Resumption) needs { crypto.Sys } {
     let Resumption { pair, pending, .. } = move r
     if move pair is .Some(p) { p.close() }
     if move pending is .Some(p) { p.close() }
+}
+
+/// The credentials alone. A handshake under way ends.
+priv fn into_pair(move r: Resumption) -> Option<native.Pair> needs { crypto.Sys } {
+    let Resumption { pair, pending, .. } = move r
+    if move pending is .Some(p) { p.close() }
+    move pair
 }
 
 /// The current `resume_id`: a public name, for the helper's table.
@@ -84,7 +92,7 @@ pub fn Resumption.wipe(mut r: Resumption) -> Option<Ticket> needs { crypto.Sys }
 }
 
 /// Row "ClientHello": the binder in constant time, then the attempt, which is recorded.
-pub fn Resumption.check(mut r: Resumption, ask: native.ResumeAsk) -> Verdict needs { crypto.Sys } fails { crypto.Error } {
+pub fn Resumption.check(mut r: Resumption, ask: native.ResumeAsk) -> native.Verdict needs { crypto.Sys } fails { crypto.Error } {
     if !ask.is_sound() { return .Unknown }
     let found: Option<u8> = .None
     if r.pair is .Some(p) {
@@ -126,7 +134,7 @@ pub fn Resumption.accept(mut r: Resumption, ask: native.ResumeAsk, mut share: [u
     transcript.add("", ask.hello)
     let aborted = abort(mut r)
     let none = std.mem.replace(mut r.pending, .Some(Pending {
-        ticket, id, alg: ask.alg, transcript: move transcript, shared: .Some(move shared), secrets: .None, th2: [0u8; 32], peer_next: .None,
+        ticket, id, alg: ask.alg, transcript: move transcript, shared: .Some(move shared), secrets: .None, th2: [0u8; 32], ready: .None,
     }))
     if move none is .Some(p) { p.close() }
     Accepted { ticket, aborted }
@@ -173,32 +181,45 @@ priv fn derive(r: Resumption, p: Pending) -> native.HandshakeSecrets needs { cry
     fail crypto.Error.Refused
 }
 
-/// The client's ResumeState and ClientFinished frames, opened. Verifies in constant time. False: close the
-/// connection, nothing changed. True: the helper makes its last checks (section 8.3 item 4), then
-/// [[Resumption.take_over]] follows. Handle nothing else for this session in between: the helper's table already
-/// has the new id by then.
-pub fn Resumption.finish(mut r: Resumption, t: Ticket, state: [u8], finished: [u8]) -> bool needs { crypto.Sys } fails { crypto.Error } {
+/// The client's ResumeState and ClientFinished frames, opened. Verifies in constant time. `.None`: close the
+/// connection, nothing changed. Otherwise the `resume_id` that the session will have: the helper puts it into its
+/// table and makes its last checks (section 8.3 item 4), then [[Resumption.take_over]] follows. Handle nothing
+/// else for this session in between.
+pub fn Resumption.finish(mut r: Resumption, t: Ticket, state: [u8], finished: [u8]) -> Option<[u8; 16]> needs { crypto.Sys } fails { crypto.Error } {
     let taken = take_pending(mut r, t)
-    let .Some(p) = move taken else { return false }
+    let .Some(p) = move taken else { return .None }
     errdefer p.close()
-    let good = verify(mut p, state, finished)?
-    if !good { p.close(); return false }
+    let next = verify(mut p, state, finished)?
+    if next is .None { p.close(); return .None }
     let none = std.mem.replace(mut r.pending, .Some(move p))
     if move none is .Some(o) { o.close() }
-    true
+    next
 }
-priv fn verify(mut p: Pending, state: [u8], finished: [u8]) -> bool needs { crypto.Sys } fails { crypto.Error } {
-    if state.len() < native.HEADER_LEN || finished.len() < native.HEADER_LEN || p.peer_next is .Some(_) { return false }
-    let .Some(peer_next) = native.decode_state(state[native.HEADER_LEN..]) else { return false }
-    let .Some(mac) = native.decode_finished(native.MSG_CLIENT_FINISHED, finished[native.HEADER_LEN..]) else { return false }
+priv fn verify(mut p: Pending, state: [u8], finished: [u8]) -> Option<[u8; 16]> needs { crypto.Sys } fails { crypto.Error } {
+    if state.len() < native.HEADER_LEN || finished.len() < native.HEADER_LEN { return .None }
+    let peer_next = native.decode_state(state[native.HEADER_LEN..])?
+    let mac = native.decode_finished(native.MSG_CLIENT_FINISHED, finished[native.HEADER_LEN..])?
     // The mac does not cover its own header, but the new pair does.
-    if !std.bytes.eq(finished[0..native.HEADER_LEN], native.handshake_header(true, native.FINISHED_LEN)) { return false }
+    if !std.bytes.eq(finished[0..native.HEADER_LEN], native.handshake_header(true, native.FINISHED_LEN)) { return .None }
     p.transcript.add("", state)
     let th = p.transcript.hash()?
-    if p.secrets is .Some(s) { if !crypto.ct_eq(mac, s.finished(.Client, th)?) { return false } } else { return false }
+    // Gone after this, so a second try finds nothing.
+    let secrets = std.mem.replace(mut p.secrets, .None)
+    let .Some(hs) = move secrets else { return .None }
+    defer hs.close()
+    if !crypto.ct_eq(mac, hs.finished(.Client, th)?) { return .None }
     p.transcript.add("", finished)
-    p.peer_next = .Some(peer_next)
-    true
+    let app = native.AppSecrets.derive(hs, p.th2)?
+    defer app.close()
+    let reader = app.traffic(p.alg, .Client, false)?
+    errdefer reader.close()
+    let writer = app.traffic(p.alg, .Server, true)?
+    errdefer writer.close()
+    let pair = app.pair(p.transcript.hash()?)?
+    let id = pair.id
+    let none = std.mem.replace(mut p.ready, .Some(Ready { switch: Switch { reader: move reader, writer: move writer, peer_next }, pair: move pair }))
+    if move none is .Some(o) { o.close() }
+    .Some(id)
 }
 
 /// What the session goes on with after a takeover.
@@ -215,21 +236,17 @@ pub fn Switch.close(move s: Switch) needs { crypto.Sys } {
 
 /// Row "Takeover": the decision. `.None`: this handshake is dead, because it was aborted or the session's pair
 /// has changed since; nothing changes. Otherwise the new pair has replaced the old one.
-pub fn Resumption.take_over(mut r: Resumption, t: Ticket) -> Option<Switch> needs { crypto.Sys } fails { crypto.Error } {
+pub fn Resumption.take_over(mut r: Resumption, t: Ticket) -> Option<Switch> needs { crypto.Sys } {
     let taken = take_pending(mut r, t)
     let .Some(p) = move taken else { return .None }
     defer p.close()
-    let .Some(peer_next) = p.peer_next else { return .None }
+    let ready = std.mem.replace(mut p.ready, .None)
+    let .Some(ready) = move ready else { return .None }
     // Whatever changes the pair also aborts the handshake; this check does not rely on it.
-    if r.id() != .Some(p.id) { return .None }
-    let app = if p.secrets is .Some(s) { native.AppSecrets.derive(s, p.th2)? } else { return .None }
-    defer app.close()
-    let reader = app.traffic(p.alg, .Client, false)?
-    errdefer reader.close()
-    let writer = app.traffic(p.alg, .Server, true)?
-    errdefer writer.close()
-    let old = std.mem.replace(mut r.pair, .Some(app.pair(p.transcript.hash()?)?))
+    if r.id() != .Some(p.id) { ready.close(); return .None }
+    let Ready { switch, pair } = move ready
+    let old = std.mem.replace(mut r.pair, .Some(move pair))
     if move old is .Some(o) { o.close() }
     r.highest = 0
-    .Some(Switch { reader: move reader, writer: move writer, peer_next })
+    .Some(move switch)
 }

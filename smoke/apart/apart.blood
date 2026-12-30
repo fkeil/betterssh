@@ -1,0 +1,295 @@
+/// A login, a lost connection, a resume and a declined resume, with the server's part of each in the process
+/// that has it in a server (protocol.md section 8.2). This process plays the client and the helper.
+///
+/// The server's socket of a connection is open in its net process and in the session process from the start,
+/// as if it had been passed on: what the net process read too much would be missing.
+namespace smoke.apart
+
+/// The seed is RFC 8032 section 7.1, test 1.
+priv const HOST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+priv const GRANT: native.AuthSuccess = native.AuthSuccess { max_channels: 10, resume_timeout: 60, replay_buffer: 0, idle_timeout: 90, flags: native.LOGIN_PASSWORD, failed_logins: 0 }
+priv const CONNECTIONS: u64 = 3
+priv const ALL: str = "one two three "
+
+/// Both ends of a channel.
+@derive(Copy)
+priv struct Pipe { a: i32, b: i32 }
+priv fn pipe() -> Pipe needs { smoke.net.Os } {
+    let x = smoke.net.Os.pair()
+    Pipe { a: (x >> 32).to_i32(), b: (x & 0xFFFF_FFFF).to_i32() }
+}
+
+priv struct Pipes {
+    /// Client and server's end of a connection.
+    wire: [Pipe; 3],
+    /// Net process and helper.
+    ask: [Pipe; 3],
+    /// Net process and session process.
+    net: [Pipe; 3],
+    /// Session process and helper.
+    help: Pipe,
+}
+
+// The session process.
+
+priv fn session_process(p: Pipes) -> i32 needs { smoke.net.Os, crypto.Sys } fails { crypto.Error } {
+    let login = smoke.net.receive(p.net[0].b, .Login)
+    let made = native.session.open_login(login.content() ?? "", GRANT, smoke.net.Os.now())
+    login.close()
+    let .Some(a) = move made else { return 20 }
+    let s = native.session.ServerSession.new(move a, 0, smoke.net.Os.now())
+    defer s.close()
+    let got: Vec<u8> = Vec.new<u8>()
+    // The connection it is on, if any, and the one that has a handshake under way.
+    let on: Option<u64> = .Some(0)
+    let next: u64 = 1
+    let ticket: Option<native.session.Ticket> = .None
+    loop {
+        loop {
+            let .Some(e) = s.next(smoke.net.Os.now()) else { break }
+            match e {
+                .Created => { let _ = smoke.net.send(p.help.a, native.pack_id(s.resumption.id() ?? [0u8; 16])) }
+                .Channel => match native.ChannelMsg.decode(.Client, s.body()) {
+                    .Some((n, .OpenSession { .. })) => { let _ = s.send(n, .OpenOk { window: 1000 }) }
+                    .Some((n, .Data { bytes, .. })) => {
+                        got.push_bytes(bytes)
+                        let back = bytes.to_vec()
+                        let _ = s.send(n, .Data { stderr: false, bytes: back })
+                    }
+                    _ => (),
+                },
+                .Detached => { if on is .Some(k) { smoke.net.Os.shut(p.wire[k].b) }; on = .None }
+                .Session | .Ended { .. } => return 21,
+            }
+        }
+        if on is .Some(k) {
+            let n = s.output().len()
+            smoke.net.Os.write(p.wire[k].b, s.output())
+            s.wrote(n)
+        }
+        // Slots without a use now are -1, which poll skips.
+        let wire = if on is .Some(k) { p.wire[k].b } else { -1 }
+        let net = if ticket is .Some(_) { p.net[next].b } else { -1 }
+        match smoke.net.Os.ready([p.help.a, wire, net], 100) {
+            0 => {
+                let ask = smoke.net.receive(p.help.a, .Ask)
+                defer ask.close()
+                // The helper has no more questions: the check is over.
+                let .Some(a) = native.ResumeAsk.unpack(ask.content() ?? "") else { return if std.bytes.eq(got, ALL) { 0 } else { 22 } }
+                ticket = answer(mut s, a, p, next)?
+            }
+            1 => {
+                let room = s.room()
+                let n = smoke.net.Os.read(wire, mut room)
+                if n == 0 { s.lost(smoke.net.Os.now()) } else { s.filled(n) }
+            }
+            2 => {
+                let .Some(t) = ticket else { return 23 }
+                ticket = .None
+                if switch(mut s, t, p, next)? { on = .Some(next); next += 1 } else { return 24 }
+            }
+            _ => s.tick(smoke.net.Os.now()),
+        }
+    }
+}
+/// Rows "ClientHello" to "Handshake frames" of the table.
+priv fn answer(mut s: native.session.ServerSession, ask: native.ResumeAsk, p: Pipes, k: u64) -> Option<native.session.Ticket> needs { smoke.net.Os, crypto.Sys } fails { crypto.Error } {
+    let verdict = s.resumption.check(ask)?
+    let _ = smoke.net.send(p.help.a, verdict.pack())
+    let native.Verdict.Good { index } = verdict else { return .None }
+    let said = smoke.net.receive(p.help.a, .Decision)
+    defer said.close()
+    let decision = native.Decision.unpack(said.content() ?? "")?
+    if decision != .GoOn { let _ = s.resumption.decline(decision == .TooOld); return .None }
+
+    let share = Vec.filled<u8>(ask.group.server_share_len(), 0)
+    let got = s.resumption.accept(ask, mut share)?
+    let _ = smoke.net.send(p.net[k].b, native.ResumeAnswer.Accepted { index, share }.pack())
+    let hello = smoke.net.receive(p.net[k].b, .Hello)
+    defer hello.close()
+    let frame = native.unpack_hello(hello.content() ?? "", ask.group)?
+    let room = native.Secret.zeros(2 * native.KEY_IV_LEN)
+    defer room.close()
+    let next = s.recv_next()
+    let .Some(flight) = s.resumption.proceed(got.ticket, frame, next, mut room.room())? else { return .None }
+    let _ = smoke.net.send(p.net[k].b, native.ResumeKeys { keys: room.bytes(), flight }.pack())
+    .Some(got.ticket)
+}
+/// Row "Takeover".
+priv fn switch(mut s: native.session.ServerSession, t: native.session.Ticket, p: Pipes, k: u64) -> bool needs { smoke.net.Os, crypto.Sys } fails { crypto.Error } {
+    let box = smoke.net.receive(p.net[k].b, .Last)
+    defer box.close()
+    let .Some(last) = native.LastFrames.unpack(box.content() ?? "") else { return false }
+    let .Some(id) = s.resumption.finish(t, last.state, last.finished)? else { return false }
+    let _ = smoke.net.send(p.help.a, native.pack_id(id))
+    let said = smoke.net.receive(p.help.a, .Recheck)
+    defer said.close()
+    let .Some(allowed) = native.unpack_flag(said.content() ?? "") else { return false }
+    let old = s.take_over(t, smoke.net.Os.now(), last.round_trip, allowed)
+    let taken = old is .Some(_)
+    if move old is .Some(l) { l.close() }
+    let _ = smoke.net.send(p.net[k].b, native.pack_flag(.Result, taken))
+    taken && s.resumption.id() == .Some(id)
+}
+
+// The client and the helper.
+
+priv linear struct Front {
+    client: native.Client,
+    /// Connections so far, and whether the last one is still there.
+    n: u64,
+    id: u32,
+    connected: bool,
+    /// The net process of this connection has nothing to ask, or had its answer.
+    asked: bool,
+    got: Vec<u8>,
+    /// How much of `ALL` was sent.
+    said: u64,
+    /// The helper's table: the session's current id.
+    table: [u8; 16],
+    resuming: bool,
+    declined: bool,
+}
+
+/// Until the client heard that its session is gone. False if something went wrong before.
+priv fn Front.run(mut f: Front, p: Pipes) -> bool needs { smoke.net.Os, crypto.Sys } {
+    let until = smoke.net.Os.now() + 15_000
+    while smoke.net.Os.now() < until {
+        loop {
+            let .Some(e) = f.client.next(smoke.net.Os.now()) else { break }
+            match e {
+                .Connect { id } => {
+                    if f.n == CONNECTIONS { return false }
+                    f.n += 1
+                    f.id = id
+                    f.connected = true
+                    f.asked = f.n == 1
+                    f.client.connected(id, smoke.net.Os.now())
+                }
+                .Hangup { .. } => f.drop_wire(p),
+                .HostKey => f.client.host_answer(smoke.net.Os.now(), .Known),
+                .Ready { session_lost: true } => return f.declined && f.n == CONNECTIONS && std.bytes.eq(f.got, ALL),
+                .Ready { .. } => {
+                    let _ = f.client.send_auth(smoke.net.Os.now(), .Password { user: "me", password: "password" })
+                    let _ = f.client.send(1, .OpenSession { window: 1000, mode: 1, command: "", pty: .None, env: native.List.empty() })
+                    f.say("one ")
+                }
+                .Channel => if native.ChannelMsg.decode(.Server, f.client.body()) is .Some((_, .Data { bytes, .. })) { f.got.push_bytes(bytes) },
+                .Ended { .. } | .Ssh2 { .. } => return false,
+                _ => (),
+            }
+        }
+        if f.got.len() == f.said && f.connected && f.said > 0 && f.n < CONNECTIONS {
+            match f.said {
+                // This is lost on the way, together with the connection.
+                4 => { f.say("two "); f.break_wire(p); continue }
+                8 => { f.say("three "); continue }
+                _ => { f.break_wire(p); continue }
+            }
+        }
+        if f.connected {
+            let n = f.client.output(f.id).len()
+            smoke.net.Os.write(p.wire[f.n - 1].a, f.client.output(f.id))
+            f.client.wrote(f.id, n)
+        }
+        let wire = if f.connected { p.wire[f.n - 1].a } else { -1 }
+        let ask = if f.asked { -1 } else { p.ask[f.n - 1].b }
+        let wait = std.num.min((f.client.deadline() ?? until).saturating_sub(smoke.net.Os.now()), 100).to_u32()
+        match smoke.net.Os.ready([p.help.b, wire, ask], wait) {
+            0 => {
+                let box = smoke.net.receive(p.help.b, .NewId)
+                defer box.close()
+                let .Some(id) = native.unpack_id(box.content() ?? "") else { return false }
+                f.table = id
+                if f.resuming { let _ = smoke.net.send(p.help.b, native.pack_flag(.Recheck, true)); f.resuming = false }
+            }
+            1 => {
+                let room = f.client.room(f.id)
+                let n = smoke.net.Os.read(wire, mut room)
+                if n == 0 { f.drop_wire(p); f.client.lost(f.id, smoke.net.Os.now()) } else { f.client.filled(f.id, n) }
+            }
+            2 => if !f.on_ask(p, ask) { return false },
+            _ => f.client.tick(smoke.net.Os.now()),
+        }
+    }
+    false
+}
+priv fn Front.say(mut f: Front, b: [u8]) { if f.client.send(1, .Data { stderr: false, bytes: b }) { f.said += b.len() } }
+priv fn Front.drop_wire(mut f: Front, p: Pipes) needs { smoke.net.Os } {
+    if f.connected { smoke.net.Os.shut(p.wire[f.n - 1].a) }
+    f.connected = false
+}
+/// What the client has written by now never arrives.
+priv fn Front.break_wire(mut f: Front, p: Pipes) needs { smoke.net.Os, crypto.Sys } {
+    let _ = f.client.next(smoke.net.Os.now())
+    let n = f.client.output(f.id).len()
+    f.client.wrote(f.id, n)
+    f.drop_wire(p)
+    f.client.lost(f.id, smoke.net.Os.now())
+}
+/// The helper gets an ask: the first resume may go on, the second comes too late.
+priv fn Front.on_ask(mut f: Front, p: Pipes, from: i32) -> bool needs { smoke.net.Os, crypto.Sys } {
+    let box = smoke.net.receive(from, .Ask)
+    defer box.close()
+    let .Some(ask) = native.ResumeAsk.unpack(box.content() ?? "") else { return false }
+    let known = false
+    for i in 0..ask.n { if std.bytes.eq(ask.id(i), f.table) { known = true } }
+    if !known || !smoke.net.send(p.help.b, ask.pack()) { return false }
+    let said = smoke.net.receive(p.help.b, .Verdict)
+    defer said.close()
+    if !(native.Verdict.unpack(said.content() ?? "") is .Some(.Good { .. })) { return false }
+    f.asked = true
+    f.resuming = f.n == 2
+    f.declined = !f.resuming
+    let decision: native.Decision = if f.resuming { .GoOn } else { .TooOld }
+    let _ = smoke.net.send(p.help.b, decision.pack())
+    if f.declined { let _ = smoke.net.send(from, native.ResumeAnswer.Declined.pack()) }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { smoke.net.Os, crypto.Sys, keys.Files } {
+        let p = Pipes { wire: [pipe(), pipe(), pipe()], ask: [pipe(), pipe(), pipe()], net: [pipe(), pipe(), pipe()], help: pipe() }
+        // Every process starts before there is a secret, and hardens itself first.
+        let pids: [i32; 4] = [0; 4]
+        for i in 0..CONNECTIONS + 1 {
+            let pid = smoke.net.Os.fork()
+            if pid == 0 { smoke.net.Os.end(if i < CONNECTIONS { net_process(p, i) } else { start_session(p) }) }
+            pids[i] = pid
+        }
+        smoke.net.Os.begin([p.wire[0].a, p.wire[1].a, p.wire[2].a, p.ask[0].b, p.ask[1].b, p.ask[2].b, p.help.b])
+        let _ = crypto.harden()
+        let f = Front {
+            client: native.Client.new(native.ClientConfig.default(.Native, 1), smoke.net.Os.now()), n: 0, id: 0, connected: false, asked: true,
+            got: Vec.new<u8>(), said: 0, table: [0u8; 16], resuming: false, declined: false,
+        }
+        let good = f.run(p)
+        for k in 0..CONNECTIONS { smoke.net.Os.shut(p.wire[k].a) }
+        smoke.net.Os.shut(p.help.b)
+        let Front { client, .. } = move f
+        client.close()
+        let ends: [i32; 4] = [0; 4]
+        for i in 0..CONNECTIONS + 1 { ends[i] = smoke.net.Os.wait(pids[i]) }
+        let right = ends == [smoke.net.HANDED_ON, smoke.net.HANDED_ON, smoke.net.CLIENT_LEFT, 0]
+        std.sys.Stdio.eprintln("${if good && right { "ok  " } else { "FAIL" }} login, resume and declined resume in 5 processes: client $good, net processes ${ends[0]} ${ends[1]} ${ends[2]}, session ${ends[3]}")
+        if good && right { 0 } else { 1 }
+    }
+}
+priv fn net_process(p: Pipes, k: u64) -> i32 needs { smoke.net.Os, crypto.Sys, keys.Files } {
+    smoke.net.Os.begin([p.wire[k].b, p.ask[k].a, p.net[k].a])
+    let _ = crypto.harden()
+    let host: Option<keys.PrivateKey> = try keys.PrivateKey.parse(HOST_KEY, .None)
+    let .Some(host) = move host else { return 30 }
+    defer host.close()
+    let config = native.ServerConfig {
+        banner: native.banner("0.1") ?? Vec.new<u8>(), suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm],
+        groups: [crypto.Group.X25519, crypto.Group.X25519MlKem768], host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }],
+    }
+    smoke.net.serve(smoke.net.Ports { client: p.wire[k].b, helper: p.ask[k].a, session: p.net[k].a }, config, host, GRANT)
+}
+priv fn start_session(p: Pipes) -> i32 needs { smoke.net.Os, crypto.Sys } {
+    smoke.net.Os.begin([p.wire[0].b, p.wire[1].b, p.wire[2].b, p.net[0].b, p.net[1].b, p.net[2].b, p.help.a])
+    let _ = crypto.harden()
+    let code: Result<i32, crypto.Error> = try session_process(p)
+    match code { .Ok(c) => c, .Err(_) => 31 }
+}

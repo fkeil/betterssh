@@ -1,0 +1,11 @@
+/// For checks only: the net process of a server, and what the processes of `smoke.apart` need from Linux. This
+/// package cannot name anything in `native.session`: what a net process may not have, it does not even compile.
+Package {
+    name: "smoke.net"
+    caps: []
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "native", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["apart_*"]
+        linux: Link { c_sources: ["os.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"], libs: [] }
+    }
+}
