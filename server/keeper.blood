@@ -162,7 +162,7 @@ priv fn add_key(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sy
     // Before a file is made for nothing.
     if standing(s, a, key, from) is .Some(status) { return (status, "") }
     for _ in 0u32..TRIES {
-        let f = match try server.os.open_keys(path, a, true) { .Ok(f) => f, .Err(e) => return failed(e, path) }
+        let f = match try server.os.open_keys(path, a, .Add) { .Ok(f) => f, .Err(e) => return failed(e, path) }
         defer f.close()
         // Once more, because now nobody else can add it meanwhile.
         if standing(s, a, key, from) is .Some(status) { return (status, "") }
@@ -179,7 +179,7 @@ priv fn add_key(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sy
 priv fn with_new_lines(path: str, a: server.os.Account, key: keys.UserKey, what: server.rules.KeyWork) -> Result<u64, (u8, str)> needs { server.os.Os, std.sys.Clock } {
     let n: u64 = 0
     for _ in 0u32..TRIES {
-        let f = match try server.os.open_keys(path, a, false) { .Ok(f) => f, .Err(.Missing) => return .Ok(n), .Err(e) => return .Err(failed(e, path)) }
+        let f = match try server.os.open_keys(path, a, if what == .Prove { .Mark } else { .Change }) { .Ok(f) => f, .Err(.Missing) => return .Ok(n), .Err(e) => return .Err(failed(e, path)) }
         defer f.close()
         let .Some(text) = f.read(hostfiles.MAX_AUTHORIZED_KEYS) else { return .Err((WRITE_FAILED, path.clone())) }
         let lines = hostfiles.new_lines(text, key)

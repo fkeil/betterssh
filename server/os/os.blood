@@ -41,7 +41,7 @@ pub extern service Os {
     fn is_directory(path: [u8]) -> i32 = "bssh_os_is_directory"
     fn is_program(path: [u8]) -> i32 = "bssh_os_is_program"
 
-    priv fn open_keys(path: [u8], home: [u8], uid: u32, make: i32, mut bad: [u32]) -> i32 = "bssh_os_open_keys"
+    priv fn open_keys(path: [u8], home: [u8], uid: u32, use: i32, mut bad: [u32]) -> i32 = "bssh_os_open_keys"
     priv fn add_key(fd: i32, line: [u8], mut span: [u64]) -> i32 = "bssh_os_add_key"
     priv fn cut_keys(fd: i32, from: u64, to: u64) -> i32 = "bssh_os_cut_keys"
     priv fn change_key(fd: i32, at: u64, old: [u8], now: [u8]) -> i32 = "bssh_os_change_key"
@@ -184,10 +184,13 @@ pub fn read_file(path: str, most: u64) -> Vec<u8> needs { Os } fails { FileError
 pub enum KeysError { Unsafe(str), Missing, Failed }
 /// An account's key file for changes, which is locked until it is closed. All of it by the rules of auth.md A6.4.
 pub struct KeyFile { pub path: str, priv fd: i32 }
-/// `make`: to add a line, so the file is made if it is missing. Otherwise to change what is there.
-pub fn open_keys(path: str, a: Account, make: bool) -> KeyFile needs { Os } fails { KeysError } {
+/// `Add`: a line, so the file is made if it is missing. `Change`: what is there. `Mark`: only with [[KeyFile.change]], and after a while
+/// without the lock, because whoever may read the file can hold that for ever.
+@derive(Copy, Eq, Show)
+pub enum KeyUse { Add, Change, Mark }
+pub fn open_keys(path: str, a: Account, what: KeyUse) -> KeyFile needs { Os } fails { KeysError } {
     let bad: [u32; 1] = [0]
-    match Os.open_keys(path, a.home, a.uid, if make { 1 } else { 0 }, mut bad) {
+    match Os.open_keys(path, a.home, a.uid, match what { .Add => 1, .Change => 0, .Mark => 2 }, mut bad) {
         -1 => fail KeysError.Unsafe(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..bad[0].to_u64()])),
         -3 => fail KeysError.Missing,
         n if n < 0 => fail KeysError.Failed,

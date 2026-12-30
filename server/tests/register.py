@@ -275,6 +275,24 @@ def at_once():
         s.clear()
 
 
+def held():
+    """Whoever may read the key file can hold its lock, for ever. That must not keep the account open to passwords."""
+    s = server()
+    try:
+        a, line = new_key(s)
+        d = login(s)
+        check("held: a new key", register(d, a, "x") == "register 0 ", d.said)
+        with open(s.file) as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            login(s, a).quit()
+            check("held: a login proves the key all the same", eventually(lambda: content(s) == line + " bssh-key:x\n", 15), content(s))
+            b, _ = new_key(s)
+            check("held: but no line is added without the lock", register(d, b) == "register 5 " + s.file and content(s) == line + " bssh-key:x\n", (d.said, content(s)))
+        d.quit()
+    finally:
+        s.clear()
+
+
 def between():
     """Somebody else adds the same key and takes it away again, all the time. It is there or not, but never one with restrictions."""
     s = server()
@@ -353,6 +371,6 @@ def copied():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (life, refused, files, at_once, between, attached, copied)}
+PARTS = {f.__name__: f for f in (life, refused, files, at_once, held, between, attached, copied)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 6)
 finish("register")

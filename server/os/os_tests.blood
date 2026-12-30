@@ -121,8 +121,8 @@ test "a key file: made if it is missing, one line more, and nothing else changes
         let me = account_of(Os.uid()).get()?
         me.home = home.clone()
         let path = "$home/.ssh/authorized_keys"
-        assert (try open_keys(path, me, false)) is .Err(.Missing) && sh("ls -A $home") == ""
-        let f = open_keys(path, me, true)?
+        assert (try open_keys(path, me, .Change)) is .Err(.Missing) && sh("ls -A $home") == ""
+        let f = open_keys(path, me, .Add)?
         assert sh("stat -c %a $home/.ssh $path") == "700\n600"
         assert f.add("one\n") == .Some((0, 4)) && f.add("two\n") == .Some((4, 8)) && f.is_there()
         assert holds(f, "one\ntwo\n") && f.read(7) is .None
@@ -131,10 +131,10 @@ test "a key file: made if it is missing, one line more, and nothing else changes
         f.close()
         // A last line without its end gets one. What is odd stays.
         assert sh("printf '\\000\\377 odd\\r\\nno end' >$path") == ""
-        let f = open_keys(path, me, true)?
+        let f = open_keys(path, me, .Add)?
         assert f.add("three\n") == .Some((14, 21))
         f.close()
-        let f = open_keys(path, me, false)?
+        let f = open_keys(path, me, .Change)?
         assert holds(f, b"\x00\xff odd\r\nno end\nthree\n")
         assert f.change(15, "three", "THREE") && !f.change(15, "three", "again") && !f.change(15, "THREE", "four") && !f.change(18, "EE\n!", "1234")
         assert holds(f, b"\x00\xff odd\r\nno end\nTHREE\n")
@@ -161,14 +161,14 @@ test "a key file that somebody else could change, or that a link leads to, stays
         ] {
             assert sh("cd $home; mkdir -p .ssh; chmod 700 .ssh; echo real >real; chmod 600 real; $make") == ""
             let before = sh(all)
-            for how in [true, false] {
+            for how in [KeyUse.Add, .Change, .Mark] {
                 let got = try open_keys("$home/$path", me, how)
                 assert got is .Err(.Unsafe(what)) && what == "$home$wrong"
             }
             assert sh(all) == before && sh("cd $home; $undo") == ""
         }
         // Outside the home nothing is made.
-        assert (try open_keys("/not/there/keys", me, true)) is .Err(.Missing) && (try open_keys("/dev/null", me, false)) is .Err(_)
+        assert (try open_keys("/not/there/keys", me, .Add)) is .Err(.Missing) && (try open_keys("/dev/null", me, .Change)) is .Err(_)
     }
 }
 

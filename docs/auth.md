@@ -518,7 +518,8 @@ it rely on the key.
 **When password login closes under `until-key`.** At the first successful public-key login with the
 new key on a connection other than the one that registered it, the server replaces `bssh-new:` by
 `bssh-key:` in place (same length, written at the line's offset under the file lock, after checking
-the bytes are still the expected ones). A login with SSH-2 counts as well. The client may see
+the bytes are still the expected ones). If it does not get the lock within 3 s it goes on without:
+whoever may read the file can hold its lock for ever, and must not keep passwords open with that. A login with SSH-2 counts as well. The client may see
 `AuthSuccess` a moment before that is done; the login does not wait for it. From that moment the line is
 a closing key (A2.2) and the password is closed. Not earlier:
 
