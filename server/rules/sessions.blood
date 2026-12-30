@@ -70,6 +70,20 @@ priv fn gives_way(all: Vec<Held>, user: str, key: [u8], restricted: bool, not: u
     .None
 }
 
+/// The parent of a process, and when it has begun, from its `/proc/PID/stat`. The second field is the program's name, in which there may be
+/// anything, also brackets and blanks.
+pub fn parent_in(stat: [u8]) -> Option<(i32, u64)> {
+    let end = stat.len()
+    while end > 0 && stat[end - 1] != ')' { end -= 1 }
+    if end == 0 { return .None }
+    let w = std.text.split(std.text.from_utf8_lossy(stat[end..]).trim(), " ")
+    if w.len() < 20 { return .None }
+    let parent: Option<u64> = try std.text.parse_u64(w[1])
+    let begun: Option<u64> = try std.text.parse_u64(w[19])
+    if parent? > 0x7fff_ffff { return .None }
+    .Some((parent?.to_i32(), begun?))
+}
+
 /// Resumes with a wrong binder from one source: 50 in a second, then no session is asked for that source.
 pub struct Binders { priv wrong: Vec<(str, u64)> }
 priv const WRONG_BINDERS: u64 = 50

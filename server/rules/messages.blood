@@ -71,8 +71,8 @@ pub enum Msg {
     /// has begun the dialog.
     Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32, grant: Vec<u8>, new: bool, restricted: bool, verified: bool, code: Vec<u8>, asked: bool },
     /// Everything is ready for the session. `stamp` changes with the account's password; empty if none was used. `ticket`: for
-    /// [[Factor.Ticket]], what it is known by.
-    Ready { stamp: Vec<u8>, factor: Factor, ticket: Vec<u8> },
+    /// [[Factor.Ticket]], what it is known by. `uid`: that of the account.
+    Ready { stamp: Vec<u8>, factor: Factor, ticket: Vec<u8>, uid: u32 },
     /// `text` and `reason` as in [[Msg.No]], `why` for the log. `again`: the key was good, so the same client may try another code.
     Refused { text: str, why: str, reason: u8, again: bool },
 
@@ -109,6 +109,8 @@ pub enum Msg {
     /// `reason`: that of a SessionAttachFail, or 0 for a yes.
     Welcome { reason: u8 },
     NoVisit,
+    /// Helper to session: the login is over that its client runs in, one on the server itself (protocol.md 8.8.8).
+    LoginOver,
 
     // Keys that are registered over a connection (auth.md A6).
 
@@ -224,7 +226,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
             for x in [new, restricted, verified, asked] { push_bool(mut b, x) }
             keys.push_string(mut b, code)
         }
-        .Ready { stamp, factor, ticket } => { b.push(19); keys.push_string(mut b, stamp); b.push(match factor { .None => 0, .Code => 1, .Key => 2, .Ticket => 3 }); keys.push_string(mut b, ticket) }
+        .Ready { stamp, factor, ticket, uid } => { b.push(19); keys.push_string(mut b, stamp); b.push(match factor { .None => 0, .Code => 1, .Key => 2, .Ticket => 3 }); keys.push_string(mut b, ticket); b.push_u32_be(uid) }
         .Refused { text, why, reason, again } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why); b.push(reason); push_bool(mut b, again) }
         .Start { line, blob, texts, environment, grant, keys_ms } => {
             b.push(21)
@@ -261,6 +263,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Visit { granted, force, keys_ms } => { b.push(39); keys.push_string(mut b, granted); push_bool(mut b, force); b.push_u32_be(keys_ms) }
         .Welcome { reason } => { b.push(40); b.push(reason) }
         .NoVisit => b.push(41),
+        .LoginOver => b.push(54),
         .KeyOrder { what, user, address, blob, comment } => {
             b.push(42)
             b.push(match what { .Add => 0, .Remove => 1, .Prove => 2 })
@@ -378,7 +381,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
             dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?, grant: bytes_at(b, mut at)?,
             new: bool_at(b, mut at)?, restricted: bool_at(b, mut at)?, verified: bool_at(b, mut at)?, asked: bool_at(b, mut at)?, code: bytes_at(b, mut at)?,
         },
-        19 => .Ready { stamp: bytes_at(b, mut at)?, factor: match byte_at(b, mut at)? { 0 => Factor.None, 1 => .Code, 2 => .Key, 3 => .Ticket, _ => fail Bad.Message }, ticket: bytes_at(b, mut at)? },
+        19 => .Ready { stamp: bytes_at(b, mut at)?, factor: match byte_at(b, mut at)? { 0 => Factor.None, 1 => .Code, 2 => .Key, 3 => .Ticket, _ => fail Bad.Message }, ticket: bytes_at(b, mut at)?, uid: number_at(b, mut at)? },
         20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)?, reason: byte_at(b, mut at)?, again: bool_at(b, mut at)? },
         21 => .Start {
             line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?, texts: bytes_at(b, mut at)?,
@@ -428,6 +431,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
             enrolled: bool_at(b, mut at)?, fresh: bool_at(b, mut at)?, ticket: bytes_at(b, mut at)?, all: list_at(b, mut at)?,
         },
         53 => .Needed { user: user_at(b, mut at)?, by_key: bool_at(b, mut at)? },
+        54 => .LoginOver,
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

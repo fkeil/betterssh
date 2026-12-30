@@ -1,4 +1,4 @@
-/// `nativedrive PORT USER KEYFILE`. The commands, with N for a channel and HEX for bytes:
+/// `nativedrive PORT USER KEYFILE`, or `nativedrive local SOCKET` in a login on the server itself. The commands, with N for a channel and HEX for bytes:
 ///
 ///     query | key | password HEX | methods | answer HEX...
 ///     open N shell|exec|sub PTY(0|1) HEX | tcp N HOST PORT | data N HEX | flood N BYTES | eof N | close N | window N ADD | signal N NAME | resize N COLS ROWS
@@ -13,6 +13,7 @@ namespace nativedrive
 priv extern service Sys {
     fn fork(input: [u8], output: [u8]) -> i32 = "native_drive_fork"
     fn start() = "native_drive_start"
+    fn local(path: [u8], mut greeting: [u8]) -> i32 = "native_drive_local"
 }
 
 struct Drive {
@@ -34,6 +35,7 @@ struct Drive {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     provide { server.os.Os, crypto.Sys, keys.Files, Sys } {
         let a = std.os.args()
+        if a.len() == 2 && a[0] == "local" { return local(a[1]) }
         if a.len() != 3 { say("usage: nativedrive PORT USER KEYFILE"); return 2 }
         server.os.Os.begin()
         Sys.start()
@@ -44,6 +46,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         while !d.over { d.round(mut c) }
         c.close()
         0
+    }
+}
+/// Without a login of its own: the server knows in which one this program runs (protocol.md 8.8.8).
+priv fn local(path: str) -> u8 needs { server.os.Os, crypto.Sys, keys.Files, Sys, std.sys.Stdio } {
+    server.os.Os.begin()
+    Sys.start()
+    let greeting: [u8; 41] = [0u8; 41]
+    let fd = Sys.local(path, mut greeting)
+    if fd < 0 { say("nobody"); return 1 }
+    let now = server.os.Os.ms()
+    match try native.Client.local(native.ClientConfig.default(.Native, now), greeting, now) {
+        .Ok(c) => {
+            let d = Drive { port: 0, user: "", key: "", wires: [(1, fd)], online: false, scratch: Vec.filled<u8>(32768, 'x') }
+            while !d.over { d.round(mut c) }
+            c.close()
+            0
+        }
+        .Err(e) => { say("no $e"); 1 }
     }
 }
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? {} }

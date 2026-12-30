@@ -654,8 +654,8 @@ priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
         (.Select, .Opened { .. }) => { let good = c.unopened; c.unopened = false; c.session_began(); good }
         (.Open, .Opened { .. }) => { let good = c.unopened; c.unopened = false; good }
         (.Select, .AttachOk { .. }) => { c.session_began(); c.attach_answered() }
-        // The other reasons are for an attach on the server's own machine (section 8.8.8).
-        (.Select, .AttachFail { reason }) => { let good = c.attach == .Asked && reason <= 3; c.attach = .None; c.resumable = false; good }
+        // 5 is for an attach on the server's own machine (section 8.8.8), the only connection without a pair. 4 is not used.
+        (.Select, .AttachFail { reason }) => { let good = c.attach == .Asked && (reason <= 3 || (reason == 5 && c.creds.len() == 0)); c.attach = .None; c.resumable = false; good }
         (.Open, .AttachOk { .. }) => !c.unopened && c.attach_answered(),
         (.Open, .AttachFail { .. }) => false,
         (.Select, _) | (.Open, _) => c.main.step is .Select || !c.unopened,
@@ -822,7 +822,7 @@ priv fn Client.timers_at(c: Client) -> Option<u64> {
     at
 }
 /// Whether a second connection could take the session over.
-priv fn Client.may_race(c: Client) -> bool { c.resumable && c.grant.resume_timeout > 0 && !c.no_race && c.detach != .Sent }
+priv fn Client.may_race(c: Client) -> bool { c.resumable && c.creds.len() > 0 && c.grant.resume_timeout > 0 && !c.no_race && c.detach != .Sent }
 priv fn Client.expires_at(c: Client) -> u64 { c.lost_at + c.grant.resume_timeout.to_u64() * 1000 }
 
 pub fn Client.tick(mut c: Client, now: u64) needs { crypto.Sys } {

@@ -15,7 +15,7 @@ pub enum SessionMsg {
     Attach { handle: [u8], force: bool, window: u32, cols: u16, rows: u16, xpixel: u16, ypixel: u16 },
     /// `ptys`: see [[List.pty]].
     AttachOk { next_channel: u32, ptys: List },
-    /// 1: not found. 2: in use. 3: limit. 4 and 5 belong to the local attach.
+    /// 1: not found. 2: in use. 3: limit. 5, only on the server's own machine: this client runs inside of that session.
     AttachFail { reason: u8 },
     Detach,
     Opened { handle: [u8] },

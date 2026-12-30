@@ -321,7 +321,7 @@ def held():
 
 
 def between():
-    """Somebody else adds the same key and takes it away again, all the time. It is there or not, but never one with restrictions."""
+    """Somebody else adds the same key and takes it away again, and the whole file as well, all the time. It is there or not, but never one with restrictions."""
     s = server()
     try:
         a, line = new_key(s)
@@ -330,9 +330,12 @@ def between():
         over = threading.Event()
 
         def change():
-            for text in itertools.cycle(("", line + " bssh-new:x\n")):
+            for text in itertools.cycle(("", line + " bssh-new:x\n", None)):
                 if over.is_set():
                     return
+                if text is None:
+                    os.unlink(s.file)
+                    continue
                 with open(s.file + ".new", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
                     f.write(text)
                 os.rename(s.file + ".new", s.file)

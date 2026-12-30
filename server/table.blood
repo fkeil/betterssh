@@ -57,7 +57,7 @@ struct Life {
     papers: Papers = Papers {}
 }
 
-/// A poll takes 8192 descriptors: two for each connection and each session, and three more.
+/// A poll takes 8192 descriptors: two for each connection and each session, and four more.
 priv const WATCHED: u64 = 4094
 /// How many sessions leave room for `startups` connections without a login, and for those from the reserve process.
 priv fn lives_for(files: u64, startups: u32) -> u64 {
@@ -79,7 +79,7 @@ fn hash_of(b: [u8]) -> [u8; 32] needs { crypto.Sys } {
 /// Whether the login on this connection may wait for its first channel. Another one that waits may have to go for it.
 fn Helper.find_place(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     if h.lives.len() >= h.most { return false }
-    let waiting = [server.rules.Held { alone: .Some(v.since), ..v.held.clone() } for v in h.lives if !v.listed && !v.ending && v.steady >= 0]
+    let waiting = [server.rules.Held { alone: .Some(v.since), ..v.held.clone() } for v in h.lives if !v.listed && !v.ending && v.steady >= 0 && !v.pass.is_local()]
     let key: Vec<u8> = if h.links[i].method == "publickey" { h.links[i].blob.clone() } else { [] }
     match server.rules.place_for(waiting, h.links[i].user, key, h.links[i].restricted) {
         .Yes => true,
@@ -87,15 +87,20 @@ fn Helper.find_place(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto
         .No => false,
     }
 }
-/// A login of the native protocol is through.
-fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
-    // A session can live longer than it takes to use up all numbers.
-    loop { h.last = number_after(h.last, 1, 0xffff_ffff); if h.life_of(h.last) is .None { break } }
-    let granted = h.grant(i)
+/// The number of the next session. One can live longer than it takes to use up all numbers.
+fn Helper.count_life(mut h: Helper) { loop { h.last = number_after(h.last, 1, 0xffff_ffff); if h.life_of(h.last) is .None { return } } }
+/// What has let the connection `i` in.
+fn Helper.pass_of(h: Helper, i: u64, stamp: [u8], now: u64) -> Pass {
     let l = h.links[i]
     let key: Vec<u8> = if l.method == "publickey" { l.blob.clone() } else { [] }
-    let held = server.rules.Held { id: h.last, user: l.user.clone(), key: key.clone(), restricted: l.restricted, alone: .None }
-    let pass = Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted, address: l.address.clone(), port: l.port, factor: l.factor, at: now, fresh: if l.factor == .Code { now + FRESH.to_u64() } else { 0 } }
+    Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted: h.grant(i), address: l.address.clone(), port: l.port, factor: l.factor, at: now, fresh: if l.factor == .Code { now + FRESH.to_u64() } else { 0 } }
+}
+/// A login of the native protocol is through.
+fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
+    h.count_life()
+    let pass = h.pass_of(i, stamp, now)
+    let l = h.links[i]
+    let held = server.rules.Held { id: h.last, user: l.user.clone(), key: pass.key.clone(), restricted: l.restricted, alone: .None }
     h.lives.push(Life { held, steady: l.steady, line: l.line, pass, papers: Papers { ticket: l.ticket.clone() }, since: now, address: l.address.clone(), port: l.port })
     h.links[i].steady = -1
 }
@@ -412,6 +417,8 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
     let .Some(id) = native.unpack_id(box.content() ?? "") else { return false }
     // The login is only good for setting up a second factor.
     if h.lives[k].pass.factor == .Ticket { return false }
+    // One from this machine itself is only good for attaching.
+    if !h.lives[k].listed && h.lives[k].pass.is_local() { return false }
     if !h.lives[k].listed {
         if h.is_taken(id) { return tell_parcel(h.lives[k].steady, native.Recheck.IdTaken.pack()) }
         let all = h.held()

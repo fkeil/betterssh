@@ -1433,7 +1433,7 @@ starts with a `u8` type.
 | `0x02` | SessionListReply | server | | `n u8` (at most 32), then n entries |
 | `0x03` | SessionAttach | client | SELECT only | see below |
 | `0x04` | SessionAttachOk | server | | see below |
-| `0x05` | SessionAttachFail | server | | `reason u8`: 1 NOT_FOUND, 2 IN_USE, 3 LIMIT; local attach only (§8.8.8), on a network connection a PROTOCOL_ERROR: 4 LOCAL_NOT_ALLOWED, 5 LOOP |
+| `0x05` | SessionAttachFail | server | | `reason u8`: 1 NOT_FOUND, 2 IN_USE, 3 LIMIT; 4 is not used; 5 LOOP, only for a local attach (§8.8.8), on a network connection a PROTOCOL_ERROR |
 | `0x06` | SessionDetach | client | OPEN | empty |
 | `0x07` | SessionOpened | server | | `handle 16 bytes` |
 | `0x08` | KeyRegister | client | SELECT, OPEN | auth.md §A6 |
@@ -1700,133 +1700,87 @@ is the distinct code that ends the old client.
 `bssh attach` to pick up the session left open on their computer. Nothing changes on the wire: an
 SSH-2 connection still cannot list or attach. The command talks to the server over a local socket, and
 the server treats the **login the command runs in** as if it were the attaching connection of §8.8.4.
+What the user sees is in cli.md section 10.
 
-**User view**
+**Transport**
 
-| Command or event | Behaviour |
+| | Linux |
 | --- | --- |
-| `bssh sessions` | One line per session this login may attach (§8.8.3): number, short id (first 4 hex digits of the handle), `attached` or `detached 2h`, terminal size. At most 40 columns. |
-| `bssh attach` | No session: says so, exit 1. One: attaches. Several: the same list, then "Number:". |
-| `bssh attach <id>` | `<id>` is the list number or a prefix of the handle of at least 4 hex digits. `<id>:<n>` picks the n-th terminal of a session with several; default is the lowest channel id. |
-| Session is attached elsewhere | "In use on another device. Taking over ends that client and closes its transfers and port forwards. Take over? [y/N]". `-f` skips the question. This is `force` of §8.8.4. |
-| Detach | Press Enter, then `~`, then `d`. Enter `~` `?` shows help, Enter `~` `~` sends one `~`. All three keys exist on phone keyboards and an OpenSSH client in between passes `~d` through. `--escape` changes or disables the character. Closing the app or losing the connection detaches as well. |
-| Window size | The phone's size is applied at attach and on every change (CH_RESIZE). The computer's size comes back when the computer attaches again (§8.8.4 step 5). |
-| Screen | History and redraw as in §8.8.6. The command warns if the phone's `TERM` differs from the session's. On exit it restores and soft-resets the phone's terminal. |
-| The other terminals of the session | Their output is read and dropped by the command, so their programs do not block; it stays in their history rings. |
-| Exit status | 0 after a detach; the shell's own exit status if the session's last terminal ended while attached; 1 if nothing was attached; 3 if another client took the session over. |
-| Phone connection drops | The command gets a hangup, the local connection closes, the session becomes detached and attach-only (below). Programs keep running; output goes to the history ring. |
+| Endpoint | Unix stream socket `/run/bssh/attach.sock`, or the path that the setting `LocalAttach` names. Programs of a login find it in the variable `BSSH_ATTACH`. |
+| Owner and access | Directory root, mode 0755, writable for nobody else. Socket root, mode 0666. Access is decided per connection, not by file mode. |
+| Listener | The **helper** (auth.md §A4.1). It **reads nothing** from the connection. For whoever may go on it starts a process that belongs to the account, and that one speaks. |
+| Peer identity | uid and pid of the process that connected, from the kernel (`SO_PEERCRED`; `SO_PEERPIDFD`, where the kernel has it, says that this process is still there) |
 
-**Local transport**
+The client first checks with `SO_PEERCRED` that the other end belongs to root or to its own uid, and sends nothing before it has the greeting.
 
-| | Linux, macOS | Windows |
+| Step | From | Bytes |
 | --- | --- | --- |
-| Endpoint | Unix stream socket `/run/bssh/attach.sock` (macOS `/var/run/bssh/attach.sock`) | Named pipe `\\.\pipe\bssh-attach` |
-| Owner and access | Directory root, mode 0755. Socket root, mode 0666. Access is decided per connection, not by file mode. | Created by the service; connect allowed to authenticated local users, remote pipe clients rejected |
-| Listener | The **helper** (auth.md §A4.1) | same |
-| Peer identity | Kernel-reported uid and pid of the process that connected: `SO_PEERCRED` (and `SO_PEERPIDFD` where it exists) on Linux, `LOCAL_PEERCRED` and the peer's audit token on macOS | The client's token (impersonation), its logon session id and its process id |
+| 1 | server | A greeting of 41 bytes: `"BSSHLOC1"`, `answer u8`, 32 bytes. Answer 0: go on, and the 32 bytes are a fresh secret. 1 NO_LOGIN, 2 NOT_ALLOWED, 3 BUSY: the 32 bytes are zero and the connection ends. |
+| 2 | both | The protocol of this document in the state after a login, with ChaCha20-Poly1305 and the traffic secrets `Label(secret, "c local", "", 32)` and `Label(secret, "s local", "", 32)` (§4.5); the same with `"local id"` takes the place of the transcript hash in the `session_id`. The server's first frame is `AuthSuccess` with `max_channels` 0 and no flags. There is no hello, no host key, no login and no resume. |
 
-Framing is the 6-byte header of §4.1 with Flags `0x00` and no AEAD tag. This framing exists only on
-this endpoint and is never accepted from a network. Messages:
+The encryption protects nothing here that the kernel does not protect already. It is there so that both sides have one
+protocol and not two: the session process gets a connection like any other (§8.8.4), and lists, attaching, windows, history and detaching are those of
+§8.8.1 to §8.8.6 without a change.
 
-| Step | Message | Notes |
-| --- | --- | --- |
-| 1 | `LocalHello`, **exactly 64 bytes**, the only thing the helper parses | `magic 8 bytes "BSSHLOC1"`, `op u8` (1 list, 2 attach), `flags u8` (bit 0 force), `handle 16 bytes` (zero for list, or a prefix padded with zeros), `prefix_len u8`, `channel u32` (0: lowest), `window u32`, `cols, rows, xpixel, ypixel` 4 × u16, zero padding |
-| 2 | `SessionListReply`, or `SessionAttachOk` / `SessionAttachFail` | Layouts of §8.8.1. After a list or a failure the helper closes. |
-| 3 | After `SessionAttachOk` the helper hands the connection to the session process, which speaks: Data frames with CH_DATA, CH_WINDOW, CH_RESIZE, CH_SIGNAL, CH_GAP, CH_EXIT, CH_EOF, CH_CLOSE; `SessionDetach`; Close | `rseq` counts from 0 as a consistency check. There are no Acks, no replay buffer and no keepalive. |
+**Who may.** The same account is necessary and **not sufficient**. The helper decides, from kernel data and from what it knows about its own
+logins. Nothing that the peer says counts, nor its environment.
 
-Not accepted locally: CH_OPEN (a local attach cannot open channels or forwards), key registration,
-second-factor management, anything of the handshake. Frame size limits are those of §11.1 minus the
-tag. The helper reads the hello only after the checks 1 to 3 below passed, with a 2 s limit.
+| # | Check | Otherwise | What it stops |
+| --- | --- | --- | --- |
+| 1 | The peer runs in a **login of this server that is still open**, L: one of its parents is the login process of L, and between the two is at least the session process, which itself does not count. A parent that is younger than its child is none (the number belongs to somebody else by now). | NO_LOGIN | Everything that did not come in through this server: another SSH server, **also one that forwards a connection to this socket for a key that may do nothing else**, a console, cron, services, containers. Connections that a session opens for its own client. |
+| 2 | The peer's uid is the account of L. | NO_LOGIN | `su`, `sudo`, programs that change who they are. **Root gets nothing special**: it is an account like the others, and reaches root's sessions from root's logins. |
+| 3 | If L has a session of this protocol, somebody is in that session now. L counts then as the login that this client has made, which may be a later one than the one that began the session. | NO_LOGIN | Programs of a session that nobody is in |
+| 4 | Neither L, nor the key that began the session, nor that of its client now is restricted (§8.8.5). | NOT_ALLOWED | A restricted key or a forced command gaining a terminal that it was not given |
+| 5 | L is not only for enrolment (auth.md §A7.3), and if it has shown a second factor, it is not older than `MfaMaxAge`. | NOT_ALLOWED | |
+| 6 | At the attach, for the session that is asked for: the rules of §8.8.5, and **the login's own checks again** as for a login that has waited (§8.8.4): the account is open, the key is still listed with the same options and from the address of L, the password is unchanged and passwords are still allowed, `MfaMaxAge`, and if L has shown no second factor, none is needed by now. | `SessionAttachFail` 1 NOT_FOUND | Logins that have lost their right since |
+| 7 | The session is not one that the command runs in, nor one that shows such a session. | `SessionAttachFail` 5 LOOP | Output that is its own input |
 
-**No secret of a network session crosses this endpoint**: no keys, no resume credentials, no
-passwords or codes. It carries terminal bytes, sizes and the public session list.
+What follows from that:
 
-**Authorisation.** The same account is necessary and **not sufficient**. The helper does these
-checks in this order; every one is made by the root helper from kernel data, none from anything the
-peer says, and none from environment variables (any process of the account can set those).
+- **No new code is asked.** Whoever is refused for want of one logs in again.
+- A login that is **restricted** may do nothing here, not even reach its own sessions. On the wire it can.
+- Programs that have left the login are refused, because nobody can say any more where they came from: those that make themselves
+  daemons, and the shells inside `tmux` or `screen`. There the user attaches from the login's own shell.
+- A session that the command runs in has state 2 in the list ("you are here").
 
-| # | Check | What it stops |
-| --- | --- | --- |
-| 1 | The peer's uid is an account, its pid is visible, and the pid still names the same process after the checks (pidfd, or start time compared before and after). | Processes from other user or pid namespaces that the kernel cannot map; pid reuse. |
-| 2 | The peer's executable is the installed `bssh` binary (same device and inode as the file at the installed path, looked up at every check, so that an upgrade under a running server does not break it). | **Connect-only access.** Another SSH server on the machine can forward a connection to a Unix socket for a key that may do nothing else, and that connection arrives with the account's uid. Such a peer is the SSH server's process, not `bssh`. Also processes in containers, whose files are different files. |
-| 3 | The peer's controlling terminal is a pty that **this bssh server** allocated, and its login L is **open and still valid**. For a terminal of an SSH-2 login, L is that login and its connection exists. For a terminal of a native session, L is the session's **current login** (the last full login or attach) and a client is attached to that session now: programs of a detached session can attach nothing. L's account is the peer's uid, and L passes the re-check of §8.3 item 4 (account, key still listed with the same options, password unchanged). Windows: the peer's logon session is the one created for L. | Everything that did not come in through bssh's own login: another SSH server, a console, cron, a service, `su` and `sudo -u` (the terminal belongs to another account's login), terminals made by a multiplexer. For these the server has no record of how the user authenticated. Also logins that have ended or lost their right since. |
-| 4 | The rules of §8.8.5 for the target session are passed by L **and**, when the peer's terminal belongs to a native session, by that session's own **grant** (its creating credential): unrestricted key, password, or the creating key under identical options; `AttachPolicy same-key` if set. A login whose key has `no-pty` has no terminal and fails check 3 already. | A restricted key or a forced command gaining a terminal it was not given. A program inside a session that a restricted key created stays bound by that key, also while an unrestricted key is attached to it. |
-| 5 | L passed the second factor wherever the policy asks for one at a login (auth.md §A7), and, if it has shown one, is not older than `MfaMaxAge` if that is set. No new code is asked at attach time. | Using a login that never passed the second factor. |
-| 6 | L's terminal is not a terminal of the target session (reason LOOP). | Attaching a session from inside itself. |
+**Not here:** channels and forwards of its own (`CH_OPEN` is refused, and a connection that begins with one is ended), registering or
+removing keys (status 3), setting up or changing a second factor (status 4; `MfaStatus` works).
 
-Sessions L may not attach answer NOT_FOUND and are missing from the list, as on the wire. A failure
-of checks 1 to 3 or 5 answers LOCAL_NOT_ALLOWED with a text that says which login to use.
+**Takeover** as §8.8.4, steps 1 to 6, with these differences:
 
-Setting `LocalAttach`, per server:
+- There are no new resume credentials, and the old ones are wiped. When the connection ends without a `Close(NORMAL)`, for whatever reason,
+  the session is **detached and attach-only**.
+- A `Close(NORMAL)` ends the session, as from any client. So a client that gets a hangup or loses its terminal **must not send one**: it sends
+  `SessionDetach` or just goes.
+- **When L ends**, the server detaches the session. The local client may live on, if it ignores the hangup.
+- The displaced client gets `Close(TAKEN_OVER)` as always (§8.8.7).
 
-| Value | Meaning |
-| --- | --- |
-| `bssh-login` (default) | Checks 1 to 6. |
-| `same-user` | For a peer whose terminal is **not** one of this server's login terminals, checks 3 and 5 are dropped and check 4 treats it as unrestricted: any such process of the account running the `bssh` binary may attach. A peer whose terminal does belong to a bssh login keeps checks 3 to 6, so a known restricted login gains nothing. For machines where logins come through another SSH server. It is refused at start-up while any `Mfa` setting other than `off` exists, because it would let a login that never saw the second factor reach live terminals. |
-| `off` | The endpoint is not created. |
+**Loops.** The server knows for each local connection in which session its client runs, and follows that from session to session, so it also refuses A in B in A.
+It cannot see a way that leads over another login: from a session with `ssh` to the same machine, and there `bssh attach`. Such a loop holds no human,
+harms only that session, and ends with the next attach.
+
+**Limits.** 10 connections of a uid within 10 s, then BUSY, without a line in the log; 4 connections of an account that have not
+attached yet, then BUSY. The limits of §11.3 for attaching hold as on the wire. A client that does not read is cut off like any other (§7.3).
+
+**Log.** Each connection that is let in, with pid, account and the address of L; each that is refused, with pid, uid and the reason; each
+attach and detach as on the wire, with "with bssh attach on the server" behind the address.
+
+**`LocalAttach`:** `yes` (default for a server that runs as root), `no`, or another path for the socket. A server without root makes none unless it has a path.
+There is no value that lets in processes outside of a login.
 
 **What is a real boundary here and what is only policy.**
 
 | Against | Is it a boundary? |
 | --- | --- |
 | Another account | Yes. The kernel reports the uid. |
-| A remote party that holds a restricted key (forced command, forwarding only, sftp only) and cannot run programs of its choice | Yes: checks 2, 3 and 4. This is the case that matters. |
-| A login that came through another SSH server, cron or `su` | Yes for the attach itself under the default: refused. |
-| A program that already runs arbitrary code as the account inside a qualifying bssh login | No. It can simply run `bssh attach`. It could equally read and type into that login's own terminal. Check 4 and 5 describe the login, not the program. |
-| A program that runs arbitrary code as the account from elsewhere (cron, another SSH server) | Only partly. It is refused here, but it can usually reach the same terminals another way: tracing the session's processes where the system allows it, opening the pty device, changing shell start-up files so that the user's next login does what it wants, or adding a key to `authorized_keys`. The second factor is not a boundary against such a program either; only the seeds are (auth.md §A8.4). So this rule keeps bssh from being the easy route. It does not make the account safe from its own processes. |
-| root | No. Root can read any terminal. Root is treated like any account (it reaches only root's sessions through this command); there is no "attach as another user". |
+| A remote party that holds a restricted key (forced command, forwarding only, sftp only) and cannot run programs of its choice | Yes: checks 1 and 4. This is the case that matters. |
+| A login that came through another SSH server, cron or `su` | Yes for the attach itself: refused. |
+| A program that already runs arbitrary code as the account inside a qualifying bssh login | No. It can simply run `bssh attach`. It could equally read and type into that login's own terminal. The checks describe the login, not the program. |
+| A program that runs arbitrary code as the account from elsewhere (cron, another SSH server) | Only partly. It is refused here, but it can usually reach the same terminals another way: tracing the programs in them where the system allows it, opening the pty device, changing shell start-up files so that the user's next login does what it wants, or adding a key to `authorized_keys`. The second factor is not a boundary against such a program either; only the seeds are (auth.md §A8.4). So this rule keeps bssh from being the easy route. It does not make the account safe from its own processes. |
+| root | No. Root can read any terminal. There is no "attach as another user" all the same. |
 
-**Takeover.** As §8.8.4, steps 1 to 6, with L in place of the connection and these differences:
-
-- Step 2: there are no new resume credentials. The old ones are wiped, which aborts resume
-  handshakes in progress (§8.3). The session's credential for re-checks (§8.3) becomes L's.
-- Step 6 applies unchanged, including the repeated CH_EXIT, CH_EOF and CH_CLOSE for a terminal whose
-  program ended earlier. The command answers CH_CLOSE for every terminal, also for those whose output
-  it drops. The channel rules of §6.2 hold on the local connection as on the wire.
-- The session is "attached locally". When the local connection ends for any reason (detach, hangup,
-  Close, error) the session is **detached and attach-only**; a local client can never end a session
-  except by ending its last program. If L itself ends (the SSH connection of the phone closes), the
-  server closes the local connection.
-- If the session's last terminal ends while attached locally, or had ended before, the session ends
-  and the command exits with that status.
-- The displaced client gets `Close(TAKEN_OVER)` with the text "attached from a shell on the server
-  (SSH login, `<method>`, `<time>`)" and follows §8.8.7: it ends and does not come back by itself.
-  The address L came from is written to the server log, not sent.
-
-**Loops and nesting.** Attaching a session from one of its own terminals would feed the session's
-output back into itself. Check 6 refuses the direct case. The indirect case (from inside the session
-`ssh` to the same machine, then `bssh attach`) passes through a different terminal and **cannot be
-detected** by the server. Two bounds: session programs get the variable `BSSH_SESSION` (the handle),
-and the command refuses to attach while it is set unless `--nested` is given (a hint only: it does
-not survive every hop); and such a loop holds no human, so any later attach from elsewhere, or
-`bssh-server sessions kill`, ends it. A bssh client started inside a session towards another host is
-ordinary nesting and needs no rule.
-
-**Local denial of service**
-
-| Risk | Bound |
-| --- | --- |
-| Many local connections | At most 4 at once per uid and 16 unverified in total; hello within 2 s; 64-byte hello. |
-| A local client that does not read | Output is subject to the channel windows of §6.4, and the session process writes without blocking. If the local client accepts nothing for 8 s while output is pending, the connection is closed and the session detaches (the rule of §7.3 for a silent network client), so programs block for at most that long. |
-| Repeated takeovers | The limit of §11.3 (one forced attach per second per session) and at most 6 local attaches per minute per session. Each displaced client stays away (§8.8.7), so there is no ping-pong. |
-| A local client flooding input | It is the user's own terminal input, limited by the window the server grants. |
-
-**Audit.** The helper logs every local attach and list request: time, uid, pid, the login L (method,
-key fingerprint or "password", source address, login time), session id, result and reason, and the
-connection it displaced. Detach and the end of the local connection are logged too.
-
-**Windows.** The same design is intended: named pipe, client token for the account, logon session id
-in place of the controlling terminal, the client's image path in place of the inode comparison, and
-the pseudoconsole resized as in §8.8.6. **Unconfirmed**, all of it: that every bssh login (password
-and key) gets a logon session of its own that the helper can tell apart, that the pipe APIs give the
-client's process reliably, and that remote pipe clients can be excluded completely. If a test
-disproves one of these, v1 ships `bssh attach` on Linux and macOS only and `LocalAttach off` on
-Windows.
-
-**Unsure.** Check 3 refuses terminals created by a multiplexer running inside a bssh login, which
-will surprise some users; the Linux audit session id would identify a login through such layers, but
-it is not available everywhere (Q27). Whether peer identity on macOS is free of pid races was not
-checked.
+**Windows and macOS.** Not built. On Windows a named pipe, the client's token and its logon session would take the place of socket, uid and parents; on
+macOS `LOCAL_PEERCRED` and the audit token. All of that is **unconfirmed** (Q30).
 
 ### 8.9 Attacks on detach and attach
 
@@ -1848,13 +1802,13 @@ checked.
 | A session's processes outlive the user's wish (explicit detach forgotten) | Bounded by `resume_timeout` and the per-user limits (§8.6). |
 | The history ring keeps secrets that were on screen | True, like the replay buffer. It is in server memory only, wiped when the channel closes, and can be set to 0. |
 | Malicious server sends invented history | The server is trusted for terminal content anyway. |
-| A key restricted to port forwarding on **another** SSH server of the machine has a connection forwarded to the local attach socket | Refused: the peer is that server's process, not the `bssh` binary, and has no bssh login terminal (§8.8.8 checks 2 and 3). |
-| A forced-command or other restricted bssh login runs, or causes, `bssh attach` | Its login is restricted, so it reaches only sessions it created itself under the same options (§8.8.8 check 4). |
-| A login that did not pass the second factor (another SSH server, cron, `su`) uses `bssh attach` | Refused under the default `LocalAttach bssh-login`. `same-user` cannot be combined with a second-factor policy. A program with arbitrary code as the account has other routes to the terminals; see the boundary table in §8.8.8. |
+| A key restricted to port forwarding on **another** SSH server of the machine has a connection forwarded to the local attach socket | Refused: the peer is that server's process, which runs in no login to this one (§8.8.8 check 1). |
+| A forced-command or other restricted bssh login runs, or causes, `bssh attach` | Refused altogether (§8.8.8 check 4). |
+| A login that did not pass the second factor (another SSH server, cron, `su`) uses `bssh attach` | Refused (§8.8.8 checks 1, 2 and 6), and no setting changes that. A program with arbitrary code as the account has other routes to the terminals; see the boundary table in §8.8.8. |
 | A process forges environment variables to look like a qualifying login | Nothing in the decision reads the environment. |
-| A local process in a container or another namespace connects to the socket | Its uid must map to the account, its pid must be visible, and its executable must be the host's `bssh` binary: refused. |
-| `bssh attach` is run from inside the session it attaches | Direct case refused (LOOP). The indirect case cannot be detected; it harms only that session and ends with the next attach or a kill (§8.8.8). |
-| A local process takes sessions over again and again, or never reads | Rate limits and the 8 s stall rule (§8.8.8). |
+| A local process in a container or another namespace connects to the socket | It has no login of this server among its parents: refused. |
+| `bssh attach` is run from inside the session it attaches | Refused (LOOP), also through other sessions. A loop over another login cannot be seen; it harms only that session and ends with the next attach (§8.8.8). |
+| A local process takes sessions over again and again, or never reads | The limits of §8.8.8, and those for every client. |
 | Someone takes a session over from a phone and the owner does not notice | The displaced client is told `TAKEN_OVER` with the reason; a detached session shows only as attached elsewhere. Every local attach is logged with the login it came from. |
 | Client crashes right after `SessionDetach` | The session is detached or becomes so; attach works either way (§8.8.2). |
 
@@ -2007,7 +1961,7 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | Resumes per session whose binder was right | 10 in 10 s; until then further ones get `Close(BUSY)` in clear and the client tries again. Only whoever has `resume_psk` can bring this about. |
 | `SessionList` requests | 1 per second per connection |
 | Forced attaches | 1 per second per session |
-| Local attach (§8.8.8) | 4 connections per uid, 16 unverified in total, hello within 2 s, 6 attaches per minute per session, 8 s write stall |
+| Local attach (§8.8.8) | 10 connections per uid in 10 s; 4 per account that have not attached yet; attaches as on the wire |
 | Authenticated connections without a session (state SELECT) | Subject to `idle_timeout` like any other; no other limit in time, because a client that only forwards ports has no channel for hours. 16 per user, of which at most 8 with restricted keys (§8.8.5) and at most 4 with any one of these. Who gives way: below. |
 
 **Who gives way before there is a session.** The rule is that of §8.6: when one more login would pass a limit
@@ -2192,20 +2146,14 @@ connection. A connection the server closes during the handshake, with `Close(BUS
 frame, sends a resuming client back to C7. The pipelined forms (CH_OPEN or `SessionAttach` sent right after `AuthRequest`) pass
 through C3 and C5 without waiting.
 
-### 12.4 Local attach connection (helper and session process)
+### 12.4 Local attach connection (helper and a process of the account)
 
 | State | Accepts | Next |
 | --- | --- | --- |
-| L0 CONNECTED | peer checks 1 to 3 of §8.8.8 pass | L1 |
-| | a check fails, or a limit is hit → `SessionAttachFail` LOCAL_NOT_ALLOWED or LIMIT | closed |
-| L1 WAIT_HELLO | `LocalHello`, op list → `SessionListReply` | closed |
-| | `LocalHello`, op attach, checks 4 to 6 pass → takeover, `SessionAttachOk`, connection handed to the session process | L2 |
-| | `LocalHello`, op attach, refused → `SessionAttachFail` | closed |
-| | anything else, wrong size, or 2 s | closed |
-| L2 ATTACHED | Data with the channel messages listed in §8.8.8, `SessionDetach`, Close | L2; closed (session detached) |
-| | any other frame, a frame over its limit, a wrong `rseq` | closed (session detached) |
-| | write stall of 8 s, end of the login L, hangup | closed (session detached) |
-| | session taken over by another client | Close(TAKEN_OVER), closed |
+| L0 CONNECTED | checks 1 to 5 of §8.8.8 pass → greeting 0, `AuthSuccess` | SELECT, without `CH_OPEN` |
+| | a check fails, or a limit is hit → greeting 1, 2 or 3 | closed |
+| SELECT, ATTACHING, OPEN | as on the wire, with checks 6 and 7 at the attach; no resume | as on the wire |
+| any | the login L ends | closed (session detached) |
 
 The command-line side mirrors this and has no further states.
 
@@ -2411,7 +2359,7 @@ These were given as fixed. They are safe as specified here, with these condition
 | Q24 | Is a FIDO key's user-verification flag, without attestation, enough to count as two factors (auth.md §A11.3)? | Yes by default, with `MfaSkVerified no` for administrators who must be able to prove it. |
 | Q25 | Passkeys: is anything beyond hardware keys and (later) Windows Hello realistic for a terminal program (auth.md §A12)? | Not today. Do not announce synced passkeys. Re-check when a platform offers them to native programs. |
 | Q26 | A code prompt shows that an account name has a second-factor setting (auth.md §A9.1). Hide it by asking every name? | Only where `Mfa` is set server-wide; per-user settings accept the small leak. Asking everyone would make users without a second factor type something meaningless. |
-| Q27 | Local attach identifies the login by the controlling terminal (§8.8.8 check 3). Should it use a login identity that survives terminal multiplexers (the Linux audit session id), and what is the equivalent on macOS? | Controlling terminal in v1: it works on every Unix. Test the audit session id as an addition on Linux. |
+| Q27 | Local attach finds the login by the parents of the process (§8.8.8 check 1). Should it use an identity that survives terminal multiplexers and daemons (the Linux audit session id)? | Parents in v1: they need nothing but `/proc`, and what has left the login is refused. Test the audit session id as an addition. |
 | Q28 | Should a key whose line is `command="bssh attach"` be allowed to attach sessions of other keys? The owner wrote that line on purpose, for a phone key that can do nothing else. | Not in v1: it would be the first exception to "a restricted key never reaches a session of a less restricted key". If wanted, make it an explicit option name, not an inference from the command string. |
 | Q29 | Should a local attach be able to **share** a session with the client already attached (both see and type, as in tmux) instead of taking it over? | Not in v1. It needs two receivers with different window sizes and a rule for who may type. Takeover reuses §8.8.4 unchanged. |
 | Q30 | Does `bssh attach` work on Windows as designed (logon session per login, pipe client identity)? | **Unconfirmed.** Ship it on Linux and macOS first if the tests are not clean. |
