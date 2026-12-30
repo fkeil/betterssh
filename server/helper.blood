@@ -456,6 +456,9 @@ fn Helper.refuse_for(mut h: Helper, i: u64, text: str, why: str, reason: u8, now
     let source = l.source.clone()
     if h.links[i].method != "publickey" { h.guesses.failed(source, now) }
     h.links[i].failures += 1
+    // The way to the session that did not come to be.
+    server.os.Os.close(h.links[i].steady)
+    h.links[i].steady = -1
     h.answer_no(i, text, reason, now)
 }
 /// A no to a password takes at least 2 s and a random part of another half (A5.1). One to a key comes at a multiple of 15 ms, so
