@@ -117,11 +117,15 @@ def raw_server(answer):
     s = socket.create_server(("127.0.0.1", 0))
     count = []
 
+    def quietly(*args):
+        with contextlib.suppress(OSError):
+            answer(*args)
+
     def run():
         while True:
             c, _ = s.accept()
             count.append(c)
-            threading.Thread(target=answer, args=(c, len(count)), daemon=True).start()
+            threading.Thread(target=quietly, args=(c, len(count)), daemon=True).start()
 
     threading.Thread(target=run, daemon=True).start()
     return s.getsockname()[1], count
@@ -800,6 +804,37 @@ def forwards():
     p.terminate()
     equal(p.wait(5), 255)
     has(p.stderr.read().decode(), "refused")
+
+
+@case
+def more_connections_than_channels():
+    # They come at once and at several ports, so that every listener is ready in the same moment.
+    home = known_home()
+    echo, _ = raw_server(lambda c, n: copy_back(c))
+    ports = [free_port() for _ in range(8)]
+    p = subprocess.Popen([bssh, "-N", *[x for q in ports for x in ("-L", f"127.0.0.1:{q}:127.0.0.1:{echo}")], "-p", str(plain), "127.0.0.1"], stderr=subprocess.PIPE, env=home_env(home), start_new_session=True)
+    wait_for(lambda: listens(ports[-1]), "the forwards")
+
+    def say(s):
+        s.sendall(b"x")
+        equal(s.recv(1), b"x")
+
+    many = [socket.create_connection(("127.0.0.1", ports[n % 8])) for n in range(59)]
+    for s in many:
+        say(s)
+    p.send_signal(signal.SIGSTOP)
+    late = [socket.create_connection(("127.0.0.1", q)) for q in ports]
+    p.send_signal(signal.SIGCONT)
+    time.sleep(0.3)
+    equal(p.poll(), None)
+    for s in many:
+        say(s)
+        s.close()
+    for s in late:
+        say(s)
+        s.close()
+    p.terminate()
+    equal((p.wait(5), p.stderr.read()), (255, b""))
 
 
 @case

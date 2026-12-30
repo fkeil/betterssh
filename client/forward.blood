@@ -62,7 +62,7 @@ fn Forwards.close(mut f: Forwards) needs { bssh.os.Os } {
 }
 
 /// Takes a new connection and asks the server to go on with it.
-priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } {
     let listener = std.os.from_raw(f.listeners[l].fd)
     let got = try std.sys.Net.accept_nonblocking(listener)
     let _ = std.os.into_raw(move listener)
@@ -71,7 +71,9 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { crypto.Sys, std.sys.Ne
             let raw = std.os.into_raw(move fd)
             let to = f.listeners[l].to.clone()
             debug("a connection to port ${to.from_port} goes to ${to.host} port ${to.port}")
-            let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port)?
+            let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port) catch {
+                bssh.plan.Wrong { text } => { info("a forwarded connection was not possible: $text"); bssh.os.Os.cut(raw); return }
+            }
             f.pipes.push(Pipe { fd: raw, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
         }
         .Err(_) => {}
@@ -166,5 +168,6 @@ fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs 
         f.pipes[i].fd = -1
     }
     f.sweep()
-    for l in 0..f.listeners.len() { if events[at + l] != 0 { take(mut f, mut w, l)? } }
+    // Several listeners may be ready at once.
+    for l in 0..f.listeners.len() { if events[at + l] != 0 && f.pipes.len() < MAX_PIPES { take(mut f, mut w, l) } }
 }
