@@ -12,6 +12,7 @@
 #define UNSAFE (-1)
 #define FAILED (-2)
 #define MISSING (-3)
+#define ABOVE (-4)
 /* The new content of a file, until it is whole. Accounts are numbers, so none has this name. */
 #define NEW ".new"
 
@@ -19,6 +20,24 @@
 static int is_ours(int fd, int directory) {
     struct stat st;
     return fstat(fd, &st) == 0 && st.st_uid == geteuid() && (st.st_mode & 077) == 0 && (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+}
+/* Nobody else can put another directory in its place: each one above it belongs to root or to us, and if others may write to one
+   (/tmp), then only what is their own. */
+static int is_kept(int fd) {
+    struct stat st;
+    int at = fd, good = fstat(fd, &st) == 0;
+    while (good) {
+        struct stat below = st;
+        int up = openat(at, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        good = up >= 0 && fstat(up, &st) == 0;
+        if (at != fd) close(at);
+        at = up;
+        /* Nothing is above the root. */
+        if (good && st.st_dev == below.st_dev && st.st_ino == below.st_ino) break;
+        good = good && (st.st_uid == 0 || st.st_uid == geteuid()) && ((st.st_mode & 022) == 0 || (st.st_mode & S_ISVTX) != 0);
+    }
+    if (at != fd && at >= 0) close(at);
+    return good;
 }
 /* The directory. With `lock` it is everybody else's turn only when the descriptor is closed; whoever waits gives up after 5 s. */
 int32_t bssh_os_open_store(const uint8_t *path, size_t pn, int32_t lock) {
@@ -28,6 +47,7 @@ int32_t bssh_os_open_store(const uint8_t *path, size_t pn, int32_t lock) {
     int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT ? MISSING : errno == ELOOP || errno == ENOTDIR ? UNSAFE : FAILED;
     if (!is_ours(fd, 1)) { close(fd); return UNSAFE; }
+    if (!is_kept(fd)) { close(fd); return ABOVE; }
     for (int i = 0; lock && flock(fd, LOCK_EX | LOCK_NB) != 0; i++) {
         if (i == 500 || (errno != EWOULDBLOCK && errno != EINTR)) { close(fd); return FAILED; }
         nanosleep(&nap, NULL);
@@ -114,7 +134,12 @@ int64_t bssh_os_group_names(const uint8_t *name, size_t nn, uint32_t gid, uint8_
     }
     return (int64_t)at;
 }
-int32_t bssh_os_is_group(const uint8_t *name, size_t nn) {
+/* What the group is called that this name leads to: a directory service may take several names for one. */
+int64_t bssh_os_group_called(const uint8_t *name, size_t nn, uint8_t *out, size_t n) {
     char s[256];
-    return text(s, sizeof s, name, nn) && getgrnam(s) != NULL;
+    const struct group *g = text(s, sizeof s, name, nn) ? getgrnam(s) : NULL;
+    size_t l = g ? strlen(g->gr_name) : 0;
+    if (!g || l > n) return MISSING;
+    memcpy(out, g->gr_name, l);
+    return (int64_t)l;
 }

@@ -27,7 +27,9 @@ priv fn read_factors(store: server.os.Store, name: str) -> Option<server.rules.F
     f
 }
 priv fn trouble(e: server.os.StoreError, path: str) -> str {
-    match e { .Missing => "there is no $path", .Unsafe => "$path is a link, belongs to somebody else, or others may read it", .Failed => "$path cannot be read" }
+    match e { .Missing => "there is no $path", .Unsafe => "$path is a link, belongs to somebody else, or others may read it",
+        .Above => "a directory above $path belongs to somebody else, or others may write to it",
+        .Failed => "$path cannot be read" }
 }
 fn Shelf.close(mut x: Shelf) needs { server.os.Os, crypto.Sys } { x.f.wipe(); x.store.close() }
 /// False: the file is what it was, and nobody may hear of what has changed.
@@ -49,15 +51,21 @@ priv fn mfa_rule(s: Shared, a: server.os.Account) -> Result<server.rules.MfaRule
     }
     .Ok(s.settings.mfa_of(a.name, groups))
 }
-/// Which dialog there is for a name with a password. That depends on nothing else, so it says nothing about the password (A9.1).
+/// Which dialog there is for a name with a password. That depends on nothing else, so it says nothing about the password (A9.1). If
+/// nobody can say what holds for an account, it is the dialog of a name that nobody has: no login gets through then anyway.
 priv fn which_dialog(s: Shared, user: str) -> server.rules.Msg needs { server.os.Os, crypto.Sys, std.sys.Clock } {
-    let .Some(a) = account(s, user) else { return .Dialogue { code: s.settings.mfa_of(user, []).mfa == .Required, offer: false, known: false } }
-    let closed: server.rules.Msg = .Dialogue { code: true, offer: false, known: true }
-    let .Ok(rule) = mfa_rule(s, a) else { return closed }
+    let found = account(s, user)
+    let as_nobody: server.rules.Msg = .Dialogue { code: s.settings.mfa_of(user, []).mfa == .Required, offer: false, known: found is .Some(_) }
+    let .Some(a) = found else { return as_nobody }
+    let .Ok(rule) = mfa_rule(s, a) else { return as_nobody }
     if rule.mfa == .Off { return .Dialogue { code: false, offer: false, known: true } }
-    let .Ok(x) = open_shelf(s, a.uid, false) else { return closed }
+    let .Ok(x) = open_shelf(s, a.uid, false) else { return as_nobody }
     defer x.close()
     .Dialogue { code: rule.mfa == .Required || x.f.is_enrolled(), offer: x.f.has_ticket(seconds_now()), known: true }
+}
+/// The same for an account by its name. One that is gone is a matter for the last checks of a resume, which end its session.
+priv fn is_needed_now(s: Shared, user: str, by_key: bool) -> bool needs { server.os.Os, crypto.Sys } {
+    if account(s, user) is .Some(a) { needs_factor(s, a, by_key) } else { false }
 }
 /// Whether a login that has shown no second factor would have to by now.
 priv fn needs_factor(s: Shared, a: server.os.Account, by_key: bool) -> bool needs { server.os.Os, crypto.Sys } {

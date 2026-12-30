@@ -46,7 +46,7 @@ test "setting up an app goes from step to step, and the seed stays with the help
         assert h.say(0, a, factor(.Start, "")) && h.worked(0, a, .Some(outcome(DONE, [seed.clone(), b"label", b"issuer"]))) == DONE
         assert h.say(0, a, factor(.Start, "")) && heard(a) == LATER && h.lives[0].papers.seed.len() == 0
         // Without an end, neither.
-        while h.lives[0].papers.asked < QUESTIONS { assert h.say(0, a, factor(.Status, "")) && h.worked(0, a, .Some(outcome(DONE, []))) == DONE }
+        while h.lives[0].pass.asked < QUESTIONS { assert h.say(0, a, factor(.Status, "")) && h.worked(0, a, .Some(outcome(DONE, []))) == DONE }
         assert h.say(0, a, factor(.Status, "")) && heard(a) == LATER
         server.os.Os.close(a)
     }
@@ -102,4 +102,107 @@ test "for how long keys may be registered, and when a login is too old" {
         p.factor = factor
         assert !p.is_too_old(s, 60999) && p.is_too_old(s, 61000) == limited && !p.is_too_old(off, 99999999)
     }
+}
+
+/// As if the checker had found everything as before, for the session that has just said its new id.
+priv fn all_good() -> Option<server.rules.Msg> { .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }) }
+
+test "what one login may ask is counted for that login, over resumes and into the session that it attaches to" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let (a, b) = (h.settle(1), h.begin())
+        for n in 0u32..5 { assert h.say(0, a, factor(.Start, "x")) && h.worked(0, a, .Some(outcome(BAD_TICKET, []))) == BAD_TICKET && h.lives[0].pass.starts == n + 1 }
+        for id in 2u8..5 {
+            h.lives[0].coming = .Some(("10.0.0.1", 5))
+            assert h.say(0, a, new_id(id)) && h.finds(0, all_good()) && next_parcel(a) == [11u8, 0]
+            assert h.say(0, a, factor(.Start, "x")) && heard(a) == LATER
+        }
+        assert h.lives[0].pass.asked == 8
+        // Another login attaches, and has its own numbers there.
+        assert h.say(1, b, factor(.Start, "x")) && h.worked(1, b, .Some(outcome(BAD_TICKET, []))) == BAD_TICKET
+        assert h.wants(1, b, name(1), true) && next_word(a) is .Visit { .. } && h.say(0, a, .Welcome { reason: 0 }) && h.say(0, a, new_id(9)) && next_parcel(a) == [11u8, 0]
+        assert h.lives[0].pass.starts == 1 && h.lives[0].pass.asked == 1
+        h.end_all([a, b])
+    }
+}
+
+test "no number that somebody else drives gets this process to stop" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        h.lives[0].pass.asked = 0xffff_fffe
+        h.lives[0].pass.starts = 0xffff_fffe
+        h.lives[0].refused = 0xffff_fffe
+        for _ in 0..3 {
+            for what in [server.rules.FactorWork.Start, .Status] { assert h.say(0, a, factor(what, "")) && heard(a) == LATER }
+            assert h.say(0, a, .Attach { handle: name(9), force: false }) && next_word(a) is .Welcome { reason: 1 }
+        }
+        // Too many sessions of this account.
+        let all: Vec<i32> = [a]
+        for n in 1u8..200 { all.push(h.begin()); let k = h.lives.len() - 1; h.lives[k].listed = true; h.lives[k].current = .Some([n; 16]) }
+        for _ in 0..3 { assert h.say(0, a, new_id(250)) && next_word(a) is .NoRoom }
+        assert h.lives[0].refused == 0xffff_ffff
+        h.end_all(all)
+    }
+}
+
+test "a seed that nobody confirms is gone after its time, without a word from anybody" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        let never = h.lives[0].is_due()
+        let seed: Vec<u8> = Vec.filled<u8>(20, 9)
+        assert h.say(0, a, factor(.Start, "x")) && h.worked(0, a, .Some(outcome(DONE, [seed, b"label", b"issuer"]))) == DONE
+        let now = server.os.Os.ms()
+        assert h.lives[0].is_due() > now + 590000 && h.lives[0].is_due() <= now + 600000
+        assert h.live(0, Woken { other: false, child: false }) && h.lives[0].papers.seed.len() == 20
+        h.lives[0].papers.until = now
+        assert h.live(0, Woken { other: false, child: false }) && h.lives[0].papers.seed.len() == 0 && h.lives[0].is_due() == never
+        server.os.Os.close(a)
+    }
+}
+
+test "MfaMaxAge counts from the last code, and without one a resume asks whether one is needed by now" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        for needed in [true, false] {
+            let h = empty_helper()?
+            h.s.settings = server.rules.Settings.parse("Mfa available\nMfaMaxAge 1s\n")?
+            let (a, one) = (h.settle(1), h.connect(1))
+            // `a_pass` has logged in at 0.
+            assert h.lives[0].pass.is_past(h.s.settings, server.os.Os.ms()) && !h.lives[0].pass.is_too_old(h.s.settings, server.os.Os.ms())
+            assert h.asks(0, one, ask_for(1)) && next_parcel(a).len() > 100
+            h.works(0, .Lines)
+            assert h.answered(.Dialogue { code: needed, offer: false, known: true })
+            if needed {
+                // It can only be attached to from now on.
+                assert next_parcel(one) == [6u8, 0, 0] && next_parcel(a) == [5u8, 2] && h.lives[0].current is .None && h.lives[0].listed
+            } else {
+                assert next_parcel(a) == [5u8, 0] && h.links[0].id == 0 && h.lives[0].coming is .Some(_)
+            }
+            h.end_all([a, one])
+        }
+        // An app set up now is a second factor shown now.
+        let h = empty_helper()?
+        h.s.settings = server.rules.Settings.parse("Mfa available\nMfaMaxAge 1m\n")?
+        let a = h.begin()
+        let now = server.os.Os.ms()
+        h.lives[0].pass.factor = .Ticket
+        assert h.lives[0].pass.is_too_old(h.s.settings, now)
+        assert h.say(0, a, factor(.Start, "")) && h.worked(0, a, .Some(outcome(DONE, [Vec.filled<u8>(20, 9), b"label", b"issuer"]))) == DONE
+        assert h.say(0, a, factor(.Confirm, "123456")) && h.worked(0, a, .Some(outcome(DONE, [b"CODE"]))) == DONE
+        assert !h.lives[0].pass.is_too_old(h.s.settings, now + 50000) && h.lives[0].pass.is_too_old(h.s.settings, now + 70000)
+        server.os.Os.close(a)
+    }
+}
+/// What the checker has found out for the first connection's resume.
+fn Helper.answered(mut h: Helper, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let pid = h.links[0].pid
+    server.os.Os.kill(pid, KILL)
+    h.links[0].dismiss()
+    h.verdict(0, pid, m, server.os.Os.ms())
+}
+
+test "a name in the settings that an account or a group has only besides its own" {
+    assert misnamed("user", "account", "ann", .Some("ann")) == "" && misnamed("user", "account", "ann", .None) == "user=ann: there is no such account"
+    assert misnamed("group", "group", "Staff", .Some("staff@example.org")) == "group=Staff counts for nobody: that group is called staff@example.org here, so write group=staff@example.org"
 }

@@ -181,6 +181,12 @@ test "the store: a file is replaced as a whole or not at all, and nothing that o
         assert (try open_store("$d/none", true)) == .Err(.Missing)
         let _ = sh("mkdir -m 700 $d/s && ln -s s $d/link && mkdir -m 750 $d/open && touch $d/file")
         for (name, e) in [("link", StoreError.Unsafe), ("open", .Unsafe), ("file", .Unsafe)] { assert (try open_store("$d/$name", false)) == .Err(e) }
+        // Nobody else may be able to put another one in its place. `d` itself is in a directory that is everybody's, as it should be there.
+        let _ = sh("mkdir -p -m 755 $d/up/b && chmod 755 $d/up/b && mkdir -m 700 $d/up/b/s")
+        for (mode, good) in [("775", false), ("757", false), ("1777", true), ("755", true)] {
+            let _ = sh("chmod $mode $d/up")
+            match try open_store("$d/up/b/s", false) { .Ok(x) => { x.close(); assert good }, .Err(e) => { assert !good && e == .Above } }
+        }
         let s = open_store("$d/s", true)?
         assert reads(s, "1000") == .Err(.Missing) && s.write("1000", "one") && reads(s, "1000") == .Ok(b"one".to_vec())
         // As after a crash in the middle of it.
@@ -211,6 +217,6 @@ test "the names of an account's groups" {
         let .Some(a) = account_of(Os.uid()) else { assert false; return }
         let all = group_names(a) ?? []
         assert all == [x.clone() for x in std.text.split(sh("id -Gn ${a.name}"), " ")]
-        assert Os.is_group(all[0]) == 1 && Os.is_group("no-such-group") == 0 && Os.is_group("") == 0
+        assert group_called(all[0]) == .Some(all[0].clone()) && group_called("no-such-group") is .None && group_called("") is .None
     }
 }

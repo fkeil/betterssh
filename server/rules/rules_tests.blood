@@ -23,7 +23,7 @@ priv fn every_message() -> Vec<Msg> {
         .KeyOrder { what: .Remove, user: "ann", address: "192.0.2.1", blob: b"blob", comment: "me@here" }, .KeyResult { status: 4, text: "/home" }, .KeyNews { blob: b"blob", added: true },
         .Policy { user: "ann" }, .Dialogue { code: true, offer: false, known: true }, .AskCode { text: b"Hello.\n", label: "Code: " }, .More, .MoreTime,
         .Factor { serial: 7, what: .Confirm, text: b"123456" }, .FactorOrder { what: .NewCodes, user: "ann", text: b"text", seed: b"seed", ticket: b"mark", fresh: true },
-        .FactorResult { serial: 7, status: 3, policy: 2, enrolled: true, left: 9, fresh: true, ticket: b"mark", all: [b"one", b""] },
+        .FactorResult { serial: 7, status: 3, policy: 2, enrolled: true, left: 9, fresh: true, ticket: b"mark", all: [b"one", b""] }, .Needed { user: "ann", by_key: true },
     ]
 }
 
@@ -38,9 +38,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 52
-    for i in 0u64..52 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([53u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 53
+    for i in 0u64..53 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([54u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 
