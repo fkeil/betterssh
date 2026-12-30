@@ -179,7 +179,7 @@ test "a session that says what has no place now is over" {
     provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
         let garbage: Vec<u8> = [1u8, 10, 0, 0, 0, 16, 1]
         let all: Vec<server.rules.Msg> = [
-            server.rules.Msg.Left, server.rules.Msg.NoRoom, server.rules.Msg.GiveWay, server.rules.Msg.Ready { stamp: [], factor: .None, ticket: [] }, server.rules.Msg.Ended { id: 1, how: .LoggedIn }, server.rules.Msg.Step { parcel: garbage }, server.rules.Msg.Step { parcel: [] },
+            server.rules.Msg.Left, server.rules.Msg.NoRoom, server.rules.Msg.GiveWay, server.rules.Msg.Ready { stamp: [], factor: .None, ticket: [], uid: 0 }, server.rules.Msg.Ended { id: 1, how: .LoggedIn }, server.rules.Msg.Step { parcel: garbage }, server.rules.Msg.Step { parcel: [] },
             step(native.Verdict.Unknown.pack()), step(native.Verdict.Good { index: 0 }.pack()), step(native.Recheck.Allowed.pack()), step(native.Decision.GoOn.pack()), step(native.pack_result(true)),
         ]
         for listed in [false, true] {

@@ -1,5 +1,5 @@
 """What the tests of the native protocol share: nativedrive, a client that does as it is told, and a network that fails."""
-import os, re, socket, subprocess, threading, time
+import os, re, select, shlex, socket, subprocess, threading, time
 from common import *
 
 PROGRAM = None
@@ -147,3 +147,41 @@ class Drive:
             pass
         if self.process:
             self.process.wait(10)
+
+
+class Inside(Drive):
+    """nativedrive as a program of a login on the server, over the socket `server.socket`. `begin` starts a shell command there."""
+
+    def __init__(self, s, begin, before="exec ", after="", program=None):
+        s.forks = getattr(s, "forks", 0) + 1
+        fifos = ["%s/in%d.%d" % (s.dir, s.forks, i) for i in (0, 1)]
+        for f in fifos:
+            os.mkfifo(f)
+            os.chmod(f, 0o666)
+        begin("%s%s local %s <%s >%s%s" % (before, shlex.quote(program or PROGRAM), s.socket, *fifos, after))
+        # The shell may never get as far as to open them, and then this must not wait for that.
+        look = os.open(fifos[1], os.O_RDONLY | os.O_NONBLOCK)
+        hold = os.open(fifos[0], os.O_RDWR)
+        p = select.poll()
+        p.register(look, select.POLLIN)
+        if not p.poll(20000):
+            os.close(os.open(fifos[1], os.O_RDWR))
+            self.server, self.said, self.at, self.more, self.process, self.input = s, ["over"], 0, threading.Condition(), None, open(hold, "w")
+            self.first = "never began"
+            return
+        # It may have ended already, so they are not opened again.
+        os.set_blocking(look, True)
+        super().__init__(s, fifos=(hold, look))
+        self.first = self.wait("success .*|no .*|nobody|over") or "nothing"
+
+
+def by_ssh2(s, key="key", client="ssh"):
+    """A login with an ordinary client; what it starts belongs to it."""
+    def begin(command):
+        begin.process = subprocess.Popen([client, *s.options(key), "-p", str(s.port), ME + "@127.0.0.1", command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return begin
+
+
+def by_native(d, channel=2):
+    """A program in a session of the native protocol."""
+    return lambda command: d.run(command, channel)

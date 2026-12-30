@@ -1,0 +1,181 @@
+/// `bssh sessions` and `bssh attach` on the server itself (protocol.md 8.8.8): connections over a Unix socket, from programs that
+/// run in a login to this server. The helper reads nothing from them. It asks the kernel who has connected and in which of its
+/// logins that process runs, and then the connection counts as one of that login, with its rights as they are now and no more:
+/// it takes the way of `server/attach.blood` like any other. A process of its own, which is the account's, speaks for it.
+namespace server
+
+/// How often one account may connect in how long, and how many of these connections may wait for a session.
+priv const KNOCKS: u64 = 10
+priv const KNOCKS_IN: u64 = 10000
+priv const VISITORS: u64 = 4
+/// How far up the parents of a process are looked at.
+priv const GENERATIONS: u32 = 64
+
+/// The socket: -1 without one, and when to try again.
+struct Hall { fd: i32 = -1, next: u64 = 0, complained: bool = false, knocks: Vec<(u32, u64)> = [] }
+
+/// A login for as long as its login process lives, which is this process's own child, so nobody else has its number. `life`: its
+/// session, if it speaks the native protocol; then the login that the session has now counts instead of `pass`.
+struct Login { id: u64, pid: i32, uid: u32, user: str, life: u32, pass: Pass }
+
+// The socket.
+
+fn Helper.wants_hall(h: Helper) -> bool { h.hall.fd < 0 && h.s.settings.native && h.s.settings.local_attach.len() > 0 }
+/// The server before this one may still be about to end, so this tries again.
+fn Helper.open_hall(mut h: Helper, now: u64) needs { server.os.Os, std.sys.Stdio } {
+    if !h.wants_hall() || now < h.hall.next { return }
+    let path = h.s.settings.local_attach.clone()
+    h.hall.fd = server.os.Os.listen_local(path)
+    h.hall.next = now + 5000
+    if h.hall.fd < 0 && !h.hall.complained { h.hall.complained = true; log("no bssh attach on this machine itself for now: $path: ${server.os.reason()}") }
+}
+fn Helper.close_hall(mut h: Helper) needs { server.os.Os } {
+    if h.hall.fd < 0 { return }
+    server.os.Os.remove_socket(h.s.settings.local_attach)
+    server.os.Os.close(h.hall.fd)
+    h.hall.fd = -1
+}
+
+// Who it is.
+
+/// The parent of a process, and when it has begun.
+priv fn parent_of(pid: i32) -> Option<(i32, u64)> needs { server.os.Os } {
+    let .Ok(text) = try server.os.read_file("/proc/$pid/stat", 4096) else { return .None }
+    server.rules.parent_in(text)
+}
+/// The login that a process runs in: one of its parents is that login's process. The session process itself does not count, nor
+/// anything else that is not started by it: a session may open connections for its client, and they are not that of a program.
+/// Who daemonizes has left the login.
+fn Helper.login_of(h: Helper, pid: i32) -> Option<u64> needs { server.os.Os } {
+    let p = pid
+    let begun: u64 = 0xffff_ffff_ffff_ffff
+    for n in 0u32..GENERATIONS {
+        if p <= 1 { return .None }
+        let (parent, since) = parent_of(p)?
+        // Somebody else has the number of the parent by now.
+        if since > begun { return .None }
+        if h.logins.find_index({ l => l.pid == p }) is .Some(i) { return if n >= 2 { .Some(i) } else { .None } }
+        begun = since
+        p = parent
+    }
+    .None
+}
+/// The login, and what counts for this connection; or why it is none.
+fn Helper.look_at(h: Helper, fd: i32, uid: u32, pid: i32, now: u64) -> Result<(u64, Pass), (native.LocalNo, str)> needs { server.os.Os } {
+    let .Some(i) = h.login_of(pid) else { return .Err((.NoLogin, "it runs in no login to this server")) }
+    // Until here it was the one that has connected.
+    if server.os.Os.is_peer_there(fd) != 1 { return .Err((.NoLogin, "it has ended")) }
+    let l = h.logins[i]
+    if l.uid != uid { return .Err((.NoLogin, "the login that it runs in is that of ${l.user}")) }
+    let pass = l.pass.clone()
+    if l.life != 0 {
+        let .Some(k) = h.life_of(l.life) else { return .Err((.NoLogin, "its session is not known any more")) }
+        let v = h.lives[k]
+        if !v.listed || v.held.alone is .Some(_) { return .Err((.NoLogin, "nobody is in the session that it runs in")) }
+        // What a restricted key has begun stays its own, whoever is in it now.
+        if v.held.restricted { return .Err((.NotAllowed, "the key that has begun its session may not do everything")) }
+        pass = v.pass.clone()
+        pass.within = l.life
+    }
+    if l.pass.restricted || pass.restricted { return .Err((.NotAllowed, "the key of its login may not do everything")) }
+    if pass.factor == .Ticket { return .Err((.NotAllowed, "its login is only for setting up a second factor")) }
+    if pass.is_too_old(h.s.settings, now) { return .Err((.NotAllowed, "its login is older than MfaMaxAge")) }
+    pass.through = l.id
+    pass.fresh = 0
+    pass.granted = local_grant(h.s.settings)
+    .Ok((i, pass))
+}
+/// No channels, and nothing about keys.
+priv fn local_grant(s: server.rules.Settings) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let grant = native.AuthSuccess { max_channels: 0, resume_timeout: (s.resume_ms / 1000).to_u32(), replay_buffer: native.SERVER_REPLAY.to_u32(), idle_timeout: 90, flags: 0, failed_logins: 0 }
+    let _ = native.AuthMsg.Success { grant }.encode(mut b)
+    b
+}
+/// It has come over that socket.
+fn Pass.is_local(p: Pass) -> bool { p.through != 0 }
+fn Pass.words(p: Pass) -> str { "${p.address} port ${p.port}${if p.is_local() { ", with bssh attach on the server" } else { "" }}" }
+
+/// Somebody has connected.
+fn Helper.on_visitor(mut h: Helper, now: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let who: [u32; 2] = [0u32; 2]
+    let fd = server.os.Os.accept_local(h.hall.fd, mut who)
+    // There is no room, so whoever waits would wake this process at once again.
+    if fd.to_i64() == server.os.GONE { h.hall.next = now + 100 }
+    if fd < 0 { return }
+    if h.let_visitor_in(fd, who[0], who[1].to_i32(), now) is .Some(no) { let _ = server.os.Os.write(fd, no.greeting()) }
+    server.os.Os.close(fd)
+}
+/// `.None`: a process of its own has the connection now.
+fn Helper.let_visitor_in(mut h: Helper, fd: i32, uid: u32, pid: i32, now: u64) -> Option<native.LocalNo> needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    h.hall.knocks.retain { k => now < k.1 + KNOCKS_IN }
+    if h.hall.knocks.count({ k => k.0 == uid }) >= KNOCKS { return .Some(.Busy) }
+    h.hall.knocks.push((uid, now))
+    let (i, pass) = match h.look_at(fd, uid, pid, now) {
+        .Ok(x) => x.clone(),
+        .Err(e) => { log("refused bssh on the server itself to process $pid of uid $uid: ${e.1}"); return .Some(e.0) }
+    }
+    let user = h.logins[i].user.clone()
+    if h.lives.count({ v => v.pass.is_local() && !v.listed && v.held.user == user }) >= VISITORS || h.lives.len() >= h.most || !h.can_watch() { return .Some(.Busy) }
+    let .Some((mine, its)) = server.os.pair() else { return .Some(.Busy) }
+    let started = server.os.Os.spawn("=local", [its, fd, h.shared]) > 0
+    server.os.Os.close(its)
+    if !started || !tell(mine, .Become { user: user.clone() }) || !tell(mine, .Start { line: [], blob: [], texts: [], environment: [], grant: pass.granted.clone(), keys_ms: 0 }) {
+        server.os.Os.close(mine)
+        return .Some(.Busy)
+    }
+    h.count_life()
+    log("bssh on the server itself: process $pid of $user, in the login from ${pass.address} port ${pass.port}")
+    let held = server.rules.Held { id: h.last, user, key: pass.key.clone(), restricted: false, alone: .None }
+    h.lives.push(Life { held, steady: mine, line: pass.line, pass: pass.clone(), since: now, address: pass.address.clone(), port: pass.port })
+    .None
+}
+
+/// A login process has ended, and with it the programs of that login, but not those that have made themselves independent.
+fn Helper.login_over(mut h: Helper, pid: i32) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let .Some(i) = h.logins.find_index({ l => l.pid == pid }) else { return }
+    let id = h.logins[i].id
+    h.logins.retain { l => l.id != id }
+    for k in 0u64..h.lives.len() { if h.lives[k].pass.through == id { h.send_off(k) } }
+}
+fn Helper.send_off(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.lives[k].steady >= 0 && !tell(h.lives[k].steady, .LoginOver) { h.bury(k) }
+}
+/// Whether the client behind `k` runs in session `t`, or in one that is shown inside of `t`: its output would be its own input.
+fn Helper.is_inside(h: Helper, k: u64, t: u64) -> bool {
+    let at = k
+    // Nobody can come around a circle, because this keeps them from being made.
+    for _ in 0u64..h.lives.len() {
+        let .Some(next) = h.life_of(h.lives[at].pass.within) else { return false }
+        if next == t { return true }
+        at = next
+    }
+    true
+}
+
+/// The process for such a connection, until that belongs to a session. Its descriptors: the helper, the connection, the settings.
+priv fn local_main() -> i32 needs { server.os.Os, crypto.Sys } {
+    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
+    let .Some(.Become { user }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    let .Some(a) = account(s, user) else { return 1 }
+    if !turn_into(a, .Own) { return 1 }
+    let .Some(.Start { grant, .. }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    let .Some(.Success { grant: granted }) = native.AuthMsg.decode(grant) else { return 1 }
+    let hello: [u8; 41] = [0u8; 41]
+    let admitted = native.Admitted.local(granted, server.os.Os.ms(), mut hello)
+    let .Some(m) = move admitted else { return 1 }
+    // The socket is new, so there is room.
+    let sent = server.os.Os.write(FIRST + 1, hello)
+    crypto.cleanse(mut hello)
+    if sent != hello.len().to_i64() { m.close(); return 1 }
+    let nowhere = server.os.Place { address: .V4(std.sys.Ipv4Addr.LOCALHOST), port: 0 }
+    let none = hostfiles.Grant { command: .None, pty: false, port_forwarding: false, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
+    let c = Channels.new(native.session.ServerSession.new(move m, granted.replay_buffer.to_u64(), server.os.Os.ms()))
+    let x = Session { s: s.settings, u: User { account: a, grant: none, client: nowhere, here: nowhere, environment: [], texts: "" }, signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
+    let h = Stay { helper: FIRST, settings: FIRST + 2, wire: FIRST + 1, resume_ms: 0, opens: false }
+    x.live(mut c, mut h)
+    if h.door >= 0 { return if hand_on(move c, h.door, h.wire) { 0 } else { 1 } }
+    c.close()
+    x.end()
+    0
+}

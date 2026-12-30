@@ -41,6 +41,8 @@ priv fn read_settings(text: str) -> server.rules.Settings needs { server.os.Os }
     let s = server.rules.Settings.parse(text)?
     if server.os.Os.uid() != 0 { s.use_pam = false }
     if !s.use_pam { s.password_login = .Never }
+    // Without root that place is not its own.
+    if server.os.Os.uid() != 0 && s.local_attach == server.rules.LOCAL_SOCKET { s.local_attach = "" }
     s
 }
 

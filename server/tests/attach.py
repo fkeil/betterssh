@@ -609,5 +609,6 @@ def broken():
 
 
 PARTS = {f.__name__: f for f in (ring, leave, take, rights, meanwhile, races, broken)}
-all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 4)
-finish("attach")
+if __name__ == "__main__":
+    all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 4)
+    finish("attach")

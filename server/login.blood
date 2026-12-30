@@ -25,7 +25,7 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, std
         .Err(r) => { let _ = tell(helper, .Refused { text: r.text.clone(), why: r.why.clone(), reason: r.reason, again: r.again }) }
         .Ok(w) => {
             // If the helper has given up on this connection meanwhile, nobody is let in.
-            if tell(helper, .Ready { stamp: if order.key { [] } else { stamp_of(order.user) }, factor: w.proof.factor, ticket: w.proof.mark.clone() }) {
+            if tell(helper, .Ready { stamp: if order.key { [] } else { stamp_of(order.user) }, factor: w.proof.factor, ticket: w.proof.mark.clone(), uid: a.uid }) {
                 server.os.Os.close(helper)
                 if start is .Start { line, blob, grant, .. } { 
                     let texts = w.texts.clone()

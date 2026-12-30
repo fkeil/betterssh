@@ -35,7 +35,7 @@ fn Helper.on_factor(mut h: Helper, k: u64, serial: u32, what: server.rules.Facto
     // Whoever asks on and on is not answered, but must not get this process to count too far either.
     h.lives[k].pass.asked = h.lives[k].pass.asked.saturating_add(1)
     let no: Option<u8> = .None
-    if h.lives[k].pass.asked > QUESTIONS { no = .Some(LATER) } else if what != .Status && h.lives[k].pass.restricted { no = .Some(NOT_BY_POLICY) }
+    if h.lives[k].pass.asked > QUESTIONS { no = .Some(LATER) } else if what != .Status && (h.lives[k].pass.restricted || h.lives[k].pass.is_local()) { no = .Some(NOT_BY_POLICY) }
     if what == .Start {
         h.lives[k].papers.forget_seed()
         h.lives[k].pass.starts = h.lives[k].pass.starts.saturating_add(1)

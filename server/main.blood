@@ -17,6 +17,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             "=check" => checker_main(),
             "=login" => login_main(),
             "=session" => session_main(),
+            "=local" => local_main(),
             "=find" => find_main(),
             "=keys" => keeper_main(),
             "=mfa" => factor_main(),

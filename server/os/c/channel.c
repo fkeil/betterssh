@@ -7,6 +7,8 @@
 #include <poll.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 
 #define MOST_FDS 8
 #define MOST_POLLED 8192
@@ -137,6 +139,71 @@ int32_t bssh_os_accept(int32_t s) {
     if (fd < 0) return errno == EAGAIN || errno == EINTR || errno == ECONNABORTED ? BLOCKED : GONE;
     prompt(fd);
     return fd;
+}
+/* A socket for the programs of this machine. Everybody may connect; who may do what is decided for each connection. Its directory is
+   made if it is missing, and must belong to root or to this account alone. What is left of a server that has ended is removed.
+   -2 and EADDRINUSE: another server listens there. */
+int32_t bssh_os_listen_local(const uint8_t *path, size_t pn) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    char dir[sizeof a.sun_path];
+    struct stat st;
+    if (!text(a.sun_path, sizeof a.sun_path, path, pn) || a.sun_path[0] != '/') { errno = EINVAL; return GONE; }
+    size_t l = (size_t)(strrchr(a.sun_path, '/') - a.sun_path);
+    memcpy(dir, a.sun_path, l);
+    dir[l] = 0;
+    mode_t usual = umask(0);
+    int made = mkdir(dir, 0755), s = -1, probe = -1, good = 0;
+    (void)made;
+    if (lstat(dir, &st) != 0) goto out;
+    errno = EPERM;
+    if (!S_ISDIR(st.st_mode) || (st.st_uid != 0 && st.st_uid != geteuid()) || (st.st_mode & 022)) goto out;
+    if (lstat(a.sun_path, &st) == 0) {
+        errno = EEXIST;
+        if (!S_ISSOCK(st.st_mode) || (probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) < 0) goto out;
+        if (connect(probe, (void *)&a, sizeof a) == 0 || errno == EAGAIN) { errno = EADDRINUSE; goto out; }
+        if (errno != ECONNREFUSED || unlink(a.sun_path) != 0) goto out;
+    }
+    umask(0111);
+    s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    good = s >= 0 && bind(s, (void *)&a, sizeof a) == 0 && listen(s, 16) == 0;
+out:;
+    int why = errno;
+    umask(usual);
+    if (probe >= 0) close(probe);
+    if (!good && s >= 0) close(s);
+    errno = why;
+    return good ? s : GONE;
+}
+void bssh_os_remove_socket(const uint8_t *path, size_t pn) {
+    char s[4096];
+    struct stat st;
+    if (text(s, sizeof s, path, pn) && lstat(s, &st) == 0 && S_ISSOCK(st.st_mode)) unlink(s);
+}
+/* A connection to that socket, and what the kernel says about the process that has made it: uid and pid. The pid is 0 if it is none
+   of this process's world. Otherwise as bssh_os_accept. */
+int32_t bssh_os_accept_local(int32_t s, uint32_t *who, size_t n) {
+    struct ucred c;
+    socklen_t l = sizeof c;
+    int fd = accept4(s, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return errno == EAGAIN || errno == EINTR || errno == ECONNABORTED ? BLOCKED : GONE;
+    if (n != 2 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &l) != 0) { close(fd); return BLOCKED; }
+    who[0] = c.uid;
+    who[1] = c.pid > 0 ? (uint32_t)c.pid : 0;
+    return fd;
+}
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
+#endif
+/* Whether the process that has made this connection is still there, so that its number was that of no other one until now. Linux before
+   6.5 cannot say so, and then this is a yes. */
+int32_t bssh_os_is_peer_there(int32_t fd) {
+    int pidfd = -1;
+    socklen_t l = sizeof pidfd;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &l) != 0) return errno == ENOPROTOOPT;
+    struct pollfd p = {.fd = pidfd, .events = POLLIN};
+    int over = poll(&p, 1, 0);
+    close(pidfd);
+    return over == 0;
 }
 /* `address port` of the other side, or of this one. */
 int64_t bssh_os_name(int32_t s, int32_t own, uint8_t *out, size_t n) {

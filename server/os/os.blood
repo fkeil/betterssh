@@ -69,6 +69,11 @@ pub extern service Os {
     fn wait_for(fd: i32, what: i32, ms: i64) -> i32 = "bssh_os_wait_for"
     fn listen(address: [u8], port: u32) -> i32 = "bssh_os_listen"
     fn accept(s: i32) -> i32 = "bssh_os_accept"
+    /// For the programs of this machine, see `channel.c`.
+    fn listen_local(path: [u8]) -> i32 = "bssh_os_listen_local"
+    fn remove_socket(path: [u8]) = "bssh_os_remove_socket"
+    fn accept_local(s: i32, mut who: [u32]) -> i32 = "bssh_os_accept_local"
+    fn is_peer_there(fd: i32) -> i32 = "bssh_os_is_peer_there"
     priv fn name(s: i32, own: i32, mut out: [u8]) -> i64 = "bssh_os_name"
     fn dial(address: [u8], port: u32) -> i32 = "bssh_os_dial"
     priv fn addresses(host: [u8], mut out: [u8]) -> i64 = "bssh_os_addresses"

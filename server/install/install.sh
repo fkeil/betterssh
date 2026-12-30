@@ -7,6 +7,9 @@ if [ "${1:-}" = remove ]; then
     systemctl disable --now bssh.service || true
     rm -f /etc/systemd/system/bssh.service /usr/local/sbin/bssh-server /etc/pam.d/bssh /etc/bssh/server.conf
     rmdir /etc/bssh 2>/dev/null || true
+    # Of a server that was killed.
+    rm -f /run/bssh/attach.sock
+    rmdir /run/bssh 2>/dev/null || true
     rmdir /var/lib/bssh/mfa /var/lib/bssh 2>/dev/null || true
     [ ! -d /var/lib/bssh ] || echo "/var/lib/bssh stays, because there are second factors of accounts in it."
     systemctl daemon-reload

@@ -302,6 +302,29 @@ of the session only when it knows:
 | It has ended | That nothing was left that could go on | 255 |
 | None, the connection was lost | That it should go on but is not certain, and the `bssh sessions` command to look | 255 |
 
+### 10.1 On the server itself
+
+In a shell on the server, after a login with any SSH program, the same two commands work **without HOST**: `bssh sessions` and
+`bssh attach [SESSION]`. There is no network and no login: the server gives them the rights of the login that the shell belongs to (protocol.md 8.8.8).
+
+How a client does it (`native.Client.local` has the protocol):
+
+1. The path of the socket is in `BSSH_ATTACH`. Without it: `/run/bssh/attach.sock`.
+2. Connect, and ask the kernel who is at the other end (`SO_PEERCRED`): root or the own uid, otherwise stop. Send nothing.
+3. Read exactly 41 bytes and give them to `native.Client.local`. The first event is that of a login that is through. From there on it is an ordinary
+   connection that can only list, attach and detach. It is never resumed.
+4. After a **hangup**, or if its terminal is gone, the client detaches or just ends. It must not send `Close(NORMAL)`, which would end the session.
+
+| Answer | What to say | Status |
+| --- | --- | --- |
+| No socket, or nobody listens | No bssh server with this feature runs on this machine | 255 |
+| `NoLogin` | This works only in a login to the bssh server of this machine, and not after `su` or `sudo` or inside `tmux` | 255 |
+| `NotAllowed` | This login may not: its key is restricted, or its second factor is too long ago. Log in again | 255 |
+| `Busy` | Too many at a time. Try again in a few seconds | 255 |
+| State 2 in the list | "you are here": the command runs in this session. Never taken without a name | |
+| `SessionAttachFail` 5 | The command runs in that session, or in one that is shown there | 255 |
+| `SessionAttachFail` 1 | As above, and also if the login is not good enough any more. Log in again | 255 |
+
 ## 11. A key instead of the password
 
 After a login with a password, bssh offers to use a key from then on, once and before the shell begins:

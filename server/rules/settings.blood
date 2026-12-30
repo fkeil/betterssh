@@ -57,19 +57,22 @@ pub struct Settings {
     pub resume_ms: u64
     /// How many bytes of its newest output each terminal of such a session keeps (protocol.md 8.6).
     pub history: u64
+    /// The socket for `bssh attach` on the server itself (protocol.md 8.8.8). Empty: there is none.
+    pub local_attach: str
     /// Empty: there is no such subsystem.
     pub sftp: str
     /// Not a setting: `sshd_config` has none of these names, but the defaults of HostKey depend on it.
     pub has_host_key: bool
 }
 
+pub const LOCAL_SOCKET: str = "/run/bssh/attach.sock"
 pub fn Settings.standard() -> Settings {
     Settings {
         listen: [], host_keys: ["/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_rsa_key"],
         authorized_keys: [".ssh/authorized_keys", ".ssh/authorized_keys2"], root_login: .WithoutPassword, password_login: .UntilKey,
         password_login_privileged: false, password_change: true, use_pam: true, pam_service: "bssh", net_user: "bssh", home: "", login_ms: 120000,
         attempts: 6, mfa: [], mfa_after: [], mfa_sk_verified: true, mfa_max_age_ms: 0, mfa_store: "/var/lib/bssh/mfa", startups: Startups { begin: 10, rate: 30, full: 100 }, per_source: 8, penalties: true, accept_env: ["LANG", "LC_*"],
-        key_environment: false, tcp_forwarding: true, terminals: true, native: true, resume_ms: 86400000, history: 262144, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
+        key_environment: false, tcp_forwarding: true, terminals: true, native: true, resume_ms: 86400000, history: 262144, local_attach: LOCAL_SOCKET, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
     }
 }
 
@@ -182,6 +185,12 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
         "nativeprotocol" => { s.native = yes(value)? }
         "resumetimeout" => { s.resume_ms = if value == "0" { 0 } else { time(value, 604800, "from one second to one week, or 0")? * 1000 } }
         "terminalhistory" => { s.history = whole(value, 0, 4194304)?.to_u64() }
+        "localattach" => {
+            // As long as the kernel takes one.
+            s.local_attach = if std.text.starts_with(value, "/") && value.len() < 108 { value.clone() } else {
+                match std.text.ascii_lower_str(value) { "yes" => LOCAL_SOCKET, "no" => "", _ => fail wrong("yes, no, or the path of a socket") }
+            }
+        }
         "maxauthtries" => { s.attempts = whole(value, 1, 64)? }
         "mfa" => {
             let v: Mfa = match std.text.ascii_lower_str(value) { "off" => .Off, "available" => .Available, "required" => .Required, _ => fail wrong("one of off, available, required") }

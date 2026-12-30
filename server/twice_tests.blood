@@ -22,12 +22,13 @@ fn Helper.works(mut h: Helper, i: u64, at: Step) needs { server.os.Os } {
 }
 
 @derive(Copy, Eq)
-priv enum State { New, Named, Listed, Asked, Lines, Coming, Checking, Visited, Answered, Attaching, Waiting, Factor }
+priv enum State { New, Named, Listed, Asked, Lines, Coming, Checking, Visited, Answered, Attaching, Waiting, Factor, Inside }
 
 /// The first session in that state. The ends that belong to others.
 fn Helper.bring(mut h: Helper, to: State) -> Vec<i32> needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    if to == .New || to == .Named || to == .Attaching || to == .Waiting || to == .Factor {
+    if to == .New || to == .Named || to == .Attaching || to == .Waiting || to == .Factor || to == .Inside {
         let a = h.begin()
+        if to == .Inside { h.lives[0].pass = from_inside(0); return [a] }
         if to == .New { return [a] }
         if to == .Factor { assert h.say(0, a, factor(.Status, "")) && h.lives[0].child >= 0; return [a] }
         assert h.say(0, a, about(1, 0))
@@ -59,9 +60,9 @@ test "a session that says anything again and again, at any time, costs the helpe
             new_id(1), new_id(5), step(native.Verdict.Unknown.pack()), step(native.Verdict.Repeated.pack()), step(native.Verdict.Good { index: 0 }.pack()), step(native.Recheck.Allowed.pack()),
             about(1, 0), about(1, 1), about(2, 1), server.rules.Msg.List { serial: 1 }, server.rules.Msg.Attach { handle: name(2), force: true }, server.rules.Msg.Attach { handle: name(1), force: false },
             server.rules.Msg.Welcome { reason: 0 }, server.rules.Msg.Welcome { reason: 1 }, server.rules.Msg.NoVisit, factor(.Status, ""), factor(.Start, ""), factor(.Confirm, "123456"), factor(.Remove, "123456"),
-            server.rules.Msg.Alone { left: true }, server.rules.Msg.Alone { left: false }, server.rules.Msg.KeyNews { blob: b"key", added: true }, server.rules.Msg.GiveWay, server.rules.Msg.Left,
+            server.rules.Msg.Alone { left: true }, server.rules.Msg.Alone { left: false }, server.rules.Msg.KeyNews { blob: b"key", added: true }, server.rules.Msg.GiveWay, server.rules.Msg.LoginOver, server.rules.Msg.Left,
         ]
-        for to in [State.New, .Named, .Listed, .Asked, .Lines, .Coming, .Checking, .Visited, .Answered, .Attaching, .Waiting, .Factor] {
+        for to in [State.New, .Named, .Listed, .Asked, .Lines, .Coming, .Checking, .Visited, .Answered, .Attaching, .Waiting, .Factor, .Inside] {
             for n in 0u64..all.len() {
                 let before = next_numbers()
                 let h = empty_helper()?
