@@ -65,8 +65,8 @@ how reliably group membership is read on Windows for domain accounts and filtere
 
 ### A2.2 Closing key
 
-The helper reads the account's `authorized_keys` exactly as it does for a key login (protocol.md §5.7,
-same files, same permission checks, same parser). A line is a **closing key** when all hold:
+The helper reads the account's `authorized_keys` with the files and parser of a key login
+(protocol.md §5.7). The permission checks are run and logged but do not change the outcome here. A line is a **closing key** when all hold:
 
 1. it parses, the key type is one the server accepts for login, and every option is known;
 2. it is not a `cert-authority` line;
@@ -82,8 +82,8 @@ The evaluation has three outcomes:
 
 | Outcome | When | Password under `until-key` |
 | --- | --- | --- |
-| KEYED | The file passes the permission checks and has at least one closing key | closed |
-| NOT_KEYED | The file does not exist; or passes the checks and has no closing key; or fails the permission checks | open |
+| KEYED | The file can be read and has at least one closing key, **whether or not it passes the permission checks** | closed |
+| NOT_KEYED | The file does not exist; or can be read and has no closing key | open |
 | UNKNOWN | The file or its directories cannot be examined: I/O error, home not mounted, timeout, more than 1 MiB or 1000 lines | closed |
 
 It depends only on the account, never on the connection (not on the source address, not on what the
@@ -100,7 +100,8 @@ client offered). Its result is never told to the client (A3.2, A5).
 | Only keys with `from=` that does not match the current address | KEYED | **Closed.** Otherwise limiting a key to the office would open password guessing to the rest of the world. |
 | A registered key not yet proven (`bssh-new:`) | NOT_KEYED | **Open**, so that a registration that did not work cannot lock the user out (A6.4). |
 | The last closing key is removed | NOT_KEYED | **Open again.** Removing a line is a deliberate act of the account or root. It is also the way back in after a lost key (below). |
-| The file fails the permission checks (writable by others, wrong owner) | NOT_KEYED | **Open.** Key login is impossible in this state, so closing would lock the account completely. Whoever could cause it can already write the file. The server logs it at every login. |
+| The file fails the permission checks (writable by others, wrong owner) and has a closing key | KEYED | **Closed, and the key logs nobody in either: the account is locked out remotely** until the permissions are repaired from the console or by an administrator. Chosen on purpose: one accidental `chmod g+w` on a home directory must not reopen password login to the internet for an account that had moved to keys. The server logs the path and the repair at every attempt. Whoever can write the file could also remove the key and so reopen the password; that needs local write access. |
+| The same, without a closing key | NOT_KEYED | **Open**, as for any file without one. |
 | The file cannot be read for a system reason | UNKNOWN | **Closed.** An outage (a network home directory that is down) must not turn a server that uses keys into a password server. It ends by itself when the outage ends. |
 | The account is privileged and `PasswordLoginPrivileged no` | | **Closed**, whatever the file says. |
 
@@ -218,8 +219,9 @@ protocol.md §13 and the push towards a key.
 | --- | --- | --- | --- |
 | Listener | root / LocalSystem, tiny | Accepts sockets, applies connection limits, starts a net process per connection | Parses protocol bytes |
 | **Net process** (one per connection, until login; for a resume until `ClientFinished`) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login; holds `resume_psk` or a `Finished` key of a resume (protocol.md §8.2) |
-| **Signer** | Owns the host private keys | Signs exactly two kinds of input. Native: exactly 40 bytes that begin with `"bssh-v1"` and a zero byte (`session_id`, protocol.md §4.7). SSH-2: an exchange hash of exactly 32, 48 or 64 bytes. | Signs any other length, or 40 bytes without the prefix. Anything else. |
+| **Signer** | Owns the host private keys | Signs exactly two kinds of input. Native: exactly 40 bytes that begin with `"bssh-v1"` and a zero byte (`session_id`, protocol.md §4.7). SSH-2: an exchange hash of exactly 32, 48 or 64 bytes that does not begin with `"SSHSIG"` (a 64-byte `sshsig` input exists, protocol.md §4.8). | Signs any other length, or 40 bytes without the prefix. Anything else. |
 | **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), key registration (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
+| Reserve process (one) | Unprivileged, sandboxed | Reads one `ClientHello` from each connection in the resume reserve and asks the helper about its binder (protocol.md §11.3) | Anything else; holds no secret |
 | Session process | The logged-in account | Channels, ptys, forwards (after login). Holds the session's `resume_psk`; for a resume it checks the binder, runs the key schedule and verifies `ClientFinished` (protocol.md §8.2). | Touches helper state |
 
 Consequences:
@@ -244,6 +246,11 @@ The helper runs one PAM transaction per attempt with service name `bssh`:
    prompts as `kind` 3. If the change fails or `PasswordChange no`: `AuthFailure` with reason 2 or 3.
 4. On success `pam_setcred`, and `pam_open_session` when the session process starts.
 
+**Order when the dialog has a code (A9).** The helper calls nothing in PAM before the answer to the
+code prompt has arrived. Then: step 1; the code, only if the password was right (A8.2); and **only
+when both passed**, steps 2 to 4. So an expired password is never changed, and reasons 2 and 3 are
+never sent, on the password alone. Prompts a PAM module adds inside step 1 come after the code answer.
+
 PAM text messages (information and errors) go into `text` of the next `AuthPrompt`.
 
 **Unconfirmed, to test per platform (protocol.md Q20):** that a shipped `/etc/pam.d/bssh` which
@@ -259,7 +266,8 @@ hours) comes back as distinct errors and is treated like the PAM account phase.
 **Unconfirmed:** the exact call and logon type (`LogonUserExExW` or `LsaLogonUser`; network-cleartext
 or interactive), and how a token is obtained for a **key** login without a password (S4U logon, as
 Win32-OpenSSH does). A password that must be changed cannot be changed through bssh on Windows in v1:
-`AuthFailure` reason 2.
+`AuthFailure` reason 2. Where the dialog has a code, an "expired" result of the logon call is held back until
+the code passed, as in A4.2; with a wrong code the answer is reason 0.
 
 ### A4.4 What is not supported in v1
 
@@ -277,7 +285,7 @@ the helper, for both protocols together.
 | Password attempts per connection | 3 | Then `Close(AUTH_LIMIT)` |
 | Failed password attempts per source (/32, IPv6 /64) | 10 in 10 minutes | Then every password attempt from that source is refused unchecked for 10 minutes, doubling up to 24 h. Key login from that source keeps working. |
 | Password checks per account name as sent | Bucket of 5, one more every 30 s | When empty: refused unchecked with reason "try later". |
-| The same, for a **known source** of that account | Own bucket of 3, one more every 20 s | A known source is a /32 or /64 from which this account logged in successfully within 30 days; at most 8 per account. |
+| The same, for a **known source** of that account | Own bucket, same size and rate (5, one more every 30 s), so a known source never gets less than an unknown one and differs only in not sharing the general bucket | A known source is a /32 or /64 from which this account logged in successfully within 30 days; at most 8 per account. |
 | Password checks running at once, whole server | 8 | More: "try later". A check is a deliberately slow hash. |
 | Minimum time before any failure answer | 2 s after the request, plus 0 to 0.5 s random | Success is answered at once. |
 
@@ -289,7 +297,9 @@ shared limit.
 
 Nothing here locks an account. An attacker who floods one account name empties the general bucket,
 which slows **new** sources to one try per 30 s. The owner at a known source has a separate bucket and
-is not affected; at a new place the owner may have to wait up to 30 s and is told "try later". A key
+is not affected; at a new place the owner may have to wait up to 30 s and is told "try later".
+Residual leak: someone who shares an address with the owner and drains the general bucket from
+elsewhere can see that the account was used from that address. A key
 login is never limited by password failures.
 
 Two things outside bssh can still lock accounts: a PAM module such as `pam_faillock`, and a Windows
@@ -503,7 +513,8 @@ This holds for every first factor and for `available` as well as `required`:
 | Who tries to enrol | Without a ticket | With a ticket |
 | --- | --- | --- |
 | Password login, also a first-contact one | refused | allowed |
-| Key login, also unrestricted | refused | allowed |
+| Unrestricted key login | refused | allowed |
+| Restricted key login | refused | refused |
 | Login that already passed a second factor, at most 10 minutes ago | allowed (replace, add recovery codes) | |
 | Login with a recovery code | allowed (the phone is lost) | |
 
@@ -519,6 +530,7 @@ something from outside the account can: the ticket. On a personal server the own
 | --- | --- |
 | Key | The server sends `AuthPrompt` (kind 2) asking for an enrolment code. Without a valid one: `AuthFailure` reason 4 "a second factor must be set up; ask the administrator for an enrolment code". Telling a key holder this reveals nothing guessable. |
 | Password, no ticket | The dialog of A9 asks for a code like for everyone; the login fails with the general answer. |
+| Restricted key | `AuthFailure` reason 4 at once. No prompt, no enrol-only state, and a ticket is never evaluated for it. A tool's key cannot set up, replace or remove the owner's factor. |
 | Either, valid ticket given at the code prompt | `AuthSuccess` with flag bit 3 "enrol only": the connection may use only the messages of A10 until enrolment is complete, and is closed after 10 minutes otherwise. The ticket is used up when enrolment completes, not before. |
 
 Under `required`, a login that did not pass a second factor does not exist, so a password thief can
@@ -545,7 +557,10 @@ target does not matter for HMAC.
   connections presenting the same code at the same moment cannot both pass. A code seen on the wire
   or over a shoulder is therefore useless afterwards.
 - **Guess limit, separate from passwords:** a code is evaluated only when the first factor was
-  correct. Wrong codes are counted per account: after 5 in a row the second factor is locked for
+  correct. Wrong codes are counted **per first factor**: for the account's password, and for each key
+  separately (16 keys per account, further keys share one entry), so the holder of one key, above all
+  a restricted one, cannot lock the factor for the owner's password or other keys. After 5 in a row
+  the second factor is locked, for that first factor, for
   15 minutes, doubling up to 24 h, and reset by a success. Someone without the first factor can
   therefore never lock a second factor. Someone with it gets about 5 tries at a 3-in-a-million chance
   per lock period, and each lock is logged.
@@ -606,8 +621,8 @@ So after a password the server asks for the code **whatever the password was**, 
 at the end.
 
 Whether a code prompt appears is decided from the **account name as sent** alone (the `Mfa` and
-`MfaAfter` settings that apply to that name, and whether it is enrolled; unknown names get the server
-default). It never depends on the password. What remains visible: that a name is in a group with a
+`MfaAfter` settings that apply to that name, whether it is enrolled, and under `available` whether a
+ticket is pending; unknown names get the server default). It never depends on the password. What remains visible: that a name is in a group with a
 second factor, or has enrolled. Where every account has the same setting, nothing is visible.
 
 A code is evaluated only if the password was right (A8.2). If the password was wrong the answer is the
@@ -634,9 +649,12 @@ AuthAnswer { code }            -->
 ```
 
 The code prompt accepts a TOTP code, a recovery code or an enrolment ticket; they differ in length.
-Prompts from the system itself (a forced password change, A4.2) come after a correct password and
-before the code prompt is answered with a verdict; they show that the password was accepted, exactly
-as they do in OpenSSH.
+After a **restricted** key (protocol.md §8.8.5) it accepts no ticket (A10).
+
+After a password the code prompt is sent **at once, before anything is checked**, so its timing is the
+same for every name. Prompts from the system (a forced password change) and the reasons 2 and 3 come
+only after password **and** code passed (A4.2). A correct but expired password with a wrong code gets
+reason 0 and changes nothing.
 
 Both dialogs count as one attempt. A key attempt whose code was wrong still counts against A8.2.
 
@@ -645,7 +663,7 @@ Both dialogs count as one attempt. A key attempt whose code was wrong still coun
 | First factor | What the server does | Standard |
 | --- | --- | --- |
 | `publickey` succeeds, second factor needed | `SSH_MSG_USERAUTH_FAILURE` with `partial success = true` and the method list `keyboard-interactive`. Then one `keyboard-interactive` round asking for the code. | RFC 4252 §5.1, RFC 4256 |
-| Password, name whose dialog has a code | Only through `keyboard-interactive`: first round "Password:", second round "Verification code:", then the verdict. No partial success is ever signalled for a password. | RFC 4256 |
+| Password, name whose dialog has a code | Only through `keyboard-interactive`: first round "Password:", second round "Verification code:", then the verdict. Nothing is checked before the second answer arrived, and a password change is offered only after both passed (A4.2). No partial success is ever signalled for a password. | RFC 4256 |
 | `password` method, name whose dialog has a code | Always fails like a wrong password. | |
 | Password, no code in the dialog | `password` or `keyboard-interactive`, one round. | |
 
@@ -655,8 +673,12 @@ second factor).
 
 Enrolment for SSH-2 users under `required`: the code prompt accepts the ticket; the server then shows
 the seed as an `otpauth://` line in a `keyboard-interactive` information text, asks for a first code
-and, if it is right, shows the recovery codes and completes the login. Voluntary changes are made in
-a shell with `bssh-mfa`, which talks to the helper locally and asks for a current code.
+and, if it is right, shows the recovery codes and completes the login. There is **no local
+command** for second-factor changes in v1 (an earlier draft named `bssh-mfa`): the local endpoint
+carries no such messages (protocol.md §8.8.8). An SSH-2-only user changes or enrols through the
+administrator: `mfa reset` and a new ticket. Under `available` a pending ticket puts the code prompt
+into the account's dialog until it is used or expires, so the enrolment above works there too; an
+empty answer logs in without enrolling.
 
 ## A10. Managing second factors: messages
 
@@ -679,8 +701,15 @@ allowed by policy, 5 try later.
 
 Rules:
 
+- **Who may.** Everything here except `MfaStatus` needs a connection whose full login was a password
+  or an **unrestricted** key (protocol.md §8.8.5), as for key registration (A6.2). A restricted key
+  gets status 4; its tickets and codes in these messages are neither evaluated nor counted.
 - `MfaEnrolStart` without a valid ticket needs a fresh second factor (A13) and then **replaces** the
   current seed when confirmed.
+- **Ticket.** A ticket given at login (enrol-only state) is **reserved** for that connection by the
+  helper; `MfaEnrolStart` then carries an empty ticket. A second login with a reserved ticket fails.
+  The ticket is used up in the same helper operation that activates the seed. If the connection ends
+  first, the reservation ends and the ticket is valid again until it expires.
 - `MfaRemove` and `MfaNewRecovery` need a fresh second factor. `MfaRemove` is refused with status 4
   under `required`.
 - At most 5 `MfaEnrolStart` per connection. Wrong tickets and codes count against A8.2.
@@ -828,5 +857,6 @@ the default should be a value such as 7 days is open (protocol.md Q23).
   touch-only FIDO key"). The FIDO route in v1 is the key as first factor (A11).
 - Creating `sk-*` keys and talking to authenticators directly from the bssh client (A11.4).
 - Passkeys in the general sense (A12).
-- Remote reset of a second factor; self-service enrolment without a ticket.
+- Remote reset of a second factor; self-service enrolment without a ticket; a local command for
+  second-factor changes (`bssh-mfa`).
 - Sealing TOTP seeds with a TPM or similar.

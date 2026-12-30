@@ -153,8 +153,8 @@ client's first byte is always `S`.
 
 | Client setting | Behaviour |
 | --- | --- |
-| `auto` (default), host cached as native | Send `ClientHello` immediately, then read the banner. If the banner has no usable `native=` token, close and reconnect with SSH-2. |
-| `auto`, host not cached | Read the banner first. Token present: native. Absent: SSH-2. Cache the result. |
+| `auto` (default), host cached as native | Send `ClientHello` immediately, then read the banner. If the banner has no usable `native=` token, close and connect again, this time reading the banner first (next row). |
+| `auto`, host not cached | Read the banner first. Token present: native. Absent: SSH-2 **on this connection**. |
 | `native` | Native only. No token: fail. |
 | `ssh2` | SSH-2 only. |
 
@@ -170,12 +170,24 @@ attempt with an error. The client MUST NOT try SSH-2 by itself afterwards; the u
 `ssh2`. Otherwise an attacker who breaks native handshakes could steer every client to the protocol
 the attacker prefers.
 
+**The banner is `V_S`, and every connection is judged by its own.** RFC 4253 §4.2 lets a server send
+other lines before its identification string. The client reads such lines (at most 32 lines and 4096
+bytes, each at most 255 bytes; more is a failure) up to the first line that starts with `SSH-`. The
+token is looked for in **that line only**: the same bytes the SSH-2 engine hashes as `V_S` and the
+native transcript takes as the banner. bssh servers send no lines before it.
+
+In `auto` the SSH-2 engine **refuses a `V_S` with a usable `native=` token** and ends the attempt.
+So `auto` speaks SSH-2 only on a connection whose own signed `V_S` has no token, and a decision taken
+on one connection is never carried to the next. Mode `ssh2`, chosen by the user, is not affected.
+
 Downgrade protection does not depend on the cache:
 
 - **Native to SSH-2.** An attacker removes `native=1` from the banner so the client picks SSH-2. In
   SSH-2 the server's identification string `V_S` is part of the exchange hash that the host key signs
   (RFC 4253 §8). The server hashes the banner it really sent, the client hashes the stripped one, the
-  signature check fails. The attacker would need the host key.
+  signature check fails. The attacker would need the host key. Stripping the token on one connection
+  and passing the next one untouched, or hiding the token behind an extra first line, fails on the
+  rule above: the untouched `V_S` has the token, and the client will not speak SSH-2 under it.
 - **SSH-2 to native.** An attacker adds the token in front of an ordinary SSH server. That server
   rejects the native hello. Result: connection failure only.
 - **Native version.** The client's version list and the server's choice are in the native transcript,
@@ -454,7 +466,10 @@ The server uses the same host key files for SSH-2 and native.
 **Why the host signs a 40-byte value.** In SSH-2 the host key signs the exchange hash `H`, which is 32,
 48 or 64 bytes (20 with SHA-1, which bssh does not offer). An `sshsig` signature input starts with
 `"SSHSIG"`. A 40-byte input starting with `"bssh-v1\0"` can be neither, so a native host signature
-cannot be replayed into SSH-2 or the reverse, whatever the hash values are. The same 40 bytes are what
+cannot be replayed into SSH-2 or the reverse, whatever the hash values are. The SSH-2 side needs one
+more rule: an `sshsig` input with a 4-byte namespace and SHA-256 is exactly 64 bytes (`file` is the
+default namespace of `ssh-keygen -Y sign`), the size of a SHA-512 exchange hash. The signer therefore
+refuses any input that begins with `"SSHSIG"` (auth.md §A4.1). The same 40 bytes are what
 OpenSSH's agent expects for `session-bind@openssh.com` (§5.4): a host key signature over the raw
 session id.
 
@@ -523,7 +538,7 @@ to a query: this key would be accepted for this user.
 | --- | --- | --- |
 | attempts_left | u8 | Attempts left on this connection |
 | methods | u8 | Bit 0: public key. Bit 1: password. The same value for every user name (auth.md §A3). |
-| reason | u8 | 0: refused. 1: too many attempts, try later (auth.md §A5). 2: the password is right but expired and cannot be changed through this server. 3: the password change failed. 4: a second factor must be set up first (auth.md §A7.3). Reasons 2 and 3 are sent only after a correct password, reason 4 only after a valid key signature. |
+| reason | u8 | 0: refused. 1: too many attempts, try later (auth.md §A5). 2: the password is right but expired and cannot be changed through this server. 3: the password change failed. 4: a second factor must be set up first (auth.md §A7.3). Reasons 2 and 3 are sent only after a correct password and, where the dialog has a code, a correct code (auth.md §A4.2). Reason 4 only after a valid key signature. |
 
 **AuthSuccess** (type `0x04`, server)
 
@@ -933,7 +948,8 @@ another bssh connection (a jump host, cli.md §6). The wire protocol is the same
 ordinary channel data of the outer connection, delivered once and in order across outer resumes
 (§7.2, Q11), so the inner connection never sees a gap. Rules for the **inner client**:
 
-- While the outer connection is reconnecting or has a race in progress, the inner client stops all
+- While the outer connection is reconnecting, has a race in progress, or is **stalled** (a probe of
+  its own unanswered for more than its `RTO` with no frame received since), the inner client stops all
   timers of this section and of §7.4 and opens nothing. When the outer connection carries the session
   again, the timers start afresh and the inner client sends a ping at once.
 - A round-trip sample that spans such a pause is discarded.
@@ -941,7 +957,9 @@ ordinary channel data of the outer connection, delivered once and in order acros
   those (8 s with output pending, otherwise `idle_timeout`) it has detached the inner session and
   closed its end, which closes the carrying channel. The inner client learns this when the outer
   connection is back and resumes through a **new** channel. This is the normal course, not an error.
-- An inner race (§7.4) also uses a new channel of the outer connection.
+- An inner race (§7.4) also uses a new channel of the outer connection. Because of the first rule it
+  starts only while the outer connection answers, however long the outer one's own patience (`F` up
+  to 30 s) has become.
 
 Each side runs its timers locally; apart from `idle_timeout` nothing is negotiated. KeepAlive is used
 only after authentication. Before that, the deadlines of §11.2 apply. `TCP_NODELAY` is set on all
@@ -993,7 +1011,7 @@ sleep the session may have expired; the resume is then declined (§8.4).
 
 **The server** handles the new connection as any resume and keeps serving the old one until
 `ClientFinished` verifies, then supersedes it. A session has at most one resume handshake in progress:
-a newer accepted one aborts the older (§8.3). A connection whose resume binder verified does not count
+a newer accepted one aborts the older (§8.3). A connection whose resume was accepted does not count
 against the pre-auth limits (§11.3).
 
 **Unsure:** the constants (1.5 s floor, factor 3, 8 s on the server) are reasoned, not measured. They
@@ -1070,11 +1088,11 @@ retransmitted and new Data [c_app]           -->
 | | Net process of the new connection (unprivileged, parses the network) | Helper (root) | Session process (the account; one per session) |
 | --- | --- | --- | --- |
 | Holds between connections | Nothing of any session | A table from current `resume_id` to session process. Ids are public names. No secret. | `resume_psk`, the highest `attempt`, `auth_hash` (§8.3), the stream state |
-| `ClientHello` | Parses it. Passes on, in a fixed layout: the offered ids, attempts and binders, the bytes the binder covers, the client's key share, the source address. | Finds the session process by id. Applies §11.3. | **Checks the binder** (constant time) and the `attempt`. Aborts an older handshake (§8.3). |
-| Checks that decline | | `MfaMaxAge`, changed key options (reads `authorized_keys`) | Wipes its resume credentials when told to |
+| `ClientHello` | Parses it. Passes on, in a fixed layout: the offered ids, attempts and binders, the bytes the binder covers, the client's key share, the source address. | Finds the session process by id. Applies §11.3. | **Checks the binder** (constant time) and the `attempt`. |
+| Checks that decline | | `MfaMaxAge`, changed key options (reads `authorized_keys`) | Wipes its resume credentials when told to (`MfaMaxAge`). Only when no check declined: aborts an older handshake (§8.3). |
 | Key exchange | Builds `ServerHello` around the server's key share and passes every transcript byte on | | Makes the server's ephemeral key, computes the shared secret and **runs the key schedule**. Keeps the transcript hash itself, over the bytes it is given. |
 | Handshake frames | Gets only the AEAD `key` and `iv` of `c_hs` and `s_hs`, **not** the secrets, so it cannot compute a `Finished` value. Encrypts and decrypts the handshake frames. | | Computes `ServerFinished`. **Verifies `ClientFinished`** (constant time). Takes the peer's `recv_next` from the `ResumeState` bytes it hashed. |
-| Takeover | Passes the socket on and exits | Runs the re-checks of §8.3 item 4, updates its id table | **Decides the takeover** (identity still current), switches the stream, derives `c_app`, `s_app` and the new pair. These never leave it. |
+| Takeover | Passes the socket on and exits | Runs the re-checks of §8.3 item 4 and updates its id table. Both are complete **before** the new connection becomes active and before anything is sent on it. | **Decides the takeover** (identity still current), switches the stream, derives `c_app`, `s_app` and the new pair. These never leave it. |
 
 Consequences:
 
@@ -1151,7 +1169,8 @@ sessions whose `grant_hash` equals its present options, and this session's does 
 
 **One handshake in progress, and only under the current identity.**
 
-- An accepted `ClientHello` (identity current, binder good, `attempt` higher) **aborts every older
+- An accepted `ClientHello` (identity current, binder good, `attempt` higher, no check above
+  declined) **aborts every older
   resume handshake in progress** for that session. The server closes those connections without a
   Close frame.
 - When `ClientFinished` arrives, the server checks, in one step with the switch of item 4, that the
@@ -1238,6 +1257,11 @@ session that was about to become detached ends. So a restricted key can never en
 key created, and no user can end another user's. This changes the earlier rule ("the oldest detached
 session is forced out"), under which a forced-command key could push out an administrator's shell.
 
+The same rule decides which detached session gives way when a CH_OPEN would pass a session limit
+(§11.3), so clients that died and left sessions behind do not lock their key out for a day. A
+detached session whose command has **finished** is not ended early for that reason alone: a user
+whose laptop slept wants the result of a long command after the resume.
+
 On expiry, or when a session gives way under this rule, the server ends it: `HUP` to the processes,
 ptys closed, forwarded connections closed, buffers and credentials wiped.
 
@@ -1298,6 +1322,15 @@ attach needs a full login again (key or agent, or password, and the second facto
 - A session is created by the first Data frame (which MUST be a CH_OPEN with `rseq` 0) on an
   authenticated connection that has no session. The server then sends `SessionOpened` before any
   answer to that frame.
+- Session frames are not in the replay buffer. So after **every resume** the server's first frame is
+  `SessionOpened` again. If the stream was started by an attach and the client's `ResumeState` says
+  `recv_next` 0, the `SessionAttachOk` of that attach follows again; the server keeps it until the
+  first Ack arrives. A client ignores a repeat it does not need.
+- A client that loses its connection in SELECT **after sending** a CH_OPEN or a `SessionAttach`,
+  answered or not, resumes with the pair of that connection (§8.1). Accepted: the session was created
+  or attached, and the repeated frames give it the handle and the rest. Declined: nothing was created
+  or attached, or the session was ended or taken since. The client logs in again and tells the user;
+  it sends a **command** again only after asking, because it cannot tell which of these it was.
 - Each session has a `handle`: 16 random bytes chosen by the server, fixed for the session's life. It
   is a **name, not a credential**. Knowing it gives no access.
 - SSH-2 logins are not sessions in this sense and cannot be listed or attached. An SSH-2 client has
@@ -1426,8 +1459,10 @@ Otherwise it does all of the following as one step:
    program ended while the session was detached, or just before) is still in the session and is
    listed in the reply. The CH_EXIT, CH_EOF and CH_CLOSE that told of its end were in the replay
    buffer that step 3 emptied, so the server sends them **again, after that channel's history**. The
-   new client answers CH_CLOSE and the channel is gone. All of this is ordinary Data from `rseq` 0 and
-   obeys the windows.
+   new client answers CH_CLOSE and the channel is gone. For the rule of §6.2 the server counts as not
+   having sent CH_CLOSE until this repeat: a CH_CLOSE from the new client that arrives earlier does
+   not suppress it. The server then drops the rest of the history and still sends the three
+   messages. All of this is ordinary Data from `rseq` 0, and the history obeys the windows.
 
 The client continues with new channel ids from `next_channel`.
 
@@ -1575,8 +1610,8 @@ peer says, and none from environment variables (any process of the account can s
 | --- | --- | --- |
 | 1 | The peer's uid is an account, its pid is visible, and the pid still names the same process after the checks (pidfd, or start time compared before and after). | Processes from other user or pid namespaces that the kernel cannot map; pid reuse. |
 | 2 | The peer's executable is the installed `bssh` binary (same device and inode as the file at the installed path, looked up at every check, so that an upgrade under a running server does not break it). | **Connect-only access.** Another SSH server on the machine can forward a connection to a Unix socket for a key that may do nothing else, and that connection arrives with the account's uid. Such a peer is the SSH server's process, not `bssh`. Also processes in containers, whose files are different files. |
-| 3 | The peer's controlling terminal is a pty that **this bssh server** allocated for a login L (SSH-2 or native), L is still open, and L's account is the peer's uid. Windows: the peer's logon session is the one created for L. | Everything that did not come in through bssh's own login: another SSH server, a console, cron, a service, `su` and `sudo -u` (the terminal belongs to another account's login), terminals made by a multiplexer. For these the server has no record of how the user authenticated. |
-| 4 | L, treated as the attaching connection, passes the rules of §8.8.5 for the target session: unrestricted key, password, or the creating key under identical options; `AttachPolicy same-key` if set. A login whose key has `no-pty` has no terminal and fails check 3 already. | A restricted key or a forced command gaining a terminal it was not given. |
+| 3 | The peer's controlling terminal is a pty that **this bssh server** allocated, and its login L is **open and still valid**. For a terminal of an SSH-2 login, L is that login and its connection exists. For a terminal of a native session, L is the session's **current login** (the last full login or attach) and a client is attached to that session now: programs of a detached session can attach nothing. L's account is the peer's uid, and L passes the re-check of §8.3 item 4 (account, key still listed with the same options, password unchanged). Windows: the peer's logon session is the one created for L. | Everything that did not come in through bssh's own login: another SSH server, a console, cron, a service, `su` and `sudo -u` (the terminal belongs to another account's login), terminals made by a multiplexer. For these the server has no record of how the user authenticated. Also logins that have ended or lost their right since. |
+| 4 | The rules of §8.8.5 for the target session are passed by L **and**, when the peer's terminal belongs to a native session, by that session's own **grant** (its creating credential): unrestricted key, password, or the creating key under identical options; `AttachPolicy same-key` if set. A login whose key has `no-pty` has no terminal and fails check 3 already. | A restricted key or a forced command gaining a terminal it was not given. A program inside a session that a restricted key created stays bound by that key, also while an unrestricted key is attached to it. |
 | 5 | L passed the second factor wherever the policy asks for one at a login (auth.md §A7), and L is not older than `MfaMaxAge` if that is set. No new code is asked at attach time. | Using a login that never passed the second factor. |
 | 6 | L's terminal is not a terminal of the target session (reason LOOP). | Attaching a session from inside itself. |
 
@@ -1588,7 +1623,7 @@ Setting `LocalAttach`, per server:
 | Value | Meaning |
 | --- | --- |
 | `bssh-login` (default) | Checks 1 to 6. |
-| `same-user` | Check 3 and 5 are dropped and check 4 treats the peer as unrestricted: any process of the account running the `bssh` binary may attach. For machines where logins come through another SSH server. It is refused at start-up while any `Mfa` setting other than `off` exists, because it would let a login that never saw the second factor reach live terminals. |
+| `same-user` | For a peer whose terminal is **not** one of this server's login terminals, checks 3 and 5 are dropped and check 4 treats it as unrestricted: any such process of the account running the `bssh` binary may attach. A peer whose terminal does belong to a bssh login keeps checks 3 to 6, so a known restricted login gains nothing. For machines where logins come through another SSH server. It is refused at start-up while any `Mfa` setting other than `off` exists, because it would let a login that never saw the second factor reach live terminals. |
 | `off` | The endpoint is not created. |
 
 **What is a real boundary here and what is only policy.**
@@ -1690,7 +1725,9 @@ Close frame (PacketType `0x05`): `code u16`, `text opaque8` (for logs and the us
 
 After sending Close a side sends nothing more, shuts down its write half and waits up to 5 s for the
 peer's FIN. A Close received before keys exist is unauthenticated: the client treats it as a hint for
-its error message only and never acts on it beyond giving up this connection.
+its error message only and never acts on it beyond giving up this connection. A client that is
+**resuming** treats every such Close, whatever its code, as a lost connection and retries with backoff:
+anyone can write a clear Close into the stream, and it must not end a resume.
 
 A TCP end without a Close is a connection loss, not a session end.
 
@@ -1707,8 +1744,8 @@ with backoff. Before `ServerHello` a Close is sent in clear; after `ClientFinish
 | `0x0001` | DETACHED (answer to `SessionDetach`, §8.8.2) | server | no | ends, no reconnect |
 | `0x0101` | PROTOCOL_ERROR | both | yes | ends |
 | `0x0102` | BAD_MAC (header failure of §4.1: a frame failed a check before or at the tag) | both | no | resumes |
-| `0x0103` | UNSUPPORTED_VERSION | server | no session yet | reports |
-| `0x0104` | NO_COMMON_ALGORITHM (suite, group or host key) | server | no session yet | reports |
+| `0x0103` | UNSUPPORTED_VERSION | server | no session yet | reports; while resuming: as a lost connection |
+| `0x0104` | NO_COMMON_ALGORITHM (suite, group or host key) | server | no session yet | reports; while resuming: as a lost connection |
 | `0x0105` | HANDSHAKE_FAILED (signature or Finished wrong). The server never sends it: it closes the connection (above). | client | no | retries with backoff |
 | `0x0106` | DEADLINE (a deadline before `ServerHello` or after `ClientFinished` passed, or an enrol-only connection ran out of time) | server | no session yet | retries with backoff |
 | `0x0107` | BUSY (connection limits, §11.3; a repeated or overtaken resume hello, §8.2). In clear, before `ServerHello` only. | server | no | retries with backoff |
@@ -1805,15 +1842,15 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | --- | --- |
 | Unauthenticated connections in total | 100, with random early drop from 10 upward (like OpenSSH `MaxStartups 10:30:100`) |
 | Unauthenticated connections per source address (/32, /64 for IPv6) | 8 |
-| Penalty after failed authentication or deadline, per source | Refuse new connections for a growing time (like OpenSSH `PerSourcePenalties`). Never caused by a connection whose resume binder verified, and a clean close before `ClientFinished` (§4.9) causes none. |
-| Resume reserve (below) | 16 connections, 3 s to a complete `ClientHello` |
+| Penalty after failed authentication or deadline, per source | Refuse new connections for a growing time (like OpenSSH `PerSourcePenalties`). Never caused by a connection whose resume was accepted, and a clean close before `ClientFinished` (§4.9) causes none. |
+| Resume reserve (below) | 16 connections, at most 4 per source address, 3 s to a complete `ClientHello` |
 | Failed binder checks per source address (/32, /64 for IPv6) | 50 per second; further resume hellos from that source are closed unchecked. There is **no limit per session**: a `resume_id` is visible to an observer, and such a limit would let anyone who saw one keep its owner out. |
 | Authentication attempts per connection | 6, of which password attempts 3 |
 | Password attempts per source, per account name, in total | See auth.md §A5 |
 | Wrong one-time codes per account | See auth.md §A8.2 |
 | `KeyRegister` and `KeyRemove` requests | 4 per connection |
 | Channels per session | 64, of which pty channels 8 |
-| Sessions per user (attached and detached) | 32, of which at most 8 created by any one restricted key (§8.8.5). A CH_OPEN that would create one more gets CH_OPEN_FAIL reason 4 and creates nothing. |
+| Sessions per user (attached and detached) | 32, of which at most 8 created by any one restricted key (§8.8.5). A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
 | Detached sessions | §8.6, with the rule who gives way |
 | Resume handshakes in progress per session | 1. A newer accepted one aborts the older (§8.3). |
 | `SessionList` requests | 1 per second per connection |
@@ -1829,16 +1866,26 @@ tells a resume from a scanner, so a flood of unauthenticated connections would k
 session from coming back. This is how room is kept for them:
 
 1. A connection that the total limit, the random early drop, the per-source limit or a penalty would
-   refuse is **not closed at accept** while the reserve has a free place. It gets a place there, a
-   net process like any other connection, and 3 s to deliver a complete `ClientHello`.
-2. It goes on only if that hello offers a resume identity that is current, whose binder verifies and
-   whose `attempt` is higher (§8.2). The cost of finding out is one hash and one HMAC. Anything else
-   is closed without an answer and without the key exchange or the host key signature.
-3. From the moment its binder verified, **any** connection, whichever way it came in, stops counting
-   as unauthenticated: not for the total, not per source, not for early drop, and it causes no
-   penalty however it ends. Such connections are bounded differently: one per session (§8.3).
-4. When the reserve is full, a new arrival takes the place of the connection that has waited longest
-   there without completing its hello.
+   refuse is **not closed at accept** while the reserve has a free place. It gets a place there and
+   3 s to deliver a complete `ClientHello`. One source address (/32, /64) holds at most 4 of the 16
+   places, so one address cannot cycle the whole reserve and several users behind one address still
+   fit.
+2. No process is started per refused connection. One unprivileged, sandboxed **reserve process**
+   holds all reserve sockets with fixed buffers, reads one frame from each and asks the helper as a
+   net process would (auth.md §A4.1).
+3. A connection goes on only if its hello offers a resume identity that is current, whose binder
+   verifies and whose `attempt` is higher (§8.2), and the resume is **accepted**. It then gets a net
+   process. The cost of finding out is one hash and one HMAC. Anything else is closed without an
+   answer and without the key exchange or the host key signature.
+4. A connection whose resume was **accepted**, whichever way it came in, stops counting as
+   unauthenticated while that handshake lasts: not for the total, not per source, not for early drop,
+   and it causes no penalty however it ends. Such connections are bounded differently: one per
+   session (§8.3). A resume that is **declined** (§8.3) gets none of this: it counts as an ordinary
+   unauthenticated connection from that moment, and is closed if the limits have no room or if it sits
+   in the reserve. So nobody can buy unlimited full handshakes with a valid binder.
+5. When the reserve is full, or a source is at its share, a new arrival takes the place of the
+   connection that has waited longest without completing its hello (of that source, in the second
+   case).
 
 What this does and does not give. A flood that only fills the ordinary limits no longer stops a
 resume. A flood that also opens more than 16 connections within one round trip of the genuine client,
@@ -1880,14 +1927,18 @@ server closes the TCP connection without a frame (§9).
 | | `ClientHello` with accepted resume identity (current, binder good, `attempt` higher) → abort older resume handshakes of that session, send `ServerHello`, `ResumeState`, `ServerFinished` | S3 |
 | | resume identity current and binder good, but `attempt` not higher → `Close(BUSY)` in clear, nothing changes | closed |
 | | resume identity good, but `MfaMaxAge` (wipe the session's resume credentials) or changed key options (wipe nothing) (§8.3) → continue as a full handshake | S2 |
+| | `ClientHello` malformed → close, or `Close(PROTOCOL_ERROR)` in clear | closed |
+| | no common version; no common suite, group or host key algorithm → `Close(UNSUPPORTED_VERSION)`; `Close(NO_COMMON_ALGORITHM)`, in clear | closed |
+| | deadline of §11.2 → `Close(DEADLINE)` in clear | closed |
 | S2 WAIT_CFIN | `ClientFinished` valid | S4 |
 | | `ClientFinished` wrong, connection closed, or deadline | closed |
-| S3 WAIT_RESUME | `ResumeState` then `ClientFinished`, both valid, and the identity is still the session's current one → take over the session's stream (§8.3) | S6 |
+| S3 WAIT_RESUME | `ResumeState` then `ClientFinished`, both valid, and the identity is still the session's current one → take over the session's stream (§8.3), send `SessionOpened` and, after an attach nobody acknowledged, `SessionAttachOk` again (§8.8.1) | S6 |
 | | connection closed, deadline, wrong `ClientFinished`, identity no longer current, or aborted by a newer handshake or a change of credentials: nothing changes | closed |
 | S4 AUTH | `AuthRequest` query → `AuthKeyOk` or `AuthFailure` | S4 |
 | | `AuthRequest` signed, valid, no second factor needed → `AuthSuccess` | S5 |
 | | `AuthRequest` signed, valid, second factor needed → `AuthPrompt` | S4D |
 | | `AuthRequest` signed, valid, second factor required but not set up → `AuthPrompt` asking for an enrolment code; without a valid one `AuthFailure` reason 4 (auth.md §A7.3) | S4D |
+| | the same with a **restricted** key → `AuthFailure` reason 4 at once, no prompt (auth.md §A7.3) | S4 |
 | | `AuthRequest` signed, invalid → `AuthFailure`, or `Close(AUTH_LIMIT)` | S4 or closed |
 | | `AuthMethods` (once) → `AuthMethodsReply` | S4 |
 | | `AuthPassword`, dialog complete and accepted → `AuthSuccess` | S5 |
@@ -1895,6 +1946,8 @@ server closes the TCP connection without a frame (§9).
 | | `AuthPassword` refused → `AuthFailure`, or `Close(AUTH_LIMIT)` | S4 or closed |
 | | Data, Session → discarded (§5.2) | S4 |
 | S4D DIALOG | `AuthAnswer` → `AuthSuccess` (S5, or S5E with the enrol-only flag), `AuthPrompt` or `AuthFailure` | S5, S5E, S4D or S4 |
+| | the answer uses up the last attempt → `Close(AUTH_LIMIT)` | closed |
+| | after an `AuthPrompt` with `n` = 0 the server sends its next Auth message unasked; an `AuthAnswer` to it is a PROTOCOL_ERROR | S4D |
 | | Data, Session → discarded (§5.2); any other Auth message | S4D; PROTOCOL_ERROR |
 | S5E ENROL_ONLY | Second-factor management messages (auth.md §A10) → reply; enrolment complete | S5E; S5 |
 | | anything else except KeepAlive, Rekey, Close; or 10 minutes | PROTOCOL_ERROR; `Close(DEADLINE)` |
@@ -1938,9 +1991,11 @@ server closes the TCP connection without a frame (§9).
 | State | Event | Next |
 | --- | --- | --- |
 | C0 CONNECTING | TCP up, mode native: send `ClientHello`, read banner | C1 |
-| | TCP up, banner without `native=` or mode `ssh2` | SSH-2 engine |
+| | TCP up, mode `ssh2`; or mode `auto` and this connection's `V_S` (the `SSH-` line, after any earlier lines) has no `native=` | SSH-2 engine |
+| | mode `auto`, SSH-2 engine meets a `V_S` with `native=` | ended with an error (§3.3) |
 | | the native connection fails after a banner with `native=` was seen | ended with an error; no SSH-2 attempt (§3.3) |
 | C1 WAIT_SHELLO | `ServerHello` with `resume_index = 0xFF` | C2 |
+| | a Close in clear, any code: resuming → C7; otherwise report it | C7 or ended |
 | | `ServerHello` with a resume index (only if offered) | C4 |
 | C2 WAIT_HOST | `HostKey`, `HostVerify`, `ServerFinished` in this order, all valid → send `ClientFinished`. If a resume was offered, the session is lost: tell the user. | C3 |
 | | host key unknown: verify the rest, send nothing, close, ask the user; on yes connect again and require the same key (§4.9) | C0 |
@@ -1949,8 +2004,10 @@ server closes the TCP connection without a frame (§9).
 | | `AuthPrompt` (after a password, or after a signed request when a second factor follows) → show it, send `AuthAnswer` | C3 |
 | | `AuthSuccess` with the enrol-only flag → set up the second factor (auth.md §A10), then continue | C5 |
 | | `AuthSuccess` | C5 |
-| C4 WAIT_RESUME | `ResumeState`, `ServerFinished` valid → (in a race: close the old connection first, §7.4) send `ResumeState`, `ClientFinished`, retransmit | C6 |
+| C4 WAIT_RESUME | `ResumeState`, `ServerFinished` valid → (in a race: close the old connection first, §7.4) send `ResumeState`, `ClientFinished`, retransmit; the server's first frame is `SessionOpened` (§8.8.1) | C6 |
 | C5 SELECT | sent CH_OPEN, `SessionOpened` received | C6 |
+| | connection lost after a CH_OPEN or `SessionAttach` was sent | C7 (resume, §8.8.1) |
+| | connection lost, nothing of the two sent | C0, full login |
 | | `SessionListReply` | C5 |
 | | sent `SessionAttach` (only on user request), `SessionAttachOk` received | C6 |
 | | `SessionAttachFail` | C5 |
@@ -2001,7 +2058,7 @@ OpenSSH's current defaults (`myproposal.h`, master).
 | Cipher | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr` | OpenSSH `PROTOCOL.chacha20poly1305`, OpenSSH `PROTOCOL` (AES-GCM, which differs from RFC 5647 in negotiation), RFC 4344 |
 | MAC (CTR ciphers only) | `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256`, `hmac-sha2-512` | OpenSSH `PROTOCOL`, RFC 6668 |
 | Compression | `none` | |
-| Extensions | `ext-info-c` / `ext-info-s` with `server-sig-algs`; `kex-strict-c-v00@openssh.com` / `kex-strict-s-v00@openssh.com` | RFC 8308; `draft-miller-sshm-strict-kex` |
+| Extensions | `ext-info-c` / `ext-info-s` with `server-sig-algs` and, from the server, `publickey-hostbound@openssh.com` = `0` (without it OpenSSH clients never use the host-bound method; `kex.c`); `kex-strict-c-v00@openssh.com` / `kex-strict-s-v00@openssh.com` | RFC 8308; `draft-miller-sshm-strict-kex` |
 | User authentication | `publickey` and `publickey-hostbound-v00@openssh.com` with the algorithms of §5.6, including the two `sk-*` types; `password` and `keyboard-interactive` by policy (below); `none` only to return the method list | RFC 4252, RFC 4256, OpenSSH `PROTOCOL`, `PROTOCOL.u2f` |
 | Channels | `session` with `pty-req`, `env`, `shell`, `exec`, `subsystem` (`sftp`), `window-change`, `signal`, `exit-status`, `exit-signal`; `direct-tcpip` | RFC 4254 |
 | Re-key | After 1 GiB or 1 hour, and whenever the peer starts one | RFC 4253 §9, RFC 4344 §3 |
@@ -2153,7 +2210,7 @@ These were given as fixed. They are safe as specified here, with these condition
 | Q5 | Is the hash ratchet enough for rekeying, or is an in-band fresh key exchange needed for sessions that stay connected for weeks? | Ratchet only in v1. If wanted later, the cheapest form is to run the resume handshake over a new TCP connection on a timer. |
 | Q6 | (Changed: the server verifies FIDO `sk-*` keys in v1, auth.md §A11.) Remaining: OpenSSH certificates for users and hosts, and direct FIDO device access in the client. | Certificates not in v1. Client: through an agent in v1, libfido2 and the Windows WebAuthn API after it. |
 | Q7 | (Decided: attach from a new client process is in v1, by fresh login, §8.8.) Remaining: should the server track terminal state so that an attach restores the screen exactly? | Not in v1. History ring plus redraw (§8.8.6) is cheap and honest about its limits. A state tracker is the right fix later and would also improve resume after a gap. |
-| Q8 | Do third-party agents (1Password, Bitwarden, Keeper) sign a userauth request with a 40-byte session id, and what do they display? | Test before freezing. If one refuses, fall back to a 32-byte id `SHA-256("bssh-v1" || 0x00 || TH_hk)`; separation from SSH-2 then rests on hash collision resistance instead of length. |
+| Q8 | Do third-party agents (1Password, Bitwarden, Keeper) sign a userauth request with a 40-byte session id, and what do they display? | Test before freezing. If one refuses, fall back to a 32-byte id `SHA-256("bssh-v1" || 0x00 || TH_hk)`; separation from SSH-2 then rests on hash collision resistance instead of length. **Not available as it stands:** the signer tells native from SSH-2 input by the 40-byte length (auth.md §A4.1), so a 32-byte native id would also need a signer that is told which protocol it signs for. |
 | Q9 | Allow RSA host keys in native? | Allow but warn, and require Ed25519 to exist. RSA signing is the costliest pre-auth step. |
 | Q10 | SSH-2 peers without strict KEX that negotiate ChaCha20-Poly1305 (OpenSSH before 9.6 without backports) or AES-CTR with an EtM MAC? | Refuse both by default on both sides (§13), with a server option to allow. Check how many real clients this hits. |
 | Q11 | Should forwarded TCP channels, sftp and commands without a pty survive a **lost connection** (they never survive an explicit detach or an attach, §8.8)? | Yes, with backpressure like other channels, because the same client process comes back with its state; the far end's own timeouts close what cannot wait. Revisit if it surprises users. |
@@ -2178,4 +2235,5 @@ These were given as fixed. They are safe as specified here, with these condition
 | Q30 | Does `bssh attach` work on Windows as designed (logon session per login, pipe client identity)? | **Unconfirmed.** Ship it on Linux and macOS first if the tests are not clean. |
 | Q31 | Is the resume reserve (16 places, 3 s, longest-waiting gives way, §11.3) the right shape and size? | Keep the mechanism, measure the numbers under a simulated flood before freezing. |
 | Q32 | A resume's key exchange and `Finished` checks run in the session process so that the net process never holds `resume_psk` or a `Finished` key (§8.2). Is the cost (four local messages, more code in the session process) acceptable? | Yes. The alternative, the secret in the root helper or in the parsing process, is worse. Prototype it early. |
-| Q33 | After a program ends in a detached session, the session stays until someone collects the exit status or it expires (§6.5). Should such a session end sooner when it has no pty channel? | Leave as is in v1; revisit with jump hosts, whose outer sessions have no pty. |
+| Q33 | After a program ends in a detached session, the session stays until someone collects the exit status or it expires (§6.5). Should such a session end sooner when it has no pty channel? | No: the result of a long command must survive a laptop's sleep. Such sessions give way when a limit needs room (§8.6, §11.3). |
+| Q34 | `KeyRegister` and the `bssh-new:` tag write to an open descriptor (auth.md §A6.4). An editor that replaces the file by rename leaves that descriptor on the old file. And `KeyRemove` must take out a line that may not be the last, under "never rewrite, rename or truncate". | Neither is specified yet. After every write, compare device and inode of the path with the descriptor and redo once on the new file. Remove a pending line by truncating when it is the last line, otherwise by overwriting it in place with a comment line of the same length. Decide before the helper is written. |
