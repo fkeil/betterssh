@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A net process that lies. This script takes the place of the listener and of net processes, and tells the real helper, signer and
 session whatever it likes. `liar.py PROGRAM`, as an ordinary user."""
-import base64, fcntl, os, random, signal, socket, struct, subprocess, sys, time
+import base64, fcntl, os, random, resource, signal, socket, struct, subprocess, sys, time
 from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
@@ -51,7 +51,8 @@ def pair():
 class Roles:
     """The helper and the signer, each with this script as its parent and listener."""
 
-    def __init__(self, exe, settings=""):
+    def __init__(self, exe, settings="", files=None):
+        self.files = files
         self.x = Server(exe, settings)
         self.x.key = keygen(self.x.dir + "/rsa", "-t", "rsa", "-b", "2048", "-m", "PEM")
         self.x.lines = [self.x.key]
@@ -90,11 +91,21 @@ class Roles:
             for i, f in enumerate(up):
                 os.dup2(f, 3 + i)
             os.closerange(3 + len(up), 100)
+            if self.files:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (self.files, self.files))
 
         its.set_inheritable(True)
         p = subprocess.Popen(["bssh-server", role], executable=self.x.exe, preexec_fn=place, close_fds=False, stderr=self.log)
         its.close()
         return mine, p
+
+    def stop(self):
+        self.signer.close()
+        self.helper.close()
+        self.signer_process.kill()
+        self.signer_process.wait()
+        check("the helper ends with the listener", self.helper_process.wait(5) == 0)
+        self.x.remove()
 
     def descriptors(self):
         return [Server.descriptors(p.pid) for p in (self.signer_process, self.helper_process)]
@@ -339,13 +350,62 @@ def late(exe):
     l = r.link()
     began = time.monotonic()
     check("too late", l.is_closed() and 0.8 < time.monotonic() - began < 2.5 and r.ended(l) == TOO_LATE)
-    # The helper does not start with half a message from the listener, or none of the descriptors.
+    # As if there had been no room for them.
     tell(r.helper, message(CLIENT, u(5), s("127.0.0.1"), u(5)))
-    check("a client without its descriptors ends the helper", r.helper_process.wait(5) == 0)
+    check("a client without its descriptors is over, without a penalty", hear(r.helper) == message(ENDED, u(5), b"\0"))
+    tell(r.helper, message(CLIENT, u(6), s("nowhere"), u(5)))
+    check("a client from nowhere ends the helper", r.helper_process.wait(5) == 0)
     r.signer.close()
     l.signer.close()
     check("the signer ends when nobody can ask any more", r.signer_process.wait(5) == 0)
     r.x.remove()
+
+
+def no_room(exe):
+    """More connections than descriptors: only those without a place are over."""
+    r = Roles(exe, files=40)
+    links = [r.link(None) for _ in range(40)]
+    time.sleep(0.5)
+    r.helper.setblocking(False)
+    over = set()
+    try:
+        while True:
+            m = r.helper.recv(100)
+            if not m:
+                break
+            over.add(m)
+    except BlockingIOError:
+        pass
+    # Three descriptors for each, and six of its own.
+    check("the connections without a place are over", over == {message(ENDED, u(l.id), b"\0") for l in links[11:]}, sorted(over))
+    check("helper and signer go on", r.helper_process.poll() is None and r.signer_process.poll() is None)
+    for l in links:
+        for x in (l.net, l.signer, l.client):
+            x.close()
+    check("they have room again", eventually(lambda: r.descriptors() == r.rest), (r.rest, r.descriptors()))
+    l = r.link()
+    check("and work", l.ask(r.key()) == message(YES, b"\0\0"))
+    r.stop()
+
+
+def deaf(exe):
+    """The listener has no time to hear how all the connections ended."""
+    r = Roles(exe)
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    links = [r.link(None) for _ in range(600)]
+    for l in links:
+        for x in (l.net, l.signer, l.client):
+            x.close()
+    check("all are over", eventually(lambda: r.descriptors() == r.rest), (r.rest, r.descriptors()))
+    ids = set()
+    while len(ids) < len(links):
+        m = hear(r.helper, 1)
+        if not m:
+            break
+        ids.add(struct.unpack(">I", m[1:5])[0])
+    check("the listener hears of each", ids == {l.id for l in links}, len(ids))
+    r.stop()
 
 
 def main():
@@ -362,7 +422,7 @@ def main():
     a.close()
     r.helper.close()
     check("both end with the last who needs them", r.helper_process.wait(5) == 0 and r.signer_process.wait(5) == 0)
-    late(sys.argv[1])
+    all_at_once([lambda f=f: f(sys.argv[1]) for f in (late, no_room, deaf)])
     if not failures:
         r.x.remove()
     finish("a net process that lies")

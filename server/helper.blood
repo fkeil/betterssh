@@ -51,14 +51,17 @@ priv struct Link {
     passwords: u32 = 0
 }
 
-priv struct Helper { s: Shared, shared: i32, listener: i32, teller: i32, links: Vec<Link>, guesses: server.rules.Guesses }
+priv struct Helper { s: Shared, shared: i32, listener: i32, teller: i32, links: Vec<Link>, guesses: server.rules.Guesses, over: Vec<Over> }
+/// A connection this process is through with, until the listener knows: it holds a place for each.
+@derive(Copy)
+priv struct Over { id: u32, how: server.rules.How }
 
 priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(s) = read_shared(FIRST + 2) else { return 1 }
-    server.os.Os.raise_files()
+    let _ = server.os.Os.raise_files()
     let _ = crypto.harden()
     let .Some(key) = random_key() else { return 1 }
-    let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key) }
+    let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key), over: [] }
     let fds: Vec<i32> = []
     let ready: Vec<i32> = []
     let tidied = server.os.Os.ms()
@@ -67,7 +70,9 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         if now > tidied + 3600000 { h.guesses.tidy(now); tidied = now }
         fds.clear()
         ready.clear()
+        h.report()
         for fd in [h.listener, h.teller] { fds.push(fd); ready.push(1) }
+        if h.over.len() > 0 { ready[0] = 3 }
         let next = now + 3600000
         for l in h.links {
             fds.push(l.net)
@@ -84,7 +89,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         while server.os.Os.reap(-1, mut how) > 0 {}
         let old = h.links.len()
         // Without the signer or the listener nobody can log in.
-        if ready[1] != 0 { if !h.learn() { return 0 } } else if ready[0] != 0 { if h.welcome() is .Gone { return 0 } }
+        if ready[1] != 0 { if !h.learn() { return 0 } } else if ready[0] & 1 != 0 { if h.welcome() is .Gone { return 0 } }
         // Newest first, so that a link that goes does not move those still to come.
         for k in 0u64..old {
             let i = old - 1 - k
@@ -99,9 +104,16 @@ priv fn random_key() -> Option<std.crypto.SipKey> needs { crypto.Sys } {
     .Some(std.crypto.SipKey.from_bytes(b))
 }
 
+/// To the listener, as far as it has room.
+priv fn Helper.report(mut h: Helper) needs { server.os.Os, crypto.Sys } {
+    let n: u64 = 0
+    while n < h.over.len() && tell(h.listener, .Ended { id: h.over[n].id, how: h.over[n].how }) { n += 1 }
+    if n > 0 { h.over = h.over.view_of()[n..].to_vec() }
+}
+
 /// What the signer signed, before anybody at a net process is heard: whatever a net process has said by now, the signer had
 /// said this before. False if the signer is gone.
-priv fn Helper.learn(mut h: Helper) -> bool needs { server.os.Os, crypto.Sys } {
+priv fn Helper.learn(mut h: Helper) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let none: [i32; 0] = []
     loop {
         match move hear(h.teller, mut none) {
@@ -118,12 +130,20 @@ priv fn Helper.learn(mut h: Helper) -> bool needs { server.os.Os, crypto.Sys } {
 @derive(Copy)
 priv enum News { New, Nothing, Gone }
 /// A new connection. `.Gone` if the listener is: sessions go on without this process, logins do not.
-priv fn Helper.welcome(mut h: Helper) -> News needs { server.os.Os, crypto.Sys } {
+priv fn Helper.welcome(mut h: Helper) -> News needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let fds: [i32; 3] = [-1; 3]
     match move hear(h.listener, mut fds) {
         .Msg(.Client { id, address, port }) => {
-            if fds[2] < 0 || id == 0 { return .Gone }
-            let source = match try std.sys.IpAddr.parse(address) { .Ok(ip) => server.rules.source_of(ip), .Err(_) => return .Gone }
+            if id == 0 { server.os.close_all(fds); return .Gone }
+            let .Ok(ip) = try std.sys.IpAddr.parse(address) else { server.os.close_all(fds); return .Gone }
+            if fds[2] < 0 {
+                // This process cannot hold one more, which ends that connection and no other.
+                server.os.close_all(fds)
+                log("no descriptors left for the connection of $address port $port")
+                h.over.push(Over { id, how: .LoggedIn })
+                return .New
+            }
+            let source = server.rules.source_of(ip)
             h.links.push(Link { id, address, port, source, client: fds[0], net: fds[1], signer: fds[2], until: server.os.Os.ms() + h.s.settings.login_ms })
             .New
         }
@@ -139,7 +159,7 @@ priv fn Helper.drop(mut h: Helper, i: u64) needs { server.os.Os, crypto.Sys, std
     if how == .TooLate { log("Timeout before authentication for ${l.address} port ${l.port}") }
     if l.pid > 0 { server.os.Os.kill(l.pid, KILL) }
     server.os.Os.shut(l.client, 1)
-    let _ = tell(h.listener, .Ended { id: l.id, how })
+    h.over.push(Over { id: l.id, how })
     h.links[i].let_go()
 }
 priv fn Link.let_go(mut l: Link) needs { server.os.Os, crypto.Sys } {
@@ -308,7 +328,7 @@ priv fn Helper.let_in(mut h: Helper, i: u64, now: u64) needs { server.os.Os, cry
     let source = l.source.clone()
     h.guesses.logged_in(user, source, now)
     let _ = tell(h.links[i].net, .Yes { waive_touch: h.links[i].waive_touch, need_verified: h.links[i].need_verified })
-    let _ = tell(h.listener, .Ended { id: h.links[i].id, how: .LoggedIn })
+    h.over.push(Over { id: h.links[i].id, how: .LoggedIn })
     h.links[i].let_go()
 }
 priv fn describe(blob: [u8]) -> str needs { crypto.Sys } {

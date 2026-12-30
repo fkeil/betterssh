@@ -23,7 +23,8 @@ pub extern service Os {
     fn is_locked(name: [u8]) -> i32 = "bssh_os_is_locked"
     fn become(uid: u32, gid: u32) -> i32 = "bssh_os_become"
     fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
-    fn raise_files() = "bssh_os_raise_files"
+    /// As many descriptors as this process may have; how many that are.
+    fn raise_files() -> u32 = "bssh_os_raise_files"
     /// The limits this process was started with. Every program it starts gets them.
     fn old_limits() = "bssh_old_limits"
     /// The limits of now are to be those.

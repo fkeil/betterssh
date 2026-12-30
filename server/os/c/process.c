@@ -63,11 +63,12 @@ int32_t bssh_os_spawn(const uint8_t *role, size_t rn, const int32_t *fds, size_t
     if (!text(name, sizeof name, role, rn)) return GONE;
     pid_t pid = fork();
     if (pid != 0) return pid < 0 ? GONE : pid;
-    int null = open("/dev/null", O_RDWR);
-    if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0) _exit(126);
     bssh_plain_signals();
     bssh_old_limits();
     bssh_place(fds, n);
+    int null = open("/dev/null", O_RDWR);
+    if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0) _exit(126);
+    close(null);
     execve("/proc/self/exe", argv, envp);
     _exit(127);
 }
@@ -147,12 +148,13 @@ int32_t bssh_os_join_groups(const uint8_t *name, size_t nn, uint32_t gid) {
     char s[256];
     return text(s, sizeof s, name, nn) && setgid(gid) == 0 && (nn > 0 ? initgroups(s, gid) : setgroups(0, NULL)) == 0;
 }
-/* As many descriptors as the system lets this process have. */
-void bssh_os_raise_files(void) {
+/* As many descriptors as the system lets this process have, and how many that are. */
+uint32_t bssh_os_raise_files(void) {
     struct rlimit files;
-    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return;
+    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return INT32_MAX;
     files.rlim_cur = files.rlim_max;
     setrlimit(RLIMIT_NOFILE, &files);
+    return files.rlim_cur < INT32_MAX ? (uint32_t)files.rlim_cur : INT32_MAX;
 }
 
 /* Keeps this process out of the swap space, if it may. Only without a limit: with one, a later allocation would fail. */
@@ -168,6 +170,7 @@ int32_t bssh_os_store(const uint8_t *b, size_t n) {
     if (fd < 0) return GONE;
     for (size_t at = 0; at < n;) {
         ssize_t r = write(fd, b + at, n - at);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { close(fd); return GONE; }
         at += (size_t)r;
     }

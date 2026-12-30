@@ -84,7 +84,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `NetUser` | `bssh` | The account that owns nothing. |
 | `LoginGraceTime` | `120` | At most a day; `0` is not possible. |
 | `MaxAuthTries` | 6 | Three of them may be passwords. |
-| `MaxStartups` | `10:30:100` | Connections without a login. |
+| `MaxStartups` | `10:30:100` | Connections without a login. A server that may only have few open files lowers it to a quarter of them, and says so in the log. The signer needs one open file for each connection and session. |
 | `PerSourceMaxStartups` | 8 | The same for each address (IPv6: each /64), or `none`. |
 | `PerSourcePenalties` | `yes` | Shuts out an address for a while after failures, for as long as `sshd` does by default. Only `yes` and `no`. |
 | `AcceptEnv` | `LANG LC_*` | `*` only at the end. May be repeated. |

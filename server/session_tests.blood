@@ -61,7 +61,7 @@ priv fn round(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) -
 @derive(Copy, Eq)
 priv enum Course { Quiet, NewKeys, Closing }
 
-priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys, std.sys.Clock } fails { ssh2.Error, keys.Error, server.rules.Mistake } {
+priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys } fails { ssh2.Error, keys.Error, server.rules.Mistake } {
     let host = keys.PrivateKey.parse(HOST_KEY, .None)?
     defer host.close()
     let (near, far) = wires()
@@ -203,11 +203,11 @@ priv fn close_early(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: W
 }
 
 test "a session's data allocates nothing: to a program and back, with a terminal beside it" {
-    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } { try_session(.Quiet)? }
+    provide { server.os.Os, crypto.Sys } { try_session(.Quiet)? }
 }
 test "new keys at any time lose nothing and end nothing" {
-    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } { try_session(.NewKeys)? }
+    provide { server.os.Os, crypto.Sys } { try_session(.NewKeys)? }
 }
 test "what a client sent before it closed the channel still arrives" {
-    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } { try_session(.Closing)? }
+    provide { server.os.Os, crypto.Sys } { try_session(.Closing)? }
 }

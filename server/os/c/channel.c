@@ -39,7 +39,7 @@ int64_t bssh_os_send(int32_t fd, const uint8_t *b, size_t n, const int32_t *fds,
     return errno == EAGAIN || errno == EWOULDBLOCK ? BLOCKED : GONE;
 }
 /* One message. All of `fds` is set, to -1 where none came; a message that is too long, or brings more descriptors than there
-   is room for, ends the channel. */
+   is room for, ends the channel. If this process cannot hold as many as came, it gets the message and none of them. */
 int64_t bssh_os_recv(int32_t fd, uint8_t *b, size_t n, int32_t *fds, size_t nf) {
     union { struct cmsghdr h; char room[CMSG_SPACE(MOST_FDS * sizeof(int))]; } c = {0};
     struct iovec v = {b, n};
@@ -59,9 +59,10 @@ int64_t bssh_os_recv(int32_t fd, uint8_t *b, size_t n, int32_t *fds, size_t nf) 
             else { close(one); bad = 1; }
         }
     }
-    if (r > 0 && !bad && !(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) return r;
+    int good = r > 0 && !bad && !(m.msg_flags & MSG_TRUNC);
+    if (good && !(m.msg_flags & MSG_CTRUNC)) return r;
     for (size_t i = 0; i < nf; i++) if (fds[i] >= 0) { close(fds[i]); fds[i] = -1; }
-    return GONE;
+    return good ? r : GONE;
 }
 int64_t bssh_os_read(int32_t fd, uint8_t *b, size_t n) {
     ssize_t r = read(fd, b, n);
@@ -72,7 +73,12 @@ int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) {
     ssize_t r = write(fd, b, n);
     return r >= 0 ? r : errno == EAGAIN || errno == EINTR ? BLOCKED : GONE;
 }
-void bssh_os_close(int32_t fd) { if (fd >= 0) close(fd); }
+/* It leaves the reason of an earlier failure as it is. */
+void bssh_os_close(int32_t fd) {
+    int why = errno;
+    if (fd >= 0) close(fd);
+    errno = why;
+}
 int32_t bssh_os_dup(int32_t fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
 /* No more bytes in this direction, whoever else has the socket. */
 void bssh_os_shut(int32_t fd, int32_t both) { shutdown(fd, both ? SHUT_RDWR : SHUT_WR); }
@@ -101,7 +107,7 @@ int32_t bssh_os_listen(const uint8_t *address, size_t an, uint32_t port) {
     struct addrinfo hints = {.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE, .ai_socktype = SOCK_STREAM}, *a;
     int on = 1;
     snprintf(service, sizeof service, "%u", port);
-    if (!text(host, sizeof host, address, an) || getaddrinfo(host, service, &hints, &a) != 0) return GONE;
+    if (!text(host, sizeof host, address, an) || getaddrinfo(host, service, &hints, &a) != 0) { errno = EINVAL; return GONE; }
     int s = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     int ok = s >= 0 && setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) == 0 &&
              (a->ai_family != AF_INET6 || setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on) == 0) &&
@@ -118,6 +124,7 @@ static void prompt(int s) {
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
 }
+/* -2: there is somebody, but this process or the system has no room for them now. */
 int32_t bssh_os_accept(int32_t s) {
     int fd = accept4(s, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (fd < 0) return errno == EAGAIN || errno == EINTR || errno == ECONNABORTED ? BLOCKED : GONE;

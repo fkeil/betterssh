@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Clients that cut the connection at every step, stall, flood or guess, and processes of the server that get killed. The clients are
 OpenSSH's behind a proxy that does the damage. `attack.py PROGRAM [PART...]`, as an ordinary user."""
-import os, random, select, signal, socket, subprocess, sys, threading, time
+import os, random, resource, select, signal, socket, subprocess, sys, threading, time
 from common import *
 
 
@@ -180,6 +180,41 @@ def crowds():
     end(s)
 
 
+def cpu(pid):
+    """Seconds of work a process has done."""
+    f = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def files():
+    """The server has few open files, or no standard ones."""
+    s = Server(EXE, "PerSourcePenalties no\nPerSourceMaxStartups none\nMaxStartups 100\n").start(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128)))
+    check("MaxStartups is lowered", "MaxStartups is lowered to 28:" in s.log(), s.log())
+    crowd = [s.connect() for _ in range(60)]
+    check("no more than that", eventually(lambda: s.log().count("too many connections without a login") == 32) and len(s.role("=net")) == 28, s.log())
+    for c in crowd:
+        c.close()
+    check("nothing is left, and the server goes on", eventually(s.is_at_rest) and s.ssh("echo in")[1] == b"in\n", s.log())
+    end(s)
+
+    def closed():
+        os.close(0)
+        os.close(1)
+    s = Server(EXE).start(closed)
+    check("without standard files", s.ssh("cat", input=b"in")[1] == b"in", s.log())
+    pid = s.process.pid
+    limit = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, (s.descriptors(pid), limit[1]))
+    c = s.connect()
+    before = cpu(pid)
+    time.sleep(1)
+    check("a listener without room for a connection does not spin", cpu(pid) - before < 0.2 and s.log().count("cannot take connections: Too many open files") == 1, (cpu(pid) - before, s.log()))
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, limit)
+    check("and takes it when it has some", eventually(lambda: s.role("=net")))
+    c.close()
+    end(s)
+
+
 def shell(s, words="echo $PPID; cat", **more):
     p = subprocess.Popen(["ssh", *s.options("key", *more.get("options", ())), "-p", str(s.port), "127.0.0.1", words], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return p, int(p.stdout.readline())
@@ -260,6 +295,6 @@ def memory():
 
 if __name__ == "__main__":
     EXE = sys.argv[1]
-    parts = [f for f in (cuts, strangers, crowds, memory, kills) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
+    parts = [f for f in (cuts, strangers, crowds, files, memory, kills) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
     all_at_once(parts)
     finish("attacks")

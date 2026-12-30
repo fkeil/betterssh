@@ -84,6 +84,10 @@ priv fn tell_with(fd: i32, m: server.rules.Msg, fds: [i32]) -> bool needs { serv
     crypto.cleanse(mut b)
     n >= 0
 }
+/// The same, but waits a second for room. For channels whose other side always reads: more than that means that it is broken.
+priv fn tell_surely(fd: i32, m: server.rules.Msg, fds: [i32]) -> bool needs { server.os.Os, crypto.Sys } {
+    tell_with(fd, m, fds) || (wait_until(fd, 2, server.os.Os.ms() + 1000) && tell_with(fd, m, fds))
+}
 priv fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 
 /// The connection's socket with the engine on it.

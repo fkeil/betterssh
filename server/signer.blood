@@ -13,7 +13,7 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
     let helper = FIRST + 1
     let .Some(s) = read_shared(FIRST + 2) else { return 1 }
     server.os.Os.close(FIRST + 2)
-    server.os.Os.raise_files()
+    let _ = server.os.Os.raise_files()
     let hosts = Vec.new_linear<keys.PrivateKey>()
     defer std.Vec.drain_with(move hosts) { move k => k.close() }
     if server.os.Os.uid() == 0 { let _ = server.os.Os.lock_memory() }
@@ -42,7 +42,11 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
         if ready[0] != 0 {
             let asker: [i32; 1] = [-1]
             match move hear(listener, mut asker) {
-                .Msg(m) => if m is .Asker { id } { if asker[0] >= 0 && askers.len() < ASKERS { askers.push(Asker { fd: asker[0], id }) } else { server.os.Os.close(asker[0]) } } else { return 1 },
+                .Msg(.Asker { id }) => {
+                    // Without room for it, the channel is closed, which ends that connection and no other.
+                    if asker[0] >= 0 && askers.len() < ASKERS { askers.push(Asker { fd: asker[0], id }) } else { server.os.Os.close(asker[0]) }
+                }
+                .Msg(_) => return 1,
                 .Nothing => {}
                 .Gone => { server.os.Os.close(listener); listener = -1 }
             }
@@ -61,10 +65,9 @@ priv fn answer(mut asker: Asker, helper: i32, hosts: Vec<keys.PrivateKey>) -> bo
     for i in 0..hosts.len_linear() {
         if hosts[i].public().kind() != a.kind() { continue }
         let signed: Option<Vec<u8>> = try hosts[i].sign(a, hash)
-        // First the helper, so that it knows before the net process can ask it anything. It always reads, so a channel that is
-        // full for a second means that something is broken.
+        // First the helper, so that it knows before the net process can ask it anything.
         if asker.id != 0 {
-            if !wait_until(helper, 2, server.os.Os.ms() + 1000) || !tell(helper, .Signed { id: asker.id, input: hash.clone() }) { return false }
+            if !tell_surely(helper, .Signed { id: asker.id, input: hash.clone() }, []) { return false }
             asker.id = 0
         }
         return tell(asker.fd, .Signature { bytes: signed ?? [] })

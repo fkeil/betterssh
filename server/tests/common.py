@@ -103,10 +103,11 @@ class Server:
             f.write("\n".join(self.lines) + "\n")
         os.chmod(self.authorized, 0o644)
 
-    def start(self):
+    def start(self, before=None):
+        """`before` runs in the listener's process before the program does."""
         self.write()
         self.log_file = open(self.dir + "/log", "ab")
-        self.process = subprocess.Popen([self.exe, "-f", self.dir + "/conf"], stderr=self.log_file, stdin=subprocess.DEVNULL)
+        self.process = subprocess.Popen([self.exe, "-f", self.dir + "/conf"], stderr=self.log_file, stdin=subprocess.DEVNULL, preexec_fn=before)
         if not eventually(lambda: "listening" in self.log() or self.process.poll() is not None, 20) or self.process.poll() is not None:
             print(self.log())
             sys.exit("the server does not start")
@@ -158,6 +159,9 @@ class Server:
     def descriptors(pid):
         try:
             return len(os.listdir("/proc/%d/fd" % pid))
+        except PermissionError:
+            # The list of such a process is for root, but Linux says how long it is.
+            return os.stat("/proc/%d/fd" % pid).st_size
         except OSError:
             return None
 

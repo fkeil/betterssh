@@ -181,6 +181,14 @@ priv fn seconds(v: str) -> u64 fails { Mistake } {
     if total == 0 || total > 86400 { fail wrong("from one second to one day") }
     total
 }
+/// Not more than `most` in all. True if that changed anything.
+pub fn Startups.lower_to(mut s: Startups, most: u32) -> bool {
+    if s.full <= most { return false }
+    s.full = std.num.max(most, 1)
+    s.begin = std.num.min(s.begin, s.full)
+    true
+}
+/// The most is what a helper can watch: its poll takes 8192 descriptors, two for each connection.
 priv fn startups(v: str) -> Startups fails { Mistake } {
     let p = std.text.split(v, ":")
     if p.len() == 1 { let n = whole(p[0], 1, 4000)?; return Startups { begin: n, rate: 100, full: n } }
