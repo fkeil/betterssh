@@ -1,4 +1,5 @@
 """What the tests of the native protocol share: nativedrive, a client that does as it is told, and a network that fails."""
+import itertools
 import os, re, select, shlex, socket, subprocess, threading, time
 from common import *
 
@@ -65,6 +66,9 @@ class Way:
     def freeze(self):
         self.frozen.add(len(self.pairs) - 1)
 
+# Numbers for names of pipes: several threads take them at once.
+FORKS = itertools.count(1)
+
 
 class Drive:
     def __init__(self, server, port=None, key="key", fifos=None, user=ME):
@@ -129,8 +133,8 @@ class Drive:
         self.do("data %d %s" % (channel, text.encode().hex()))
 
     def fork(self):
-        self.server.forks = getattr(self.server, "forks", 0) + 1
-        fifos = ["%s/fifo%d.%d" % (self.server.dir, self.server.forks, i) for i in (0, 1)]
+        n = next(FORKS)
+        fifos = ["%s/fifo%d.%d" % (self.server.dir, n, i) for i in (0, 1)]
         for f in fifos:
             os.mkfifo(f)
         self.do("fork %s %s" % tuple(fifos))
@@ -153,8 +157,8 @@ class Inside(Drive):
     """nativedrive as a program of a login on the server, over the socket `server.socket`. `begin` starts a shell command there."""
 
     def __init__(self, s, begin, before="exec ", after="", program=None):
-        s.forks = getattr(s, "forks", 0) + 1
-        fifos = ["%s/in%d.%d" % (s.dir, s.forks, i) for i in (0, 1)]
+        n = next(FORKS)
+        fifos = ["%s/in%d.%d" % (s.dir, n, i) for i in (0, 1)]
         for f in fifos:
             os.mkfifo(f)
             os.chmod(f, 0o666)
