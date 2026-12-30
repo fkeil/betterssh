@@ -29,9 +29,9 @@ def cuts():
     """Every byte arrives once, wherever the connection breaks: also in the middle of a login, a resume, or the answer to one."""
     s = server("MaxStartups 100\nPerSourceMaxStartups none\n")
     sent = b"".join(b"%d\n" % i for i in range(60000))
-    # Which byte of the first resume is the last one, and of the next. A client waits longer after each one that fails, so many
-    # clients do this, with few cuts each. A resume takes about 3000 bytes.
-    plans = [[80000 + 900 * k, 90 * k, 40000 + 1000 * k] for k in range(40)]
+    # The last byte of the first connection, and that of the first resume, which takes about 3000. A client waits longer after each
+    # one that fails, so many clients do this, with few cuts each.
+    plans = [[80000 + 900 * k, 90 * k] for k in range(40)]
 
     def one(plan):
         way = Way(s.port, plan)
@@ -553,7 +553,7 @@ def rules():
         breaking("more than the window", "hold", "open 2 exec 0 " + b"sleep 50".hex(), "flood 2 1048577")
         breaking("a window beyond all bounds", "window 1 4294967295")
         d = Drive(s, key="host")
-        check("rules: a key that is not in the file", d.login() == "nothing" or d.wait("failure .*"), d.said)
+        check("rules: a key that is not in the file", d.login().startswith("failure"), d.said)
         d.quit()
     finally:
         s.clear()

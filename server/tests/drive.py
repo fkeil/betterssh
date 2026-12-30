@@ -119,7 +119,7 @@ class Drive:
     def login(self):
         self.wait("ready 0")
         self.do("key")
-        return self.wait("success .*|ended .*|over|refused .*") or "nothing"
+        return self.wait("success .*|failure .*|ended .*|over|refused .*") or "nothing"
 
     def run(self, command, channel=1, pty=0):
         self.do("open %d exec %d %s" % (channel, pty, command.encode().hex()))
