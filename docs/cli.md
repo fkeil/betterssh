@@ -159,6 +159,11 @@ that the **jump host** refused, not the target.
 | ordinary | bssh | The outer connection and its channel are lost. The client logs in to the jump host again, which may ask the user, opens a new channel and resumes the inner session in it. |
 | ordinary | ordinary | The connection is lost, as with `ssh`. |
 
+While bssh logs in to a jump host again, everything of section 8 holds: the row at the top, `~.`, and a key that brings the next
+try forward. If a password or an answer is needed, the question appears in the terminal, which is the program's again afterwards.
+Without a terminal nobody can be asked, and the session ends. So it does if the login is refused or the jump host shows another
+host key.
+
 After a longer outage a bssh target has let go of the inner connection by itself (after 8 s if it had output to
 send). bssh then resumes the inner session through a new channel. That is normal and needs no user.
 

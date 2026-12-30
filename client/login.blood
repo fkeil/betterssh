@@ -25,7 +25,7 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
     let reduced = false
     while true {
         let address = connect(mut w, s, algorithms, mode)?
-        let end: Option<u64> = match s.connect_timeout { .Some(t) => .Some(now() + t), .None => .None }
+        let end: Option<u64> = match s.connect_timeout { .Some(t) => .Some(now() + t), .None => if w.mending.on { .Some(now() + ONE_TRY) } else { .None } }
         let first = w.event(end) catch {
             e => {
                 if !w.hops[w.last()].engine.is_terrapin() || reduced { fail e }
@@ -40,6 +40,7 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
         // From here on nothing else is good enough (protocol.md section 3.3).
         let i = w.last()
         if w.hops[i].engine.is_native() { mode = .Native }
+        if i == 0 && w.mending.on { address = .Some(place_name("${w.spots[0].to.ip()}", s.port)) }
         let record = false
         if accepted is .Some(a) {
             if a != key { fail wrong("The server showed another host key than the one you accepted.\nHost key verification failed.") }
@@ -68,13 +69,19 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
         return
     }
 }
-/// Starts a connection behind the last one, and returns the address if this computer knows it.
+/// Starts a connection behind the last one, and returns the address if this computer knows it already.
 priv fn connect(mut w: Way, s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Option<str>
     needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let address: Option<str> = .None
     let line = Line { id: 1, up: true, inbox: new_queue() }
     let n = w.hops.len_linear()
+    if n == 0 && w.mending.on {
+        // The person at the terminal is not to wait for it.
+        w.hops.push_linear(Hop { engine: new_engine(s, algorithms, mode), name: place_name(s.host, s.port), lines: [] })
+        w.dial_spots(Line { id: 1, inbox: new_queue() })
+        return .None
+    }
     if n == 0 {
         let (socket, there) = dial(mut w, s)?
         line.fd = socket

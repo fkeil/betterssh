@@ -20,7 +20,7 @@ def home_for(*ports, **more):
 def begin(home, *args, input=None):
     """A command that goes on while the test does something to the network."""
     file = None if input is None else open(input, "rb")
-    p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True)
+    p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True, bufsize=0)
     started.append(p)
     if file is None:
         p.stdin.close()
@@ -598,6 +598,142 @@ def only_forwards_and_a_cut():
             out, err, code = finish(p)
             equal((out, code), (b"", 255), err)
             has(err, "was lost")
+
+
+# --- jump hosts ---
+
+
+COUNT = "for i in $(seq 40); do echo $i; sleep 0.05; done; exit 5"
+COUNTED = ("".join(f"{i}\n" for i in range(1, 41)).encode(), "", 5)
+
+
+def through(outer, inner, *args):
+    """A command that has begun behind a jump host, and the networks to the two servers."""
+    a, b = Net(outer), Net(inner)
+    p = begin(home_for(a.port, b.port), "-J", f"127.0.0.1:{a.port}", "-p", b.port, *args, "127.0.0.1", "echo go; " + COUNT)
+    equal(p.stdout.readline(), b"go\n")
+    return p, a, b
+
+
+@case
+def jump_hosts_and_cuts():
+    """The table in docs/cli.md section 6, with a cut on the way to the jump host and one behind it."""
+    also = sshd("also")
+
+    def row(what):
+        (outer, inner), where = what
+        p, a, b = through(outer, inner)
+        time.sleep(0.3)
+        if where == "outer dead":
+            a.stall("up", "down")
+        else:
+            (a if where == "outer" else b).cut()
+        out, err, code = finish(p)
+        return outer == good, inner == good, where, (out, err, code) == COUNTED, code, len(a.count), len(b.count), err
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        got = {x[:3]: x[3:] for x in pool.map(row, [(p, w) for p in ((good, good), (good, also), (plain, good), (plain, also)) for w in ("outer", "inner")] + [((good, good), "outer dead"), ((good, also), "outer dead")])}
+    # Jump host and target speak bssh's own protocol: all output, exit status, connections to the jump host and to the target.
+    equal(got[True, True, "outer"][:4], (True, 5, 2, 1), got)
+    equal(got[True, True, "inner"][:4], (True, 5, 1, 2), got)
+    # The inner connection waits while the outer one races, and opens nothing itself.
+    equal(got[True, True, "outer dead"][:4], (True, 5, 2, 1), got)
+    equal(got[True, False, "outer dead"][:4], (True, 5, 2, 1), got)
+    equal(got[True, False, "outer"][:4], (True, 5, 2, 1), got)
+    equal(got[True, False, "inner"][:4], (False, 255, 1, 1), got)
+    equal(got[False, True, "outer"][:4], (True, 5, 2, 2), got)
+    equal(got[False, True, "inner"][:4], (True, 5, 1, 2), got)
+    equal(got[False, False, "outer"][:4], (False, 255, 1, 1), got)
+    equal(got[False, False, "inner"][:4], (False, 255, 1, 1), got)
+    has(got[False, False, "outer"][4], "Connection closed by")
+
+
+@case
+def jump_hosts_for_long():
+    """An outage that the target does not wait for, a jump host that has forgotten everything, and two of them in a row."""
+
+    def long():
+        # After 8 s with output the target gives up the connection, not the session.
+        a, b = Net(good), Net(good)
+        p = begin(home_for(a.port, b.port), "-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1", "for i in $(seq 120); do echo $i; sleep 0.1; done; exit 5")
+        p.stdout.readline()
+        a.cut(closed=True)
+        time.sleep(10)
+        a.open()
+        out, err, code = finish(p)
+        equal((out.split(), err, code), ([b"%d" % i for i in range(2, 121)], "", 5))
+        equal(len(b.count) in (1, 2), True, len(b.count))
+
+    def forgets():
+        p, a, b = through(server("bad=forget"), good)
+        time.sleep(0.3)
+        a.cut()
+        equal(finish(p), COUNTED)
+        equal((len(a.count), len(b.count)), (3, 2), "a declined resume, then a login")
+
+    def two(first, second):
+        a, b, c = Net(first), Net(second), Net(good)
+        p = begin(home_for(a.port, b.port, c.port), "-J", f"127.0.0.1:{a.port},127.0.0.1:{b.port}", "-p", c.port, "127.0.0.1", "echo go; " + COUNT)
+        equal(p.stdout.readline(), b"go\n")
+        for net in (a, b, c):
+            time.sleep(0.2)
+            net.cut()
+        equal(finish(p), COUNTED, f"{first == good} {second == good}")
+
+    also = sshd("also2")
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for r in [pool.submit(long), pool.submit(forgets), pool.submit(two, good, good), pool.submit(two, plain, good), pool.submit(two, good, also), pool.submit(two, plain, also)]:
+            r.result()
+
+
+@case
+def a_jump_host_again():
+    """The login to an ordinary jump host in the middle of a session: the person sees why, can type, give up, and is asked if it must be."""
+    a, b = Net(plain), Net(good)
+    home = home_for(a.port, b.port)
+    args = ("-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1")
+    t, quits, script = Terminal(home, *args).expect("$ "), Terminal(home, *args).expect("$ "), begin(home, *args, "sleep 60")
+    wait_for(lambda: len(b.count) == 3, "the connections")
+    time.sleep(0.5)
+    a.cut(closed=True)
+    t.send("echo ty''ped\r").expect("no answer from 127.0.0.1 for 3 s").expect("for 4 s").send("~?").expect("Supported escape")
+    quits.expect("no answer").send("\r~.").expect("cannot be told")
+    begun = time.time()
+    quits.end(255)
+    script.send_signal(signal.SIGTERM)
+    equal(finish(script)[0:3:2], (b"", 255))
+    equal(time.time() - begun < 1.5, True, "giving up")
+    ticks = lambda: sum(map(int, pathlib.Path(f"/proc/{t.p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+    before = ticks()
+    time.sleep(3)
+    equal(ticks() - before <= 5, True, "processor time while nothing happens")
+    a.open()
+    begun = time.time()
+    t.send("\r").expect("typed\r\n", 20).expect("$ ")
+    equal(time.time() - begun < 4, True, f"{time.time() - begun:.1f} s after a key")
+    t.send("exit 3\r").end(3)
+    # A jump host that wants a password asks for it again, and the terminal is as before after that.
+    a, b = Net(dialog_server("jump-asks", "password=open")), Net(server("password=too"))
+    home = home_for(a.port, b.port, key=None)
+    t = Terminal(home, "-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1").expect("Password: ").send("open\r").expect("password: ").send("too\r").expect("$ ")
+    a.cut()
+    t.expect("Password: ").send("open\r")
+    time.sleep(0.5)
+    t.send("stty size\r").expect("30 100\r\n$ ").send("sleep 9\r")
+    time.sleep(0.3)
+    t.send("\x03").expect("$ ").send("exit 4\r").end(4)
+    # Somebody else in its place: that is the end.
+    where = [plain]
+    port, count = relay(lambda n: where[0])
+    b = Net(good)
+    p = begin(home_for(port, b.port), "-J", f"127.0.0.1:{port}", "-p", b.port, "127.0.0.1", "echo go; sleep 60")
+    p.stdout.readline()
+    where[0] = sshd("wrong", host_keys=["other"])
+    for c in count:
+        c.shutdown(socket.SHUT_RDWR)
+    out, err, code = finish(p)
+    equal((out, code), (b"", 255), err)
+    has(err, "REMOTE HOST IDENTIFICATION HAS CHANGED", f"[127.0.0.1]:{port}")
 
 
 # --- servers that break the rules ---

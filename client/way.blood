@@ -30,7 +30,7 @@ linear struct Hop {
     name: str
     lines: Vec<Line>
     /// Why it is over, while the one inside still has something to read.
-    over: Option<str> = .None
+    over: Option<bssh.plan.Wrong> = .None
     /// The hop before it does not answer.
     paused: bool = false
 }
@@ -44,6 +44,7 @@ linear struct Way {
     network: i32
     /// The user knows that somebody else answers in place of the server.
     warned: bool
+    mending: Mending
 }
 
 /// How long a connection that is given up may take to say its last words.
@@ -51,7 +52,7 @@ priv const LAST_WORDS: u64 = 2000
 /// How long one address of several may take before the next one gets its chance.
 priv const ONE_SPOT: u64 = 4000
 
-priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), spots: [], lookup: -1, network: -1, warned: false } }
+priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), spots: [], lookup: -1, network: -1, warned: false, mending: Mending { person: nobody() } } }
 fn Way.last(w: Way) -> u64 { w.hops.len_linear() - 1 }
 fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index({ l => l.id == id }) }
 
@@ -103,7 +104,7 @@ fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys,
 /// A hop is over, and the one inside gets nothing more.
 fn Way.lose(mut w: Way, i: u64, why: bssh.plan.Wrong) fails { bssh.plan.Wrong } {
     if i == w.last() { fail bssh.plan.Wrong { text: why.text.clone(), passing: why.passing } }
-    w.hops[i].over = .Some(why.text.clone())
+    w.hops[i].over = .Some(bssh.plan.Wrong { text: why.text.clone(), passing: why.passing })
     for k in 0..w.hops[i + 1].lines.len() { w.hops[i + 1].lines[k].ended = true; w.hops[i + 1].lines[k].ch = .None }
 }
 /// While a connection does not answer, nothing can be said about those inside it (protocol.md 7.3).
@@ -114,7 +115,7 @@ fn Way.pause_inner(mut w: Way) needs { bssh.os.Os, crypto.Sys } {
             w.hops[i].paused = down
             if down { w.hops[i].engine.pause() } else { w.hops[i].engine.unpause() }
         }
-        down = down || w.hops[i].engine.silent_since() is .Some(_)
+        down = down || w.hops[i].engine.silent_since() is .Some(_) || w.hops[i].over is .Some(_)
     }
 }
 /// Somebody waits at the keyboard, so a lost connection is tried again soon.
@@ -208,7 +209,7 @@ fn Way.drop_ended(mut w: Way, i: u64) -> bool needs { bssh.os.Os, crypto.Sys, Sa
             return true
         }
         w.drop_line(i, k)
-        w.fail_if_cut(i)?
+        if !w.hops[i].engine.survives() { w.fail_if_cut(i)? }
         let name = w.hops[i].name.clone()
         w.hops[i].engine.lost(id, name)?
         return true
@@ -226,7 +227,9 @@ fn Way.drop_line(mut w: Way, i: u64, k: u64) needs { bssh.os.Os, crypto.Sys, Say
     w.hops[i].lines.retain { l => l.id != id }
 }
 /// There is no way to hop `i` any more.
-fn Way.fail_if_cut(w: Way, i: u64) fails { bssh.plan.Wrong } { for j in 0..i { if w.hops[j].over is .Some(why) { fail wrong(why) } } }
+fn Way.fail_if_cut(w: Way, i: u64) fails { bssh.plan.Wrong } {
+    for j in 0..i { if w.hops[j].over is .Some(why) { fail bssh.plan.Wrong { text: why.text.clone(), passing: why.passing } } }
+}
 
 /// What a jump host does after its login matters only for the connections inside.
 fn Way.relay(mut w: Way, i: u64, e: Event) needs { bssh.os.Os, crypto.Sys, Say } {
@@ -249,14 +252,19 @@ fn Way.relay(mut w: Way, i: u64, e: Event) needs { bssh.os.Os, crypto.Sys, Say }
 // New connections to the same server. Nobody waits for them.
 
 fn Way.dial_again(mut w: Way, i: u64, id: u32) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
-    w.fail_if_cut(i)?
     let l = Line { id, inbox: new_queue() }
     if i > 0 {
+        // See [[Way.mend]].
+        if w.hops[i - 1].over is .Some(_) { l.ended = true; w.hops[i].lines.push(move l); return }
         let (host, port) = (w.hops[i].engine.settings.host.clone(), w.hops[i].engine.settings.port)
         l.ch = .Some(w.hops[i - 1].engine.open_tcp(host, port, "127.0.0.1", 65535)?)
         w.hops[i].lines.push(move l)
         return
     }
+    w.dial_spots(move l)
+}
+/// Connects to one address of the first server after the other, and nobody waits for it.
+fn Way.dial_spots(mut w: Way, move l: Line) needs { bssh.os.Os, std.sys.Net, Say } {
     // The server may have moved. The answer is for the next try.
     if w.lookup < 0 { w.lookup = bssh.os.Os.look_up(w.hops[0].engine.settings.host) }
     l.spots = w.spots.clone()
@@ -346,6 +354,7 @@ fn Way.network_changed(mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } {
 fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     // Whatever went out may have made room for something else.
     let at_once = w.flush()? || ms == .Some(0)
+    let nothing = w.hops.len_linear() == 0
     let end: Option<u64> = match ms { .Some(m) => .Some(now() + m), .None => .None }
     let all = fds.to_vec()
     let ready = events.clone()
@@ -368,15 +377,24 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
     let first = events.len()
     let lines = all.len()
     all.push(w.lookup)
-    ready.push(if w.lookup < 0 { 0 } else { bssh.os.READ })
+    ready.push(if nothing || w.lookup < 0 { 0 } else { bssh.os.READ })
     all.push(w.network)
-    ready.push(if w.network < 0 { 0 } else { bssh.os.READ })
+    ready.push(if nothing || w.network < 0 { 0 } else { bssh.os.READ })
+    let sits = w.mending.on && !w.mending.asking
+    all.push(0)
+    ready.push(if sits && w.mending.person.terminal && w.mending.person.reading && w.mending.person.typed.len() < TYPED { bssh.os.READ } else { 0 })
+    if sits { end = sooner(end, w.look_after()) }
     let time = now()
     // One more millisecond, or a wait of less than one goes round and round.
     let most = match end { .Some(e) => (std.num.min(e - std.num.min(e, time), 1000000) + 1).to_i32(), .None => -1 }
     bssh.os.Os.poll(all, mut ready, if at_once { 0 } else { most })
     for i in 0..first { events[i] = ready[i] }
-    if w.hops.len_linear() == 0 { return }
+    if w.mending.on && bssh.os.Os.ended() != 0 { w.mending.over = true; fail wrong("ended by a signal") }
+    if ready[lines + 2] != 0 {
+        if !w.mending.person.read_aside() { w.mending.over = true; fail wrong("given up") }
+        w.mending.hurried = true
+    }
+    if nothing { return }
     // Before the clocks: what is ready may be the end of a connection that is about to be given up.
     w.go_on_dialling([all[k] for k in first..lines if ready[k] & bssh.os.WRITE != 0])
     if ready[lines] != 0 { w.read_lookup() }
@@ -386,6 +404,13 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
         let name = w.hops[i].name.clone()
         w.hops[i].engine.tick(name) catch { e => w.lose(i, e)? }
     }
+}
+/// Tells the person how long it takes already, and returns when to look again.
+priv fn Way.look_after(mut w: Way) -> Option<u64> needs { bssh.os.Os } {
+    let time = now()
+    let silent = time - w.mending.since
+    if silent < NOTICED { return .Some(w.mending.since + NOTICED) }
+    if w.mending.person.tell(silent, false) is .Some(ms) { .Some(time + ms) } else { .None }
 }
 priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { .Some(std.num.min(x, b ?? x)) } else { b } }
 /// Waits for the next event, at most until `end` if there is one.
@@ -415,6 +440,8 @@ fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.
 fn Way.say_goodbye(mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     // A session that could go on without this client has to hear that it is over.
     let matters = w.hops[i].engine.survives()
+    // Unless there is no way to say so.
+    for k in 0..i { if w.hops[k].over is .Some(_) || w.hops[k].engine.silent_since() is .Some(_) { matters = false } }
     // What is queued goes first.
     if matters { let _ = w.next()? }
     w.hops[i].engine.goodbye()

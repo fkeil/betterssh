@@ -17,6 +17,14 @@ priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bss
     let tty = bssh.os.Os.open_terminal()
     if tty < 0 { return .None }
     defer bssh.os.Os.close(tty)
+    // In the middle of a session the terminal is not as people know it.
+    let raw = w.mending.on && w.mending.person.terminal
+    w.mending.asking = true
+    if raw { bssh.os.Os.restore() }
+    defer {
+        w.mending.asking = false
+        if raw { let _ = bssh.os.Os.raw(0) }
+    }
     if hidden && bssh.os.Os.quiet(tty) != 0 { return .None }
     defer bssh.os.Os.restore()
     put(tty, prompt)
