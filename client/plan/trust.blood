@@ -1,0 +1,135 @@
+/// Whether a server is the right one: what its key and the known_hosts files lead to (protocol.md 4.9), and the texts for it.
+namespace bssh.plan
+
+pub enum Trust {
+    Go,
+    /// Show this text and ask. On yes, connect again and record the key.
+    Ask(str),
+    /// Record the key without a question.
+    Add,
+    /// These are the last words.
+    Stop(str),
+}
+
+/// A key as a server showed it.
+pub struct Shown {
+    /// The name in known_hosts, like `[host]:2222`.
+    pub name: str
+    /// Where the connection goes, if bssh made it itself.
+    pub address: Option<str>
+    pub key: keys.PublicKey
+    pub fingerprint: str
+    pub status: hostfiles.HostStatus
+    /// Certificates are expected here, which bssh cannot check.
+    pub authority: bool
+    /// Other names of the key, a line each.
+    pub others: Vec<str>
+    /// `FILE:LINE` of a line that contradicts, and the file.
+    pub against: Option<(str, str)>
+    /// Where new keys go.
+    pub file: Option<str>
+}
+
+/// The type as people know it: `ED25519`.
+pub fn type_of(key: keys.PublicKey) -> str { match key.kind() { .Ed25519 => "ED25519", .Rsa => "RSA", _ => "ECDSA" } }
+
+/// `asks`: there is somebody to ask.
+pub fn trust(s: Shown, strict: Strict, asks: bool) -> Trust {
+    let kind = type_of(s.key)
+    let failed = "Host key verification failed."
+    match s.status {
+        .Known => .Go,
+        .Revoked => .Stop("${loud("WARNING: REVOKED HOST KEY DETECTED!")}The $kind host key for ${s.name} is marked as revoked.\nThis could mean that a stolen key is being used to\nimpersonate this host.\n$failed"),
+        .Changed => .Stop("${changed(s)}$failed"),
+        .Unknown => {
+            if s.authority && (strict == .Off || strict == .AcceptNew || !asks) {
+                return .Stop("${s.name} is normally confirmed by a certificate authority, which this version cannot check. Its $kind key ${s.fingerprint} is unverified, so only a person can accept it.\n$failed")
+            }
+            match strict {
+                .Yes => .Stop("No $kind host key is known for ${s.name} and you have requested strict checking.\n$failed"),
+                .Off | .AcceptNew => .Add,
+                .Ask => if asks { .Ask(question(s)) } else { .Stop("No $kind host key is known for ${s.name}, and there is nobody to ask. Its fingerprint is ${s.fingerprint}.\n$failed") }
+            }
+        }
+    }
+}
+priv fn loud(text: str) -> str {
+    let line = "@".repeat(59)
+    let side = (57 - text.len()) / 2
+    "$line\n@${" ".repeat(side)}$text${" ".repeat(57 - side - text.len())}@\n$line\n"
+}
+priv fn changed(s: Shown) -> str {
+    let out = """
+        IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+        Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+        It is also possible that a host key has just been changed.
+
+        """
+    out = "${loud("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")}${out}The fingerprint for the ${type_of(s.key)} key sent by the remote host is\n${s.fingerprint}.\nPlease contact your system administrator.\n"
+    if s.against is .Some(a) { out = "${out}Offending key in ${a.0}\n  remove with:\n  ssh-keygen -f ${quoted(a.1)} -R ${quoted(s.name)}\n" }
+    "${out}Host key for ${s.name} has changed.\n"
+}
+/// For a shell.
+priv fn quoted(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+priv fn question(s: Shown) -> str {
+    let at = match s.address { .Some(a) if a != s.name => " ($a)", _ => "" }
+    let out = "The authenticity of host '${s.name}$at' can't be established.\n${type_of(s.key)} key fingerprint is ${s.fingerprint}.\n"
+    if s.authority { out = "${out}This host is normally confirmed by a certificate authority, which this version cannot check. The key above is unverified.\n" }
+    if s.others.len() == 0 { return "${out}This key is not known by any other names.\n" }
+    "${out}This host key is known by the following other names/addresses:\n${std.text.join(["    $o" for o in s.others], "\n")}\n"
+}
+pub const REALLY: str = "Are you sure you want to continue connecting (yes/no/[fingerprint])? "
+pub const REALLY_AGAIN: str = "Please type 'yes', 'no' or the fingerprint: "
+
+/// `.None`: neither yes nor no.
+pub fn read_answer(typed: str, fingerprint: str) -> Option<bool> {
+    let t = std.text.trim(typed)
+    if same(t, "yes") || t == fingerprint { return .Some(true) }
+    if t.len() == 0 || same(t, "no") { .Some(false) } else { .None }
+}
+
+/// What to ask a server for: the kinds of key that are recorded for it, if any, out of what the user allows.
+pub fn host_algorithms(allowed: Vec<keys.SigAlg>, recorded: Vec<crypto.KeyKind>) -> Vec<keys.SigAlg> {
+    let fit = [a for a in allowed if recorded.contains(a.kind())]
+    // Nothing in common: the server shows another key, and that is then the finding.
+    if fit.len() > 0 { fit } else { allowed.clone() }
+}
+
+/// The key's size in bits.
+pub fn bits(blob: [u8]) -> u64 {
+    let at: u64 = 0
+    let name = keys.read_string(blob, mut at) ?? ""
+    if !std.bytes.eq(name, "ssh-rsa") { return 256 }
+    let _ = keys.read_mpint(blob, mut at)
+    let n = keys.read_mpint(blob, mut at) ?? ""
+    if n.len() == 0 { return 0 }
+    let top = n[0]
+    let used = n.len() * 8
+    while top < 0x80 && top > 0 { top = top << 1; used -= 1 }
+    used
+}
+
+/// Whether a file for `RevokedHostKeys` names the key: public keys, one on a line.
+pub fn is_revoked(file: str, text: [u8], key: keys.PublicKey) -> bool fails { Wrong } {
+    if std.bytes.starts_with(text, "SSHKRL\n") { fail wrong("$file is a binary revocation list, which bssh cannot read") }
+    let at: u64 = 0
+    let number: u64 = 0
+    let found = false
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        number += 1
+        let words = split_words(std.text.from_utf8_lossy(text[start..end])) ?? []
+        if words.len() == 0 || words[0].starts_with("#") { continue }
+        let bad = "$file line $number is not a public key, so bssh cannot tell which host keys are revoked"
+        if words.len() < 2 || !keys.is_key_type(words[0]) { fail wrong(bad) }
+        match try keys.PublicKey.from_text(words[0], words[1]) {
+            .Ok(k) => { if k == key { found = true } }
+            // A kind that bssh takes from no host.
+            .Err(.Unsupported) => {}
+            .Err(_) => fail wrong(bad)
+        }
+    }
+    found
+}

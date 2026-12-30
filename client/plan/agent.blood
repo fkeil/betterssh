@@ -1,0 +1,44 @@
+/// The messages to and from an ssh-agent (draft-ietf-sshm-ssh-agent), each with its length in front.
+namespace bssh.plan
+
+/// The longest answer that is read. OpenSSH's agent has the same bound for what it is sent.
+pub const MAX_AGENT: u64 = 262144
+
+pub struct AgentKey { pub blob: Vec<u8>, pub comment: Vec<u8> }
+
+pub fn framed(message: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(message.len() + 4)
+    keys.push_string(mut out, message)
+    out
+}
+pub fn ask_for_keys() -> Vec<u8> { framed([11]) }
+/// `.None` if it is no list.
+pub fn read_keys(reply: [u8]) -> Option<Vec<AgentKey>> {
+    if reply.len() == 0 || reply[0] != 12 { return .None }
+    let at: u64 = 1
+    let .Some(n) = keys.read_u32(reply, mut at) else { return .None }
+    let out: Vec<AgentKey> = []
+    for _ in 0u32..n {
+        let .Some(blob) = keys.read_string(reply, mut at) else { return .None }
+        let .Some(comment) = keys.read_string(reply, mut at) else { return .None }
+        out.push(AgentKey { blob: blob.to_vec(), comment: comment.to_vec() })
+    }
+    .Some(out)
+}
+pub fn ask_to_sign(blob: [u8], alg: keys.UserAlg, message: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = [13]
+    keys.push_string(mut m, blob)
+    keys.push_string(mut m, message)
+    m.push_u32_be(match alg { .Plain(.RsaSha256) => 2, .Plain(.RsaSha512) => 4, _ => 0 })
+    framed(m)
+}
+/// `.None`: the agent refused, or signed with something else than it was asked for.
+pub fn read_signature(reply: [u8], alg: keys.UserAlg) -> Option<Vec<u8>> {
+    if reply.len() == 0 || reply[0] != 14 { return .None }
+    let at: u64 = 1
+    let .Some(signature) = keys.read_string(reply, mut at) else { return .None }
+    let inner: u64 = 0
+    let .Some(name) = keys.read_string(signature, mut inner) else { return .None }
+    if at != reply.len() || !std.bytes.eq(name, alg.name()) { return .None }
+    .Some(signature.to_vec())
+}

@@ -1,0 +1,104 @@
+/// The order in which bssh tries to log in, which is OpenSSH's.
+namespace bssh.plan
+
+/// A key to offer: in the agent, in a file, or both. The numbers are those of the lists it was made from.
+@derive(Copy, Eq, Show)
+pub struct Offer { pub agent: Option<u64>, pub file: Option<u64> }
+
+/// First the agent's keys that the configuration names, then the agent's other ones, then keys that are only in files.
+/// `files` has the public key of each file, or nothing if it cannot be known yet.
+pub fn arrange(files: Vec<Option<Vec<u8>>>, agent: Vec<Vec<u8>>, only_named: bool) -> Vec<Offer> {
+    let named: Vec<Offer> = []
+    let others: Vec<Offer> = []
+    let seen = Vec.filled<bool>(files.len(), false)
+    for a in 0..agent.len() {
+        let hit: Option<u64> = .None
+        for f in 0..files.len() {
+            if hit is .None && !seen[f] { if files[f] is .Some(blob) { if std.bytes.eq(blob, agent[a]) { hit = .Some(f) } } }
+        }
+        match hit {
+            .Some(f) => { seen[f] = true; named.push(Offer { agent: .Some(a), file: hit }) }
+            .None => if !only_named { others.push(Offer { agent: .Some(a), file: .None }) },
+        }
+    }
+    named.append_copy(others)
+    for f in 0..files.len() { if !seen[f] { named.push(Offer { agent: .None, file: .Some(f) }) } }
+    named
+}
+
+/// The signature algorithm for a key of this type, out of what the user allows and the server takes.
+pub fn signature_for(key_type: [u8], allowed: Vec<keys.UserAlg>, server_takes: fn(keys.UserAlg) -> Option<bool>) -> Option<keys.UserAlg> {
+    let any: Option<keys.UserAlg> = .None
+    for a in allowed {
+        let of_key = match a { .Plain(p) => keys.kind_name(p.kind()), _ => a.name() }
+        if !std.bytes.eq(of_key, key_type) { continue }
+        match server_takes(a) { .Some(true) => { return .Some(a) }, .Some(false) => {}, .None => { if any is .None { any = .Some(a) } } }
+    }
+    any
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Offer the key with this number.
+    Key(u64),
+    /// `again`: the last one was wrong.
+    Password { again: bool },
+    Dialog,
+    Over,
+}
+
+pub struct Login {
+    /// Methods that can still be tried, most wanted first.
+    priv left: Vec<Method>
+    priv keys: u64
+    priv prompts: u64
+    /// The method that is being tried.
+    priv at: Option<Method> = .None
+    priv offered: Option<ssh2.Methods> = .None
+    priv key: u64 = 0
+    priv passwords: u64 = 0
+    priv dialogs: u64 = 0
+    /// The server asked something in a dialog.
+    priv asked: bool = false
+}
+
+pub fn Login.new(methods: Vec<Method>, keys: u64, prompts: u64) -> Login { Login { left: methods.clone(), keys, prompts } }
+/// The server asked at least one question.
+pub fn Login.was_asked(mut l: Login) { l.asked = true }
+
+/// What to try next. `methods` are those the server would take now; `partial`: the last step was right, but another one must follow.
+pub fn Login.next(mut l: Login, methods: ssh2.Methods, partial: bool) -> Step {
+    // Every key counts again, for servers that want two of them.
+    if partial { l.key = 0 }
+    // Another list, another start. What is used up stays used up.
+    if l.offered != .Some(methods) { l.offered = .Some(methods); l.at = .None }
+    while true {
+        let m = match l.at {
+            .Some(m) => m,
+            .None => {
+                let .Some(m) = l.left.find({ x => fits_server(x, methods) }) else { return .Over }
+                l.at = .Some(m)
+                m
+            }
+        }
+        match m {
+            .Key => { if l.key < l.keys { l.key += 1; return .Key(l.key - 1) } }
+            .Password => { if l.passwords < l.prompts { l.passwords += 1; return .Password { again: l.passwords > 1 } } }
+            // A server that refuses without a question would do so for ever.
+            .Dialog => { if l.dialogs < l.prompts && (l.dialogs == 0 || l.asked) { l.dialogs += 1; return .Dialog } }
+        }
+        l.left.retain { x => x != m }
+        l.at = .None
+    }
+    .Over
+}
+priv fn fits_server(m: Method, s: ssh2.Methods) -> bool { match m { .Key => s.publickey, .Password => s.password, .Dialog => s.interactive } }
+
+/// `(publickey,password)`, for the last message.
+pub fn method_names(s: ssh2.Methods) -> str {
+    let out: Vec<str> = []
+    if s.publickey { out.push("publickey") }
+    if s.password { out.push("password") }
+    if s.interactive { out.push("keyboard-interactive") }
+    std.text.join(out, ",")
+}

@@ -1,0 +1,186 @@
+/// Host keys, the order of the login, the agent's messages, and the escape keys.
+namespace bssh.plan
+
+priv const KEY: str = "AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+priv const OTHER: str = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+priv fn test_key(base64: str) -> keys.PublicKey fails { keys.Error } { keys.PublicKey.from_text("ssh-ed25519", base64)? }
+
+priv fn shown(status: hostfiles.HostStatus, authority: bool) -> Shown fails { keys.Error } {
+    Shown {
+        name: "[h]:2222", address: .Some("10.0.0.1"), key: test_key(KEY)?, fingerprint: "SHA256:abc", status, authority, others: [],
+        against: .Some(("/k:7", "/k")), file: .Some("/k"),
+    }
+}
+priv fn verdict(status: hostfiles.HostStatus, authority: bool, strict: Strict, asks: bool) -> str fails { keys.Error } {
+    match trust(shown(status, authority)?, strict, asks) { .Go => "go", .Ask(_) => "ask", .Add => "add", .Stop(_) => "stop" }
+}
+
+test "which host key leads to what" {
+    for strict in [Strict.Ask, .Yes, .AcceptNew, .Off] {
+        for asks in [true, false] {
+            for authority in [true, false] {
+                assert verdict(.Known, authority, strict, asks)? == "go"
+                // No setting ever lets these two through.
+                assert verdict(.Changed, authority, strict, asks)? == "stop"
+                assert verdict(.Revoked, authority, strict, asks)? == "stop"
+            }
+        }
+    }
+    assert verdict(.Unknown, false, .Ask, true)? == "ask"
+    assert verdict(.Unknown, false, .Ask, false)? == "stop"
+    assert verdict(.Unknown, false, .Yes, true)? == "stop"
+    for strict in [Strict.AcceptNew, .Off] {
+        for asks in [true, false] {
+            assert verdict(.Unknown, false, strict, asks)? == "add"
+            assert verdict(.Unknown, true, strict, asks)? == "stop"
+        }
+    }
+    assert verdict(.Unknown, true, .Ask, true)? == "ask"
+    assert verdict(.Unknown, true, .Ask, false)? == "stop"
+    assert verdict(.Unknown, true, .Yes, true)? == "stop"
+}
+
+test "the question and the warnings say what a person needs" {
+    let s = shown(.Unknown, true)?
+    s.others = ["~/.ssh/known_hosts:3: old.example.org"]
+    let .Ask(text) = trust(s, .Ask, true) else { assert false; return }
+    for part in ["'[h]:2222 (10.0.0.1)'", "ED25519 key fingerprint is SHA256:abc", "certificate authority", "old.example.org"] { assert text.contains(part) }
+    let .Stop(last) = trust(shown(.Changed, false)?, .Off, true) else { assert false; return }
+    for part in ["HAS CHANGED", "SHA256:abc", "/k:7", "ssh-keygen -f '/k' -R '[h]:2222'", "verification failed"] { assert last.contains(part) }
+    assert quoted("a'b") == "'a'\\''b'"
+}
+
+test "an answer is yes, no, the fingerprint, or no answer" {
+    for x in ["yes", "YES ", "SHA256:abc"] { assert read_answer(x, "SHA256:abc") == .Some(true) }
+    for x in ["", "no", " No"] { assert read_answer(x, "SHA256:abc") == .Some(false) }
+    for x in ["y", "SHA256:abd", "sha256:abc", "yes!"] { assert read_answer(x, "SHA256:abc") is .None }
+}
+
+test "a server is asked for the kinds of key that are recorded" {
+    let all: Vec<keys.SigAlg> = [.Ed25519, .EcdsaP256, .RsaSha512, .RsaSha256]
+    assert host_algorithms(all, []) == all
+    assert host_algorithms(all, [.Rsa]) == [.RsaSha512, .RsaSha256]
+    assert host_algorithms([.Ed25519], [.Rsa]) == [.Ed25519]
+}
+
+test "the size of a key" {
+    assert bits(test_key(KEY)?.blob()) == 256
+    let blob: Vec<u8> = []
+    keys.push_string(mut blob, "ssh-rsa")
+    keys.push_mpint(mut blob, [1, 0, 1])
+    let n = Vec.filled<u8>(256, 0x55)
+    n[0] = 0x80
+    let whole = blob.clone()
+    keys.push_mpint(mut whole, n)
+    assert bits(whole) == 2048
+    n[0] = 1
+    keys.push_mpint(mut blob, n)
+    assert bits(blob) == 2041
+}
+
+test "a list of revoked keys" {
+    let key = test_key(KEY)?
+    let hits = ["# x\nssh-ed25519 $OTHER\n\nssh-ed25519 $KEY someone\n", "ssh-ed25519 $KEY"]
+    for text in hits { assert is_revoked("f", text, key)? }
+    assert !is_revoked("f", "ssh-ed25519 $OTHER\n", key)? && !is_revoked("f", "", key)?
+    for text in ["SSHKRL\n\x00", "ssh-ed25519\n", "ssh-ed25519 AAAA\n", "garbage", "ssh-ed25519 $KEY\nhost ssh-ed25519 $KEY\n"] {
+        assert (try is_revoked("f", text, key)) is .Err(_)
+    }
+}
+
+test "keys are offered in the order of OpenSSH" {
+    let files: Vec<Option<Vec<u8>>> = [.Some([1]), .None, .Some([3])]
+    let agent: Vec<Vec<u8>> = [[9], [3], [8]]
+    let named = Offer { agent: .Some(1), file: .Some(2) }
+    let rest = [Offer { agent: .None, file: .Some(0) }, Offer { agent: .None, file: .Some(1) }]
+    assert arrange(files, agent, false) == [named, Offer { agent: .Some(0), file: .None }, Offer { agent: .Some(2), file: .None }, rest[0], rest[1]]
+    assert arrange(files, agent, true) == [named, rest[0], rest[1]]
+}
+
+test "the signature algorithm suits both sides" {
+    let all: Vec<keys.UserAlg> = [.Plain(.Ed25519), .SkEd25519, .Plain(.RsaSha512), .Plain(.RsaSha256)]
+    assert signature_for("ssh-rsa", all, { _ => .None }) == .Some(.Plain(.RsaSha512))
+    assert signature_for("ssh-rsa", all, { a => .Some(a == .Plain(.RsaSha256)) }) == .Some(.Plain(.RsaSha256))
+    assert signature_for("ssh-rsa", all, { _ => .Some(false) }) is .None
+    assert signature_for("ssh-dss", all, { _ => .None }) is .None
+    assert signature_for("sk-ssh-ed25519@openssh.com", all, { _ => .None }) == .Some(.SkEd25519)
+}
+
+test "the methods take turns as in OpenSSH" {
+    let every = ssh2.Methods { publickey: true, password: true, interactive: true }
+    let l = Login.new([.Key, .Dialog, .Password], 2, 2)
+    let steps: Vec<Step> = [.Key(0), .Key(1), .Dialog]
+    for s in steps { assert l.next(every, false) == s }
+    l.was_asked()
+    let steps: Vec<Step> = [.Dialog, .Password { again: false }, .Password { again: true }, .Over, .Over]
+    for s in steps { assert l.next(every, false) == s }
+}
+test "a dialog without questions is not repeated" {
+    let l = Login.new([.Dialog, .Password], 0, 3)
+    let both = ssh2.Methods { password: true, interactive: true }
+    assert l.next(both, false) == .Dialog && l.next(both, false) == .Password { again: false }
+}
+test "a second step starts over with the keys" {
+    let l = Login.new([.Key, .Dialog], 2, 3)
+    assert l.next(ssh2.Methods { publickey: true }, false) == .Key(0)
+    assert l.next(ssh2.Methods { publickey: true }, true) == .Key(0)
+    assert l.next(ssh2.Methods { publickey: true }, false) == .Key(1)
+    assert l.next(ssh2.Methods { interactive: true }, true) == .Dialog
+    assert l.next(ssh2.Methods { password: true }, false) == .Over
+}
+test "a server cannot get endless attempts out of the client" {
+    let l = Login.new([.Key, .Dialog, .Password], 3, 3)
+    let n: u64 = 0
+    while l.next(ssh2.Methods { publickey: n % 2 == 0, password: true, interactive: true }, false) != .Over { n += 1; l.was_asked(); assert n < 20 }
+    assert n == 9
+}
+
+test "messages of the agent" {
+    assert ask_for_keys() == [0, 0, 0, 1, 11]
+    let m = ask_to_sign([1, 2], .Plain(.RsaSha512), [3])
+    assert m == [0, 0, 0, 16, 13, 0, 0, 0, 2, 1, 2, 0, 0, 0, 1, 3, 0, 0, 0, 4]
+    let list: Vec<u8> = [12, 0, 0, 0, 1]
+    keys.push_string(mut list, "blob")
+    keys.push_string(mut list, "name")
+    let .Some(all) = read_keys(list) else { assert false; return }
+    assert all.len() == 1 && std.bytes.eq(all[0].blob, "blob") && std.bytes.eq(all[0].comment, "name")
+    for n in 0..list.len() { assert read_keys(list.view_of()[0..n]) is .None }
+    // A count without the keys.
+    assert read_keys([12, 255, 255, 255, 255]) is .None && read_keys([5]) is .None
+
+    let signature: Vec<u8> = []
+    keys.push_string(mut signature, "ssh-ed25519")
+    keys.push_string(mut signature, "xx")
+    let reply: Vec<u8> = [14]
+    keys.push_string(mut reply, signature)
+    assert read_signature(reply, .Plain(.Ed25519)) == .Some(signature.clone())
+    assert read_signature(reply, .Plain(.RsaSha512)) is .None && read_signature([5], .Plain(.Ed25519)) is .None
+}
+
+/// What goes to the server; the keys for bssh stand between angle brackets.
+priv fn typed(parts: Vec<str>, key: Option<u8>) -> str {
+    let e = Escapes.new(key)
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        let at: u64 = 0
+        while at < p.len() {
+            match e.read(p, mut at, mut out) {
+                .Some(.Missing(c)) => out.push_bytes("<${std.text.from_utf8_lossy([c])}>"),
+                .Some(x) => out.push_bytes("<$x>"),
+                .None => {}
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+test "escape keys count after a new line only" {
+    let tilde: Option<u8> = .Some('~')
+    assert typed(["~.x"], tilde) == "<Press.Disconnect>x"
+    assert typed(["a~.\r~?~.b"], tilde) == "a~.\r<Press.Help><Press.Disconnect>b"
+    assert typed(["\r", "~", "~", "."], tilde) == "\r~."
+    assert typed(["~~~."], tilde) == "~~."
+    assert typed(["~x\n~\r~."], tilde) == "~x\n~\r<Press.Disconnect>"
+    assert typed(["~\x1a", "~C~d"], tilde) == "<Press.Suspend><C>~d"
+    assert typed(["~."], .None) == "~." && typed(["~.", "\x1d."], .Some(0x1d)) == "~.\x1d."
+    assert escape_help('~').contains(" ~~ ") && escape_missing(0x1d, 'C') == "^]C is not available in bssh"
+}
