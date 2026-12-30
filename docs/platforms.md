@@ -4,7 +4,7 @@
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
 | Windows x64 | `windows-x64` | v1 | v1 | The client works, tested in the VM. No server yet |
-| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop; a login from there is still to be tried |
+| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop, with the list of hosts (2026-12-30, main 14d5923), and logins from there work, with a password and with a key |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
 
 ## The client on Windows
@@ -88,7 +88,8 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   the window was closed; hosts.toml and the list's own files in `%APPDATA%` and `%LOCALAPPDATA%`, with nobody but the user, the system
   and the administrators in their rights, and a hosts.toml that others can write to refused. `check.cmd` opens the list once and closes
   it with Ctrl+Q, so the Arm laptop says whether that works there.
-  **Not checked:** Arm; a real Windows Terminal window (the VM has a pseudo console, which keeps the list's question about the colour
+  On the Arm laptop `check.cmd` shows and closes it, too.
+  **Not checked:** the other keys of the list on Arm; a real Windows Terminal window by a test (the VM has a pseudo console, which keeps the list's question about the colour
   of the ground to itself, so a light scheme was only tried with `BSSH_THEME=light`); the console before Windows Terminal with its own
   font; Ctrl-Break. **Known:** when the list itself is killed, its screen stays in the window. To build there, the machine needs the
   Blood packages `tui`, `terminal` and `ui.tokens` and what they need in its cache (`package.lock` names them): the release archive
