@@ -134,7 +134,10 @@ def refused():
         with open(s.authorized, "a") as f:
             f.write("#%s\n" % other_line)
         d = login(s)
-        check("refused: but not one in a comment", register(d, other) == "register 0 ", d.said)
+        check("refused: but not one in a comment", register(d, other) == "register 0 " and ask(d, "remove", other) == "remove 0 ", d.said)
+        with open(s.authorized, "a") as f:
+            f.write(" \t # %s\n" % other_line)
+        check("refused: nor in one behind blanks", register(d, other) == "register 0 ", d.said)
         d.quit()
     finally:
         s.clear()

@@ -147,7 +147,7 @@ priv fn standing(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.s
             .Err(.Io) => [],
             .Err(_) => match try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) { .Ok(t) => t.clone(), .Err(_) => [] },
         }
-        for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(line, "#") && std.text.contains(line, base64) { found = .Some(RESTRICTED_KEY) } }
+        for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(std.text.trim_start(line), "#") && std.text.contains(line, base64) { found = .Some(RESTRICTED_KEY) } }
     }
     found
 }
