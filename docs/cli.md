@@ -219,7 +219,8 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
 - With a second factor and `MfaMaxAge` on the server, a session cannot come back by itself after that time, only with another login. bssh asks for the code in the
   same window and goes on with the session (section 12). A jump host that is lost for good is logged in to again in the same way.
-- It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
+- It ends with status 255 when the server has ended or forgotten the session, and when the time is over that the server keeps it. Behind a jump host the time of
+  the target counts, however long the jump host would wait. If the server had not yet confirmed the command,
   bssh says that **nobody can tell whether it was started**; look before you repeat it.
 - `-N` survives a lost connection only while a forwarded connection is open. Without one there is no session to come back to, and
   bssh ends, as `ssh` does.

@@ -87,7 +87,7 @@ def a_new_key_and_no_password_any_more():
     public = sh("ssh-keygen", "-y", "-P", "", "-f", key).split()
     equal(public[2], f"{me}@127.0.0.1", "the comment")
     said = log.read_text().split()
-    equal((said[0], said[1].split("@")[0], said[2]), ("register", me, public[1]))
+    equal((said[0], said[1].split("@")[0], said[2]), ("register", "bssh" if "FAR_PORT" in os.environ else me, public[1]))
     # From now on without a question.
     equal(run(home, "-p", port, "127.0.0.1", "echo in"), ("in\n", "", 0))
     text = at_work(login(home, port))
