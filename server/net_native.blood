@@ -1,0 +1,216 @@
+/// The net process's part of the native protocol (protocol.md 3.2, 4.6, 5, 8.2), and what every process does with its parcels.
+namespace server
+
+priv fn native_config(s: Shared) -> native.ServerConfig needs { crypto.Sys } {
+    let host_keys: Vec<native.HostKey> = []
+    for blob in s.host_keys {
+        let .Ok(k) = try keys.PublicKey.from_blob(blob) else { continue }
+        for a in ssh2.Algorithms.standard().host_keys { if a.kind() == k.kind() { if native.hostkey_id(a) is .Some(alg) { host_keys.push(native.HostKey { alg, blob: blob.clone() }) } } }
+    }
+    let groups: Vec<crypto.Group> = [crypto.Group.X25519]
+    if crypto.Group.X25519MlKem768.is_supported() { groups.push(.X25519MlKem768) }
+    native.ServerConfig { banner: std.bytes.of_str("${version(s.settings)}\r\n"), suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups, host_keys }
+}
+
+/// Sends a parcel and wipes it. False if there is none, or nobody to take it.
+priv fn tell_parcel(fd: i32, move parcel: Option<native.Secret>) -> bool needs { server.os.Os, crypto.Sys } {
+    let .Some(p) = move parcel else { return false }
+    let m: server.rules.Msg = .Step { parcel: p.bytes().to_vec() }
+    p.close()
+    let sent = tell(fd, m)
+    wipe(move m)
+    sent
+}
+/// A parcel, if it is one of this kind and whole.
+priv fn opened(kind: native.Parcel, parcel: [u8]) -> Option<native.Inbox> needs { crypto.Sys } {
+    let box = native.Inbox.new(kind)
+    let at: u64 = 0
+    while at < parcel.len() {
+        let room = box.room()
+        let n = std.num.min(room.len(), parcel.len() - at)
+        let _ = std.slice.copy_bytes(mut room[0..n], parcel[at..at + n])
+        at += n
+        if n == 0 || !box.filled(n) { box.close(); return .None }
+    }
+    if box.content() is .None { box.close(); return .None }
+    .Some(move box)
+}
+priv const ASK_PARCEL: u8 = 3
+
+/// How a connection that began with a native server's banner goes on.
+@derive(Copy)
+priv enum Going {
+    /// With SSH-2, or with nothing.
+    Ssh2
+    Over
+    /// The client is logged in, with this AuthSuccess.
+    In(native.AuthSuccess)
+}
+/// What the net process waits for in a resume.
+@derive(Copy, Eq)
+priv enum Due { Nothing, Answer(crypto.Group), Keys, Result }
+
+struct Native { config: native.ServerConfig, settings: server.rules.Settings, fd: i32, helper: i32, signer: i32, due: Due = .Nothing, host: Vec<u8> = [], blob: Vec<u8> = [], tries: u32 = 0, words: u32 = 0 }
+
+fn Native.talk(mut x: Native, mut c: native.ServerConn) -> Going needs { server.os.Os, crypto.Sys } {
+    let none: [i32; 0] = []
+    loop {
+        let now = server.os.Os.ms()
+        c.tick(now)
+        while c.next(now, x.config) is .Some(e) {
+            match e {
+                .Ssh2 => return .Ssh2,
+                .Ended { why } => {
+                    push_native(mut c, x.fd, now)
+                    if why == (native.ServerEnd.Closed { code: .Normal }) { let _ = tell(x.helper, .Left) }
+                    return .Over
+                }
+                .Ready => {}
+                .Sign { alg } => { if !x.ask_signer(c, alg) { return .Over } }
+                .Auth => { if !x.ask_helper(mut c, now) { return .Over } }
+                .Resume => {
+                    let .Some(ask) = c.ask(x.config) else { return .Over }
+                    x.due = .Answer(ask.group())
+                    if !tell_parcel(x.helper, ask.pack()) { return .Over }
+                }
+                .ResumeFinish => { x.due = .Result; if !tell_parcel(x.helper, c.last().pack()) { return .Over } }
+            }
+        }
+        push_native(mut c, x.fd, now)
+        let reads = c.room().len() > 0
+        let ready: [i32; 3] = [(if reads { 1 } else { 0 }) | (if c.output().len() > 0 { 2 } else { 0 }), 1, 1]
+        let left = (c.deadline() ?? now).saturating_sub(now)
+        if server.os.Os.poll([x.fd, x.helper, x.signer], mut ready, left.to_i64()) < 0 { return .Over }
+        if ready[1] != 0 {
+            match move hear(x.helper, mut none) {
+                .Msg(.Yes { grant, .. }) if grant.len() > 0 => {
+                    let .Some(.Success { grant: g }) = native.AuthMsg.decode(grant) else { return .Over }
+                    return .In(g)
+                }
+                .Msg(m) => { let good = x.obey(mut c, m); wipe(move m); if !good { return .Over } }
+                .Nothing => {}
+                .Gone => return .Over,
+            }
+        }
+        if ready[2] != 0 {
+            match move hear(x.signer, mut none) { .Msg(.Signature { bytes }) => c.signed(server.os.Os.ms(), bytes), .Nothing => {}, _ => return .Over }
+        }
+        if ready[0] & 1 != 0 {
+            let room = c.room()
+            let n = server.os.Os.read(x.fd, mut room)
+            if n >= 0 { c.filled(n.to_u64()) } else if n != server.os.BLOCKED { c.lost(server.os.Os.ms()) }
+        }
+    }
+}
+priv fn push_native(mut c: native.ServerConn, fd: i32, now: u64) needs { server.os.Os, crypto.Sys } {
+    while c.output().len() > 0 {
+        let n = server.os.Os.write(fd, c.output())
+        if n == server.os.BLOCKED { return }
+        if n < 0 { let m = c.output().len(); c.wrote(m); c.lost(now); return }
+        c.wrote(n.to_u64())
+    }
+}
+fn Native.ask_signer(mut x: Native, c: native.ServerConn, alg: u8) -> bool needs { server.os.Os, crypto.Sys } {
+    let .Some(name) = native.hostkey_of(alg) else { return false }
+    for k in x.config.host_keys { if k.alg == alg { x.host = k.blob.clone() } }
+    let (client, own) = c.hellos()
+    tell(x.signer, .FirstNative { alg: name.name(), banner: x.config.banner.clone(), client: client.to_vec(), server: own.to_vec() })
+}
+/// What the client wants, to the helper. The answer to the question for the methods is in the settings.
+fn Native.ask_helper(mut x: Native, mut c: native.ServerConn, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    let .Some(m) = native.AuthMsg.decode(c.body()) else { return false }
+    let ask: server.rules.Msg = match m {
+        .Methods => { let methods = x.methods(); return c.reply(now, .MethodsReply { methods }) }
+        .Request { ask } => {
+            x.tries += 1
+            x.blob = ask.pubkey.to_vec()
+            let (message, signature): (Vec<u8>, Vec<u8>) = ([], [])
+            if ask.signature is .Some(s) { signature = s.to_vec(); message = x.signed_part(c.session_id(), ask) }
+            let (.Ok(user), .Ok(alg)) = (try std.text.from_utf8_slice(ask.user), try std.text.from_utf8_slice(ask.sig_alg)) else { return false }
+            .Key { user, alg, blob: x.blob.clone(), message, signature }
+        }
+        .Password { user, password } => {
+            x.tries += 1
+            x.words += 1
+            let .Ok(name) = try std.text.from_utf8_slice(user) else { return false }
+            .Password { user: name, password: password.to_vec() }
+        }
+        .Answer { n, answers } => .Answers { all: [answers[i].to_vec() for i in 0u64..n.to_u64()] },
+        _ => return false,
+    }
+    let sent = tell(x.helper, ask)
+    wipe(move ask)
+    sent
+}
+fn Native.methods(x: Native) -> u8 { if x.settings.password_login == .Never { 1 } else { 3 } }
+/// What a client signs to log in (protocol.md 5.3).
+fn Native.signed_part(x: Native, session: [u8; 40], ask: native.AuthRequest) -> Vec<u8> {
+    let m: Vec<u8> = []
+    keys.push_string(mut m, session)
+    m.push(50)
+    for part in [ask.user, b"ssh-connection", b"publickey-hostbound-v00@openssh.com"] { keys.push_string(mut m, part) }
+    m.push(1)
+    for part in [ask.sig_alg, ask.pubkey, x.host] { keys.push_string(mut m, part) }
+    m
+}
+/// From the helper, or a login process, or in a resume the session. False: the connection ends.
+fn Native.obey(mut x: Native, mut c: native.ServerConn, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys } {
+    let now = server.os.Os.ms()
+    match m {
+        .Yes { .. } => {
+            let print: [u8; 32] = [0u8; 32]
+            (try crypto.digest(.Sha256, x.blob, mut print)) is .Ok(_) && c.reply(now, .KeyOk { fingerprint: print })
+        }
+        .No { reason, .. } => {
+            let left = x.settings.attempts.saturating_sub(x.tries)
+            // The same as the helper counts: six tries, three of them with a password (protocol.md 5.2).
+            if left == 0 || x.words >= 3 { c.refuse(now, .AuthLimit); return true }
+            let methods = x.methods()
+            c.reply(now, .Failure { attempts_left: std.num.min(left, 255).to_u8(), methods, reason })
+        }
+        .Ask { instruction, questions, .. } => {
+            // PAM's modules hardly ever ask more than one at a time.
+            if questions.len() > native.MAX_PROMPTS { return tell(x.helper, .Answers { all: [] }) }
+            let prompts: [native.Prompt; 4] = [prompt_at(questions, 0), prompt_at(questions, 1), prompt_at(questions, 2), prompt_at(questions, 3)]
+            let text = std.bytes.of_str(instruction)
+            c.reply(now, .Prompt { text: text[0..std.num.min(text.len(), 1024)], n: questions.len().to_u8(), prompts })
+        }
+        .Step { parcel } => x.go_on(mut c, parcel, now),
+        _ => false,
+    }
+}
+priv fn start_of(b: [u8], most: u64) -> [u8] { b[0..std.num.min(b.len(), most)] }
+priv fn prompt_at(all: Vec<server.rules.Question>, i: u64) -> native.Prompt {
+    if i < all.len() { native.Prompt { kind: 0, echo: all[i].echo, label: start_of(all[i].text, 255) } } else { native.Prompt.blank() }
+}
+/// The next step of a resume.
+fn Native.go_on(mut x: Native, mut c: native.ServerConn, parcel: [u8], now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    let due = x.due
+    x.due = .Nothing
+    match due {
+        .Answer(group) => {
+            let .Some(box) = opened(.Answer, parcel) else { return false }
+            defer box.close()
+            let .Some(a) = native.ResumeAnswer.unpack(box.content() ?? "", group) else { return false }
+            match a {
+                .Declined => c.resume_declined(now, x.config),
+                .Busy => c.resume_repeated(now),
+                .Accepted { index, share } => {
+                    let .Some(hello) = c.resume_accepted(now, index, share) else { return false }
+                    x.due = .Keys
+                    return tell_parcel(x.helper, native.pack_hello(hello))
+                }
+            }
+            true
+        }
+        .Keys => {
+            let .Some(box) = opened(.Keys, parcel) else { return false }
+            defer box.close()
+            let .Some(k) = native.ResumeKeys.unpack(box.content() ?? "") else { return false }
+            c.resume_keys(now, k.keys, k.flight)
+            true
+        }
+        // Whatever the result is, the session has the connection or closes it.
+        .Nothing | .Result => false,
+    }
+}

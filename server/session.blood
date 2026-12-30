@@ -19,7 +19,9 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     server.os.Os.follow_parent(HUP)
     let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
     server.os.Os.close(FIRST)
+    let .Start { grant, .. } = m else { return 1 }
     let .Some(u) = who(s, a, m) else { return 1 }
+    if grant.len() > 0 { return native_session(s, u, grant) }
 
     let .Some(parcel) = take_over(FIRST + 2) else { return 1 }
     server.os.Os.close(FIRST + 2)
@@ -36,7 +38,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     if broken { 1 } else { 0 }
 }
 priv fn who(s: Shared, account: server.os.Account, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
-    let .Start { line, blob, texts, environment } = m else { return .None }
+    let .Start { line, blob, texts, environment, .. } = m else { return .None }
     let .Some(client) = server.os.place(FIRST + 1, false) else { return .None }
     let .Some(here) = server.os.place(FIRST + 1, true) else { return .None }
     // A password allows everything the account may do.

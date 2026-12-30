@@ -1,0 +1,134 @@
+/// The channels of a native session as the server sees them (protocol.md section 6). The engine below brings every message of the
+/// client once and in order; whether it makes sense is decided here.
+namespace server
+
+/// What a client may send on one channel before it has to wait (protocol.md 6.4).
+priv const WINDOW: u32 = 1048576
+/// What may wait for room in the replay buffer. A client that asks on and on without taking the answers gets no further.
+priv const OWED: u64 = 512
+
+@derive(Copy)
+struct Channel {
+    id: u32
+    /// A program runs in it, not just a connection.
+    program: bool
+    /// The client has its answer.
+    open: bool = false
+    /// What the client takes now, what it may send, and what of that was dealt with but not given back yet.
+    credit: u32
+    grant: u32 = WINDOW
+    used: u32 = 0
+    their_eof: bool = false
+    /// This side has closed it, and waits for the client to do the same.
+    closed: bool = false
+}
+/// Something that has to be said, whether there is room for it now or not.
+@derive(Copy)
+priv enum Owed { Open, Refuse(u32), Window(u32), Ended(u32), Eof, Close }
+
+linear struct Channels { s: native.session.ServerSession, all: Vec<Channel> = [], last: u32 = 0, owed: std.VecDeque<(u32, Owed)> }
+
+fn Channels.new(move s: native.session.ServerSession) -> Channels { Channels { s: move s, owed: std.VecDeque.new<(u32, Owed)>() } }
+fn Channels.close(move c: Channels) needs { crypto.Sys } { let Channels { s, .. } = move c; s.close() }
+fn Channels.find(c: Channels, id: u32) -> Option<u64> { c.all.find_index { x => x.id == id } }
+
+/// How much data the client takes on this channel now. Nothing overtakes what still has to be said.
+fn Channels.room(c: Channels, id: u32) -> u64 {
+    let .Some(i) = c.find(id) else { return 0 }
+    if !c.all[i].open || c.all[i].closed || c.owed.len() > 0 { return 0 }
+    std.num.min(c.all[i].credit.to_u64(), c.s.send_room())
+}
+/// At most as much as there is room for.
+fn Channels.send_data(mut c: Channels, id: u32, stderr: bool, bytes: [u8]) {
+    let .Some(i) = c.find(id) else { return }
+    if c.s.send(id, .Data { stderr, bytes }) { c.all[i].credit -= bytes.len().to_u32() }
+}
+/// Says what a task says, except data.
+fn Channels.say(mut c: Channels, id: u32, w: Word) {
+    let .Some(i) = c.find(id) else { return }
+    let what: Owed = match w {
+        .Open => { c.all[i].open = true; .Open }
+        .Refuse(why) => .Refuse(why),
+        .Took(n) => {
+            c.all[i].used += n.to_u32()
+            if c.all[i].used < WINDOW / 2 || c.all[i].their_eof || c.all[i].closed { return }
+            let used = c.all[i].used
+            c.all[i].grant += used
+            c.all[i].used = 0
+            .Window(used)
+        }
+        .Ended(how) => .Ended(how),
+        .Eof => .Eof,
+        .Close => { c.all[i].closed = true; .Close }
+        .Nothing | .Data { .. } => return,
+    }
+    if w is .Refuse(_) { c.all.retain { x => x.id != id } }
+    c.owe(id, what)
+}
+fn Channels.owe(mut c: Channels, id: u32, what: Owed) { if c.owed.len() > 0 || !c.put(id, what) { c.owed.push_back((id, what)) } }
+priv fn Channels.put(mut c: Channels, id: u32, what: Owed) -> bool {
+    match what {
+        .Open => c.s.send(id, .OpenOk { window: WINDOW }),
+        .Refuse(why) => c.s.send(id, .OpenFail { reason: why.to_u16(), text: "" }),
+        .Window(add) => c.s.send(id, .Window { add }),
+        .Ended(how) if how < 256 => c.s.send(id, .Exit { signalled: false, status: how, signal: "", core: false, text: "" }),
+        .Ended(how) => {
+            let name = signal_name(how - 256)
+            c.s.send(id, .Exit { signalled: true, status: 0, signal: name, core: false, text: "" })
+        }
+        .Eof => c.s.send(id, .Eof),
+        .Close => c.s.send(id, .Close),
+    }
+}
+/// As much of what is owed as there is room for now.
+fn Channels.pay(mut c: Channels) {
+    while c.owed.pop_front() is .Some(x) { if !c.put(x.0, x.1) { c.owed.push_front(x); return } }
+}
+
+/// What a message of the client comes to.
+@derive(Copy, Eq, Show)
+priv enum Sense {
+    /// It breaks the rules, which ends the session.
+    Foul
+    /// It crossed this side's Close on the way, or answers it.
+    Nothing
+    /// A channel to open.
+    New
+    /// For a channel that is there.
+    Known
+}
+
+/// Checks a message of the client and keeps count of it.
+priv fn take(mut all: Vec<Channel>, mut last: u32, id: u32, m: native.ChannelMsg) -> Sense {
+    let opens: Option<(u32, bool)> = match m { .OpenSession { window, .. } => .Some((window, true)), .OpenTcp { window, .. } => .Some((window, false)), _ => .None }
+    if opens is .Some(o) {
+        // Numbers only go up, so none is used twice.
+        if id <= last { return .Foul }
+        last = id
+        all.push(Channel { id, credit: o.0, program: o.1 })
+        return .New
+    }
+    let .Some(i) = all.find_index({ x => x.id == id }) else { return .Foul }
+    if !all[i].open { return .Foul }
+    if m is .Close {
+        let answers = all[i].closed
+        all.retain { x => x.id != id }
+        return if answers { .Nothing } else { .Known }
+    }
+    if all[i].closed { return .Nothing }
+    match m {
+        .Data { bytes, .. } => {
+            let n = bytes.len()
+            if all[i].their_eof || n > all[i].grant.to_u64() { return .Foul }
+            all[i].grant -= n.to_u32()
+        }
+        .Window { add } => {
+            let sum = all[i].credit.checked_add(add) catch { std.Overflow { .. } => return .Foul }
+            all[i].credit = sum
+        }
+        .Eof => { if all[i].their_eof { return .Foul }; all[i].their_eof = true }
+        .Resize { .. } | .Signal { .. } => { if !all[i].program { return .Foul } }
+        _ => return .Foul,
+    }
+    .Known
+}

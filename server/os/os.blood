@@ -22,6 +22,7 @@ pub extern service Os {
     priv fn account(name: [u8], mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account"
     priv fn account_of(uid: u32, mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account_of"
     fn is_closed(name: [u8]) -> i32 = "bssh_os_is_closed"
+    priv fn password_record(name: [u8], mut out: [u8]) -> i64 = "bssh_os_password_record"
     priv fn become(name: [u8], uid: u32, gid: u32, groups: u32) -> i32 = "bssh_os_become"
     priv fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
     /// As many descriptors as this process may have; how many that are.
@@ -99,6 +100,13 @@ pub fn account_of(uid: u32) -> Option<Account> needs { Os } {
     let out = Vec.filled<u8>(8192, 0)
     let ids: [u32; 2] = [0u32; 2]
     read_account(Os.account_of(uid, mut out, mut ids), out, ids)
+}
+/// What changes with the password of an account. Empty if the system does not say, or not to this process.
+pub fn password_record(name: str) -> Vec<u8> needs { Os } {
+    let out = Vec.filled<u8>(1024, 0)
+    let n = Os.password_record(name, mut out)
+    out.truncate(std.num.max(n, 0).to_u64())
+    out
 }
 /// Which groups a process has besides the account's first one.
 @derive(Copy)

@@ -19,11 +19,14 @@ pub enum Msg {
     Answers { all: Vec<Vec<u8>> },
     /// The connection itself, after [[Msg.Yes]]: this many bytes follow in messages of their own.
     Parcel { size: u32 },
+    /// The client has closed the connection properly before its handshake was complete, to ask about the host key.
+    Left,
 
-    /// To the net process. `waive_touch` and `need_verified` are options of the key's line.
-    Yes { waive_touch: bool, need_verified: bool },
-    /// `text` is for the person at the client.
-    No { text: str },
+    /// To the net process. `waive_touch` and `need_verified` are options of the key's line. `grant`: for a login of the native
+    /// protocol, its AuthSuccess. Empty if this is no login yet, or one of SSH-2.
+    Yes { waive_touch: bool, need_verified: bool, grant: Vec<u8> },
+    /// `text` is for the person at the client, or `reason` in the native protocol, as protocol.md section 5.1 has it.
+    No { text: str, reason: u8 },
     Ask { name: str, instruction: str, questions: Vec<Question> },
 
     /// Signer to net process, at the start: what it has drawn for this connection, 32 bytes.
@@ -50,24 +53,39 @@ pub enum Msg {
 
     /// Helper to checker: a [[Msg.Key]] or a [[Msg.Password]] without password, and where it comes from.
     Request { address: str, what: Vec<u8> },
-    /// The key's line, whose options count. Empty if a password was the question.
-    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool },
+    /// May a session go on on another connection? The same questions as at its login (protocol.md 8.3 item 4), without a proof.
+    /// `blob` is empty for a login with a password, and `stamp` that of [[Msg.Ready]].
+    Again { user: str, alg: str, blob: Vec<u8>, stamp: Vec<u8> },
+    /// The key's line, whose options count. Empty if a password was the question. `restricted`: as protocol.md 8.8.5 means it.
+    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool, restricted: bool },
     /// `why` is for the log. `known`: there is such an account, so its name may be written there.
     Denied { why: str, known: bool },
 
-    /// Helper to login process. A key has been checked, a password has not; `until` is how many milliseconds are left.
-    Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32 },
-    /// Everything is ready for the session.
-    Ready,
-    /// `text` is for the person at the client, `why` for the log.
-    Refused { text: str, why: str },
+    /// Helper to login process. A key has been checked, a password has not; `until` is how many milliseconds are left. `grant`
+    /// is that of [[Msg.Yes]].
+    Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32, grant: Vec<u8> },
+    /// Everything is ready for the session. `stamp` changes with the account's password; empty if none was used.
+    Ready { stamp: Vec<u8> },
+    /// `text` and `reason` as in [[Msg.No]], `why` for the log.
+    Refused { text: str, why: str, reason: u8 },
 
     /// Login process to session process: who it has to become before it looks at anything else.
     Become { user: str },
-    Start { line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8> },
+    Start { line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8>, grant: Vec<u8> },
     /// Session process to a process that looks up a name, and the numeric addresses that it found, in their order.
     Find { host: str },
     Found { addresses: Vec<str> },
+
+    // Sessions of the native protocol, which may outlive their connection.
+
+    /// One parcel of the steps that `native/handover.blood` describes, between whoever is named there.
+    Step { parcel: Vec<u8> },
+    /// Session to helper: its connection is gone.
+    Alone,
+    /// Helper to session: this account has too many of them, so the first channel is refused.
+    NoRoom,
+    /// Helper to session: another one takes its place. It ends, unless it has a connection by now.
+    GiveWay,
 }
 
 /// How a connection's time without a login ended.
@@ -84,7 +102,7 @@ pub const ANSWERS: u8 = 4
 /// The receiver wipes what it unpacks, the sender what it packs, where that may hold a password.
 pub fn Msg.pack(m: Msg) -> Vec<u8> {
     // Room for everything: a buffer that grows leaves copies behind.
-    let b = Vec.with_capacity<u8>(match m { .Password { .. } | .Answers { .. } | .Login { .. } | .FirstSsh2 { .. } => MAX_MESSAGE, _ => 256 })
+    let b = Vec.with_capacity<u8>(match m { .Password { .. } | .Answers { .. } | .Login { .. } | .FirstSsh2 { .. } | .Step { .. } => MAX_MESSAGE, _ => 256 })
     match m {
         .Key { user, alg, blob, message, signature } => {
             b.push(1)
@@ -98,8 +116,8 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Dialog { user } => { b.push(3); keys.push_string(mut b, user) }
         .Answers { all } => { b.push(ANSWERS); push_list(mut b, all) }
         .Parcel { size } => { b.push(5); b.push_u32_be(size) }
-        .Yes { waive_touch, need_verified } => { b.push(6); push_bool(mut b, waive_touch); push_bool(mut b, need_verified) }
-        .No { text } => { b.push(7); keys.push_string(mut b, text) }
+        .Yes { waive_touch, need_verified, grant } => { b.push(6); push_bool(mut b, waive_touch); push_bool(mut b, need_verified); keys.push_string(mut b, grant) }
+        .No { text, reason } => { b.push(7); keys.push_string(mut b, text); b.push(reason) }
         .Ask { name, instruction, questions } => {
             b.push(ASK)
             keys.push_string(mut b, name)
@@ -114,9 +132,15 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Client { id, address, port } => { b.push(13); b.push_u32_be(id); keys.push_string(mut b, address); b.push_u32_be(port) }
         .Ended { id, how } => { b.push(14); b.push_u32_be(id); b.push(match how { .LoggedIn => 0, .Failed => 1, .NoTry => 2, .TooLate => 3 }) }
         .Request { address, what } => { b.push(15); keys.push_string(mut b, address); keys.push_string(mut b, what) }
-        .Allowed { line, waive_touch, need_verified } => { b.push(16); keys.push_string(mut b, line); push_bool(mut b, waive_touch); push_bool(mut b, need_verified) }
+        .Allowed { line, waive_touch, need_verified, restricted } => {
+            b.push(16)
+            keys.push_string(mut b, line)
+            push_bool(mut b, waive_touch)
+            push_bool(mut b, need_verified)
+            push_bool(mut b, restricted)
+        }
         .Denied { why, known } => { b.push(17); keys.push_string(mut b, why); push_bool(mut b, known) }
-        .Login { user, address, line, blob, password, dialog, until } => {
+        .Login { user, address, line, blob, password, dialog, until, grant } => {
             b.push(18)
             keys.push_string(mut b, user)
             keys.push_string(mut b, address)
@@ -125,15 +149,17 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
             keys.push_string(mut b, password)
             push_bool(mut b, dialog)
             b.push_u32_be(until)
+            keys.push_string(mut b, grant)
         }
-        .Ready => b.push(19),
-        .Refused { text, why } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why) }
-        .Start { line, blob, texts, environment } => {
+        .Ready { stamp } => { b.push(19); keys.push_string(mut b, stamp) }
+        .Refused { text, why, reason } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why); b.push(reason) }
+        .Start { line, blob, texts, environment, grant } => {
             b.push(21)
             keys.push_string(mut b, line)
             keys.push_string(mut b, blob)
             keys.push_string(mut b, texts)
             keys.push_string(mut b, environment)
+            keys.push_string(mut b, grant)
         }
         .Signed { id, input } => { b.push(22); b.push_u32_be(id); keys.push_string(mut b, input) }
         .Become { user } => { b.push(23); keys.push_string(mut b, user) }
@@ -148,6 +174,12 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
             keys.push_string(mut b, client)
             keys.push_string(mut b, server)
         }
+        .Step { parcel } => { b.push(29); keys.push_string(mut b, parcel) }
+        .Left => b.push(30),
+        .Alone => b.push(31),
+        .NoRoom => b.push(32),
+        .GiveWay => b.push(33),
+        .Again { user, alg, blob, stamp } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp) }
     }
     b
 }
@@ -197,8 +229,8 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         3 => .Dialog { user: user_at(b, mut at)? },
         ANSWERS => .Answers { all: list_at(b, mut at)? },
         5 => .Parcel { size: number_at(b, mut at)? },
-        6 => .Yes { waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)? },
-        7 => .No { text: text_at(b, mut at, true)? },
+        6 => .Yes { waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, grant: bytes_at(b, mut at)? },
+        7 => .No { text: text_at(b, mut at, true)?, reason: byte_at(b, mut at)? },
         ASK => {
             let name = text_at(b, mut at, false)?
             // PAM's modules wrote this, and they may write anything.
@@ -216,18 +248,18 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         13 => .Client { id: number_at(b, mut at)?, address: text_at(b, mut at, false)?, port: number_at(b, mut at)? },
         14 => .Ended { id: number_at(b, mut at)?, how: match byte_at(b, mut at)? { 0 => How.LoggedIn, 1 => .Failed, 2 => .NoTry, 3 => .TooLate, _ => fail Bad.Message } },
         15 => .Request { address: text_at(b, mut at, false)?, what: bytes_at(b, mut at)? },
-        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)? },
+        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, restricted: bool_at(b, mut at)? },
         17 => .Denied { why: text_at(b, mut at, false)?, known: bool_at(b, mut at)? },
         18 => .Login {
             user: user_at(b, mut at)?, address: text_at(b, mut at, false)?, line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?,
             password: bytes_at(b, mut at)?,
-            dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?,
+            dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?, grant: bytes_at(b, mut at)?,
         },
-        19 => .Ready,
-        20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)? },
+        19 => .Ready { stamp: bytes_at(b, mut at)? },
+        20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)?, reason: byte_at(b, mut at)? },
         21 => .Start {
             line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?, texts: bytes_at(b, mut at)?,
-            environment: bytes_at(b, mut at)?,
+            environment: bytes_at(b, mut at)?, grant: bytes_at(b, mut at)?,
         },
         22 => .Signed { id: number_at(b, mut at)?, input: bytes_at(b, mut at)? },
         23 => .Become { user: user_at(b, mut at)? },
@@ -242,6 +274,12 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         26 => .Random { bytes: bytes_at(b, mut at)? },
         27 => .FirstSsh2 { alg: text_at(b, mut at, false)?, inputs: bytes_at(b, mut at)? },
         28 => .FirstNative { alg: text_at(b, mut at, false)?, banner: bytes_at(b, mut at)?, client: bytes_at(b, mut at)?, server: bytes_at(b, mut at)? },
+        29 => .Step { parcel: bytes_at(b, mut at)? },
+        30 => .Left,
+        31 => .Alone,
+        32 => .NoRoom,
+        33 => .GiveWay,
+        34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)? },
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

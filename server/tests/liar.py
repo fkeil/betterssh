@@ -5,7 +5,7 @@ import base64, fcntl, hashlib, os, random, resource, signal, socket, struct, sub
 from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
- READY, REFUSED, START, SIGNED, BECOME, FIND, FOUND, RANDOM, FIRST_SSH2, FIRST_NATIVE) = range(1, 29)
+ READY, REFUSED, START, SIGNED, BECOME, FIND, FOUND, RANDOM, FIRST_SSH2, FIRST_NATIVE, STEP, LEFT, ALONE, NO_ROOM, GIVE_WAY, AGAIN) = range(1, 35)
 LOGGED_IN, FAILED, NO_TRY, TOO_LATE = range(4)
 
 
@@ -24,6 +24,10 @@ def lists(all):
 
 def message(kind, *parts):
     return bytes([kind]) + b"".join(parts)
+
+
+# The helper's short answers: this key would do, and no without a word.
+WOULD_DO, A_NO = message(YES, b"\0\0", s("")), message(NO, s(""), b"\0")
 
 
 def tell(channel, m, fds=()):
@@ -342,14 +346,14 @@ def signer(r):
 
 def helper(r):
     l = r.link()
-    check("the key would do", l.ask(r.key()) == message(YES, b"\0\0"))
-    check("an unknown account", l.ask(r.key(user="nobody-here")) == message(NO, s("")))
-    check("another account", l.ask(r.key(user="root")) == message(NO, s("")))
+    check("the key would do", l.ask(r.key()) == WOULD_DO)
+    check("an unknown account", l.ask(r.key(user="nobody-here")) == A_NO)
+    check("another account", l.ask(r.key(user="root")) == A_NO)
     m = r.request(l.session)
     for name, what in {
         "somebody else's signature": r.key(m, r.sign(m)[:-1] + b"x"), "a message without a signature": r.key(m),
     }.items():
-        check(name, l.ask(what) == message(NO, s("")))
+        check(name, l.ask(what) == A_NO)
     l.net.close()
     check("a connection on which tries failed", r.ended(l) == FAILED and l.is_closed())
     for name, change in {
@@ -359,7 +363,7 @@ def helper(r):
     }.items():
         l = r.link()
         m = r.request(l.session, **change) if change else r.request(l.session) + b"x"
-        check("a good signature over a request " + name, l.ask(r.key(m, r.sign(m))) == message(NO, s("")))
+        check("a good signature over a request " + name, l.ask(r.key(m, r.sign(m))) == A_NO)
         l.net.close()
         r.ended(l)
     theirs = r.link()
@@ -378,7 +382,7 @@ def helper(r):
     theirs.net.close()
     l = r.link("native")
     m = r.request(l.session)
-    check("a native session needs the host key in the request", l.ask(r.key(m, r.sign(m))) == message(NO, s("")))
+    check("a native session needs the host key in the request", l.ask(r.key(m, r.sign(m))) == A_NO)
     m = r.request(l.session, method="publickey-hostbound-v00@openssh.com", bound=r.host)
     check("a native session", l.ask(r.key(m, r.sign(m)))[0] == YES)
     l.net.close()
@@ -407,7 +411,7 @@ def dialogs(r):
     l = r.link()
     check("a dialog", l.ask(message(DIALOG, s("anna"))) == ask)
     got = l.ask(r.key(user="anna"))
-    check("dropped for a key", got == message(YES, b"\0\0"), got)
+    check("dropped for a key", got == WOULD_DO, got)
     check("and begun again", l.ask(message(DIALOG, s("anna"))) == ask)
     check("dropped for itself", l.ask(message(DIALOG, s("anna"))) == ask)
     check("but not without end", l.ask(message(DIALOG, s("anna"))) == b"" and l.is_closed() and r.ended(l) == FAILED)
@@ -420,8 +424,8 @@ def dialogs(r):
 
 def hostile_messages(r):
     return {
-        "yes": message(YES, b"\0\0"), "ready": message(READY), "allowed": message(ALLOWED, s(r.x.key), b"\0\0"), "ended": message(ENDED, u(1), b"\0"), "a client": message(CLIENT, u(99), s("127.0.0.1"), u(1)),
-        "a login": message(LOGIN, s(ME), s("127.0.0.1"), s(""), s(""), s(""), b"\0", u(9999)), "start": message(START, s(ME), *[s("")] * 4), "answers to nothing": message(ANSWERS, lists([b"x"])),
+        "yes": WOULD_DO, "ready": message(READY, s("")), "allowed": message(ALLOWED, s(r.x.key), b"\0\0\0"), "ended": message(ENDED, u(1), b"\0"), "a client": message(CLIENT, u(99), s("127.0.0.1"), u(1)),
+        "a login": message(LOGIN, s(ME), s("127.0.0.1"), s(""), s(""), s(""), b"\0", u(9999), s("")), "start": message(START, s(ME), *[s("")] * 5), "answers to nothing": message(ANSWERS, lists([b"x"])),
         "a parcel": message(PARCEL, u(100)), "a password, although there are none": message(PASSWORD, s(ME), s("x")), "a dialog": message(DIALOG, s(ME)), "a kind that is none": b"\xff", "a name with a line end": r.key(user="a\nb"),
         "a very long name": r.key(user="a" * 300), "too much": bytes([KEY]) + bytes(120000), "a list without end": bytes([ANSWERS]) + u(0xffffffff),
     }
@@ -453,7 +457,7 @@ def noise(r):
 def sessions(r):
     """A true login, and then lies to the session."""
     for name, lies in {
-        "nothing": [], "no parcel": [message(YES, b"\0\0")], "an empty parcel": [message(PARCEL, u(0))], "a huge parcel": [message(PARCEL, u(0xffffffff))], "a parcel that ends early": [message(PARCEL, u(1000)), b"x" * 10],
+        "nothing": [], "no parcel": [WOULD_DO], "an empty parcel": [message(PARCEL, u(0))], "a huge parcel": [message(PARCEL, u(0xffffffff))], "a parcel that ends early": [message(PARCEL, u(1000)), b"x" * 10],
         "noise": [message(PARCEL, u(30000)), os.urandom(30000)], "a long piece": [message(PARCEL, u(100)), b"x" * 5000], "zeros": [message(PARCEL, u(3000)), bytes(3000)],
     }.items():
         l = r.link()
@@ -513,7 +517,7 @@ def no_room(exe):
             x.close()
     check("they have room again", eventually(lambda: r.descriptors() == r.rest), (r.rest, r.descriptors()))
     l = r.link()
-    check("and work", l.ask(r.key()) == message(YES, b"\0\0"))
+    check("and work", l.ask(r.key()) == WOULD_DO)
     r.stop()
 
 

@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <pwd.h>
 #include <shadow.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -147,6 +148,14 @@ int32_t bssh_os_is_closed(const uint8_t *name, size_t nn) {
     const struct passwd *u = p ? NULL : getpwnam(s);
     const char *password = p ? p->sp_pwdp : u ? u->pw_passwd : NULL;
     return password && password[0] == '!';
+}
+/* The password's hash, as the system keeps it, and the day of its last change. */
+int64_t bssh_os_password_record(const uint8_t *name, size_t nn, uint8_t *out, size_t on) {
+    char s[256];
+    if (!text(s, sizeof s, name, nn)) return GONE;
+    const struct spwd *p = getspnam(s);
+    int n = p && p->sp_pwdp ? snprintf((char *)out, on, "%s %ld", p->sp_pwdp, p->sp_lstchg) : -1;
+    return n < 0 || (size_t)n >= on ? GONE : n;
 }
 static int by_number(const void *a, const void *b) {
     gid_t x = *(const gid_t *)a, y = *(const gid_t *)b;

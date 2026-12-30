@@ -24,12 +24,33 @@ priv fn net_main() -> i32 needs { server.os.Os, crypto.Sys } {
     // It is there already, unless the signer has much to do.
     let .Some(.Random { bytes }) = wait_for(signer, started + FIRST_BYTE) else { return 1 }
     if bytes.len() != 32 { return 1 }
-    let cookie: [u8; 16] = [0u8; 16]
-    for i in 0u64..16 { cookie[i] = bytes[i] }
+    let (cookie, random): ([u8; 16], [u8; 32]) = ([0u8; 16], [0u8; 32])
+    for i in 0u64..32 { random[i] = bytes[i]; if i < 16 { cookie[i] = bytes[i] } }
     let options = engine_options(s)
     options.cookie = .Some(cookie)
+    let wire = new_wire(FIRST)
+    if s.settings.native {
+        // Until the client's first byte says which protocol it is (protocol.md 3.2).
+        let config = native_config(s)
+        let n = native.ServerConn.new(config, started)
+        n.set_random(random)
+        let x = Native { config, settings: s.settings.clone(), fd: FIRST, helper, signer }
+        match x.talk(mut n) {
+            .Over => { n.close(); return 0 }
+            .In(grant) => {
+                let a = n.admit(server.os.Os.ms(), grant)
+                let .Some(a) = move a else { return 0 }
+                return if tell_parcel(helper, a.pack_login(server.os.Os.ms())) { 0 } else { 1 }
+            }
+            .Ssh2 => {
+                options.version_sent = true
+                for part in [n.line(), n.rest()] { wire.input.copy_from_slice(wire.end, part, 0, part.len()); wire.end += part.len() }
+                n.close()
+            }
+        }
+    }
     let .Ok(c) = try ssh2.Conn.server(options, started) else { return 1 }
-    match move login(move c, new_wire(FIRST), helper, signer, started) {
+    match move login(move c, move wire, helper, signer, started) {
         .Some(parcel) => { let p = move parcel; if hand_over(mut p, helper) { 0 } else { 1 } }
         .None => 0,
     }
@@ -51,7 +72,8 @@ priv fn login(move c: ssh2.Conn, move w: Wire, helper: i32, signer: i32, started
 /// True if the client is in and the connection can move.
 priv fn talk(mut c: ssh2.Conn, mut w: Wire, helper: i32, signer: i32, started: u64) -> bool needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     let none: [i32; 0] = []
-    let heard = false
+    // Behind the native protocol's beginning the first byte is here already.
+    let heard = w.end > 0
     loop {
         c.tick(server.os.Os.ms())?
         loop {
@@ -121,12 +143,12 @@ priv fn pass_on(move e: ssh2.Event, c: ssh2.Conn, helper: i32, signer: i32) -> b
 }
 priv fn obey(mut c: ssh2.Conn, m: server.rules.Msg) needs { crypto.Sys } fails { ssh2.Error } {
     match m {
-        .Yes { waive_touch, need_verified } => {
+        .Yes { waive_touch, need_verified, .. } => {
             if waive_touch { c.waive_touch()? }
             if need_verified { c.need_verified()? }
             c.accept_login()?
         }
-        .No { text } => { if text.len() > 0 { c.banner(text)? }; c.refuse_login()? }
+        .No { text, .. } => { if text.len() > 0 { c.banner(text)? }; c.refuse_login()? }
         .Ask { name, instruction, questions } => c.ask(name, instruction, [ssh2.Prompt { text: q.text.clone(), echo: q.echo } for q in questions])?,
         _ => fail ssh2.Error.Protocol
     }
@@ -136,7 +158,7 @@ priv fn wipe(move m: server.rules.Msg) needs { crypto.Sys } {
     match move m {
         .Password { password, .. } | .Login { password, .. } => { let p = move password; crypto.cleanse(mut p) }
         .Answers { all } => { let a = move all; wipe_all(mut a) }
-        .FirstSsh2 { inputs, .. } => { let x = move inputs; crypto.cleanse(mut x) }
+        .FirstSsh2 { inputs: secret, .. } | .Step { parcel: secret } => { let x = move secret; crypto.cleanse(mut x) }
         _ => {}
     }
 }

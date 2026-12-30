@@ -7,15 +7,17 @@ priv fn every_message() -> Vec<Msg> {
     [
         Msg.Key { user: "ann", alg: "ssh-ed25519", blob: b"blob", message: b"message", signature: b"signature" },
         .Password { user: "ann", password: b"pass\nword" }, .Dialog { user: "ann" }, .Answers { all: some.clone() }, .Parcel { size: 70000 },
-        .Yes { waive_touch: true, need_verified: false }, .No { text: "no\n\tway" },
+        .Yes { waive_touch: true, need_verified: false, grant: b"grant" }, .No { text: "no\n\tway", reason: 2 },
         .Ask { name: "n", instruction: "i\n", questions: [Question { text: b"Password: ", echo: false }, Question { text: b"Code: ", echo: true }] },
         .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker { id: 5 },
         .Client { id: 9, address: "192.0.2.1", port: 4711 }, .Ended { id: 9, how: .Failed }, .Request { address: "192.0.2.1", what: b"what" },
-        .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true }, .Denied { why: "wrong key", known: true },
-        .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77 }, .Ready, .Refused { text: "t\n", why: "w" },
-        .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
+        .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true, restricted: true }, .Denied { why: "wrong key", known: true },
+        .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77, grant: b"grant" }, .Ready { stamp: b"stamp" },
+        .Refused { text: "t\n", why: "w", reason: 3 },
+        .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0", grant: b"grant" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
         .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] }, .Random { bytes: b"random" },
         .FirstSsh2 { alg: "ssh-ed25519", inputs: b"inputs" }, .FirstNative { alg: "ssh-ed25519", banner: b"banner", client: b"hello", server: b"server" },
+        .Step { parcel: b"parcel" }, .Left, .Alone, .NoRoom, .GiveWay, .Again { user: "ann", alg: "ssh-ed25519", blob: b"blob", stamp: b"stamp" },
     ]
 }
 
@@ -30,9 +32,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 28
-    for i in 0u64..28 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([29u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 34
+    for i in 0u64..34 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([35u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 
@@ -61,7 +63,7 @@ test "damaged messages never trap, and names and texts cannot steer a terminal" 
     let odd: Msg = .Ask { name: "", instruction: "a\x1b[2J\n", questions: [] }
     let .Ask { instruction, .. } = Msg.unpack(odd.pack())? else { fail Bad.Message }
     assert instruction == "a[2J\n"
-    assert (try Msg.unpack(Msg.No { text: "a\x1b[2J" }.pack())) is .Err(_)
+    assert (try Msg.unpack(Msg.No { text: "a\x1b[2J", reason: 0 }.pack())) is .Err(_)
     assert printable(b"a\x1b[2J\r\nb\xff\t", true) == "a[2J\nb\u{fffd}\t" && printable(b"a\nb", false) == "ab"
 }
 
@@ -315,4 +317,71 @@ test "a full table forgets what would end first" {
     assert m.len() == 9 && !m.contains("0")
     forget_first(mut m, 104) { v => v }
     assert m.len() == 5 && m.contains("5")
+}
+
+priv fn held(id: u32, user: str, key: [u8], alone: u64) -> Held {
+    Held { id, user: user.clone(), key: key.to_vec(), restricted: std.bytes.starts_with(key, "restricted"), alone: if alone > 0 { .Some(alone) } else { .None } }
+}
+
+test "a new session has room, or takes the place of one that nobody is at" {
+    let all: Vec<Held> = [held(1, "ben", "a", 5)]
+    for i in 0u32..32 { assert room_for(all, "ann", "a", false) == .Yes; all.push(held(i + 2, "ann", "a", 0)) }
+    // All are in use, and what another account has is not touched.
+    assert room_for(all, "ann", "a", false) == .No && room_for(all, "ben", "a", false) == .Yes
+    all[5] = held(5, "ann", "b", 70)
+    all[6] = held(6, "ann", "b", 60)
+    assert room_for(all, "ann", "a", false) == .After(6) && room_for(all, "ann", "", false) == .After(6)
+    all[7] = held(7, "ann", "a", 80)
+    // The key's own first, although it is not the oldest.
+    assert room_for(all, "ann", "a", false) == .After(7) && room_for(all, "ann", "c", false) == .After(6)
+    // A restricted key only takes what is its own.
+    assert room_for(all, "ann", "restricted", true) == .No
+    all[8] = held(8, "ann", "restricted", 90)
+    assert room_for(all, "ann", "restricted", true) == .After(8)
+}
+
+test "eight sessions for a restricted key" {
+    let all: Vec<Held> = []
+    for i in 0u32..8 { assert room_for(all, "ann", "restricted", true) == .Yes; all.push(held(i + 1, "ann", "restricted", 0)) }
+    assert room_for(all, "ann", "restricted", true) == .No && room_for(all, "ann", "restricted 2", true) == .Yes && room_for(all, "ann", "a", false) == .Yes
+    all[3] = held(4, "ann", "restricted", 9)
+    assert room_for(all, "ann", "restricted", true) == .After(4)
+}
+
+test "nine sessions without a connection are one too many" {
+    let all: Vec<Held> = [held(100, "ann", "restricted", 1), held(101, "ann", "a", 0), held(102, "ben", "a", 1)]
+    for i in 0u32..7 { all.push(held(i + 1, "ann", "b", 10 + i.to_u64())); assert too_many_alone(all, i + 1) is .None }
+    let more = all.clone()
+    more.push(held(8, "ann", "b", 20))
+    assert too_many_alone(more, 8) == .Some(1)
+    more[more.len() - 1] = held(8, "ann", "c", 20)
+    assert too_many_alone(more, 8) == .Some(100)
+    // One of a restricted key with none before it ends itself, and one of the same key only that.
+    more[more.len() - 1] = held(8, "ann", "restricted 2", 20)
+    assert too_many_alone(more, 8) == .Some(8)
+    more[more.len() - 1] = held(8, "ann", "restricted", 20)
+    assert too_many_alone(more, 8) == .Some(100)
+    assert too_many_alone(more, 77) is .None
+}
+
+test "the whole server keeps 256 sessions without a connection, and nobody pays for another account" {
+    let all: Vec<Held> = []
+    for i in 0u32..256 { all.push(held(i + 1, "user${i / 8}", "a", 10 + i.to_u64())) }
+    assert too_many_alone(all, 256) is .None
+    all.push(held(300, "new", "a", 1000))
+    assert too_many_alone(all, 300) == .Some(300)
+    all[256] = held(300, "user3", "a", 1000)
+    assert too_many_alone(all, 300) == .Some(25)
+}
+
+test "fifty wrong binders in a second" {
+    let b = Binders.new()
+    for i in 0u64..50 { assert b.may_try("a", 1000 + i); b.failed("a", 1000 + i) }
+    assert !b.may_try("a", 1050) && b.may_try("b", 1050) && !b.may_try("a", 1999) && b.may_try("a", 2000)
+}
+
+test "how long a session waits for its client" {
+    assert Settings.parse("")?.resume_ms == 86400000 && Settings.parse("ResumeTimeout 0")?.resume_ms == 0 && Settings.parse("ResumeTimeout 7d")?.resume_ms == 604800000
+    assert (try Settings.parse("ResumeTimeout 8d")) is .Err(_) && (try Settings.parse("LoginGraceTime 0")) is .Err(_) && (try Settings.parse("LoginGraceTime 2d")) is .Err(_)
+    assert Settings.parse("")?.native && !Settings.parse("NativeProtocol no")?.native
 }
