@@ -21,6 +21,19 @@ Checked on 2026-12-30 in the Windows VM, with a static OpenSSL 3.5.10:
 
 To repeat it: `windows/openssl.ps1` once, then the parts of `windows/test.ps1`.
 
+**The client** (`client/`) compiles for `windows-x64` and `windows-arm64` in every test run, but does nothing useful there yet.
+Its calls to the operating system are all in `client/os/os.c`, and the Windows half of that file only answers "failed".
+Windows still needs:
+
+- the console: raw input and output, its size, questions without echo, and putting it back. A console cannot be waited for
+  together with sockets, so one thread owns it and wakes the loop, as the feasibility relay does;
+- waiting, reading and writing for sockets, and for standard input and output that are files or pipes;
+- the agent: OpenSSH's named pipe `\\.\pipe\openssh-ssh-agent` in place of a socket file;
+- files: the check of who may write `config`, adding to `known_hosts` under a lock, and the key files' check in `keys`;
+- the user's name and home directory, and the end of the program by Ctrl-C or a closed window.
+
+On macOS, check first whether `poll` works on `/dev/tty`: older versions did not support it.
+
 ## Windows on Arm
 
 The client must be a native Arm program, not the x64 one under Windows' emulation.

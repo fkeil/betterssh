@@ -2,7 +2,7 @@
 """The client against the installed sshd, and against servers that misbehave: client/against_openssh.py [PATTERN]
 
 Runs sshd as this user on 127.0.0.1, with keys made for this run and a home directory of its own. Nothing outside a
-temporary directory is read or changed. Takes about half a minute; KEEP=DIR keeps the directory. Needs what test.sh needs, and
+temporary directory is read or changed. Takes about 15 seconds; KEEP=DIR keeps the directory. Needs what test.sh needs, and
 git, rsync, scp and setsid."""
 import concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
 import termios, threading, time
