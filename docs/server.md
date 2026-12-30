@@ -63,6 +63,11 @@ The server uses a port of its own, so `sshd` stays as it is and remains the way 
 The server writes its log to stderr, which systemd keeps in the journal. The lines are worded like those of `sshd`, so filters
 like fail2ban's need little change. Changed settings count after a restart; there is no reload yet.
 
+To update the program, `install` it again and restart the service. A restart leaves every session alone that has a connection at
+that moment, with SSH-2 and with bssh's own protocol. **Sessions without a connection end, with their programs**: those of a
+laptop that sleeps, and those that somebody has detached from. The log says how many. The sessions that go on belong to the old
+program until their end: if one of them loses its connection later, it ends too, because the new server does not know it.
+
 ## 3. Settings
 
 Lines of a keyword and its values, as in `sshd_config(5)`, with the same keyword where the meaning is the same. The first line
