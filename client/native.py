@@ -396,23 +396,25 @@ def a_stalled_connection():
     def script(ways):
         net = Net(good)
         p = begin(home_for(net.port), "-v", "-p", net.port, "127.0.0.1", "for i in $(seq 100); do echo $i; sleep 0.05; done; exit 7")
-        wait_for(lambda: net.links, "the connection")
-        time.sleep(1)
+        equal(p.stdout.readline(), b"1\n")
         net.stall(*ways)
         begun = time.time()
         out, err, code = finish(p)
-        equal((out.split(), code), ([b"%d" % i for i in range(1, 101)], 7), f"{ways}\n{err}")
+        equal((out.split(), code), ([b"%d" % i for i in range(2, 101)], 7), f"{ways}\n{err}")
         # Nothing is missing if only the way up is dead. Whoever only listens finds out with the next idle ping, which comes every 15 seconds.
         equal((len(net.count), time.time() - begun < 22), (1 if ways == ("up",) else 2, True), f"{ways}: {time.time() - begun:.1f} s\n{err}")
 
     def person(ways):
-        net = Net(good)
-        t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ").send("echo o''ne\r").expect("one").expect("$ ")
-        net.stall(*ways)
-        begun = time.time()
-        t.send("echo tw''o\r").expect("two").send("exit 3\r").end(3)
-        equal((len(net.count), time.time() - begun < 5), (2, True), f"{ways}: {time.time() - begun:.1f} s")
-        equal("no answer" in t.out.decode(), False)
+        for tries in range(3):  # It takes 1.6 s. On a busy machine one may be later, and is told so then.
+            net = Net(good)
+            t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ").send("echo o''ne\r").expect("one").expect("$ ")
+            net.stall(*ways)
+            begun = time.time()
+            t.send("echo tw''o\r").expect("two").send("exit 3\r").end(3)
+            equal(len(net.count), 2)
+            if time.time() - begun < 3 and b"no answer" not in t.out:
+                return
+        raise Wrong(f"{ways}: {time.time() - begun:.1f} s\n{t.out}")
 
     ways = (("up", "down"), ("up",), ("down",))
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
@@ -706,15 +708,14 @@ def sleep_and_wake():
     net = Net(good)
     home = home_for(net.port)
     p = begin(home, "-p", net.port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
-    wait_for(lambda: net.links, "the connection")
-    time.sleep(0.7)
+    equal(p.stdout.readline(), b"1\n")
     p.send_signal(signal.SIGSTOP)
     time.sleep(1)
     net.cut()
     time.sleep(1)
     p.send_signal(signal.SIGCONT)
     out, err, code = finish(p)
-    equal((out.split(), err, code), ([b"%d" % i for i in range(1, 61)], "", 9))
+    equal((out.split(), err, code), ([b"%d" % i for i in range(2, 61)], "", 9))
 
 
 @case
