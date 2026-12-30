@@ -227,9 +227,10 @@ def leave():
         e.do("detach")
         check("detach: once more", e.wait("ended .*Detached.*"), e.said)
         name = d.handle[:8]
-        logged = [re.sub(r"port \d+", "port N", l) for l in s.log().splitlines() if "ession " + name in l]
+        logged = lambda: [re.sub(r"port \d+", "port N", l) for l in s.log().splitlines() if "ession " + name in l]
         at = "of %s from 127.0.0.1 port N" % ME
-        check("detach: the log has the whole life of the session", logged == ["Session %s %s begins" % (name, at), "Detached from session %s %s" % (name, at), "Attached to session %s %s bssh" % (name, at), "Resumed session %s %s bssh" % (name, at), "Detached from session %s %s" % (name, at)], logged)
+        life = ["Session %s %s begins" % (name, at), "Detached from session %s %s" % (name, at), "Attached to session %s %s bssh" % (name, at), "Resumed session %s %s bssh" % (name, at), "Detached from session %s %s" % (name, at)]
+        check("detach: the log has the whole life of the session", eventually(lambda: logged() == life), logged())
         check("detach: but not its whole name", d.handle not in s.log() and d.handle[:9] not in s.log())
         f = login(s)
         check("attach: once more, with the same size", attach(f, d.handle, size=(100, 30)) == "attached 5", f.said)
