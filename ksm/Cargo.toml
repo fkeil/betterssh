@@ -1,0 +1,27 @@
+[package]
+name = "bssh-ksm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+description = "What bssh asks Keeper Secrets Manager with, over Keeper's official SDK"
+
+[dependencies]
+# Without its default features: `tracing-init` writes log messages. Nothing here is taken from a newer version by itself.
+keeper-secrets-manager-core = { version = "=18.0.1", default-features = false }
+reqwest = { version = "0.13", features = ["blocking"] }
+serde_json = "1"
+base64 = "0.22"
+# Every message of the SDK and of the libraries below it is left out by the compiler: the SDK would log whole requests.
+log = { version = "0.4", features = ["max_level_off", "release_max_level_off"] }
+tracing = { version = "0.1", features = ["max_level_off", "release_max_level_off"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
