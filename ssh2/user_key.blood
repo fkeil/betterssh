@@ -36,10 +36,8 @@ priv fn check_signature(k: UserKey, move message: Vec<u8>, signature: [u8]) -> P
     let proof = Proof { valid: false, touched: true, verified: true, counter: 0, message: move message, signature: signature.to_vec() }
     match k {
         .Plain { alg, key } => {
-            match try key.verify(alg, proof.message, signature) {
-                .Ok(_) => { proof.valid = true }
-                .Err(e) => { if e == .Backend { fail Error.Backend } }
-            }
+            // Any failure means no: libcrypto reports a point off its curve only now, and not as a wrong signature.
+            proof.valid = (try key.verify(alg, proof.message, signature)) is .Ok(_)
         }
         .Fido { ecdsa, point, application } => {
             let .Some(s) = fido_signature(ecdsa, signature) else { return proof }
@@ -51,10 +49,7 @@ priv fn check_signature(k: UserKey, move message: Vec<u8>, signature: [u8]) -> P
             signed[32] = s.flags
             put32(mut signed, 33, s.counter)
             crypto.digest(.Sha256, proof.message, mut signed.slice_mut(37, 69)) catch { _ => fail Error.Backend }
-            proof.valid = try {
-                if ecdsa { crypto.ecdsa_verify(.EcdsaP256, point, signed, s.rs)? } else { crypto.ed25519_verify(point, signed, s.rs)? }
-                true
-            } catch { crypto.Error.Refused => false, _ => fail Error.Backend }
+            proof.valid = (if ecdsa { try crypto.ecdsa_verify(.EcdsaP256, point, signed, s.rs) } else { try crypto.ed25519_verify(point, signed, s.rs) }) is .Ok(_)
         }
     }
     proof

@@ -299,7 +299,7 @@ priv fn on_reply(mut c: Conn, p: [u8], picked: Picked) -> Option<Event> needs { 
     let k = shared(picked.kex, secret)?
     defer crypto.cleanse(mut k)
     let hash = exchange_hash(c, picked.kex, blob, c.kex.share, theirs, k)?
-    host.verify(picked.host, hash, signature) catch { keys.Error.Backend => fail Error.Backend, _ => fail Error.HostKey }
+    host.verify(picked.host, hash, signature) catch { _ => fail Error.HostKey }
     make_keys(mut c, picked, move hash, k)?
     c.kex.step = .Caller
     if known { keys_out(mut c)?; return .None }
