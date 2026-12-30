@@ -108,9 +108,9 @@ class Window(Terminal):
     def see(self, *texts, seconds=10):
         return self.until(lambda: all(t in self.screen.text() for t in texts), f"{texts!r}", seconds)
 
-    def prompt(self):
+    def prompt(self, seconds=10):
         """The shell of the far side waits."""
-        return self.until(lambda: self.screen.line(self.screen.r).endswith("$") and self.screen.c > 1, "the prompt of the shell")
+        return self.until(lambda: self.screen.line(self.screen.r).endswith("$") and self.screen.c > 1, "the prompt of the shell", seconds)
 
     def asked(self, text):
         """The line with the cursor ends like this: a question that waits now, not one from before that is still on the screen."""

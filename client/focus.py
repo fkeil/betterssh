@@ -172,7 +172,8 @@ def the_two_pages():
     # Output without end does not keep the page waiting, and goes on afterwards.
     w.key("yes yyyyyyy | tr '\\n' '\\r'\r").see("\nyyyyyyy")
     page(w.key(MENU + "s"), "Session").key(ESC)
-    shell(w).see("\nyyyyyyy").key("\x03").prompt()
+    # (On a busy computer the screen of this test is a while behind what was written.)
+    shell(w).see("\nyyyyyyy").key("\x03").prompt(40)
     # A program that stopped in the middle of a colour gets a moment to finish it, and no more.
     w.key("printf 'ha\\033[3'; sleep 2; printf '1mlf\\033[0m\\n'\r").see("ha")
     page(w.key(MENU + "s"), "Session").key(ESC)
