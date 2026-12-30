@@ -3,13 +3,13 @@
 namespace bssh
 
 /// Returns the exit code. What a script may want goes to stdout, everything else to stderr.
-priv fn vault_command(c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> u8 needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+priv fn vault_command(c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
     let w = new_way()
     let done = do_vault(mut w, c, me) catch { vault.base.Error { text, .. } => { error("bssh: $text"); false }, e => { w.close(); fail e } }
     w.close()
     if done { 0 } else { 1 }
 }
-priv fn do_vault(mut w: Way, c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+priv fn do_vault(mut w: Way, c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> bool needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
     match c.call {
         .Add => add_vault(mut w, me)?,
         .List => { list_vaults(read_vaults(me.own)?); true }
@@ -17,11 +17,13 @@ priv fn do_vault(mut w: Way, c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> 
         .Remove => remove_vault(mut w, me, c.word)?,
         .Favourite => {
             let v = read_vaults(me.own)?
-            if !c.none { let _ = find_vault(v, c.word)? }
+            if !c.none { check_place(find_vault(v, c.word)?)? }
             write_own(me.own, vault.base.VAULTS_FILE, v.with_favourite(if c.none { .None } else { .Some(c.word.clone()) }))?
             info(if c.none { "No vault is the favourite any more." } else { "The vault \"${c.word}\" is offered first from now on." })
             true
         }
+        .Link => link(mut w, me, c.word)?,
+        .Scan => scan(mut w, me, c)?,
         .Save(what) => save(mut w, me, c, what)?,
         .Keygen => save(mut w, me, c, .Key)?,
     }
@@ -38,7 +40,7 @@ priv fn add_vault(mut w: Way, me: bssh.plan.Local) -> bool needs { bssh.os.Os, c
     let p = vault.base.Profile { name: "", kind: .Infisical, url: vault.base.Url.parse("https://localhost")?, shown: "", client_id: "", device_id: uuid(b), env: "prod", path: "/ssh", login: .Prompt }
     while true {
         if !describe(mut w, v, me, mut p)? { return false }
-        info("Logging in to ${p.url.place()}.")
+        if p.kind != .Kdbx { info("Logging in to ${p.url.place()}.") }
         let r: Option<bool> = .None
         try_vault(mut w, me, mut p, mut r) catch { vault.base.Error { text, .. } => info("That does not work. $text"), _ => ? }
         if r is .Some(done) { return done }
@@ -55,12 +57,12 @@ priv fn uuid(random: [u8; 16]) -> str {
 }
 /// Everything that is no secret. Each answer is asked for until it makes sense. False: enough.
 priv fn describe(mut w: Way, v: vault.base.Vaults, me: bssh.plan.Local, mut p: vault.base.Profile) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
-    let types = [vault.base.Kind.Infisical, vault.base.Kind.Vaultwarden]
-    let prompt = "Which kind of vault is it?\n  1  Infisical\n  2  Vaultwarden\nThe number"
+    let types = [vault.base.Kind.Infisical, vault.base.Kind.Vaultwarden, vault.base.Kind.Kdbx]
+    let prompt = "Which kind of vault is it?\n  1  Infisical\n  2  Vaultwarden\n  3  KeePass file (KDBX 4), which bssh only reads\nThe number"
     while true {
-        let .Some(t) = question(mut w, prompt, if p.name.len() == 0 { "" } else if p.kind == .Infisical { "1" } else { "2" })? else { return false }
-        if t is "1" | "2" { p.kind = if t == "1" { types[0] } else { types[1] }; break }
-        prompt = "Please type 1 or 2"
+        let .Some(t) = question(mut w, prompt, if p.name.len() == 0 { "" } else { "${(types.to_vec().find_index({ k => k == p.kind }) ?? 0) + 1}" })? else { return false }
+        if bssh.plan.read_choice(t, types.len(), 0) is .Some(n) && n > 0 { p.kind = types[n - 1]; break }
+        prompt = "Please type a number from 1 to ${types.len()}"
     }
     prompt = "A short name for it"
     while true {
@@ -71,6 +73,16 @@ priv fn describe(mut w: Way, v: vault.base.Vaults, me: bssh.plan.Local, mut p: v
         p.name = t
         break
     }
+    if p.kind == .Kdbx {
+        prompt = "The file, with its whole path"
+        while true {
+            let .Some(t) = question(mut w, prompt, if p.path == "/ssh" { "" } else { p.path })? else { return false }
+            let named = vault.base.Profile { path: if t.starts_with("~/") { "${me.home}${t[1..t.len()]}" } else { t }, ..p.clone() }
+            match try { named.check()?; let _ = server_of(named)? } { .Ok(_) => { p.path = named.path; return true }, .Err(e) => { prompt = "${e.text}. The file" } }
+        }
+    }
+    // The folder may be a file from the last round.
+    if !vault.base.is_folder(p.path) { p.path = "/ssh" }
     prompt = "Address of the server, as in https://vault.example.com"
     while true {
         let .Some(t) = question(mut w, prompt, p.shown)? else { return false }
@@ -135,12 +147,12 @@ priv fn try_and_write(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile
     needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let remark = o.probe(mut w)?
-    info("The login works, and so does reading.$remark Whether this login may save something shows when it does.")
+    if p.kind == .Kdbx { info("The password is right.$remark") } else { info("The login works, and so does reading.$remark Whether this login may save something shows when it does.") }
     p.login = .Prompt
     let nothing: Vec<u8> = []
     if w.keychain(IS_THERE, "bssh/test", "", mut nothing)? is bssh.os.GONE { info("There is no keychain that bssh can use here, so it asks for this login each time.") }
     else {
-        let more = if p.kind == .Vaultwarden { " It is the master password for everything in that vault: whatever runs as you may be able to read it there while the keychain is open." } else { "" }
+        let more = if p.kind == .Infisical { "" } else { " It is the ${if p.kind == .Kdbx { "" } else { "master " }}password for everything in that vault: whatever runs as you may be able to read it there while the keychain is open." }
         if accept(mut w, "Keep this login in the keychain of this computer?$more")? {
             if w.keep_login(p, secrets)? { p.login = .Keychain } else { info("The keychain does not take it, so bssh asks for this login each time.") }
         }
@@ -148,7 +160,7 @@ priv fn try_and_write(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile
     // Somebody may have changed the file meanwhile.
     let written = try write_vault(me.own, p)
     if written is .Err(e) { if p.login == .Keychain { drop_login(mut w, p)? }; fail e }
-    info("The vault \"${p.name}\" is registered. New keys go there if you like, and: bssh vault save")
+    info(if p.is_writable() { "The vault \"${p.name}\" is registered. New keys go there if you like, and: bssh vault save" } else { "The vault \"${p.name}\" is registered. bssh only reads it, and saves nothing in it. To use its entries for logins: bssh vault link ${p.name}" })
     true
 }
 priv fn write_vault(dir: str, p: vault.base.Profile) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } { write_own(dir, vault.base.VAULTS_FILE, read_vaults(dir)?.with(p))? }
@@ -160,7 +172,7 @@ priv fn drop_login(mut w: Way, p: vault.base.Profile) needs { bssh.os.Os, crypto
 priv fn list_vaults(v: vault.base.Vaults) needs { bssh.os.Os, Say } {
     if v.all.len() == 0 { info("There are no vaults yet. To register one: bssh vault add"); return }
     let rows: Vec<(str, str, str, str)> = [("NAME", "TYPE", "LOGIN", "ADDRESS")]
-    for p in v.all { rows.push(("${p.name}${if v.favourite == .Some(p.name.clone()) { " *" } else { "" }}", p.kind.scheme(), p.login.word(), p.shown.clone())) }
+    for p in v.all { rows.push(("${p.name}${if v.favourite == .Some(p.name.clone()) { " *" } else { "" }}", p.kind.scheme(), p.login.word(), if p.is_writable() { p.shown.clone() } else { p.path.clone() })) }
     let width = rows.view_of().to_vec().fold(0u64, { n, r => std.num.max(n, r.0.len()) })
     let out = ""
     for (name, kind, login, address) in rows { out.push("$name${blanks(width - name.len())}  $kind${blanks(11 - kind.len())}  $login${blanks(8 - login.len())}  ${vault.base.harmless(address, 200)}\n") }
@@ -182,7 +194,7 @@ priv fn test_vault(mut w: Way, p: vault.base.Profile) needs { bssh.os.Os, crypto
     let o = open_vault(mut w, p, "", true)?
     let remark = o.probe(mut w) catch { e => { o.close(); fail e } }
     o.close()
-    info("${p.name}: the certificate, the login and reading are fine.$remark Saving was not tried.")
+    info(if p.is_writable() { "${p.name}: the certificate, the login and reading are fine.$remark Saving was not tried." } else { "${p.name}: the file and the password are fine.$remark" })
 }
 priv fn remove_vault(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
     let v = read_vaults(me.own)?
@@ -199,28 +211,35 @@ priv fn remove_vault(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs {
 
 /// `save key`, `save password`, `save api` and `keygen`.
 priv fn save(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: vault.base.What) -> bool
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let v = read_vaults(me.own)?
     if v.all.len() == 0 { fail vault.base.trouble(.UnknownProfile, "There is no vault yet. To register one: bssh vault add") }
-    if c.to.len() > 0 { let _ = find_vault(v, c.to)? }
+    if c.to.len() > 0 { check_place(find_vault(v, c.to)?)? }
+    v = v.writable()
+    if v.all.len() == 0 { fail vault.base.trouble(.WriteUnsupported, "bssh only reads KeePass files. To register a vault that it can save something in: bssh vault add") }
     if c.stdin {
         if bssh.os.Os.is_terminal(0) != 0 { fail wrong("--stdin takes the ${what.shown()} from another program. Without it bssh asks for it.") }
         if c.to.len() == 0 || c.targets.len() == 0 { fail wrong("--stdin needs --to and --target, because bssh asks no questions then.") }
     } else if !has_terminal() { fail wrong("bssh asks questions here, so it needs a terminal.") }
 
     let file = vault.base.Secret.new(vault.base.MOST_SECRET + 2)
-    let done = save_into(mut w, me, c, what, v, mut file) catch { e => { file.close(); fail e } }
+    let open = Vec.new_linear<Opened>()
+    let done = save_into(mut w, me, c, what, v, mut file, mut open) catch { e => { file.close(); open.drain_with { move o => o.close() }; fail e } }
     file.close()
+    open.drain_with { move o => o.close() }
     done
 }
-/// `secret` gets what is saved, and the caller wipes it.
-priv fn save_into(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: vault.base.What, v: vault.base.Vaults, mut secret: vault.base.Secret) -> bool
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+priv fn check_place(p: vault.base.Profile) fails { vault.base.Error } { if !p.is_writable() { fail vault.base.trouble(.WriteUnsupported, "bssh only reads \"${p.name}\", because it is a KeePass file, and saves nothing in it") } }
+/// `secret` gets what is saved, and the caller wipes it. `open`: the vault, for the next one.
+priv fn save_into(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: vault.base.What, v: vault.base.Vaults, mut secret: vault.base.Secret, mut open: Vec<Opened>) -> bool
+    needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
 {
     // A file that is no key should not cost anybody an answer.
     let from = if c.call is .Save(.Key) { read_key_file(me, c.word, mut secret)? } else { "" }
-    let .Some(targets) = ask_targets(mut w, c, what)? else { info("Nothing was saved."); return false }
+    // Before the passphrase is taken off.
+    let file: Option<Original> = if from.len() > 0 { .Some(original(from, secret.bytes())?) } else { .None }
+    let .Some(targets) = ask_targets(mut w, c, what, if from.len() > 0 && c.targets.len() == 0 { logins_of(from, me) } else { [] })? else { info("Nothing was saved."); return false }
     let place: Option<Goal> = if c.to.len() > 0 { .Some(.Vault(find_vault(v, c.to)?)) } else { choose_place(mut w, v, false)? }
     let .Some(.Vault(p)) = place else { info("Nothing was saved."); return false }
     if c.stdin && !p.told && p.kind == .Infisical { info("Infisical keeps this so that its server can read it.") }
@@ -228,12 +247,13 @@ priv fn save_into(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, wh
 
     // What proves that it came back as it was, for a key.
     let passphrase = vault.base.Secret.new(1024)
-    let r = save_value(mut w, me, c, what, p, targets, from, mut secret, mut passphrase) catch { e => { passphrase.close(); fail e } }
+    let r = save_value(mut w, me, c, what, p, targets, from, mut secret, mut passphrase, mut open) catch { e => { passphrase.close(); fail e } }
     passphrase.close()
+    if r && file is .Some(o) { offer_removal(mut w, me, o)? }
     r
 }
 priv fn save_value(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: vault.base.What, p: vault.base.Profile, targets: Vec<vault.base.Target>, from: str, mut secret: vault.base.Secret,
-    mut passphrase: vault.base.Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    mut passphrase: vault.base.Secret, mut open: Vec<Opened>) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let (public, print) = ("", "")
     let comment = if c.word.len() > 0 { vault.base.harmless(c.word, 100) } else { targets[0].shown() }
@@ -246,17 +266,18 @@ priv fn save_value(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, w
         info("${if from.len() > 0 { "The key" } else { "The new key" }}: ${std.text.split(public, " ")[0]} $print")
     } else if !(if c.stdin { read_input(mut w, mut secret)? } else { type_twice(mut w, what, mut secret)? }) { info("Nothing was saved."); return false }
 
-    let o = open_vault(mut w, p, "", true)?
+    if !open.any({ o => o.p.name == p.name }) { open.push_linear(open_vault(mut w, p, "", true)?) }
+    let i = open.find_index({ o => o.p.name == p.name }) ?? 0
     let item = vault.base.NewItem { what, secret: secret.bytes(), public: public.clone(), fingerprint: print, targets: targets.clone() }
     let label = if what == .Key && from.len() > 0 { c.name.clone() } else if c.word.len() > 0 { c.word.clone() } else { c.name.clone() }
-    let id = save_named(mut w, mut o, item, if passphrase.len() > 0 { .Some(passphrase.bytes()) } else { .None }, label, !c.stdin) catch { e => { o.close(); fail e } }
-    o.close()
+    let id = save_named(mut w, mut open[i], item, if passphrase.len() > 0 { .Some(passphrase.bytes()) } else { .None }, label, !c.stdin)?
     let .Some(id) = id else { info("Nothing was saved."); return false }
     info("Saved in the vault \"${p.name}\", and it came back from there as it was.")
     if what == .Key {
         for t in targets { refer_to_new(mut w, me, t, id)? }
-        if from.len() > 0 { info("The file $from is still there, as it was.") } else { info("This line belongs into ~/.ssh/authorized_keys on each server:") }
+        if from.len() == 0 { info("This line belongs into ~/.ssh/authorized_keys on each server:") }
     }
+    if what == .Password { for t in targets { refer_to_password(mut w, me, t, id, !c.stdin)? } }
     put(1, if what == .Key && from.len() == 0 { "$public $comment\n" } else { "${id.text()}\n" })
     true
 }
@@ -269,8 +290,20 @@ priv fn refer_to_new(mut w: Way, me: bssh.plan.Local, t: vault.base.Target, id: 
     let _ = refer(me.own, t, .Some(id.clone()))?
     info("bssh uses it for ${t.shown()} from now on.")
 }
-/// Whom or what it is for. Nothing is saved without that.
-priv fn ask_targets(mut w: Way, c: bssh.plan.VaultCommand, what: vault.base.What) -> Option<Vec<vault.base.Target>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+/// The same for a password. `asks`: false if nobody is to be asked anything.
+priv fn refer_to_password(mut w: Way, me: bssh.plan.Local, t: vault.base.Target, id: vault.base.ResourceId, asks: bool) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+    let .Login { user, host, port } = t else { return }
+    if vault.base.noted_for(read_own(me.own, vault.base.HOSTS_FILE)?, user, host, port)?.password is .Some(old) {
+        if old == id { return }
+        let story = "${t.shown()} has a password in the vault \"${old.profile}\" already."
+        if !asks { info("$story bssh goes on using that one."); return }
+        if !confirm(mut w, "$story Use the new one from now on?")? { return }
+    }
+    refer_password(me.own, t, .Some(id.clone()), .None)?
+    info("bssh uses it for ${t.shown()} from now on. Before it sends it for the first time, it shows the server's host key and asks.")
+}
+/// Whom or what it is for. Nothing is saved without that. `likely`: what bssh thinks.
+priv fn ask_targets(mut w: Way, c: bssh.plan.VaultCommand, what: vault.base.What, likely: Vec<vault.base.Target>) -> Option<Vec<vault.base.Target>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
     let all: Vec<vault.base.Target> = []
     if what == .ApiKey {
         if c.targets.len() > 1 { fail wrong("An API key is for one service.") }
@@ -289,6 +322,9 @@ priv fn ask_targets(mut w: Way, c: bssh.plan.VaultCommand, what: vault.base.What
     }
     for t in c.targets { all.push(vault.base.Target.parse(t)?) }
     if all.len() > 0 { return .Some(all) }
+    if likely.len() > 0 {
+        if accept(mut w, "It seems to be for ${std.text.join([t.shown() for t in likely], ", ")}. Is that right?")? { return .Some(likely.clone()) }
+    }
     let prompt = "For which login is it? user@host or user@host:port"
     while all.len() < vault.base.MOST_TARGETS {
         let .Some(t) = question(mut w, prompt, "")? else { return .None }

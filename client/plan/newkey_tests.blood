@@ -46,3 +46,14 @@ test "what goes to a server fits its shell" {
     let script = shell_script(.Add, line, "bssh-0011223344556677", "20261230T101112Z")
     assert script.starts_with("mark='bssh-0011223344556677' chore='add' new='$line' key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea' blob='AAAAC3")
 }
+
+test "the login in the name of a key file" {
+    for (user, host, port) in [("anna", "web1", 22u16), ("anna", "web1.example.com", 2222u16), ("ci_bot", "10.0.0.5", 22u16), ("a@b", "10.0.0.5", 2222u16)] {
+        for n in [1u64, 2, 9] {
+            let .Some((u, h, p)) = login_in_name("/home/me/.ssh/${key_file(user, host, port, n)}") else { assert false; return }
+            assert (u == user || user == "a@b") && h == host && p == port
+        }
+    }
+    for other in ["/home/me/.ssh/id_ed25519", "id_ed25519_", "id_ed25519_@web1", "id_ed25519_anna@", "id_rsa_anna@web1", "/a@b/id_ed25519_x"] { assert login_in_name(other) is .None }
+    assert is_usual_key("/home/me/.ssh/id_rsa", "/home/me") && !is_usual_key("/home/me/.ssh/id_x", "/home/me") && !is_usual_key("/tmp/.ssh/id_rsa", "/home/me")
+}

@@ -60,6 +60,9 @@ linear struct Way {
     returns: bool
     /// The user has said that the session is to end.
     ends: bool = false
+    /// The password that was typed for the login, if bssh may offer to save it: see [[Way.remember]].
+    typed: Vec<vault.base.Secret>
+    remembers: bool = false
     mending: Mending
 }
 
@@ -68,7 +71,7 @@ priv const LAST_WORDS: u64 = 2000
 /// How long one address of several may take before the next one gets its chance.
 priv const ONE_SPOT: u64 = 4000
 
-priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), aside: Vec.new_linear<Hop>(), place: 0, spots: [], lookup: -1, network: -1, warned: false, hint: "", returns: false, mending: Mending { person: nobody() } } }
+priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), aside: Vec.new_linear<Hop>(), place: 0, spots: [], lookup: -1, network: -1, warned: false, hint: "", returns: false, typed: Vec.new_linear<vault.base.Secret>(), mending: Mending { person: nobody() } } }
 fn Way.last(w: Way) -> u64 { w.hops.len_linear() - 1 }
 fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index({ l => l.id == id }) }
 
@@ -530,7 +533,9 @@ fn Way.close(move w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
     while w.hops.len_linear() > 0 { w.hang_up() }
     bssh.os.Os.close(w.lookup)
     bssh.os.Os.close(w.network)
-    let Way { hops, aside, .. } = move w
+    w.forget_password()
+    let Way { hops, aside, typed, .. } = move w
+    typed.drain_with { move x => x.close() }
     hops.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
     aside.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
 }

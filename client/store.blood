@@ -11,9 +11,9 @@ linear struct Kept {
 }
 fn Kept.close(move k: Kept) needs { crypto.Sys } { let Kept { vault, .. } = move k; vault.close() }
 
-/// The vaults of the user. Whatever is wrong with their file does not keep anybody from a key in ~/.ssh.
+/// The vaults of the user that bssh can save something in. Whatever is wrong with their file does not keep anybody from a key in ~/.ssh.
 priv fn vaults_of(s: bssh.plan.Settings) -> vault.base.Vaults needs { bssh.os.Os, Say } {
-    try { read_vaults(s.own)? } catch { vault.base.Error { text, .. } => { info("bssh does not use the vaults. $text"); vault.base.Vaults {} } }
+    try { read_vaults(s.own)?.writable() } catch { vault.base.Error { text, .. } => { info("bssh does not use the vaults. $text"); vault.base.Vaults {} } }
 }
 
 /// Makes a key for an account and keeps it where the user wants it. `.None`: there is none, and the user knows why.
@@ -56,7 +56,9 @@ priv fn new_key_in(mut w: Way, mut o: Opened, mut file: vault.base.Secret, comme
     needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let key = fresh_key(comment, mut file)?
-    let id = save_free(mut w, mut o, file.bytes(), key.public(), [login.clone()]) catch { e => { key.close(); fail e } }
+    let print = key.public().fingerprint() catch { _ => { key.close(); fail vault.base.trouble(.Io, "internal error (fingerprint)") } }
+    let item = vault.base.NewItem { what: .Key, secret: file.bytes(), public: key.public().to_text(), fingerprint: print, targets: [login.clone()] }
+    let id = save_free(mut w, mut o, item) catch { e => { key.close(); fail e } }
     (id, move key)
 }
 priv fn fresh_key(comment: str, mut file: vault.base.Secret) -> keys.PrivateKey needs { crypto.Sys } fails { vault.base.Error } {
@@ -64,13 +66,9 @@ priv fn fresh_key(comment: str, mut file: vault.base.Secret) -> keys.PrivateKey 
     file.filled(n)
     keys.PrivateKey.parse(file.bytes(), .None) catch { e => fail vault.base.trouble(.Io, "bssh cannot make a key ($e)") }
 }
-/// Saves a new key without asking for a name. What does not come back as it was is taken out again: nobody has used it yet.
-priv fn save_free(mut w: Way, mut o: Opened, file: [u8], public: keys.PublicKey, targets: Vec<vault.base.Target>) -> vault.base.ResourceId
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong }
-{
-    let print = public.fingerprint() catch { _ => fail vault.base.trouble(.Io, "internal error (fingerprint)") }
-    let item = vault.base.NewItem { what: .Key, secret: file, public: public.to_text(), fingerprint: print, targets: targets.clone() }
-    let name = vault.base.item_name(o.p.kind, .Key, "", targets[0])?
+/// Saves something new without asking for a name. What does not come back as it was is taken out again: nobody has used it yet.
+priv fn save_free(mut w: Way, mut o: Opened, item: vault.base.NewItem) -> vault.base.ResourceId needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+    let name = vault.base.item_name(o.p.kind, item.what, "", item.targets[0])?
     for i in 1..bssh.plan.MOST_KEYS + 1 {
         let left: Option<vault.base.ResourceId> = .None
         return o.save(mut w, vault.base.next_name(o.p.kind, name, i), item, .None, mut left) catch {
@@ -78,7 +76,7 @@ priv fn save_free(mut w: Way, mut o: Opened, file: [u8], public: keys.PublicKey,
             e => { if left is .Some(id) { take_out(mut w, mut o, id) }; fail e }
         }
     }
-    fail vault.base.trouble(.AlreadyExists, "There are ${bssh.plan.MOST_KEYS} keys for ${targets[0].shown()} in it already")
+    fail vault.base.trouble(.AlreadyExists, "There are ${bssh.plan.MOST_KEYS} of them for ${item.targets[0].shown()} in it already")
 }
 /// Only for what was put there a moment ago.
 priv fn take_out(mut w: Way, mut o: Opened, id: vault.base.ResourceId) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {

@@ -39,7 +39,7 @@ priv fn refer(dir: str, t: vault.base.Target, id: Option<vault.base.ResourceId>)
     let .Login { user, host, port } = t else { return .None }
     let old = read_own(dir, vault.base.HOSTS_FILE)?
     let before = vault.base.key_for(old, user, host, port)?
-    let text = match id { .Some(i) => vault.base.with_key(old, user, host, port, i)?, .None => match before { .Some(b) => vault.base.without_key(old, b)?, .None => { return .None } } }
+    let text = match id { .Some(i) => vault.base.with_key(old, user, host, port, i)?, .None => vault.base.without_key(old, user, host, port)? }
     write_own(dir, vault.base.HOSTS_FILE, text)?
     before
 }
@@ -113,8 +113,18 @@ priv fn Way.stand_by(mut w: Way, fd: i32, events: i32, ms: u64, mut broken: Opti
     try { w.idle()?; w.wait([fd], mut ready, .Some(ms))?; ready[0] } catch { e => { broken = .Some(e); -1 } }
 }
 
-/// The certificates of `ca_file`.
+/// What is in a KeePass file.
+priv fn read_database(p: vault.base.Profile) -> Vec<u8> needs { bssh.os.Os } fails { vault.base.Error } {
+    let buf = Vec.filled<u8>(vault.MOST_FILE + 1, 0)
+    let n = bssh.os.Os.read_file(p.path, 0, mut buf)
+    if n == bssh.os.MISSING { fail vault.base.trouble(.NotFound, "The KeePass file ${p.place()} is not there") }
+    if n <= 0 { fail vault.base.trouble(.Io, "bssh cannot read the KeePass file ${p.place()}") }
+    buf.truncate(n.to_u64())
+    buf
+}
+/// The server with the certificates of `ca_file`. A KeePass file has none, but has to be there, and of a kind that bssh reads.
 priv fn server_of(p: vault.base.Profile) -> vault.http.Server needs { bssh.os.Os } fails { vault.base.Error } {
+    if p.kind == .Kdbx { vault.check_file(read_database(p)?)?; return vault.http.Server { url: p.url.clone() } }
     let .Some(file) = p.ca_file else { return vault.http.Server { url: p.url.clone() } }
     let buf = Vec.filled<u8>(1048576, 0)
     match bssh.os.Os.read_file(file, 1, mut buf) {
@@ -132,7 +142,8 @@ fn Way.enter(mut w: Way, p: vault.base.Profile, server: vault.http.Server, secre
     needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let broken: Option<bssh.plan.Wrong> = .None
-    match move try vault.Vault.open(p, secrets, { a, t, b => w.fetch(server, a, t, b, mut broken) }) {
+    let opened = if p.kind == .Kdbx { try vault.Vault.open_file(p, secrets, read_database(p)?) } else { try vault.Vault.open(p, secrets, { a, t, b => w.fetch(server, a, t, b, mut broken) }) }
+    match move opened {
         .Ok(v) => .Ok(Opened { p: p.clone(), server: server.clone(), vault: move v }),
         .Err(e) => {
             if broken is .Some(b) { fail b }
@@ -240,15 +251,16 @@ priv fn fetch_key(mut w: Way, s: bssh.plan.Settings, place: str) -> Option<keys.
     let o = open_vault(mut w, p, " (for the key of ${bssh.plan.account_name(s)})", !s.batch)?
     let f = o.read(mut w, id, .Key) catch { e => { o.close(); fail e } }
     o.close()
-    let k = unlock(mut w, s, f.secret.bytes(), shown_place(place)) catch { e => { f.close(); fail e } }
+    let k = unlock(mut w, s, f.secret.bytes(), f.passphrase.bytes(), shown_place(place)) catch { e => { f.close(); fail e } }
     f.close()
     move k
 }
 /// What people call the place of a key.
 priv fn shown_place(path: str) -> str { match try vault.base.ResourceId.parse(path) { .Ok(id) => "the vault \"${id.profile}\"", .Err(_) => path.clone() } }
-/// A key out of a file, which asks for its passphrase if it has one.
-priv fn unlock(mut w: Way, s: bssh.plan.Settings, file: [u8], place: str) -> Option<keys.PrivateKey> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+/// A key out of a file, which asks for its passphrase if it has one and `passphrase` from the vault is not the right one.
+priv fn unlock(mut w: Way, s: bssh.plan.Settings, file: [u8], passphrase: [u8], place: str) -> Option<keys.PrivateKey> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
     match move try keys.PrivateKey.parse(file, .None) { .Ok(k) => { return .Some(move k) }, .Err(.NeedPassphrase) => {}, .Err(e) => fail vault.base.trouble(.UnsupportedFormat, "bssh cannot read the key in $place ($e)") }
+    if passphrase.len() > 0 { if (try keys.PrivateKey.parse(file, .Some(passphrase))) is .Ok(k) { return .Some(move k) } }
     if s.batch { fail vault.base.trouble(.CredentialUnavailable, "The key in $place has a passphrase, and nobody can be asked now") }
     let prompt = "${w.asker(s.host)}Enter passphrase for the key of ${bssh.plan.account_name(s)} in $place: "
     for _ in 0..s.prompts {
@@ -292,7 +304,7 @@ priv fn choose_place(mut w: Way, v: vault.base.Vaults, file: bool) -> Option<Goa
     if v.all.len() == 1 && !file { return .Some(.Vault(v.all[0].clone())) }
     let usual = if v.all.len() == 1 { v.all[0].name.clone() } else { v.favourite.clone() ?? "" }
     let list = ""
-    for i in 0..v.all.len() { list.push("  ${i + 1}  the vault \"${v.all[i].name}\" (${type_name(v.all[i].kind)}, ${v.all[i].url.place()})${if v.favourite == .Some(v.all[i].name.clone()) { ", your favourite" } else { "" }}\n") }
+    for i in 0..v.all.len() { list.push("  ${i + 1}  the vault \"${v.all[i].name}\" (${type_name(v.all[i].kind)}, ${v.all[i].place()})${if v.favourite == .Some(v.all[i].name.clone()) { ", your favourite" } else { "" }}\n") }
     if file { list.push("  ${v.all.len() + 1}  a file in ~/.ssh\n") }
     let prompt = "Where should it be kept?\n${list}The number, or the name of a vault"
     while true {

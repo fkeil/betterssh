@@ -75,6 +75,8 @@ priv fn read_header(file: [u8]) -> Header from { file } fails { vault.base.Error
     if iv.len() != (match cipher { .Aes => 16u64, .ChaCha20 => 12 }) { fail broken("the start of the cipher") }
     Header { cipher, gzip, seed, iv, kdf, size: c.at }
 }
+/// Whether it is a file that bssh reads, as far as somebody without the password can tell.
+pub fn check(file: [u8]) fails { vault.base.Error } { let _ = read_header(file)? }
 priv fn cipher_of(id: str) -> Cipher fails { vault.base.Error } {
     match id {
         "31c1f2e6bf714350be5805216afc5aff" => .Aes,

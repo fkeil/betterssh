@@ -197,9 +197,6 @@ priv fn Vault.text(v: Vault, e: Entry, name: str) -> str needs { crypto.Sys } fa
 
 // What bssh asks for.
 
-/// An entry with a login for ssh. `what`: its key, or its password if it has no key. `trouble`: why it cannot be used, or nothing.
-pub struct Login { pub id: vault.base.ResourceId, pub title: str, pub what: vault.base.What, pub targets: Vec<vault.base.Target>, pub trouble: str }
-
 priv fn Vault.id_of(v: Vault, e: Entry) -> vault.base.ResourceId { vault.base.ResourceId { kind: .Kdbx, profile: v.name.clone(), path: ["uuid", e.uuid.clone()] } }
 priv fn Vault.entry(v: Vault, id: vault.base.ResourceId) -> u64 fails { vault.base.Error } {
     if id.path.len() != 2 || id.path[0] != "uuid" || id.path[1].len() != 32 { fail vault.base.trouble(.InvalidResourceId, "\"${vault.base.harmless(id.text(), 200)}\" is no address of an entry in a KeePass file. It ends with uuid/ and 32 letters and digits") }
@@ -243,11 +240,11 @@ priv fn Vault.targets(v: Vault, e: Entry) -> Vec<vault.base.Target> needs { cryp
 priv fn bad_url() -> vault.base.Error { vault.base.trouble(.HostEntryInvalid, "The address of the entry has to look like ssh://user@host or ssh://user@host:2222") }
 
 /// The logins that the file has, in its order.
-pub fn Vault.logins(v: Vault) -> Vec<Login> needs { crypto.Sys } fails { vault.base.Error } {
-    let all: Vec<Login> = []
+pub fn Vault.logins(v: Vault) -> Vec<vault.base.Written> needs { crypto.Sys } fails { vault.base.Error } {
+    let all: Vec<vault.base.Written> = []
     for e in v.entries {
         if e.is_deleted { continue }
-        let one = Login { id: v.id_of(e), title: v.text(e, "Title")?, what: .Password, targets: [], trouble: "" }
+        let one = vault.base.Written { id: v.id_of(e), title: v.text(e, "Title")?, what: .Password, targets: [], trouble: "" }
         match try v.targets(e) { .Ok(t) => { if t.len() == 0 { continue }; one.targets = t }, .Err(e) => { one.trouble = e.text } }
         match try v.key_file(e, .None) {
             .Ok(_) => { one.what = .Key }

@@ -6,7 +6,7 @@ pub enum Why {
     InvalidResourceId, UnknownProfile, UnsupportedProvider, ConfigInvalid, CredentialUnavailable, AuthenticationFailed, SecondFactorRequired,
     UnlockFailed, IntegrityFailed, AccessDenied, NotFound, Ambiguous, WrongItemType, UnsupportedEncryption, UnsupportedFormat, LimitExceeded,
     InsecurePermissions, Tls, Network, Timeout, RateLimited, ServerError, Protocol, Io, Cancelled,
-    TargetMissing, HostEntryInvalid,
+    TargetMissing, TargetMismatch, HostEntryInvalid,
     WriteUnsupported, AlreadyExists, PendingApproval, VerifyFailed, KeychainUnavailable, ValueNotStorable,
 }
 

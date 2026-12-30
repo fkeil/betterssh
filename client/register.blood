@@ -56,31 +56,33 @@ priv const ONE_STEP: u64 = 20000
 /// On a busy computer Windows needs many seconds only to start PowerShell.
 priv const POWER_STEP: u64 = 60000
 
-/// After a login with a password, before the shell: one question at most, and only if a person is there to answer it.
-priv fn offer_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command)
+/// After a login with a password, before the shell: one question at most, and only if a person is there to answer it. True if a key works now.
+priv fn offer_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command) -> bool
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let closes = w.hops[i].engine.wants_key()
-    if w.hops[i].engine.is_native() && !closes { return }
-    if bssh.os.Os.sits_here() == 0 || !can_ask(s) || s.level < .Info || !s.methods.contains(.Key) { return }
+    if w.hops[i].engine.is_native() && !closes { return false }
+    if bssh.os.Os.sits_here() == 0 || !can_ask(s) || s.level < .Info || !s.methods.contains(.Key) { return false }
     let account = bssh.plan.account_name(s)
-    if is_declined(me.home, account) { return }
+    if is_declined(me.home, NO_KEY_OFFER, account) { return false }
     // What was typed for the shell is no answer to this.
     bssh.os.Os.forget_typed(0)
     let prompt = bssh.plan.offer(s, closes)
     while true {
-        let .Some(typed) = ask(mut w, prompt, false)? else { return }
+        let .Some(typed) = ask(mut w, prompt, false)? else { return false }
         let reply = bssh.plan.read_reply(typed.text())
         typed.close()
         match reply {
             .Some(.Yes) => { break }
-            .Some(.No) => { return }
-            .Some(.Never) => { decline(me.home, account); return }
+            .Some(.No) => { return false }
+            .Some(.Never) => { decline(me.home, NO_KEY_OFFER, account, "bssh key add"); return false }
             .None => { prompt = "Please type yes, no or never: " }
         }
     }
-    if !give_key(mut w, s, me, c, true)? { info("The login with your password goes on.") }
+    let works = give_key(mut w, s, me, c, true)?
+    if !works { info("The login with your password goes on.") }
+    works
 }
 /// `bssh key add`. True if the key works.
 priv fn add_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command, typed: bool) -> bool
@@ -95,12 +97,14 @@ priv fn add_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.
 priv fn give_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command, typed: bool) -> bool
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
+    let closes = w.hops[w.last()].engine.wants_key()
     let .Some(k) = choose_key(mut w, s, me, typed)? else { return false }
     let works = try place_and_prove(mut w, s, me, mut k, typed)
     let (path, in_agent) = (k.path.clone(), k.in_agent)
     k.close()
     if !works? { return false }
     look_ahead(mut w, s, me, c, path, in_agent)?
+    password_after_key(mut w, s, closes)?
     true
 }
 

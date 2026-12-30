@@ -25,6 +25,22 @@ pub fn key_file(user: str, host: str, port: u16, n: u64) -> str {
     plain.truncate(200)
     "id_ed25519_${std.text.from_utf8_lossy(plain)}${if port == 22 { "" } else { "_$port" }}${if n > 1 { ".$n" } else { "" }}"
 }
+/// The login that a file of that name seems to be for: what [[key_file]] has left out cannot be known. `.None`: bssh has not made the name.
+pub fn login_in_name(path: str) -> Option<(str, str, u16)> {
+    let from: u64 = match try std.text.rfind(path, "/") { .Ok(i) => i + 1, .Err(_) => 0 }
+    let name = path[from..path.len()].clone()
+    let .Ok(at) = try std.text.rfind(name, "@") else { return .None }
+    if !name.starts_with("id_ed25519_") || at < 12 { return .None }
+    let (user, host, port) = (name[11..at].clone(), name[at + 1..name.len()].clone(), 22u16)
+    // `.2` is the second key for the same login, unless it is the end of an address.
+    if (try std.sys.IpAddr.parse(host)) is .Err(_) {
+        if (try std.text.rfind(host, ".")) is .Ok(i) { if i + 2 == host.len() && host[i + 1..i + 2] is "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" { host = host[0..i].clone() } }
+    }
+    if (try std.text.rfind(host, "_")) is .Ok(i) { if port_of(host[i + 1..host.len()]) is .Some(p) { port = p; host = host[0..i].clone() } }
+    if host.len() == 0 { .None } else { .Some((user, host, port)) }
+}
+/// ssh tries it without being told.
+pub fn is_usual_key(path: str, home: str) -> bool { USUAL_FILES.any({ f => "$home${f[1..f.len()]}" == path }) }
 priv fn is_plain(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '@' | '.' | '_' | '-' }
 /// So many keys for one account are enough.
 pub const MOST_KEYS: u64 = 9
