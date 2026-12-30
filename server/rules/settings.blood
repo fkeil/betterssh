@@ -11,6 +11,15 @@ pub struct Startups { pub begin: u32, pub rate: u32, pub full: u32 }
 @derive(Eq, Show)
 pub struct Listen { pub address: str, pub port: u32 }
 
+/// Whether a second factor is asked for (auth.md A7), and after which first one.
+@derive(Copy, Eq, Show)
+pub enum Mfa { Off, Available, Required }
+@derive(Copy, Eq, Show)
+pub enum MfaAfter { Any, Password }
+/// For whom a line of these settings is.
+@derive(Eq, Show)
+pub enum Whom { All, User(str), Group(str) }
+
 @derive(Eq, Show)
 pub struct Settings {
     pub listen: Vec<Listen>
@@ -27,6 +36,14 @@ pub struct Settings {
     pub home: str
     pub login_ms: u64
     pub attempts: u32
+    pub mfa: Vec<(Whom, Mfa)>
+    pub mfa_after: Vec<(Whom, MfaAfter)>
+    /// A FIDO key that has asked for a PIN or a finger is both factors at once.
+    pub mfa_sk_verified: bool
+    /// How old the login of a session may be that a client comes back to, if that login needed a second factor. 0: any age.
+    pub mfa_max_age_ms: u64
+    /// The directory with the second factors.
+    pub mfa_store: str
     pub startups: Startups
     pub per_source: u32
     pub penalties: bool
@@ -51,7 +68,7 @@ pub fn Settings.standard() -> Settings {
         listen: [], host_keys: ["/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_rsa_key"],
         authorized_keys: [".ssh/authorized_keys", ".ssh/authorized_keys2"], root_login: .WithoutPassword, password_login: .UntilKey,
         password_login_privileged: false, password_change: true, use_pam: true, pam_service: "bssh", net_user: "bssh", home: "", login_ms: 120000,
-        attempts: 6, startups: Startups { begin: 10, rate: 30, full: 100 }, per_source: 8, penalties: true, accept_env: ["LANG", "LC_*"],
+        attempts: 6, mfa: [], mfa_after: [], mfa_sk_verified: true, mfa_max_age_ms: 0, mfa_store: "/var/lib/bssh/mfa", startups: Startups { begin: 10, rate: 30, full: 100 }, per_source: 8, penalties: true, accept_env: ["LANG", "LC_*"],
         key_environment: false, tcp_forwarding: true, terminals: true, native: true, resume_ms: 86400000, history: 262144, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
     }
 }
@@ -117,12 +134,12 @@ pub fn Settings.parse(text: str) -> Settings fails { Mistake } {
         seen.push(name.clone())
         let value = w[1].clone()
         if value.len() == 0 { fail Mistake { line: n, text: "${w[0]} needs a value" } }
-        let several = name == "subsystem" || name == "authorizedkeysfile" || name == "acceptenv"
+        let several = name == "subsystem" || name == "authorizedkeysfile" || name == "acceptenv" || name == "mfa" || name == "mfaafter"
         if w.len() > 2 && !several { fail Mistake { line: n, text: "${w[0]} takes one value" } }
         // Only these add up. Any other keyword is checked, but the first line has decided.
         let kept = s.clone()
         set(mut s, mut ports, mut addresses, name, value, w, first) catch { e => fail Mistake { line: n, text: "${w[0]}: ${e.text}" } }
-        if !first && !(name == "hostkey" || name == "acceptenv" || name == "port" || name == "listenaddress") { s = kept }
+        if !first && !(name == "hostkey" || name == "acceptenv" || name == "port" || name == "listenaddress" || name == "mfa" || name == "mfaafter") { s = kept }
     }
     if ports.len() == 0 { ports.push(22) }
     if addresses.len() == 0 { addresses = [Listen { address: "0.0.0.0", port: 0 }, Listen { address: "::", port: 0 }] }
@@ -166,6 +183,17 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
         "resumetimeout" => { s.resume_ms = if value == "0" { 0 } else { time(value, 604800, "from one second to one week, or 0")? * 1000 } }
         "terminalhistory" => { s.history = whole(value, 0, 4194304)?.to_u64() }
         "maxauthtries" => { s.attempts = whole(value, 1, 64)? }
+        "mfa" => {
+            let v: Mfa = match std.text.ascii_lower_str(value) { "off" => .Off, "available" => .Available, "required" => .Required, _ => fail wrong("one of off, available, required") }
+            for x in whom(w)? { if !s.mfa.any({ old => old.0 == x }) { s.mfa.push((x.clone(), v)) } }
+        }
+        "mfaafter" => {
+            let v: MfaAfter = match std.text.ascii_lower_str(value) { "any" => .Any, "password" => .Password, _ => fail wrong("any or password") }
+            for x in whom(w)? { if !s.mfa_after.any({ old => old.0 == x }) { s.mfa_after.push((x.clone(), v)) } }
+        }
+        "mfaskverified" => { s.mfa_sk_verified = yes(value)? }
+        "mfamaxage" => { s.mfa_max_age_ms = if value == "0" { 0 } else { time(value, 31536000, "from one second to one year, or 0")? * 1000 } }
+        "mfastore" => { if !std.text.starts_with(value, "/") { fail wrong("a path from the root is needed") }; s.mfa_store = value.clone() }
         "maxstartups" => { s.startups = startups(value)? }
         "persourcemaxstartups" => { s.per_source = if value == "none" { 0xffff_ffff } else { whole(value, 1, 65535)? } }
         "persourcepenalties" => { s.penalties = yes(value)? }
@@ -191,6 +219,17 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
         }
         _ => fail wrong("there is no such keyword"),
     }
+}
+/// `user=NAME` and `group=NAME` behind a value; without any the line is for everybody.
+priv fn whom(w: Vec<str>) -> Vec<Whom> fails { Mistake } {
+    if w.len() == 2 { return [.All] }
+    let all: Vec<Whom> = []
+    for x in w.view_of()[2..] {
+        let name = if std.text.starts_with(x, "user=") { x[5..].clone() } else if std.text.starts_with(x, "group=") { x[6..].clone() } else { "" }
+        if name.len() == 0 { fail wrong("only user=NAME or group=NAME may follow") }
+        all.push(if std.text.starts_with(x, "user=") { .User(name) } else { .Group(name) })
+    }
+    all
 }
 priv fn wrong(text: str) -> Mistake { Mistake { line: 0, text: text.clone() } }
 /// OpenSSH does not care for the case of most words.
@@ -266,6 +305,33 @@ priv fn listen_address(v: str) -> Listen fails { Mistake } {
     }
     let _ = std.sys.IpAddr.parse(host) catch { _ => fail wrong("a numeric address is needed") }
     Listen { address: host, port }
+}
+
+/// What holds for one account.
+@derive(Copy, Eq, Show)
+pub struct MfaRule { pub mfa: Mfa, pub after: MfaAfter }
+
+/// Whether anybody has anything to do with second factors. If not, nothing at all is done about them.
+pub fn Settings.uses_mfa(s: Settings) -> bool { s.mfa.any { x => x.1 != .Off } }
+/// The most specific line counts: that of the user, then those of the groups, of which the strictest, then that for everybody. A
+/// name without an account has no groups.
+pub fn Settings.mfa_of(s: Settings, user: str, groups: Vec<str>) -> MfaRule {
+    let rule = MfaRule { mfa: .Off, after: .Any }
+    let level: u32 = 0
+    for x in s.mfa {
+        let n = closeness(x.0, user, groups)
+        if n > level || (n == level && n > 0 && strictness(x.1) > strictness(rule.mfa)) { rule.mfa = x.1; level = n }
+    }
+    level = 0
+    for x in s.mfa_after {
+        let n = closeness(x.0, user, groups)
+        if n > level || (n == level && n > 0 && x.1 == .Any) { rule.after = x.1; level = n }
+    }
+    rule
+}
+priv fn strictness(m: Mfa) -> u32 { match m { .Off => 0, .Available => 1, .Required => 2 } }
+priv fn closeness(w: Whom, user: str, groups: Vec<str>) -> u32 {
+    match w { .All => 1, .Group(g) => if groups.any({ x => x == g }) { 2 } else { 0 }, .User(u) => if u == user { 3 } else { 0 } }
 }
 
 /// Whether a client may set this variable.

@@ -11,7 +11,7 @@ priv const LEAVING: u64 = 2000
 
 /// What this session has allowed the helper: a connection of a login with this AuthSuccess comes through the door.
 @derive(Copy)
-struct Guest { door: i32, granted: native.AuthSuccess, until: u64 }
+struct Guest { door: i32, granted: native.AuthSuccess, keys_ms: u32, until: u64 }
 
 /// A connection whose keys are gone: sealed bytes that still have to go out, and then its end, which the client answers with its own.
 struct Leaving { fd: i32, rest: Vec<u8>, at: u64 = 0, ended: bool = false, until: u64 }
@@ -86,6 +86,7 @@ fn Stay.forget_lists(mut h: Stay) {
     h.lists = 0
     h.listing = 0
     h.list = .None
+    h.papers = .None
 }
 fn Stay.go_on_with_lists(mut h: Stay, mut c: Channels, now: u64) needs { server.os.Os, crypto.Sys } {
     if h.list is .None && h.helper < 0 && h.lists + h.listing > 0 { h.list = .Some([]) }
@@ -111,7 +112,7 @@ fn Stay.on_welcome(mut h: Stay, mut c: Channels, reason: u8, door: i32) -> bool 
     if reason == 0 && door >= 0 { h.door = door; return false }
     server.os.Os.close(door)
     let now = server.os.Os.ms()
-    if !c.s.reply(now, .AttachFail { reason: if reason == 0 { NOT_FOUND } else { reason } }) { c.s.end(now, .ProtocolError) }
+    c.answer(now, .AttachFail { reason: if reason == 0 { NOT_FOUND } else { reason } })
     true
 }
 /// The connection with all its keys goes to the other session's process. False if it does not get there; then it is over.
@@ -130,7 +131,7 @@ priv fn hand_on(move c: Channels, door: i32, wire: i32) -> bool needs { server.o
 // The side of the session that is asked for.
 
 /// Somebody may have this session, says the helper. False if this is not the time for it.
-fn Session.on_visit(x: Session, c: Channels, mut h: Stay, granted: [u8], force: bool, door: i32) -> bool needs { server.os.Os, crypto.Sys } {
+fn Session.on_visit(x: Session, c: Channels, mut h: Stay, granted: [u8], force: bool, keys_ms: u32, door: i32) -> bool needs { server.os.Os, crypto.Sys } {
     let now = server.os.Os.ms()
     let success = native.AuthMsg.decode(granted)
     let .Some(.Success { grant }) = success else { server.os.Os.close(door); return false }
@@ -141,7 +142,7 @@ fn Session.on_visit(x: Session, c: Channels, mut h: Stay, granted: [u8], force: 
     let reason = if x.about().terminals == 0 || c.s.handle().len() == 0 { NOT_FOUND } else if present && !force { IN_USE } else if present && often { TOO_OFTEN } else { 0u8 }
     if !tell(h.helper, .Welcome { reason }) || reason != 0 { server.os.Os.close(door); return true }
     if present { h.forced = .Some(now) }
-    h.guest = .Some(Guest { door, granted: grant, until: now + COMING_IN })
+    h.guest = .Some(Guest { door, granted: grant, keys_ms, until: now + COMING_IN })
     true
 }
 /// Nobody comes in any more.
@@ -170,7 +171,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
     if !std.bytes.eq(handle, c.s.handle()) || x.about().terminals == 0 || server.os.place(wire, false) is .None { return false }
     let came = native.session.open_attach(content, g.granted, server.os.Os.ms())
     let .Some(a) = move came else { return false }
-    let desk = desk_of(g.granted, a.session_id)
+    let desk = desk_of(g.granted, a.session_id, g.keys_ms)
 
     // The helper has to know the id before the client can come back with it. If it does not take it, nobody comes back with it, but
     // the session can be attached to again.

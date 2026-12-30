@@ -371,7 +371,7 @@ test "the lines of a key that is new, and where they say so" {
         let proven = "$HOST_KEY bssh-key:me@here"
         let others = "# $new\n$HOST_KEY\n$proven\n$OTHER_KEY bssh-new:x\n$HOST_KEY a bssh-new:x\nnonsense $new\ncert-authority $new\n"
         for (before, line, behind) in [
-            ("", "$new", ""), ("", "$new", "\n"), ("$others", "$new", "\n"), ("$others", "$new", "\r\n$others"), ("$others", "from=\"192.0.2.1\",restrict $new", "\n\n"),
+            ("", "$new", ""), ("", "$new", "\n"), ("", "$new", "\r"), ("$others", "$new", "\r"), ("$others", "$new", "\n"), ("$others", "$new", "\r\n$others"), ("$others", "from=\"192.0.2.1\",restrict $new", "\n\n"),
         ] {
             let text = "$before$line$behind"
             let all = new_lines(text, key)

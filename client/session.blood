@@ -167,6 +167,7 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
         }
         .NoTerminal => { x.me.terminal = false; bssh.os.Os.restore(); info("PTY allocation request failed") }
         .Started => x.run(mut w, s)?,
+        .NotStarted(why) => fail wrong(why),
         .Gap(n) if x.past.waits && x.past.is_empty() => { x.past.lost = n; if x.past.left == 0 { x.show_past(mut w)? } }
         .Gap(n) => {
             x.show_past(mut w)?

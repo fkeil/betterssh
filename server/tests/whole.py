@@ -2,7 +2,7 @@
 import ctypes, fcntl, os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
-import daily, drive, liar
+import codes, daily, drive, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
@@ -62,6 +62,11 @@ open(d + ".asked", "a").write(sys.argv[1] + "\\n")
 lines = open(d).read().split("\\n")
 if lines[0].startswith("slowly:"):
     time.sleep(6)
+if lines[0] == "@first":
+    # The first code of the app that the question shows the seed for.
+    sys.path.insert(0, "/test")
+    import base64, codes, re
+    lines[0] = codes.totp(base64.b32decode(re.search(r"secret=([A-Z2-7]{32})", open(d + ".asked").read()).group(1)))
 print(lines[0].removeprefix("slowly:"))
 open(d, "w").write("\\n".join(lines[1:]))
 """, mode=0o755)
@@ -128,8 +133,10 @@ def passwords(s):
         check("a dialog, right the second time", is_in(r, "ben") and r[3].count("Password: ") == 2, r)
     def nobody():
         a = with_password(s, "nobody-here", OLD)
-        b = with_password(s, "nobody-here", OLD, OLD, OLD, method="keyboard-interactive")
-        c = with_password(s, "ben", "wrong", "wrong", "wrong", method="keyboard-interactive")
+        # At the same moment, so that a busy computer slows down both.
+        two = {}
+        all_at_once([lambda u=u: two.update({u: with_password(s, u, "wrong", "wrong", "wrong", method="keyboard-interactive")}) for u in ("nobody-here", "ben")])
+        b, c = two["nobody-here"], two["ben"]
         check("an unknown account looks like a wrong password", is_out(a) and a[4] >= 2 and is_out(b) and b[3].replace("nobody-here", "ben") == c[3] and b[2].replace(b"nobody-here", b"ben") == c[2] and abs(b[4] - c[4]) < 2.5, (a, b, c))
     def keyed():
         r = with_password(s, "anna", OLD)
@@ -335,6 +342,13 @@ def dialogs():
     said = [l.ask(r.key(user="nobody-here"))[0] for _ in range(6)]
     check("a password after the last try", said == [liar.NO] * 6 and l.ask(liar.message(liar.PASSWORD, liar.s("anna"), liar.s(secret))) == b"")
     check("none of that is in the helper's memory", finds(r.helper_process.pid, b"SSH-2.0") > 0 and finds(r.helper_process.pid, b"x7Q" * 8) == 0, finds(r.helper_process.pid, b"x7Q" * 8))
+    r.stop()
+
+
+def lies():
+    r = liar.Roles("/usr/sbin/bssh-server", QUIET, base="/srv")
+    give_key("anna", r.x.key)
+    liar.lying_session(r, "anna")
     r.stop()
 
 
@@ -725,6 +739,7 @@ def registering():
         hint = b"ssh-copy-id -p %d ben@SERVER" % s.port
         r = shell("ben")
         check("registering: somebody with an ordinary ssh reads how to do it", hint in r[1] and b"Welcome to the machine" in r[1], r)
+        check("registering: and to try the key before this window is closed", b"before you close this window, log in once with the key" in r[1].split(hint)[-1], r)
         r = with_password(s, "ben", OLD)
         check("registering: but no command has that in what it says", is_in(r, "ben") and hint not in r[1] + r[2], r)
         r = s.ssh("-tt", "id", user="eve")
@@ -736,17 +751,26 @@ def registering():
         check("registering: a password registers a key", ask(d, "register", "ben1", "ben@laptop") == "register 0 " and open(file("ben")).read() == line + " bssh-new:ben@laptop\n", d.said)
         check("registering: the file is the account's", owners("ben") == [(1002, 1002, "0o700"), (1002, 1002, "0o600")], owners("ben"))
         check("registering: the password is still good", is_in(with_password(s, "ben", OLD), "ben"), s.log()[-1000:])
+        # A session with a terminal, and a login that waits.
+        a, w = begin("ben"), begin("ben")
+        a.run("exec cat", pty=1)
+        a.wait("open 1")
+        handle = next(l.split()[1] for l in a.said if l.startswith("opened"))
         e = drive.Drive(s, user="ben", key="ben1")
         check("registering: the key is", e.login() == "success 2 86400 64", e.said)
         check("registering: which proves it", eventually(lambda: open(file("ben")).read() == line + " bssh-key:ben@laptop\n"), open(file("ben")).read())
         check("registering: as the log says", eventually(lambda: "First login of ben with the new ssh-ed25519 SHA256:" in s.log()), s.log()[-1000:])
         r = with_password(s, "ben", OLD)
         check("registering: now the password is not", is_out(r) and "/home/ben/.ssh/authorized_keys has a key, so there are no passwords any more" in s.log(), (r, s.log()[-1000:]))
+        w.do("attach %s 1 80 24 100000" % handle)
+        check("registering: nor for one who has logged in with it before and only now asks for a session", w.wait("attached .*|attachfail .*") == "attachfail 1" and "refused session %s to ben" % handle[:8] in s.log(), (w.said, s.log()[-1000:]))
+        e.do("attach %s 1 80 24 100000" % handle)
+        check("registering: but the key is", e.wait("attached .*|attachfail .*").startswith("attached"), (e.said, s.log()[-1000:]))
         d.do("cut")
         check("registering: but the session that it began goes on", d.wait("resumed"), (d.said, s.log()[-1000:]))
         d.type(1, "back")
         check("registering: and works", d.has(1, b"back"), d.said)
-        for x in (d, e):
+        for x in (d, e, a, w):
             x.quit()
 
     def lena():
@@ -851,6 +875,12 @@ def main():
         native_protocol()
     if not parts or "registering" in parts:
         registering()
+    if not parts or "codes" in parts:
+        all_at_once([lambda f=f: f(sys.modules[__name__]) for f in (codes.an_account, codes.others, codes.strangers)])
+    if not parts or "clock" in parts:
+        codes.clock(sys.modules[__name__])
     if not parts or "other" in parts:
         other_settings()
+    if not parts or "lies" in parts:
+        lies()
     finish("the server as root")

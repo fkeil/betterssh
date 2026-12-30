@@ -185,7 +185,7 @@ def talks(name, d, word, channel=1):
 
 def leave():
     """Detaching, and what is there for the next one."""
-    s, off, short = server(), server("ResumeTimeout 0\n"), server("ResumeTimeout 4\n")
+    s, off, short = server(), server("ResumeTimeout 0\n"), server("ResumeTimeout 8\n")
     echo = socket.create_server(("127.0.0.1", 0))
 
     def detached():
@@ -254,7 +254,7 @@ def leave():
         check("detach: with a time limit", d.wait("ended .*Detached.*"), d.said)
         time.sleep(1)
         check("detach: it waits", len(short.role("=session")) == 1)
-        check("detach: and ends", eventually(lambda: not short.role("=session"), 8), short.processes())
+        check("detach: and ends", eventually(lambda: not short.role("=session"), 12), short.processes())
         d.quit()
 
     try:

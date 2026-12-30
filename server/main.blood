@@ -1,6 +1,6 @@
 namespace server
 
-priv const USAGE: str = "usage: bssh-server [-t] [-f FILE]\n  -f FILE  the settings, instead of /etc/bssh/server.conf\n  -t       only look whether the settings can be used"
+priv const USAGE: str = "usage: bssh-server [-t] [-f FILE]\n       bssh-server [-f FILE] mfa status|ticket|unlock|reset [USER]\n  -f FILE  the settings, instead of /etc/bssh/server.conf\n  -t       only look whether the settings can be used"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     provide { server.os.Os, server.os.Pam, crypto.Sys, keys.Files } {
@@ -19,12 +19,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             "=session" => session_main(),
             "=find" => find_main(),
             "=keys" => keeper_main(),
+            "=mfa" => factor_main(),
             _ => start(args),
         }
         code.to_u8()
     }
 }
-priv fn start(args: Vec<str>) -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
+priv fn start(args: Vec<str>) -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Clock } {
     let path = "/etc/bssh/server.conf"
     let only_test = false
     let i: u64 = 0
@@ -32,6 +33,7 @@ priv fn start(args: Vec<str>) -> i32 needs { server.os.Os, crypto.Sys, keys.File
         match args[i] {
             "-t" => { only_test = true }
             "-f" if i + 1 < args.len() => { i += 1; path = args[i].clone() }
+            "mfa" => { let rest = args.view_of()[i + 1..].to_vec(); return admin_main(path, rest) }
             _ => { log(USAGE); return 2 }
         }
         i += 1

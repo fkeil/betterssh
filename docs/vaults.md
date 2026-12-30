@@ -1086,7 +1086,7 @@ aliases    = ["web"]
 # secret_host_keys = ["SHA256:..."]   # server keys that may get the saved password or code (10.1)
 ```
 
-The list of hosts (`bssh` without arguments, [cli.md](cli.md) section 11) reads and writes this file today, without vaults. It knows these
+The list of hosts (`bssh` without arguments, [cli.md](cli.md) section 12) reads and writes this file today, without vaults. It knows these
 keys more, all optional: `group = "prod"` and `tags = ["eu", "db"]` to find hosts by, and `jump = "[user@]host[:port]"`, which is `-J` for
 this host. It writes `address`, `port`, `user`, `jump`, `group`, `tags` and `aliases`, and keeps every other line of an entry as it is, comments
 too. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
@@ -1146,12 +1146,14 @@ the vault (7). KeePass is never offered. If no writable vault is registered, rec
 
 ### 10.3 Switching to a key
 
-After a successful password login, recommend a key: `[S]witch now / [n]ot now / [d]on't ask again for this
-host`. `d` sets `suggest_key = false`. Never offered in non-interactive runs. Nothing runs on the server
-before the user chooses `S`. A bssh server says in `AuthSuccess` whether this connection may register a key
+**What the client does today, without vaults, is in cli.md section 11.** The key is kept in `~/.ssh` until then; `client/store.blood` is the one place
+that has to change. 10.4 and 10.5 describe it as it is built, except for what names a vault or hosts.toml.
+
+After a successful password login, recommend a key: yes, no, or never for this account. `never` sets
+`suggest_key = false`. Never offered in non-interactive runs. Nothing runs on the server before the user says yes. A bssh server says in `AuthSuccess` whether this connection may register a key
 and whether it recommends doing so (protocol.md §5.1).
 
-**Which key.** Default: **a new Ed25519 key for this host**, generated into a writable vault (7.4), or a
+**Which key.** If the user has one that fits, it is the default today (cli.md section 11). With vaults: **a new Ed25519 key for this host**, generated into a writable vault (7.4), or a
 local file with a passphrase if there is none. Or use an existing vault key, local file or agent key.
 
 | | One key per host (default) | One shared key |
@@ -1172,52 +1174,56 @@ first used. Rollback uses `KeyRemove`. If the server refuses registration, show 
 password. On Windows, reply `SHARED_FILE` means the key file belongs to all administrators: ask before resending.
 Then continue at 10.5.
 
-**Branch 2, any other SSH-2 server:** only the public key is sent, on standard input. First probe the system
-with a harmless command (`uname -s`, then a PowerShell query). If neither answers as expected, **do not
-guess**: print the public key and manual instructions.
+**Branch 2, any other SSH-2 server:** only the public key is sent, on standard input. First comes a harmless question, `uname -s`. If the last line of the answer
+is the name of a POSIX system, the script below runs. If not, bssh tries the PowerShell one, which does nothing where there is no PowerShell. If neither
+answers, **do not guess**: print the line for the key file and a command.
 
-**POSIX.** Modeled on [ssh-copy-id](https://github.com/openssh/openssh-portable/blob/master/contrib/ssh-copy-id),
-run as `exec sh -c '...'` so that csh or fish login shells do not matter:
+Every answer of a script begins with a random word that bssh made up, so what the user's start files print is not mistaken for one.
+
+**POSIX.** Modeled on [ssh-copy-id](https://github.com/openssh/openssh-portable/blob/master/contrib/ssh-copy-id). The command is `exec sh`, and the script comes on
+its standard input, so neither csh or fish nor their quoting matter. All of it is one function that the last line calls: if the connection breaks
+in the middle of the script, nothing runs.
 
 - `umask 077`; create `~/.ssh` and `authorized_keys` only if missing.
-- Look for the same key type and base64 blob on any line, whatever its options or comment. Present and
+- Look for the same base64 blob on any line. Present and
   unrestricted: skip. Present with options (`command=`, `from=`, `restrict`): stop and show the line, do not
-  add a second one.
-- Back up to `authorized_keys.bssh-backup-<UTC>`.
+  add a second one. Comments do not count.
+- Back up to `authorized_keys.bssh-backup-<random>`. It is removed as soon as the check below has passed, and stays only if the file is damaged.
 - If the file is non-empty and lacks a final newline, add one; then **append** one line with comment
   `bssh:<user>@<client>:<random>`. Never rewrite or rename the file, which preserves symlinks, owner, mode
   and security labels.
+- Read the last line back and check the size. A full disk or quota shows up here: the file is then cut back to its old size, unless somebody else has
+  written behind it.
 - Run `restorecon -F` on the directory and file if the command exists (SELinux).
-- Read the file back and check the exact line. A full disk or quota shows up here.
 - Do not change permissions of existing files silently. `StrictModes` rejects a home, `.ssh` or file
   writable by others ([sshd(8)](https://man.openbsd.org/sshd.8)); for a symlinked home the resolved
-  directory is what matters. Report it and offer `chmod go-w` on exactly those paths.
+  directory is what matters. If the key then does not work, name those paths and offer `chmod go-w` on exactly them.
 
 **Windows OpenSSH** ([key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement),
 [configuration](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-server-configuration)).
-Run PowerShell with `-NoProfile -NonInteractive -EncodedCommand` (the default shell may be `cmd`).
+Run Windows PowerShell with `-NoProfile -NonInteractive -EncodedCommand` (the default shell may be `cmd`, which takes 8191 letters). It may need many seconds to
+start, so each step has a minute.
 
 - Ordinary user: `%USERPROFILE%\.ssh\authorized_keys`.
 - Member of Administrators (SID `S-1-5-32-544`): the default configuration reads
-  `%ProgramData%\ssh\administrators_authorized_keys` instead. **That file is shared by all administrator
-  accounts**, so the key may then log in as any of them: say so and ask. Its ACL must allow only
-  Administrators and SYSTEM
-  (`icacls <file> /inheritance:r /grant *S-1-5-32-544:F /grant SYSTEM:F`).
-- Append UTF-8 **without BOM**. If an existing file is UTF-16, stop and report; do not mix encodings.
-- Same duplicate, backup, final-newline and read-back rules. Whether the group test is reliable in every
-  session type is **unconfirmed**; the key login test decides.
+  `%ProgramData%\ssh\administrators_authorized_keys` instead, unless `sshd_config` there no longer names it. **That file is shared by all administrator
+  accounts**, so the key may then log in as any of them: the script says so and changes nothing, and bssh asks before it runs again. A new file gets an ACL for only
+  Administrators and SYSTEM; that of an existing one stays.
+- Append ASCII, without a BOM. If an existing file is UTF-16, stop and report; do not mix encodings.
+- Same duplicate and final-newline rules. No backup: the file is open for this program alone while it writes, and is cut back if that fails. The key login
+  test decides whether it was the right file.
 
 **Not installable.** Network devices, appliances, restricted shells, forced commands, SFTP-only accounts:
-bssh prints the public key, leaves the host on password login and offers `bssh vault test-key <host>` for
+bssh prints the line for the key file, leaves the host on password login and, once there are vaults, offers `bssh vault test-key <host>` for
 after manual installation. Some systems use another file (OpenWrt root:
 `/etc/dropbear/authorized_keys`, handled by ssh-copy-id); v1 reports rather than special-cases.
 
 ### 10.5 Verify, then change the host entry
 
-1. Open a **new** TCP connection. No multiplexing, no resume of the old session, no agent, no password or
+1. Open a **new** connection, behind the same jump hosts. No multiplexing, no resume of the old session, no other key, no password or
    `keyboard-interactive` method.
 2. Load the private key again from the vault and offer only that key. The host key must be the same.
-3. Require full authentication success and run a trivial command (or open a shell).
+3. Require full authentication success. The user's session then goes on over this connection, so no command is needed.
 4. Only now set `auth = "key"` and `credential` in hosts.toml, and add the target to the key item.
 
 The password connection stays open until step 3 passes.
@@ -1229,17 +1235,16 @@ The password connection stays open until step 3 passes.
 | Vault read fails | vault locked or unreachable | Host stays on password |
 
 **bssh servers and password policy.** Under the server's `until-key` policy, the first successful key login
-ends password login for the account (auth.md A2, A6.4). Say this **before** testing the key, and confirm; the
-new key must already be saved and read back.
+ends password login for the account (auth.md A2, A6.4). The question that offers the key says this, so its yes is the consent; the
+new key must already be saved and read back before the test.
 
 **Rollback, bssh server.** Send `KeyRemove` on the password connection. The server removes the line only while it
 is still tagged `bssh-new:`. If that connection is gone, the line stays as a working key and the password
 stays open until the key is first used: say so.
 
-**Rollback, other servers.** On failure, offer to remove the line just added: only the line with that exact
-`bssh:<user>@<client>:<random>` comment, writing through the existing file (not renaming over it) after a fresh backup, then
-compare. If removal fails, show the backup path. The new vault item is kept unless the user chooses to
-delete it. If the connection drops mid-way, the next run finds the key already present and continues.
+**Rollback, other servers.** On failure, take the line just added away again, without a question: only if it is still the last line of the file, by cutting the
+file there, so nothing else moves. Otherwise it stays, and bssh says so. A new key is deleted only if it is certain that no server has
+it. If the connection drops mid-way, the next run finds the key already present and continues.
 
 ### 10.6 After the switch
 

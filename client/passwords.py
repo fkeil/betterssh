@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""From a password to a key with real accounts, their passwords, and the real servers: bssh-server and sshd, both as root, in a small virtual
+machine of server/tests/machine.py. client/passwords.py [PATTERN ...]. It takes the programs that
+test.sh leaves in out/, needs what machine.py needs, and runs for a minute."""
+import concurrent.futures, os, pty, re, select, shutil, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SSHD = "/usr/sbin/sshd"
+PASSWORD = "correct horse 7"  # Of accounts that live for a minute.
+PEOPLE = ["me", "anna", "ben", "carl", "dora", "frank", "gina", "hugo"]
+ASKS = "from now on? (yes/no/never) [no] "
+
+
+def outside():
+    sys.path.insert(0, HERE + "/../server/tests")
+    sys.dont_write_bytecode = True
+    import machine
+    kernel = next((k for k in machine.KERNELS if k and os.access(k, os.R_OK)), None)
+    if not kernel or not shutil.which("qemu-system-x86_64") or not os.path.exists("/usr/bin/busybox"):
+        sys.exit("skip  passwords: no kernel that can be read (BSSH_TEST_KERNEL), qemu-system-x86_64 or busybox")
+    with tempfile.TemporaryDirectory(prefix="bssh-passwords.") as t:
+        for name, program in (("server", "server-for-client"), ("bssh-for-server", "bssh"), ("nativedrive", "drive-for-client")):
+            os.symlink(f"{HERE}/../out/{program}", f"{t}/{name}")
+        root = t + "/root"
+        os.mkdir(root)
+        machine.pack(root, t + "/server")
+        machine.copy(SSHD, root)
+        for d in ("/usr/lib/openssh", "/usr/libexec/openssh", "/usr/lib/ssh"):
+            for f in ("sshd-session", "sshd-auth"):
+                if os.path.exists(f"{d}/{f}"):
+                    machine.copy(f"{d}/{f}", root)
+        for shell in ("zsh", "fish"):
+            if shutil.which(shell):
+                machine.copy(shutil.which(shell), root)
+        shutil.copy(__file__, root + "/test/passwords.py")
+        init = machine.INIT.replace("sys.argv = ['whole.py', '/usr/sbin/bssh-server'] + '$parts'.split(); import whole; whole.main()", "sys.argv = ['passwords.py', '$parts']; import passwords; passwords.inside()")
+        assert init != machine.INIT
+        with open(root + "/init", "w") as f:
+            f.write(init)
+        with open(t + "/image", "wb") as out:
+            names = subprocess.run(["find", ".", "-print0"], cwd=root, capture_output=True, check=True).stdout
+            subprocess.run(["cpio", "-o", "-0", "-H", "newc", "-R", "0:0", "--quiet"], input=names, stdout=out, cwd=root, check=True)
+        # A machine for each at the same time, because they are slow without /dev/kvm.
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            good = list(pool.map(lambda part: machine.boot(kernel, t + "/image", part), sys.argv[1:] or ["our_server", "sshd_and_bash", "sshd_and_other", "others_may", "disk"]))
+        sys.exit(0 if all(good) else 1)
+
+
+# --- in the machine ---
+
+
+def write(path, text, mode=0o644):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+def accounts():
+    crypted = subprocess.run(["openssl", "passwd", "-6", PASSWORD], capture_output=True, text=True).stdout.strip()
+    today = int(time.time()) // 86400
+    shells = {"carl": "/usr/bin/zsh", "dora": "/usr/bin/fish"}
+    shell = lambda name: shells[name] if os.path.exists(shells.get(name, "")) else "/bin/ash" if name in shells else "/bin/bash"
+    write("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nbssh:x:900:900::/nonexistent:/bin/false\nsshd:x:901:901::/run/sshd:/bin/false\n" + "".join(f"{n}:x:{1000 + i}:{1000 + i}::/home/{n}:{shell(n)}\n" for i, n in enumerate(PEOPLE)))
+    write("/etc/group", "root:x:0:\nbssh:x:900:\nsshd:x:901:\ntty:x:5:\nshadow:x:42:\n" + "".join(f"{n}:x:{1000 + i}:\n" for i, n in enumerate(PEOPLE)))
+    write("/etc/shadow", f"root:!:{today}::::::\nbssh:!:{today}::::::\nsshd:!:{today}::::::\n" + "".join(f"{n}:{crypted}:{today}:0:99999:7:::\n" for n in PEOPLE), 0o600)
+    write("/etc/hosts", "127.0.0.1 localhost web1 web2\n")
+    write("/etc/nsswitch.conf", "passwd: files\ngroup: files\nshadow: files\nhosts: files\n")
+    write("/etc/shells", "/bin/bash\n/bin/ash\n" + "".join(s + "\n" for s in shells.values()))
+    write("/etc/profile", "PS1='$ '\n")
+    rules = "auth required pam_unix.so\naccount required pam_unix.so\npassword required pam_deny.so\nsession required pam_permit.so\n"
+    write("/etc/pam.d/bssh", rules)
+    write("/etc/pam.d/sshd", rules)
+    for i, n in enumerate(PEOPLE):
+        os.makedirs("/home/" + n, exist_ok=True)
+        os.chown("/home/" + n, 1000 + i, 1000 + i)
+        os.chmod("/home/" + n, 0o700)
+
+
+def servers():
+    os.makedirs("/run/sshd", exist_ok=True)
+    os.makedirs("/etc/ssh", exist_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/etc/ssh/host"], check=True)
+    write("/etc/ssh/ours", "Port 2201\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nPerSourcePenalties no\n")
+    write("/etc/ssh/theirs", "Port 2202\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nUsePAM yes\nPasswordAuthentication yes\nStrictModes yes\nPerSourcePenalties no\nPidFile none\n")
+    env = {"PATH": os.environ["PATH"]}
+    for argv in (["/usr/sbin/bssh-server", "-f", "/etc/ssh/ours"], [SSHD, "-D", "-e", "-f", "/etc/ssh/theirs"]):
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=open(f"/var/log/{os.path.basename(argv[0])}", "ab"), stderr=subprocess.STDOUT, env=env)
+    os.makedirs("/home/me/.ssh", mode=0o700)
+    public = open("/etc/ssh/host.pub").read()
+    write("/home/me/.ssh/known_hosts", "".join(f"[{h}]:{p} {public}" for h in ("web1", "web2") for p in (2201, 2202)))
+    write("/home/me/.ssh/config", "Host web1\n    Port 2201\nHost web2\n    Port 2202\n")
+    subprocess.run(["chown", "-R", "me:me", "/home/me"], check=True)
+    time.sleep(1)
+
+
+class Bad(Exception):
+    pass
+
+
+def as_me():
+    os.setgroups([])
+    os.setgid(1000)
+    os.setuid(1000)
+    os.environ.clear()
+    os.environ.update(HOME="/home/me", PATH="/usr/bin:/bin", TERM="xterm", USER="me", HISTFILE="/dev/null")
+    os.chdir("/home/me")
+
+
+class Terminal:
+    def __init__(self, *args):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            as_me()
+            os.execv("/test/bssh", ["bssh", *args])
+        self.out, self.at = b"", 0
+
+    def expect(self, text, seconds=15):
+        end = time.time() + seconds
+        while (i := self.out.find(text.encode(), self.at)) < 0:
+            if time.time() > end:
+                raise Bad(f"{text!r} did not come:\n{self.out.decode(errors='replace')}")
+            if select.select([self.fd], [], [], 0.1)[0]:
+                try:
+                    self.out += os.read(self.fd, 65536)
+                except OSError:
+                    end = 0
+        self.at = i + len(text.encode())
+        return self
+
+    def send(self, text):
+        os.write(self.fd, text.encode())
+        return self
+
+    def end(self):
+        limit = time.time() + 15
+        while time.time() < limit:
+            if select.select([self.fd], [], [], 0.1)[0]:
+                try:
+                    self.out += os.read(self.fd, 65536)
+                except OSError:
+                    break
+        os.close(self.fd)
+        return os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1]), self.out.decode(errors="replace")
+
+
+def equal(got, want, what=""):
+    if got != want:
+        raise Bad(f"{what}: got {got!r}, want {want!r}")
+
+
+def ask(name, host, *steps):
+    t = Terminal(f"{name}@{host}").expect("assword: ").send(PASSWORD + "\r").expect(ASKS).send("yes\r").expect("for none: ").send("\r")
+    for s in steps:
+        t = t.send(s[1:]) if s.startswith(">") else t.expect(s)
+    t.send("exit 5\r")
+    code, out = t.end()
+    return out
+
+
+def command(name, host, *options, password=None):
+    t = Terminal(*options, f"{name}@{host}", "echo in")
+    if password:
+        t.expect("assword: ").send(password + "\r")
+    return t.end()
+
+
+def keys_of(name):
+    f = f"/home/{name}/.ssh/authorized_keys"
+    return open(f).read() if os.path.exists(f) else None
+
+
+def our_server_closes_the_password():
+    ask("anna", "web1", "takes no password for anna any more, only the key in /home/me/.ssh/id_ed25519_anna@web1_2201")
+    time.sleep(0.5)
+    equal(" bssh-key:me@" in keys_of("anna"), True, keys_of("anna"))
+    code, out = command("anna", "web1")
+    equal((code, out), (0, "in\r\n"), "with the key")
+    # What bssh said is true.
+    code, out = command("anna", "web1", "-oPubkeyAuthentication=no", "-oNumberOfPasswordPrompts=1", password=PASSWORD)
+    equal((code, "Permission denied" in out), (255, True), out)
+    # Another account has its password still.
+    equal(command("ben", "web1", password=PASSWORD)[0], 0, "ben")
+
+
+def sshd_and_bash():
+    sshd_goes_on_with_the_password("ben")
+
+
+def sshd_and_other_shells():
+    sshd_goes_on_with_the_password("carl", "dora")
+
+
+def sshd_goes_on_with_the_password(*names):
+    for name in names:
+        ask(name, "web2", "still takes the password as well.")
+        equal(command(name, "web2"), (0, "in\r\n"), f"{name} with the key")
+        equal(command(name, "web2", "-oPubkeyAuthentication=no", password=PASSWORD)[0], 0, f"{name} with the password")
+        equal((len(keys_of(name).splitlines()), os.stat(f"/home/{name}/.ssh/authorized_keys").st_uid), (1, 1000 + PEOPLE.index(name)), name)
+
+
+def others_may_write():
+    os.chmod("/home/frank", 0o777)
+    ask("frank", "web2", "Trying the key", "as long as others may write to /home/frank. Take that right away", ">yes\r", "The key works")
+    equal(oct(os.stat("/home/frank").st_mode & 0o777), "0o755")
+    equal(command("frank", "web2"), (0, "in\r\n"))
+    # Our server says it by itself, and nothing changes.
+    os.chmod("/home/gina", 0o777)
+    ask("gina", "web1", "does not write to /home/gina: it is a link, or others may write to it, too", "The new key was deleted")
+    equal((keys_of("gina"), os.path.exists("/home/me/.ssh/id_ed25519_gina@web1_2201")), (None, False))
+    equal(command("gina", "web1", password=PASSWORD)[0], 0, "the password")
+
+
+def a_full_disk():
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=16k,mode=700,uid=1007,gid=1007", "none", "/home/hugo"], check=True)
+    os.mkdir("/home/hugo/.ssh", 0o700)
+    others = "# mine\n" * 580
+    write("/home/hugo/.ssh/authorized_keys", others, 0o600)
+    subprocess.run(["chown", "-R", "hugo:hugo", "/home/hugo"], check=True)
+    with open("/home/hugo/full", "wb", buffering=0) as f:
+        try:
+            while f.write(b"x" * 4096):
+                pass
+        except OSError:
+            pass
+    for host in ("web1", "web2"):
+        ask("hugo", host, "could not write", "The new key was deleted")
+        equal(keys_of("hugo"), others, host)
+        equal(os.listdir("/home/hugo/.ssh"), ["authorized_keys"], host)
+
+
+def inside():
+    accounts()
+    servers()
+    failed = 0
+    for f in (our_server_closes_the_password, sshd_and_bash, sshd_and_other_shells, others_may_write, a_full_disk):
+        if not re.search(sys.argv[1], f.__name__):
+            continue
+        try:
+            f()
+            print("ok   " + f.__name__.replace("_", " "))
+        except Exception as e:
+            failed += 1
+            print(f"FAIL {f.__name__}: {type(e).__name__} {e}")
+            for log in ("bssh-server", "sshd"):
+                print(open("/var/log/" + log).read()[-1500:])
+    print(f"ok   passwords and keys as root: {failed} failed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    outside()

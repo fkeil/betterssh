@@ -229,6 +229,9 @@ priv fn patience(c: Conn) -> Option<u64> {
     .Some(std.num.min(kex ?? login, login))
 }
 
+/// The login may take longer by this, because the caller has a reason to wait for whoever is at the client.
+pub fn Conn.more_time(mut c: Conn, ms: u64) { c.limits.login_ms += ms }
+
 /// Says goodbye with one of the reasons of RFC 4253 section 11.1 (11: the application ends the connection).
 pub fn Conn.disconnect(mut c: Conn, reason: u32, text: str) needs { crypto.Sys } {
     if c.over is .Some(_) { return }

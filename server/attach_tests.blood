@@ -12,12 +12,12 @@ fn Helper.settle(mut h: Helper, b: u8) -> i32 needs { server.os.Os, crypto.Sys, 
 }
 /// `k` asks for a session, and the checker finds its login as good as ever.
 fn Helper.wants(mut h: Helper, k: u64, its: i32, handle: [u8], force: bool) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false })))
+    h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 })))
 }
 /// As if the checker had said this.
-fn Helper.finds(mut h: Helper, k: u64, m: Option<server.rules.Msg>) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+fn Helper.finds(mut h: Helper, k: u64, move m: Option<server.rules.Msg>) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     server.os.Os.kill(h.lives[k].pid, KILL)
-    h.checked(k, m, server.os.Os.ms())
+    h.checked(k, move m, server.os.Os.ms())
 }
 /// What waits on a channel, and whether a descriptor came with it.
 priv fn next_message(fd: i32) -> (server.rules.Msg, bool) needs { server.os.Os, crypto.Sys } {
@@ -107,7 +107,7 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
         let (t, other) = (h.settle(1), h.settle(2))
         let (a, b) = (h.begin(), h.begin())
         // Nothing has been asked yet. Each of these would end the session that says it.
-        for m in [server.rules.Msg.Welcome { reason: 0 }, .Welcome { reason: 1 }, .NoVisit, .Visit { granted: [], force: true }, .Sessions { serial: 0, entries: [] }] { assert !h.say(0, t, m) }
+        for m in [server.rules.Msg.Welcome { reason: 0 }, .Welcome { reason: 1 }, .NoVisit, .Visit { granted: [], force: true, keys_ms: 0 }, .Sessions { serial: 0, entries: [] }] { assert !h.say(0, t, m) }
         // One that has a session cannot want another.
         assert !h.say(0, t, .Attach { handle: name(2), force: true })
         for wrong in [name(9), Vec<u8>.new(), b"short"] { assert h.wants(2, a, wrong.clone(), true) && why_not(a) == 1 }
@@ -146,8 +146,8 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
 
 test "a login that waited gets to a session only if it would still be let in" {
     provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
-        let line = server.rules.Msg.Allowed { line: b"line", waive_touch: false, need_verified: false, restricted: false, new: false }
-        let other = server.rules.Msg.Allowed { line: b"restrict line", waive_touch: false, need_verified: false, restricted: true, new: false }
+        let line = server.rules.Msg.Allowed { line: b"line", waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }
+        let other = server.rules.Msg.Allowed { line: b"restrict line", waive_touch: false, need_verified: false, restricted: true, new: false, verified: false, counter: 0 }
         let h = empty_helper()?
         let (t, a) = (h.settle(1), h.begin())
         h.lives[1].pass.key = b"key"
@@ -266,7 +266,7 @@ test "through a session's door comes only a connection that asked for it, and af
             assert native.AuthMsg.Success { grant: if how == 2 { native.AuthSuccess { flags: native.LOGIN_PASSWORD, ..granted } } else { granted } }.encode(mut success)
             let .Some((door, inside)) = server.os.pair() else { assert false; return }
             h.forced = .None
-            assert tell_with(helper, .Visit { granted: success, force: true }, [inside])
+            assert tell_with(helper, .Visit { granted: success, force: true, keys_ms: server.rules.ALWAYS }, [inside])
             server.os.Os.close(inside)
             assert x.round(mut s, mut h, 0) && next_word(helper) is .Welcome { reason: 0 } && h.guest is .Some(_)
             match how {

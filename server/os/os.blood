@@ -41,11 +41,19 @@ pub extern service Os {
     fn is_directory(path: [u8]) -> i32 = "bssh_os_is_directory"
     fn is_program(path: [u8]) -> i32 = "bssh_os_is_program"
 
-    priv fn open_keys(path: [u8], home: [u8], uid: u32, make: i32, mut bad: [u32]) -> i32 = "bssh_os_open_keys"
+    priv fn open_keys(path: [u8], home: [u8], uid: u32, use: i32, mut bad: [u32]) -> i32 = "bssh_os_open_keys"
     priv fn add_key(fd: i32, line: [u8], mut span: [u64]) -> i32 = "bssh_os_add_key"
     priv fn cut_keys(fd: i32, from: u64, to: u64) -> i32 = "bssh_os_cut_keys"
     priv fn change_key(fd: i32, at: u64, old: [u8], now: [u8]) -> i32 = "bssh_os_change_key"
     priv fn is_file_at(fd: i32, path: [u8]) -> i32 = "bssh_os_is_file_at"
+
+    priv fn open_store(path: [u8], lock: i32) -> i32 = "bssh_os_open_store"
+    priv fn read_in(dir: i32, name: [u8], mut out: [u8]) -> i64 = "bssh_os_read_in"
+    priv fn write_in(dir: i32, name: [u8], b: [u8]) -> i32 = "bssh_os_write_in"
+    priv fn remove_in(dir: i32, name: [u8]) -> i32 = "bssh_os_remove_in"
+    priv fn names_in(dir: i32, mut out: [u8]) -> i64 = "bssh_os_names_in"
+    priv fn group_names(name: [u8], gid: u32, mut out: [u8]) -> i64 = "bssh_os_group_names"
+    fn is_group(name: [u8]) -> i32 = "bssh_os_is_group"
 
     priv fn pair(mut fds: [i32]) -> i32 = "bssh_os_pair"
     fn send(fd: i32, b: [u8], fds: [i32]) -> i64 = "bssh_os_send"
@@ -176,10 +184,13 @@ pub fn read_file(path: str, most: u64) -> Vec<u8> needs { Os } fails { FileError
 pub enum KeysError { Unsafe(str), Missing, Failed }
 /// An account's key file for changes, which is locked until it is closed. All of it by the rules of auth.md A6.4.
 pub struct KeyFile { pub path: str, priv fd: i32 }
-/// `make`: to add a line, so the file is made if it is missing. Otherwise to change what is there.
-pub fn open_keys(path: str, a: Account, make: bool) -> KeyFile needs { Os } fails { KeysError } {
+/// `Add`: a line, so the file is made if it is missing. `Change`: what is there. `Mark`: only with [[KeyFile.change]], and after a while
+/// without the lock, because whoever may read the file can hold that for ever.
+@derive(Copy, Eq, Show)
+pub enum KeyUse { Add, Change, Mark }
+pub fn open_keys(path: str, a: Account, what: KeyUse) -> KeyFile needs { Os } fails { KeysError } {
     let bad: [u32; 1] = [0]
-    match Os.open_keys(path, a.home, a.uid, if make { 1 } else { 0 }, mut bad) {
+    match Os.open_keys(path, a.home, a.uid, match what { .Add => 1, .Change => 0, .Mark => 2 }, mut bad) {
         -1 => fail KeysError.Unsafe(std.text.from_utf8_lossy(std.bytes.of_str(path)[0..bad[0].to_u64()])),
         -3 => fail KeysError.Missing,
         n if n < 0 => fail KeysError.Failed,
@@ -199,6 +210,42 @@ pub fn KeyFile.cut(f: KeyFile, from: u64, to: u64) -> bool needs { Os } { Os.cut
 pub fn KeyFile.change(f: KeyFile, at: u64, old: [u8], now: [u8]) -> bool needs { Os } { Os.change_key(f.fd, at, old, now) == 1 }
 /// Whether its path still leads to it: an editor may have put a new file there meanwhile.
 pub fn KeyFile.is_there(f: KeyFile) -> bool needs { Os } { Os.is_file_at(f.fd, f.path) == 1 }
+
+/// A directory of small files that nobody but this account may even read. `.Unsafe`: somebody else may, or it is a link.
+@derive(Copy, Eq, Show)
+pub struct Store { priv dir: i32 }
+@derive(Copy, Eq, Show)
+pub enum StoreError { Unsafe, Failed, Missing }
+priv fn store_error(n: i64) -> StoreError { match n { -1 => .Unsafe, -3 => .Missing, _ => .Failed } }
+/// `lock`: nobody else gets it with a lock before it is closed. Whoever writes needs that.
+pub fn open_store(path: str, lock: bool) -> Store needs { Os } fails { StoreError } {
+    let fd = Os.open_store(path, if lock { 1 } else { 0 })
+    if fd < 0 { fail store_error(fd.to_i64()) }
+    Store { dir: fd }
+}
+pub fn Store.close(s: Store) needs { Os } { Os.close(s.dir) }
+/// The caller wipes it, and gets nothing of a file that is as long as `most`.
+pub fn Store.read(s: Store, name: str, most: u64) -> Vec<u8> needs { Os, crypto.Sys } fails { StoreError } {
+    let out = Vec.filled<u8>(most, 0)
+    let n = Os.read_in(s.dir, name, mut out)
+    if n < 0 { crypto.cleanse(mut out); fail store_error(n) }
+    out.truncate(n.to_u64())
+    out
+}
+/// All of it is on the disk afterwards, or the file is as it was. True: it is.
+pub fn Store.write(s: Store, name: str, b: [u8]) -> bool needs { Os } { Os.write_in(s.dir, name, b) == 1 }
+pub fn Store.remove(s: Store, name: str) -> bool needs { Os } { Os.remove_in(s.dir, name) == 1 }
+pub fn Store.names(s: Store) -> Vec<str> needs { Os } {
+    let out = Vec.filled<u8>(1048576, 0)
+    let n = Os.names_in(s.dir, mut out)
+    split_zero(out.view_of()[0..std.num.max(n, 0).to_u64()])
+}
+/// The names of all groups of an account. `.None`: the system cannot say.
+pub fn group_names(a: Account) -> Option<Vec<str>> needs { Os } {
+    let out = Vec.filled<u8>(1048576, 0)
+    let n = Os.group_names(a.name, a.gid, mut out)
+    if n < 0 { .None } else { .Some(split_zero(out.view_of()[0..n.to_u64()])) }
+}
 
 @derive(Copy, Eq, Show)
 pub struct Place { pub address: std.sys.IpAddr, pub port: u16 }

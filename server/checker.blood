@@ -13,7 +13,13 @@ priv fn checker_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, k
             check_key(s, from, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: message.clone(), signature: signature.clone() })
         }
         .Password { user, .. } => check_password_door(s, user),
-        .Again { user, alg, blob, stamp } => check_again(s, from, address, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }, stamp),
+        .Policy { user } => which_dialog(s, user),
+        .Again { user, alg, blob, stamp, attach, bare } => {
+            let o = Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }
+            let again = check_again(s, from, address, o, stamp, bare)
+            // Last, because it may turn this process into the account.
+            if attach && blob.len() == 0 && again is .Allowed { .. } { check_password_door(s, user) } else { again }
+        }
         _ => return 1
     }
     if tell(FIRST, said) { 0 } else { 1 }
@@ -48,17 +54,20 @@ priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg
     if line.len() > 0 { line.push(' ') }
     line.push_bytes(key.to_text())
     if line.len() > server.rules.MAX_LINE { return no("the key's line in $path is too long") }
+    let (verified, counter) = (false, 0u32)
     if o.signature.len() > 0 || o.message.len() > 0 {
         if !server.rules.is_login_request(o.message, o.user, o.alg, o.blob, s.host_keys) { return no("a signature over something else") }
         let proof: Option<keys.Presence> = try key.verify(alg, o.message, o.signature)
         let .Some(p) = proof else { return no("a wrong signature") }
         if !g.accepts(p) { return no("the key's line asks for a touch or a PIN") }
+        verified = p.verified
+        counter = p.counter
     }
-    .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted(), new: g.is_new() }
+    .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted(), new: g.is_new(), verified, counter }
 }
 /// The line that lets this key in from there, and its file. The account's files are read by the account.
 priv fn find_grant(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr) -> Result<(hostfiles.Grant, str), server.rules.Msg> needs { server.os.Os, keys.Files, std.sys.Clock } {
-    let from_there = hostfiles.Login { address: from, host: .None, now: server_time(), allow_environment: s.settings.key_environment }
+    let from_there = login_from(s, from)
     // One file that cannot be used does not stop the next, but it must be in the log: nobody else will tell the user.
     let why = ""
     for path in s.settings.key_files(a.name, a.home, a.uid) {
@@ -74,11 +83,14 @@ priv fn find_grant(s: Shared, a: server.os.Account, key: keys.UserKey, from: std
             .Err(.WrongAddress) => { why = "$path does not let the key in from this address"; continue }
             .Err(.Expired) => { why = "the key in $path has expired"; continue }
         }
-        if a.uid == 0 && s.settings.root_login == .ForcedCommands && g.command is .None { return .Err(no("PermitRootLogin forced-commands-only")) }
+        if !may_enter(s, a, g) { return .Err(no("PermitRootLogin forced-commands-only")) }
         return .Ok((g, path.clone()))
     }
     .Err(no(why))
 }
+priv fn login_from(s: Shared, from: std.sys.IpAddr) -> hostfiles.Login needs { std.sys.Clock } { hostfiles.Login { address: from, host: .None, now: server_time(), allow_environment: s.settings.key_environment } }
+/// What the settings say about root's keys.
+priv fn may_enter(s: Shared, a: server.os.Account, g: hostfiles.Grant) -> bool { a.uid != 0 || s.settings.root_login != .ForcedCommands || g.command is .Some(_) }
 priv fn server_time() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
 
 /// Whether the account may log in with a password at all (auth.md A2).
@@ -105,13 +117,14 @@ priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { se
             }
         }
     }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }
 }
 
 /// Whether a session may go on on another connection (protocol.md 8.3 item 4). For a password this does not ask whether the
-/// account has a key by now: that key most likely came from this session.
-priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, stamp: [u8]) -> server.rules.Msg needs { server.os.Os, server.os.Pam, crypto.Sys, keys.Files, std.sys.Clock } {
+/// account has a key by now: that key most likely came from this session. To attach to another session is something else.
+priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, stamp: [u8], bare: bool) -> server.rules.Msg needs { server.os.Os, server.os.Pam, crypto.Sys, keys.Files, std.sys.Clock } {
     let a = match usable(s, o.user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
+    if bare && needs_factor(s, a, o.blob.len() > 0) { return no("it needs a second factor by now") }
     if s.settings.use_pam {
         let t = server.os.Transaction { service: s.settings.pam_service.clone(), user: o.user.clone(), from: address.clone() }
         // Nobody can be asked here, so a password that has expired since counts as a no.
@@ -127,5 +140,5 @@ priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, sta
     // The system may not say; then this part is left out.
     let now = stamp_of(o.user)
     if stamp.len() > 0 && now.len() > 0 && !std.bytes.eq(stamp, now) { return no("the password has changed") }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }
 }

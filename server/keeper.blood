@@ -12,6 +12,7 @@ priv const UNSAFE_PATH: u8 = 4
 priv const WRITE_FAILED: u8 = 5
 priv const BAD_PROOF: u8 = 7
 priv const UNSUPPORTED: u8 = 8
+priv const NEED_FRESH: u8 = 9
 
 /// How often one connection may ask (protocol.md 11.3), and how long the file may take.
 priv const CHANGES: u32 = 4
@@ -19,15 +20,17 @@ priv const KEEPING: u64 = 15000
 
 // In the session.
 
-/// A connection over which keys may change: its session id, and how often that was asked.
+/// A connection over which keys may change: its session id, how often that was asked, and until when it may be: a second factor is
+/// not good for that for long (auth.md A13).
 @derive(Copy)
-struct Desk { session: [u8; 40], asked: u32 = 0 }
+struct Desk { session: [u8; 40], asked: u32 = 0, until: u64 }
 /// The process at work, for the connection with this number.
 struct Keeper { fd: i32, pid: i32, until: u64, serial: u32, adds: bool, blob: Vec<u8> }
 
 /// Only over the connection of the login itself, not after a resume.
-fn desk_of(granted: native.AuthSuccess, session: [u8; 40]) -> Option<Desk> {
-    if granted.flags & native.LOGIN_MAY_REGISTER != 0 { .Some(Desk { session }) } else { .None }
+fn desk_of(granted: native.AuthSuccess, session: [u8; 40], keys_ms: u32) -> Option<Desk> needs { server.os.Os } {
+    let until = if keys_ms == server.rules.ALWAYS { 0xffff_ffff_ffff_ffff } else { server.os.Os.ms() + keys_ms.to_u64() }
+    if granted.flags & native.LOGIN_MAY_REGISTER != 0 { .Some(Desk { session, until }) } else { .None }
 }
 /// The client waits for an answer, and until then sends nothing that needs one of these.
 fn Stay.is_keeping(h: Stay) -> bool { if h.keeper is .Some(k) { k.serial == h.serial } else { false } }
@@ -39,6 +42,7 @@ fn Session.change_keys(x: Session, mut h: Stay, m: native.SessionMsg, now: u64) 
     h.desk = .Some(Desk { asked: desk.asked + 1, ..desk })
     let (blob, comment, adds): (Vec<u8>, str, bool) = match m {
         .KeyRegister { sig_alg, pubkey, comment, signature, .. } => {
+            if now >= desk.until { return .Some(NEED_FRESH) }
             if check_proof(desk.session, x.u.account.name, sig_alg, pubkey, signature) is .Some(no) { return .Some(no) }
             (pubkey.to_vec(), std.text.from_utf8_lossy(comment), true)
         }
@@ -89,7 +93,7 @@ fn Stay.hear_keeper(mut h: Stay, mut c: Channels, now: u64) needs { server.os.Os
     let b = std.bytes.of_str(text)
     let short = b[0..std.num.min(b.len(), 255)]
     let answer: native.SessionMsg = if adds { .KeyRegisterReply { status, text: short } } else { .KeyRemoveReply { status, text: short } }
-    if !c.s.reply(now, answer) { c.s.end(now, .ProtocolError) }
+    c.answer(now, answer)
 }
 
 /// The process, and the channel to it. `settings`: as every process gets them.
@@ -123,17 +127,29 @@ priv fn keeper_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
 priv const TRIES: u32 = 3
 
 /// What the account's files say about the key now, read as at a login.
-/// [[NOTHING_TO_DO]] for a line that is as good as a new one, [[RESTRICTED_KEY]] for any other.
+/// [[NOTHING_TO_DO]] for a line that is as good as a new one, [[RESTRICTED_KEY]] for any other. Each file is read once: with a second
+/// look, a line that comes in between would be one that lets nobody in.
 priv fn standing(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr) -> Option<u8> needs { server.os.Os, keys.Files, std.sys.Clock } {
-    if find_grant(s, a, key, from) is .Ok(x) { return .Some(if x.0.is_unrestricted() { NOTHING_TO_DO } else { RESTRICTED_KEY }) }
-    // A line that does not let it in now, or that nobody understands, is one all the same.
+    let from_there = login_from(s, from)
     let words = key.to_text()
     let base64 = std.text.split(words, " ")[1].clone()
+    let found: Option<u8> = .None
     for path in s.settings.key_files(a.name, a.home, a.uid) {
-        let .Ok(text) = try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) else { continue }
-        for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(line, "#") && std.text.contains(line, base64) { return .Some(RESTRICTED_KEY) } }
+        let trusted = try keys.read_trusted_file(path, a.home, a.uid, hostfiles.MAX_AUTHORIZED_KEYS)
+        // Somebody has put another file there while that one was looked at.
+        for _ in 0u32..TRIES { if trusted is .Err(.Io) { trusted = try keys.read_trusted_file(path, a.home, a.uid, hostfiles.MAX_AUTHORIZED_KEYS) } }
+        if trusted is .Ok(text) {
+            if (try hostfiles.authorize(text, key, from_there)) is .Ok(g) { if may_enter(s, a, g) { return .Some(if g.is_unrestricted() { NOTHING_TO_DO } else { RESTRICTED_KEY }) } }
+        }
+        // A line that does not let it in now, or that nobody understands, is one all the same.
+        let text: Vec<u8> = match trusted {
+            .Ok(t) => t.clone(),
+            .Err(.Io) => [],
+            .Err(_) => match try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) { .Ok(t) => t.clone(), .Err(_) => [] },
+        }
+        for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(std.text.trim_start(line), "#") && std.text.contains(line, base64) { found = .Some(RESTRICTED_KEY) } }
     }
-    .None
+    found
 }
 priv fn failed(e: server.os.KeysError, path: str) -> (u8, str) { match e { .Unsafe(what) => (UNSAFE_PATH, what.clone()), _ => (WRITE_FAILED, path.clone()) } }
 
@@ -146,7 +162,7 @@ priv fn add_key(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sy
     // Before a file is made for nothing.
     if standing(s, a, key, from) is .Some(status) { return (status, "") }
     for _ in 0u32..TRIES {
-        let f = match try server.os.open_keys(path, a, true) { .Ok(f) => f, .Err(e) => return failed(e, path) }
+        let f = match try server.os.open_keys(path, a, .Add) { .Ok(f) => f, .Err(e) => return failed(e, path) }
         defer f.close()
         // Once more, because now nobody else can add it meanwhile.
         if standing(s, a, key, from) is .Some(status) { return (status, "") }
@@ -163,7 +179,7 @@ priv fn add_key(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sy
 priv fn with_new_lines(path: str, a: server.os.Account, key: keys.UserKey, what: server.rules.KeyWork) -> Result<u64, (u8, str)> needs { server.os.Os, std.sys.Clock } {
     let n: u64 = 0
     for _ in 0u32..TRIES {
-        let f = match try server.os.open_keys(path, a, false) { .Ok(f) => f, .Err(.Missing) => return .Ok(n), .Err(e) => return .Err(failed(e, path)) }
+        let f = match try server.os.open_keys(path, a, if what == .Prove { .Mark } else { .Change }) { .Ok(f) => f, .Err(.Missing) => return .Ok(n), .Err(e) => return .Err(failed(e, path)) }
         defer f.close()
         let .Some(text) = f.read(hostfiles.MAX_AUTHORIZED_KEYS) else { return .Err((WRITE_FAILED, path.clone())) }
         let lines = hostfiles.new_lines(text, key)
@@ -182,14 +198,25 @@ priv fn remove_key(s: Shared, a: server.os.Account, key: keys.UserKey) -> (u8, s
     if files.len() == 0 { return (NOTHING_TO_DO, "") }
     match with_new_lines(files[0], a, key, .Remove) { .Ok(0) => (NOTHING_TO_DO, ""), .Ok(_) => (DONE, ""), .Err((_, why)) => (WRITE_FAILED, why.clone()) }
 }
+/// What a line becomes on its way to a comment of the same length, each written after the one before has reached the disk. First only
+/// the `#`: of a longer change a crash may leave any part, and without its mark the line would be a key like any other.
+priv fn as_comment(line: [u8]) -> Vec<Vec<u8>> {
+    let first = line.to_vec()
+    first[0] = '#'
+    let blank = Vec.filled<u8>(line.len(), ' ')
+    blank[0] = '#'
+    [first, blank]
+}
 /// The last line goes. In the place of any other comes a comment of the same length: nothing behind it may move, because whoever
 /// writes there without the lock would be lost.
 priv fn take_out(f: server.os.KeyFile, text: [u8], line: hostfiles.NewLine) -> bool needs { server.os.Os } {
     if line.next == text.len() { if f.cut(line.start, line.next) { return true } }
-    let old = text[line.start..line.end]
-    let blank = Vec.filled<u8>(old.len(), ' ')
-    blank[0] = '#'
-    f.change(line.start, old, blank)
+    let old: Vec<u8> = text[line.start..line.end].to_vec()
+    for now in as_comment(old) {
+        if !f.change(line.start, old, now) { return false }
+        old = now.clone()
+    }
+    true
 }
 /// After the first login with the key: from now on it closes the account to passwords (auth.md A6.4).
 priv fn prove_key(s: Shared, a: server.os.Account, key: keys.UserKey) -> (u8, str) needs { server.os.Os, std.sys.Clock } {

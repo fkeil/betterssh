@@ -121,8 +121,8 @@ test "a key file: made if it is missing, one line more, and nothing else changes
         let me = account_of(Os.uid()).get()?
         me.home = home.clone()
         let path = "$home/.ssh/authorized_keys"
-        assert (try open_keys(path, me, false)) is .Err(.Missing) && sh("ls -A $home") == ""
-        let f = open_keys(path, me, true)?
+        assert (try open_keys(path, me, .Change)) is .Err(.Missing) && sh("ls -A $home") == ""
+        let f = open_keys(path, me, .Add)?
         assert sh("stat -c %a $home/.ssh $path") == "700\n600"
         assert f.add("one\n") == .Some((0, 4)) && f.add("two\n") == .Some((4, 8)) && f.is_there()
         assert holds(f, "one\ntwo\n") && f.read(7) is .None
@@ -131,10 +131,10 @@ test "a key file: made if it is missing, one line more, and nothing else changes
         f.close()
         // A last line without its end gets one. What is odd stays.
         assert sh("printf '\\000\\377 odd\\r\\nno end' >$path") == ""
-        let f = open_keys(path, me, true)?
+        let f = open_keys(path, me, .Add)?
         assert f.add("three\n") == .Some((14, 21))
         f.close()
-        let f = open_keys(path, me, false)?
+        let f = open_keys(path, me, .Change)?
         assert holds(f, b"\x00\xff odd\r\nno end\nthree\n")
         assert f.change(15, "three", "THREE") && !f.change(15, "three", "again") && !f.change(15, "THREE", "four") && !f.change(18, "EE\n!", "1234")
         assert holds(f, b"\x00\xff odd\r\nno end\nTHREE\n")
@@ -161,13 +161,56 @@ test "a key file that somebody else could change, or that a link leads to, stays
         ] {
             assert sh("cd $home; mkdir -p .ssh; chmod 700 .ssh; echo real >real; chmod 600 real; $make") == ""
             let before = sh(all)
-            for how in [true, false] {
+            for how in [KeyUse.Add, .Change, .Mark] {
                 let got = try open_keys("$home/$path", me, how)
                 assert got is .Err(.Unsafe(what)) && what == "$home$wrong"
             }
             assert sh(all) == before && sh("cd $home; $undo") == ""
         }
         // Outside the home nothing is made.
-        assert (try open_keys("/not/there/keys", me, true)) is .Err(.Missing) && (try open_keys("/dev/null", me, false)) is .Err(_)
+        assert (try open_keys("/not/there/keys", me, .Add)) is .Err(.Missing) && (try open_keys("/dev/null", me, .Change)) is .Err(_)
+    }
+}
+
+priv fn reads(s: Store, name: str) -> Result<Vec<u8>, StoreError> needs { Os, crypto.Sys } { try s.read(name, 100) }
+
+test "the store: a file is replaced as a whole or not at all, and nothing that others could see or change is taken" {
+    provide { Os, crypto.Sys } {
+        let d = sh("mktemp -d")
+        defer sh("rm -rf $d")
+        assert (try open_store("$d/none", true)) == .Err(.Missing)
+        let _ = sh("mkdir -m 700 $d/s && ln -s s $d/link && mkdir -m 750 $d/open && touch $d/file")
+        for (name, e) in [("link", StoreError.Unsafe), ("open", .Unsafe), ("file", .Unsafe)] { assert (try open_store("$d/$name", false)) == .Err(e) }
+        let s = open_store("$d/s", true)?
+        assert reads(s, "1000") == .Err(.Missing) && s.write("1000", "one") && reads(s, "1000") == .Ok(b"one".to_vec())
+        // As after a crash in the middle of it.
+        let _ = sh("echo half > $d/s/.new")
+        assert s.write("1000", "another") && reads(s, "1000") == .Ok(b"another".to_vec()) && s.write("1001", "x")
+        assert sh("cd $d/s; ls -A; stat -c %a 1000") == "1000\n1001\n600"
+        let names = s.names()
+        names.sort()
+        assert names == ["1000", "1001"]
+        // A file with a longer content is none of ours.
+        assert s.write("1001", Vec.filled<u8>(99, 'x')) && reads(s, "1001") is .Ok(_) && s.write("1001", Vec.filled<u8>(100, 'x')) && reads(s, "1001") == .Err(.Failed)
+        let _ = sh("cd $d/s; chmod 640 1001; ln -s 1000 1002; mkfifo -m 600 1003; mkdir -m 700 1004")
+        for name in ["1001", "1002", "1003", "1004"] { assert reads(s, name) == .Err(.Unsafe) }
+        assert s.remove("1000") && s.remove("1000") && reads(s, "1000") == .Err(.Missing)
+        // While one has the lock, another one waits; without a lock it does not have to.
+        let other = open_store("$d/s", false)?
+        other.close()
+        let _ = sh("chmod 500 $d/s")
+        if Os.uid() != 0 { assert !s.write("1000", "x") }
+        let _ = sh("chmod 700 $d/s")
+        assert sh("flock -n $d/s true || echo locked") == "locked"
+        s.close()
+        assert sh("flock -n $d/s true || echo locked") == ""
+    }
+}
+test "the names of an account's groups" {
+    provide { Os } {
+        let .Some(a) = account_of(Os.uid()) else { assert false; return }
+        let all = group_names(a) ?? []
+        assert all == [x.clone() for x in std.text.split(sh("id -Gn ${a.name}"), " ")]
+        assert Os.is_group(all[0]) == 1 && Os.is_group("no-such-group") == 0 && Os.is_group("") == 0
     }
 }

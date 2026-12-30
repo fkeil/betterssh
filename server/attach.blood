@@ -20,7 +20,12 @@ priv const THINKING: u64 = 5000
 priv const MOST_LISTED: u64 = 32
 
 /// What let a connection in: a key and its line, hashed, or a password, and then `stamp` changes with it. `granted` is the AuthSuccess.
-struct Pass { key: Vec<u8>, alg: str, line: [u8; 32], restricted: bool, stamp: Vec<u8>, granted: Vec<u8>, address: str, port: u32 }
+struct Pass { key: Vec<u8>, alg: str, line: [u8; 32], restricted: bool, stamp: Vec<u8>, granted: Vec<u8>, address: str, port: u32
+    /// The second factor that it has shown, when, and how long that is good for changes.
+    factor: server.rules.Factor = .None
+    at: u64 = 0
+    fresh: u64 = 0
+}
 
 /// Somebody who wants to attach to a session.
 struct Visit {
@@ -79,7 +84,8 @@ fn Helper.on_about(mut h: Helper, k: u64, handle: [u8], terminals: u8, size: (u1
 
 /// The login behind `k`, which has no session of its own yet, asks for one. Every no that says which sessions there are is the same.
 fn Helper.on_attach(mut h: Helper, k: u64, handle: [u8], force: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    if h.lives[k].listed || h.lives[k].asks { return false }
+    if h.lives[k].listed || h.lives[k].asks || h.lives[k].child >= 0 || h.lives[k].pass.factor == .Ticket { return false }
+    if h.lives[k].pass.is_too_old(h.s.settings, now) { return h.keep_out(k, handle, NOT_FOUND, "its login is older than MfaMaxAge") }
     if h.wanted(k, handle) is .None { return h.keep_out(k, handle, NOT_FOUND, "there is none for this login") }
     if !h.lives[k].may_move(now) { return h.keep_out(k, handle, TOO_OFTEN, "too many tries") }
     h.lives[k].moves.push(now)
@@ -108,7 +114,7 @@ fn Helper.may_attach(mut h: Helper, k: u64, m: Option<server.rules.Msg>, handle:
     }
     let .Some((its, door)) = server.os.pair() else { return h.keep_out(k, handle, NOT_FOUND, "no channel") }
     let pass = h.lives[k].pass.clone()
-    let sent = tell_with(h.lives[t].steady, .Visit { granted: pass.granted.clone(), force }, [its])
+    let sent = tell_with(h.lives[t].steady, .Visit { granted: pass.granted.clone(), force, keys_ms: pass.keys_ms(now) }, [its])
     server.os.Os.close(its)
     if !sent { server.os.Os.close(door); return h.keep_out(k, handle, NOT_FOUND, SILENT) }
     h.lives[t].visit = .Some(Visit { from: h.lives[k].held.id, pass, door, until: now + THINKING })
@@ -181,6 +187,9 @@ fn Helper.move_in(mut h: Helper, k: u64, id: [u8; 16]) -> bool needs { server.os
     h.lives[k].port = v.pass.port
     log("Attached to session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.lives[k].at()} bssh$out")
     h.lives[k].pass = v.pass
+    h.lives[k].news = 0
+    h.lives[k].papers.forget_seed()
+    h.lives[k].papers = Papers {}
     h.lives[k].current = if taken { .None } else { .Some(id) }
     h.lives[k].held.alone = .None
     h.lives[k].ending = false

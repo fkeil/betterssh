@@ -2,10 +2,14 @@
 nothing else has, so that its processes can be found afterwards. Without root the account is that of whoever runs the test, so
 the server gets an empty home for it (HomeDirectory), and nothing starts before that has been seen to work. Everything it
 writes is in one directory, which goes at the end, also after a failure and at a SIGTERM; with KEEP=1 it stays."""
-import atexit, concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback
 
 OPTIONS = ["-F", "none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
 ME = pwd.getpwuid(os.getuid()).pw_name
+
+# A thread that computes makes every system call of the others wait this long for its turn, and looking for the processes of a
+# server takes thousands: 2 s with the usual 5 ms, which is too late for what lives for 3 s.
+sys.setswitchinterval(0.0001)
 
 REAL_HOME = os.path.expanduser("~")
 if os.getuid() != 0:
@@ -67,7 +71,8 @@ def reserved():
     return s, s.getsockname()[1]
 
 
-def eventually(f, seconds=5):
+def eventually(f, seconds=20):
+    """For events that must come. How soon depends on how busy the machine is, so the time is only there to end a test that fails."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if f():
@@ -77,6 +82,9 @@ def eventually(f, seconds=5):
 
 
 class Server:
+    # A shell has been seen to get the test's home. What comes after that may change the settings, but not this one.
+    seen = False
+
     def __init__(self, exe, settings="", base=None, client="ssh"):
         self.client = client
         self.dir = tempfile.mkdtemp(prefix="bssh-test.", dir=base)
@@ -124,12 +132,15 @@ class Server:
         if not eventually(lambda: "listening" in self.log() or self.process.poll() is not None, 20) or self.process.poll() is not None:
             print(self.log())
             sys.exit("the server does not start")
-        if os.getuid() != 0:
+        if os.getuid() != 0 and not self.seen:
             # Not a login shell yet, and its own start files are the test's.
             r = self.ssh("echo $HOME $HISTFILE", key="first")
             if r[1].decode() != self.home + "\n":
                 self.stop()
                 sys.exit("a shell of this test would see the real home: %r" % (r,))
+            self.seen = True
+            # Its processes end in their own time, too, and must not be taken for those of the test.
+            eventually(lambda: set(self.processes().values()) <= {"listener", "=sign", "=help", "=reserve"}, 20)
         # Its processes start in their own time.
         self.at_rest = None
         while self.at_rest is None or not self.is_at_rest():
@@ -220,7 +231,8 @@ def all_at_once(functions, workers=8):
                 said.append(r.result())
             except Exception as e:
                 said.append(None)
-                check("%s raised %s: %s" % (getattr(f, "__name__", f), type(e).__name__, e), False)
+                where = [(os.path.basename(x.filename), x.lineno) for x in traceback.extract_tb(e.__traceback__)]
+                check("%s raised %s: %s" % (getattr(f, "__name__", f), type(e).__name__, e), False, where)
     return said
 
 

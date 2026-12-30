@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """A net process that lies. This script takes the place of the listener and of net processes, and tells the real helper, signer and
 session whatever it likes. `liar.py PROGRAM`, as an ordinary user."""
-import base64, fcntl, hashlib, os, random, re, resource, signal, socket, struct, subprocess, sys, time
+import base64, ctypes, fcntl, hashlib, os, random, re, resource, signal, socket, struct, subprocess, sys, time
 from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
- READY, REFUSED, START, SIGNED, BECOME, FIND, FOUND, RANDOM, FIRST_SSH2, FIRST_NATIVE, STEP, LEFT, ALONE, NO_ROOM, GIVE_WAY, AGAIN) = range(1, 35)
+ READY, REFUSED, START, SIGNED, BECOME, FIND, FOUND, RANDOM, FIRST_SSH2, FIRST_NATIVE, STEP, LEFT, ALONE, NO_ROOM, GIVE_WAY, AGAIN, LIST, SESSIONS, ABOUT, ATTACH,
+ VISIT, WELCOME, NO_VISIT, KEY_ORDER, KEY_RESULT, KEY_NEWS, POLICY, DIALOGUE, ASK_CODE, MORE, MORE_TIME, FACTOR, FACTOR_ORDER, FACTOR_RESULT) = range(1, 53)
 LOGGED_IN, FAILED, NO_TRY, TOO_LATE = range(4)
 
 
@@ -189,10 +190,10 @@ def step(kind, content, version=1):
     return message(STEP, s(parcel(kind, content, version)))
 
 
-def question(ids=1, size=0, share=32, group=0x1D):
-    """A net process's question whether a session goes on: a hello that offers sessions nobody has."""
+def question(ids=1, size=0, share=32, group=0x1D, id=None):
+    """A net process's question whether a session goes on: a hello that offers sessions, which nobody has unless `id` says one."""
     banner = b"SSH-2.0-bssh_0.1 native=1\r\n"
-    hello = frame(b"\x01BSSH" + bytes(100 + size) + b"".join(os.urandom(16) + u(1) for _ in range(ids)) + os.urandom(32 * ids))
+    hello = frame(b"\x01BSSH" + bytes(100 + size) + b"".join((id or os.urandom(16)) + u(1) for _ in range(ids)) + os.urandom(32 * ids))
     return struct.pack(">HHBB", 1, group, ids, len(banner)) + banner + struct.pack(">H", len(hello)) + hello + bytes(share)
 
 
@@ -473,8 +474,8 @@ def dialogs(r):
 
 def hostile_messages(r):
     return {
-        "yes": WOULD_DO, "ready": message(READY, s("")), "allowed": message(ALLOWED, s(r.x.key), b"\0\0\0"), "ended": message(ENDED, u(1), b"\0"), "a client": message(CLIENT, u(99), s("127.0.0.1"), u(1)),
-        "a login": message(LOGIN, s(ME), s("127.0.0.1"), s(""), s(""), s(""), b"\0", u(9999), s("")), "start": message(START, s(ME), *[s("")] * 5), "answers to nothing": message(ANSWERS, lists([b"x"])),
+        "yes": WOULD_DO, "ready": message(READY, s(""), b"\0", s("")), "allowed": message(ALLOWED, s(r.x.key), bytes(9)), "ended": message(ENDED, u(1), b"\0"), "a client": message(CLIENT, u(99), s("127.0.0.1"), u(1)),
+        "a login": message(LOGIN, s(ME), s("127.0.0.1"), s(""), s(""), s(""), b"\0", u(9999), s(""), bytes(4), s("")), "start": message(START, *[s("")] * 5, u(0)), "answers to nothing": message(ANSWERS, lists([b"x"])),
         "a parcel": message(PARCEL, u(100)), "a password, although there are none": message(PASSWORD, s(ME), s("x")), "a dialog": message(DIALOG, s(ME)), "a kind that is none": b"\xff", "a name with a line end": r.key(user="a\nb"),
         "a very long name": r.key(user="a" * 300), "too much": bytes([KEY]) + bytes(120000), "a list without end": bytes([ANSWERS]) + u(0xffffffff),
     }
@@ -501,6 +502,123 @@ def noise(r):
         if n % 10 == 9 and r.ended(l) is None:
             return check("the helper after noise", False, n)
     check("the helper after noise", r.helper_process.poll() is None)
+
+
+def again_and_again(r):
+    """Every message twice, after every other, and then the end, before the helper has answered anything."""
+    def signed(l):
+        m = r.request(l.session)
+        return r.key(m, r.sign(m))
+
+    states = {"nothing": lambda l: [], "a key": lambda l: [r.key()], "a login": lambda l: [signed(l)], "a wrong login": lambda l: [r.key(r.request(l.session))], "a question": lambda l: [step(3, question())]}
+    words = {"a key": r.key(), "a question": step(3, question()), "that it has left": message(LEFT), "a dialog": message(DIALOG, s(ME)), "a password": message(PASSWORD, s(ME), s("x")), "more time": message(MORE_TIME), "answers": message(ANSWERS, lists([b"x"]))}
+
+    def one(before, word):
+        l = r.link(None if before == "a question" else "ssh2")
+        for m in [*states[before](l), words[word], words[word]]:
+            try:
+                tell(l.net, m)
+            except OSError:
+                break
+        l.net.close()
+        l.signer.close()
+        r.ended(l)
+        l.client.close()
+
+    for before in states:
+        for word in words:
+            one(before, word)
+    check("each message twice, after each other one, leaves nothing behind", eventually(lambda: r.descriptors() == r.rest and not children(r.helper_process.pid)), (r.rest, r.descriptors()))
+
+
+def lying_session(r, user):
+    """This script in the place of a session, whose channel to the helper it takes. Only root can do that to a process of the server."""
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def session():
+        l = r.link("native")
+        m = r.request(l.session, user=user, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+        yes = l.ask(r.key(m, r.sign(m), user=user))
+        check("a login whose session lies", yes and yes[0] == YES, yes)
+
+        def find():
+            for p in [p for p in os.listdir("/proc") if p.isdigit()]:
+                try:
+                    if b"=session" in open("/proc/%s/cmdline" % p, "rb").read().split(b"\0") and p not in taken:
+                        return int(p)
+                except OSError:
+                    pass
+        check("its process", eventually(find))
+        pid = find()
+        taken.add(str(pid))
+        # Its descriptors are the net process of its login, the connection, the login process, and the helper.
+        fd = libc.syscall(438, os.pidfd_open(pid), 6, 0)
+        check("its channel", fd >= 0, ctypes.get_errno())
+        l.net.close()
+        return socket.socket(fileno=fd), l
+
+    def about(b, terminals):
+        return message(ABOUT, s(bytes([b]) * 16), bytes([terminals]), u(80), u(24))
+
+    def factor(what, text=""):
+        return message(FACTOR, u(1), bytes([what]), s(text))
+
+    words = {
+        "an id": lambda b: step(10, bytes([b]) * 16), "a no": lambda b: step(4, b"\0\0"), "a yes": lambda b: step(4, b"\2\0"), "a list": lambda b: message(LIST, u(1)), "its name": lambda b: about(b, 1),
+        "an attach": lambda b: message(ATTACH, s(b"\x63" * 16), b"\1"), "a welcome": lambda b: message(WELCOME, b"\0"), "another welcome": lambda b: message(WELCOME, b"\1"), "that nobody came": lambda b: message(NO_VISIT),
+        "status": lambda b: factor(0), "start": lambda b: factor(1), "confirm": lambda b: factor(2, "123456"), "remove": lambda b: factor(3, "123456"), "that it is alone": lambda b: message(ALONE, b"\1"),
+        "a key": lambda b: message(KEY_NEWS, s(b"key"), b"\1"),
+    }
+    taken = set()
+    target, l = session()
+    links = [l]
+    for m in (about(99, 0), step(10, b"\x63" * 16)):
+        tell(target, m)
+    check("one that others may want", hear(target) == step(11, b"\0"))
+    tell(target, about(99, 1))
+    def listed(mine, b):
+        for m in (about(b, 0), step(10, bytes([b]) * 16), about(b, 1)):
+            tell(mine, m)
+        check("a session", hear(mine) == step(11, b"\0"))
+
+    def asked(mine, b):
+        listed(mine, b)
+        other = r.link(None)
+        tell(other.net, step(3, question(id=bytes([b]) * 16)))
+        check("is asked about a connection", (hear(mine) or b"")[:1] == bytes([STEP]))
+        others.append(other)
+
+    def moving(mine, b):
+        asked(mine, b)
+        tell(mine, step(4, b"\2\0"))
+        check("and gets it", hear(mine) == step(5, b"\0"))
+
+    def attaching(mine, b):
+        for m in (about(b, 0), message(ATTACH, s(b"\x63" * 16), b"\1")):
+            tell(mine, m)
+
+    states, others = [listed, asked, moving, attaching], []
+    b = 0
+    for before in states:
+        for word in words:
+            b += 1
+            mine, l = session()
+            before(mine, b)
+            # With another id than its own, as after a resume.
+            m = words[word](b + 100 if word == "an id" else b)
+            for m in (m, m):
+                try:
+                    tell(mine, m)
+                except OSError:
+                    break
+            mine.close()
+            for x in (l.signer, l.client, *[x for o in others for x in (o.net, o.signer, o.client)]):
+                x.close()
+            others.clear()
+    check("the session that others wanted is still there", (tell(target, message(LIST, u(7))), eventually(lambda: (hear(target, 1) or b"\0")[:5] == message(SESSIONS, u(7))))[1])
+    for x in (target, links[0].signer, links[0].client):
+        x.close()
+    check("a session that says everything twice, at any time, leaves nothing behind", eventually(lambda: r.descriptors() == r.rest and not children(r.helper_process.pid)), (r.rest, r.descriptors()))
 
 
 def sessions(r):
@@ -538,7 +656,7 @@ def resumes(r):
         "that is empty": step(3, b""), "of another version": step(3, question(), 2), "that ends early": message(STEP, s(parcel(3, question())[:-1])), "with a byte too many": message(STEP, s(parcel(3, question()) + b"x")),
         "without an offer": step(3, question(0)), "with three offers": step(3, question(3)), "with a share of another size": step(3, question(share=33)), "in a group that is none": step(3, question(group=9)), "that is too long": step(3, question(size=4000)),
         **{"that is parcel %d" % k: step(k, question()[:n]) for k, n in ((1, 226), (2, 256), (4, 2), (5, 1), (6, 2), (7, 83), (8, 130), (9, 58), (10, 16), (11, 1), (12, 1), (13, 1))},
-        "that is a session's": message(ALONE), "that is the helper's": message(NO_ROOM), "that says who gives way": message(GIVE_WAY), "that is a checker's": message(AGAIN, s(ME), s(""), s(""), s("")),
+        "that is a session's": message(ALONE), "that is the helper's": message(NO_ROOM), "that says who gives way": message(GIVE_WAY), "that is a checker's": message(AGAIN, s(ME), s(""), s(""), s(""), b"\0\0"),
     }.items():
         l = r.link(None)
         check("the helper ends a connection with a question " + name, l.ask(m) == b"" and l.is_closed() and r.ended(l) == NO_TRY)
@@ -708,7 +826,7 @@ def deaf(exe):
 
 def main():
     r = Roles(sys.argv[1])
-    for f in (first_signatures, rsa_signer, signer, helper, noise, sessions, resumes, reserve, native_sessions):
+    for f in (first_signatures, rsa_signer, signer, helper, again_and_again, noise, sessions, resumes, reserve, native_sessions):
         f(r)
     check("no descriptor and no process is left behind", eventually(lambda: r.descriptors() == r.rest and not children(r.helper_process.pid)), (r.rest, r.descriptors()))
     lines = open(r.x.dir + "/log", errors="replace").read()

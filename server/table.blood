@@ -11,7 +11,7 @@ priv const MOVES: u64 = 10
 priv const MOVES_IN: u64 = 10000
 
 /// What the process that checks a login again is asked for. An attach waits for it, too, see `server/attach.blood`.
-priv enum Job { Resume, Attach { handle: Vec<u8>, force: bool } }
+priv enum Job { None, Resume { id: [u8; 16], from: (str, u32) }, Attach { handle: Vec<u8>, force: bool }, Factor { serial: u32, what: server.rules.FactorWork } }
 
 struct Life {
     held: server.rules.Held
@@ -34,7 +34,7 @@ struct Life {
     /// Where its client is, or was last.
     address: str = ""
     port: u32 = 0
-    /// How often its client has changed the account's keys, as far as the log has it.
+    /// How often its client has changed the account's keys since the login, as far as the log has it.
     news: u32 = 0
     /// Somebody wants to attach to it. `asks`: it waits for the answer of another session itself. `refused`: how often that was a no.
     visit: Option<Visit> = .None
@@ -46,14 +46,15 @@ struct Life {
     coming: Option<(str, u32)> = .None
     /// When it last got connections, or asked for another session.
     moves: Vec<u64> = []
-    /// The id it will have after a resume, and the process that checks for that or for something else whether its login still counts.
-    next: [u8; 16] = [0u8; 16]
-    job: Job = .Resume
+    /// The process that checks for a resume or for something else whether its login still counts.
+    job: Job = .None
     pid: i32 = 0
     child: i32 = -1
     child_until: u64 = 0
     /// It has been told to end.
     ending: bool = false
+    /// For changes of the second factor, see `server/enrol.blood`.
+    papers: Papers = Papers {}
 }
 
 /// A poll takes 8192 descriptors: two for each connection and each session, and three more.
@@ -62,6 +63,9 @@ priv const WATCHED: u64 = 4094
 priv fn lives_for(files: u64, startups: u32) -> u64 {
     std.num.clamp(files.saturating_sub((OTHERS + EACH * startups).to_u64()) / 2, 1, WATCHED - PLACES - startups.to_u64())
 }
+fn Life.is_at_factor(v: Life) -> bool { v.child >= 0 && v.job is .Factor { .. } }
+/// It has asked for something, and says nothing before it has the answer.
+fn Life.has_to_wait(v: Life) -> bool { v.child >= 0 && (v.job is .Factor { .. } | .Resume { .. }) }
 /// Whether this process can watch one more connection.
 fn Helper.can_watch(h: Helper) -> bool { h.links.len() + h.lives.len() < WATCHED }
 
@@ -91,8 +95,8 @@ fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
     let l = h.links[i]
     let key: Vec<u8> = if l.method == "publickey" { l.blob.clone() } else { [] }
     let held = server.rules.Held { id: h.last, user: l.user.clone(), key: key.clone(), restricted: l.restricted, alone: .None }
-    let pass = Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted, address: l.address.clone(), port: l.port }
-    h.lives.push(Life { held, steady: l.steady, line: l.line, pass, since: now, address: l.address.clone(), port: l.port })
+    let pass = Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted, address: l.address.clone(), port: l.port, factor: l.factor, at: now, fresh: if l.factor == .Code { now + FRESH.to_u64() } else { 0 } }
+    h.lives.push(Life { held, steady: l.steady, line: l.line, pass, papers: Papers { ticket: l.ticket.clone() }, since: now, address: l.address.clone(), port: l.port })
     h.links[i].steady = -1
 }
 /// The session is over, or can no longer be believed. In that case it goes on on the connection it has, as without a helper.
@@ -107,6 +111,7 @@ fn Helper.bury(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.
     h.lives[k].child = -1
     h.lives[k].pid = 0
     h.lives[k].listed = false
+    h.lives[k].papers.forget_seed()
     let id = h.lives[k].held.id
     // Its askers hear that there is no such session.
     for i in 0u64..h.links.len() {
@@ -219,7 +224,7 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
     let .Some(box) = opened(.Verdict, parcel) else { return false }
     defer box.close()
     let .Some(verdict) = native.Verdict.unpack(box.content() ?? "") else { return false }
-    let link = h.links.find_index { l => l.id == id && l.step == .Asked }
+    let link = h.links.find_index { l => l.id == id }
     let .Some(i) = link else {
         // The client is gone meanwhile. Nothing changes for the session.
         h.lives[k].asking = .None
@@ -227,6 +232,8 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
         if good { h.next_turn(k, now) }
         return good
     }
+    // One answer is enough.
+    if h.links[i].step != .Asked { return false }
     match verdict {
         .Unknown => {
             let source = h.links[i].source.clone()
@@ -244,6 +251,16 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
             let .Some(ask) = native.ResumeAsk.unpack(asked.content() ?? "") else { return false }
             let .Some(current) = h.lives[k].current else { return false }
             if !verdict.is_about(ask, current) { return false }
+            if h.lives[k].pass.is_too_old(h.s.settings, now) {
+                // The terminals stay, and a new login can attach to them (auth.md A13).
+                log("resume of session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.links[i].address} port ${h.links[i].port} declined: its login is older than MfaMaxAge")
+                h.lives[k].asking = .None
+                h.lives[k].current = .None
+                if !h.decline(i) { h.drop(i) }
+                if !tell_parcel(h.lives[k].steady, native.Decision.TooOld.pack()) { return false }
+                h.next_turn(k, now)
+                return true
+            }
             if h.lives[k].pass.key.len() == 0 { return h.go_on(i, k, now) }
             // Whether the key's line is still the same, seen from the new address.
             let what: server.rules.Msg = .Key { user: h.lives[k].held.user.clone(), alg: h.lives[k].pass.alg.clone(), blob: h.lives[k].pass.key.clone(), message: [], signature: [] }
@@ -307,6 +324,8 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
     let none: [i32; 0] = []
     if h.lives[k].steady < 0 { return true }
     if h.lives[k].child >= 0 {
+        // Its end, or a word that it does not have now.
+        if by.other && h.lives[k].has_to_wait() { return false }
         // The session waits for this, so it has nothing to say.
         if by.child {
             match move hear(h.lives[k].child, mut none) { .Msg(m) => return h.checked(k, .Some(m), now), .Nothing => {}, .Gone => return h.checked(k, .None, now) }
@@ -330,21 +349,21 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
         .Msg(.Attach { handle, force }) => h.on_attach(k, handle, force, now),
         .Msg(.Welcome { reason }) => h.on_welcome(k, reason),
         .Msg(.NoVisit) => h.on_no_visit(k),
+        .Msg(.Factor { serial, what, text }) => { let good = h.on_factor(k, serial, what, text, now); wipe(.Factor { serial, what, text }); good }
         .Msg(.KeyNews { blob, added }) => { h.on_key_news(k, blob, added); true }
         _ => false,
     }
 }
 priv const NEW_ID_PARCEL: u8 = 10
 
-/// What the session says that its client has done. Nothing depends on it, and the log stays short.
+/// What the session says that its client has done. Nothing depends on it, and the log has no more of it than one login can do.
 fn Helper.on_key_news(mut h: Helper, k: u64, blob: [u8], added: bool) needs { crypto.Sys, std.sys.Stdio } {
-    if h.lives[k].news >= MOST_NEWS { return }
+    if h.lives[k].news >= CHANGES { return }
     h.lives[k].news += 1
     let v = h.lives[k]
     // Its fingerprint, without a look at what it is.
     log("Key SHA256:${std.enc.base64_str(hash_of(blob), .StandardNoPad)} ${if added { "registered" } else { "taken back" }} for ${v.held.user} from ${v.at()}")
 }
-priv const MOST_NEWS: u32 = 20
 
 /// The sessions that count.
 fn Helper.held(h: Helper) -> Vec<server.rules.Held> { [v.held.clone() for v in h.lives if v.listed && !v.ending] }
@@ -368,13 +387,19 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
     let .Some(box) = opened(.NewId, parcel) else { return false }
     defer box.close()
     let .Some(id) = native.unpack_id(box.content() ?? "") else { return false }
+    // The login is only good for setting up a second factor.
+    if h.lives[k].pass.factor == .Ticket { return false }
     if !h.lives[k].listed {
         if h.is_taken(id) { return tell_parcel(h.lives[k].steady, native.Recheck.IdTaken.pack()) }
         let all = h.held()
         match server.rules.room_for(all, h.lives[k].held.user, h.lives[k].held.key, h.lives[k].held.restricted) {
             .Yes => {}
             .After(old) => h.give_way(old),
-            .No => { log("${h.lives[k].held.user} has too many sessions"); return tell(h.lives[k].steady, .NoRoom) }
+            .No => {
+                h.lives[k].refused += 1
+                if h.lives[k].refused <= REFUSALS { log("${h.lives[k].held.user} has too many sessions") }
+                return tell(h.lives[k].steady, .NoRoom)
+            }
         }
         h.lives[k].listed = true
         // If it was to make room, it has a session now, and that counts.
@@ -386,15 +411,16 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
     }
     if h.lives[k].visit is .Some(v) { if v.answered { return h.move_in(k, id) } }
     // Only after a connection was let through to it, and once for each.
-    let .Some(from) = h.lives[k].coming else { return false }
-    if !h.check_again(k, .Resume, from.0.clone(), now + CHECK_MS) { return false }
-    h.lives[k].next = id
-    true
+    let .Some(from) = std.mem.replace(mut h.lives[k].coming, .None) else { return false }
+    let address = from.0.clone()
+    h.check_again(k, .Resume { id, from: move from }, address, now + CHECK_MS)
 }
-/// Whether the login that has session `k` would still be let in, from this address.
+/// Whether the login that has session `k` would still be let in, from this address. False if that cannot be found out now, or if
+/// somebody is at work for this session already, whose channel and number must not be lost.
 fn Helper.check_again(mut h: Helper, k: u64, move job: Job, address: str, until: u64) -> bool needs { server.os.Os, crypto.Sys } {
     let v = h.lives[k]
-    let what: server.rules.Msg = .Again { user: v.held.user.clone(), alg: v.pass.alg.clone(), blob: v.pass.key.clone(), stamp: v.pass.stamp.clone() }
+    if v.child >= 0 { return false }
+    let what: server.rules.Msg = .Again { user: v.held.user.clone(), alg: v.pass.alg.clone(), blob: v.pass.key.clone(), stamp: v.pass.stamp.clone(), attach: job is .Attach { .. }, bare: job is .Attach { .. } && v.pass.factor == .None }
     let packed = what.pack()
     let .Some((mine, its)) = server.os.pair() else { return false }
     let asked = tell(mine, .Request { address: address.clone(), what: packed })
@@ -408,23 +434,23 @@ fn Helper.check_again(mut h: Helper, k: u64, move job: Job, address: str, until:
     true
 }
 /// Its answer. `.None`: the check itself has failed, or took too long.
-fn Helper.checked(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+fn Helper.checked(mut h: Helper, k: u64, move m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     server.os.Os.close(h.lives[k].child)
     h.lives[k].child = -1
     h.lives[k].pid = 0
-    match std.mem.replace(mut h.lives[k].job, .Resume) {
-        .Resume => h.recheck(k, m, now),
+    match std.mem.replace(mut h.lives[k].job, .None) {
+        .None => false,
+        .Resume { id, from } => h.recheck(k, m, id, from, now),
         .Attach { handle, force } => h.may_attach(k, m, handle, force, now),
+        .Factor { serial, what } => h.factor_done(k, move m, serial, what, now),
     }
 }
 /// The last checks of a resume are done (protocol.md 8.3 item 4). Only now the table changes, together with the answer.
-fn Helper.recheck(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    let from = (h.lives[k].coming ?? ("", 0)).clone()
-    h.lives[k].coming = .None
+fn Helper.recheck(mut h: Helper, k: u64, m: Option<server.rules.Msg>, id: [u8; 16], from: (str, u32), now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let name = short(h.lives[k].handle)
     let who = "${h.lives[k].held.user} from ${from.0} port ${from.1}"
     let said: native.Recheck = match m {
-        .Some(.Allowed { .. }) => if h.is_taken(h.lives[k].next) { .IdTaken } else { .Allowed },
+        .Some(.Allowed { .. }) => if h.is_taken(id) { .IdTaken } else { .Allowed },
         .Some(.Denied { why, .. }) => { log("Session $name of $who ends: $why"); .Revoked }
         // The check itself has failed, which says nothing about the account. This answer leaves the session where it is, and the
         // client tries again.
@@ -434,7 +460,11 @@ fn Helper.recheck(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) 
         log("Resumed session $name of $who bssh")
         h.lives[k].address = from.0.clone()
         h.lives[k].port = from.1
-        h.lives[k].current = .Some(h.lives[k].next)
+        h.lives[k].current = .Some(id)
+        // Changes of keys and of the second factor need another login (auth.md A13).
+        h.lives[k].pass.fresh = 0
+        h.lives[k].papers.forget_seed()
+        h.lives[k].papers = Papers {}
         h.lives[k].held.alone = .None
         h.lives[k].ending = false
     }

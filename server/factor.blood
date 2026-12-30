@@ -1,0 +1,298 @@
+/// The second factor (auth.md A7 to A10): whether a login needs one, and whether what was typed is one. Only processes that are root
+/// see the store: the login process, which lets nobody in without this; the checker, before it becomes the account; and a process of
+/// its own for whatever a client wants to change later. The helper knows no seed but that of an app that is being set up.
+namespace server
+
+/// One account's part of the store. Between opening it with a lock and closing it nobody else changes anything.
+struct Shelf { store: server.os.Store, path: str, name: str, f: server.rules.Factors }
+
+/// Or why not, for the log. Whoever gets that must not take it for "no second factor".
+priv fn open_shelf(s: Shared, uid: u32, lock: bool) -> Result<Shelf, str> needs { server.os.Os, crypto.Sys } {
+    let dir = s.settings.mfa_store.clone()
+    let store = match try server.os.open_store(dir, lock) { .Ok(x) => x, .Err(e) => return .Err(trouble(e, dir)) }
+    let path = "$dir/$uid"
+    // An empty file is a damaged one.
+    let f: Option<server.rules.Factors> = match try read_factors(store, "$uid") {
+        .Ok(x) => x,
+        .Err(.Missing) => .Some(server.rules.no_factors()),
+        .Err(e) => { store.close(); return .Err(trouble(e, path)) }
+    }
+    let .Some(f) = f else { store.close(); return .Err("$path is damaged") }
+    .Ok(Shelf { store, path, name: "$uid", f })
+}
+priv fn read_factors(store: server.os.Store, name: str) -> Option<server.rules.Factors> needs { server.os.Os, crypto.Sys } fails { server.os.StoreError } {
+    let raw = store.read(name, server.rules.MAX_FACTORS)?
+    let f = server.rules.Factors.read(raw)
+    crypto.cleanse(mut raw)
+    f
+}
+priv fn trouble(e: server.os.StoreError, path: str) -> str {
+    match e { .Missing => "there is no $path", .Unsafe => "$path is a link, belongs to somebody else, or others may read it", .Failed => "$path cannot be read" }
+}
+fn Shelf.close(mut x: Shelf) needs { server.os.Os, crypto.Sys } { x.f.wipe(); x.store.close() }
+/// False: the file is what it was, and nobody may hear of what has changed.
+fn Shelf.save(x: Shelf) -> bool needs { server.os.Os, crypto.Sys } {
+    if x.f.is_empty() { return x.store.remove(x.name) }
+    let b = x.f.write()
+    let good = x.store.write(x.name, b)
+    crypto.cleanse(mut b)
+    good
+}
+priv fn seconds_now() -> u64 needs { std.sys.Clock } { std.num.max(server_time(), 0).to_u64() }
+
+/// What the settings say about an account.
+priv fn mfa_rule(s: Shared, a: server.os.Account) -> Result<server.rules.MfaRule, str> needs { server.os.Os } {
+    let groups: Vec<str> = []
+    if s.settings.mfa.any({ x => x.0 is .Group(_) }) || s.settings.mfa_after.any({ x => x.0 is .Group(_) }) {
+        let .Some(all) = server.os.group_names(a) else { return .Err("the groups of ${a.name} are not known") }
+        groups = all
+    }
+    .Ok(s.settings.mfa_of(a.name, groups))
+}
+/// Which dialog there is for a name with a password. That depends on nothing else, so it says nothing about the password (A9.1).
+priv fn which_dialog(s: Shared, user: str) -> server.rules.Msg needs { server.os.Os, crypto.Sys, std.sys.Clock } {
+    let .Some(a) = account(s, user) else { return .Dialogue { code: s.settings.mfa_of(user, []).mfa == .Required, offer: false, known: false } }
+    let closed: server.rules.Msg = .Dialogue { code: true, offer: false, known: true }
+    let .Ok(rule) = mfa_rule(s, a) else { return closed }
+    if rule.mfa == .Off { return .Dialogue { code: false, offer: false, known: true } }
+    let .Ok(x) = open_shelf(s, a.uid, false) else { return closed }
+    defer x.close()
+    .Dialogue { code: rule.mfa == .Required || x.f.is_enrolled(), offer: x.f.has_ticket(seconds_now()), known: true }
+}
+/// Whether a login that has shown no second factor would have to by now.
+priv fn needs_factor(s: Shared, a: server.os.Account, by_key: bool) -> bool needs { server.os.Os, crypto.Sys } {
+    if !s.settings.uses_mfa() { return false }
+    let .Ok(rule) = mfa_rule(s, a) else { return true }
+    if rule.mfa == .Off || (by_key && rule.after == .Password) { return false }
+    let .Ok(x) = open_shelf(s, a.uid, false) else { return true }
+    defer x.close()
+    rule.mfa == .Required || x.f.is_enrolled()
+}
+
+// At the login, in the login process: the first factor is proven.
+
+/// What the login has shown, and what the ticket is known by if it was one.
+struct Proof { factor: server.rules.Factor, mark: Vec<u8> }
+
+/// For how long after a login its code counts for changes (auth.md A13).
+priv const FRESH: u32 = 600000
+
+priv const SET_UP_FIRST: str = "A second factor must be set up for this account. Ask the administrator for an enrolment code.\n"
+priv const BY_TICKET: str = "A second factor can be set up for this account with an enrolment code of the administrator.\n"
+priv const CODE_LABEL: str = "Verification code: "
+/// The reasons of protocol.md 5.1 that are about this. After a password there is only 0, whatever was wrong (auth.md A9.1).
+priv const TRY_LATER: u8 = 1
+priv const NOT_SET_UP: u8 = 4
+
+/// The one place that decides on the second factor of a login. Whatever a net process or the helper believed before, nobody
+/// gets past this without what the account needs now.
+fn Order.second_factor(o: Order, s: Shared, a: server.os.Account, code: [u8], net: i32) -> Result<Proof, Refusal> needs { server.os.Os, crypto.Sys, std.sys.Clock, std.sys.Stdio } {
+    let nothing = Proof { factor: .None, mark: [] }
+    if !s.settings.uses_mfa() { return .Ok(nothing) }
+    let rule = match mfa_rule(s, a) { .Ok(r) => r, .Err(why) => return .Err(shut(why)) }
+    if rule.mfa == .Off { return .Ok(nothing) }
+    if o.key && o.verified && s.settings.mfa_sk_verified { return .Ok(Proof { factor: .Key, mark: [] }) }
+    if o.key && rule.after == .Password { return .Ok(nothing) }
+    let now: Result<Shelf, str> = open_shelf(s, a.uid, false)
+    let (enrolled, ticket) = match now { .Ok(x) => (x.f.is_enrolled(), x.f.has_ticket(seconds_now()) && !o.restricted), .Err(why) => return .Err(shut(why)) }
+    if now is .Ok(x) { x.close() }
+    // With bssh's own protocol a client says by itself that it has a ticket, after the login.
+    let offer = !enrolled && rule.mfa == .Available
+    if offer && (!ticket || o.native) { return .Ok(nothing) }
+    if !enrolled && !ticket && o.key { return .Err(Refusal { text: SET_UP_FIRST, why: "no second factor is set up", reason: NOT_SET_UP }) }
+
+    let typed = code.to_vec()
+    if o.key {
+        let text = if enrolled { "" } else if offer { "${BY_TICKET}Without one just press Enter.\n" } else { BY_TICKET }
+        let .Some(t) = o.ask_code(net, text) else { return .Err(Refusal { text: "", why: "no answer to the question for a code" }) }
+        typed = t
+    }
+    defer crypto.cleanse(mut typed)
+    if typed.len() == 0 { return if offer { .Ok(nothing) } else { .Err(Refusal { text: "", why: "no code was given", reason: if o.key && !enrolled { NOT_SET_UP } else { 0 }, again: true }) } }
+    o.judge(s, a, typed, enrolled)
+}
+/// The store cannot be used, so nobody gets in who may need a second factor. `Mfa off` for an account opens it again.
+priv fn shut(why: str) -> Refusal { Refusal { text: "", why: "the second factor cannot be checked: $why" } }
+
+priv fn Order.judge(o: Order, s: Shared, a: server.os.Account, typed: [u8], enrolled: bool) -> Result<Proof, Refusal> needs { server.os.Os, crypto.Sys, std.sys.Clock, std.sys.Stdio } {
+    let x = match open_shelf(s, a.uid, true) { .Ok(x) => x, .Err(why) => return .Err(shut(why)) }
+    defer x.close()
+    let now = seconds_now()
+    let said = x.f.judge(server.rules.miss_name(o.blob), typed, !o.restricted, now)
+    // First the file, then the answer: a code is used, and a wrong one counts, whatever becomes of this process.
+    if said != .Locked && !x.save() { return .Err(shut("${x.path} cannot be written")) }
+    let first = if o.key { "this key" } else { "the password" }
+    if said is .Recovery(n) { log("${o.user} has used a recovery code, $n are left") }
+    if said is .WrongAndLocked(minutes) { log("the second factor of ${o.user} is locked after $first for $minutes minutes: too many wrong codes") }
+    if said.is_good() { return .Ok(if said == .Ticket { Proof { factor: .Ticket, mark: x.f.ticket_mark(now) } } else { Proof { factor: .Code, mark: [] } }) }
+    let why = match said { .Used => "a code that was used before, or an older one", .Locked => "the second factor is locked", _ => "a wrong code" }
+    if !o.key { return .Err(Refusal { text: "", why }) }
+    let locked = said is .Locked | .WrongAndLocked(_)
+    .Err(Refusal { text: if locked { "Too many wrong codes. Try again later.\n" } else { "" }, why, reason: if locked { TRY_LATER } else if enrolled { 0 } else { NOT_SET_UP }, again: !locked })
+}
+
+/// Asks whoever is at the client, whose key was right.
+priv fn Order.ask_code(o: Order, net: i32, text: str) -> Option<Vec<u8>> needs { server.os.Os, crypto.Sys } {
+    // With SSH-2 it is the client that begins a dialog, once it knows that its key was right and not enough (RFC 4252 section 5.1).
+    if !o.native && !o.asked {
+        if !tell(net, .More) { return .None }
+        let .Some(.Dialog { user }) = wait_for(net, o.until) else { return .None }
+        if user != o.user { return .None }
+    }
+    ask_with(net, std.bytes.of_str(text), CODE_LABEL, o.until)
+}
+/// One question and its answer. The caller wipes both.
+priv fn ask_with(net: i32, text: [u8], label: str, until: u64) -> Option<Vec<u8>> needs { server.os.Os, crypto.Sys } {
+    // A client of SSH-2 may drop a dialog and begin it again, which its engine counts as a try.
+    for _ in 0u32..8 {
+        let m: server.rules.Msg = .AskCode { text: text.to_vec(), label: label.clone() }
+        let sent = tell(net, m)
+        wipe(move m)
+        if !sent { return .None }
+        match move wait_for(net, until) {
+            .Some(.Answers { all }) => {
+                let a = move all
+                let typed: Option<Vec<u8>> = if a.len() == 1 { .Some(a[0].clone()) } else { .None }
+                wipe_all(mut a)
+                return typed
+            }
+            .Some(.Dialog { .. }) => {}
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// The AuthSuccess of a login that may only set up its second factor.
+priv fn enrol_only(granted: [u8]) -> Vec<u8> { with_flags(granted, native.LOGIN_ENROL_ONLY, 0) }
+priv fn with_flags(granted: [u8], more: u8, less: u8) -> Vec<u8> {
+    let b: Vec<u8> = []
+    if native.AuthMsg.decode(granted) is .Some(.Success { grant }) { let _ = native.AuthMsg.Success { grant: native.AuthSuccess { flags: (grant.flags | more) & (0xff ^ less), ..grant } }.encode(mut b) }
+    b
+}
+
+/// How long it may take to set up an app, and how often its first code may be wrong.
+priv const SETTING_UP: u32 = 600000
+priv const FIRST_CODES: u32 = 5
+
+/// For a client of SSH-2, whose login showed a ticket: sets up an app in the same dialog (auth.md A9.3). After this the login goes on.
+fn Order.set_up(o: Order, s: Shared, a: server.os.Account, mark: [u8], helper: i32, net: i32) -> Result<Proof, Refusal> needs { server.os.Os, crypto.Sys, std.sys.Clock, std.sys.Stdio } {
+    let until = server.os.Os.ms() + SETTING_UP.to_u64()
+    if !tell(helper, .MoreTime) || !tell(net, .MoreTime) { return .Err(Refusal { text: "", why: "the client is gone" }) }
+    let .Some(seed) = server.rules.new_seed() else { return .Err(shut("no random numbers")) }
+    let address = server.rules.seed_address(seed, "${o.user}@${host_name()}", host_name())
+    let text = Vec.with_capacity<u8>(2048)
+    text.push_bytes("Add this to your authenticator app or password manager:\n\n    ")
+    text.push_bytes(address)
+    text.push_bytes("\n\nThe part after secret= can also be typed in by hand.\n")
+    defer { crypto.cleanse(mut seed); crypto.cleanse(mut address); crypto.cleanse(mut text) }
+    for n in 0u32..FIRST_CODES {
+        if n == 1 { text.push_bytes("\nThat code was wrong. The clocks of the app and of this server must agree.\n") }
+        let .Some(typed) = ask_with(net, text, "The first code that it shows: ", until) else { break }
+        defer crypto.cleanse(mut typed)
+        let done = o.confirm(s, a, mark, seed, typed)
+        let all: Option<Vec<Vec<u8>>> = match move done { .Ok(c) => c, .Err(r) => return .Err(r) }
+        let .Some(codes) = move all else { continue }
+        defer server.rules.wipe_codes(mut codes)
+        let last = Vec.with_capacity<u8>(1024)
+        defer crypto.cleanse(mut last)
+        last.push_bytes("That was right. Without the app each of these recovery codes lets you in once. They are not shown again:\n\n")
+        for c in codes { let g = server.rules.in_groups(c); last.push_bytes("    "); last.push_bytes(g); last.push('\n'); crypto.cleanse(mut g) }
+        last.push('\n')
+        let .Some(_) = ask_with(net, last, "Press Enter when you have them in a safe place: ", until) else { return .Err(Refusal { text: "", why: "the second factor is set up, but the client is gone" }) }
+        return .Ok(Proof { factor: .Code, mark: [] })
+    }
+    .Err(Refusal { text: "The second factor was not set up. The enrolment code can still be used.\n", why: "the second factor was not set up" })
+}
+/// The first code of the new app. `.None`: it is wrong. Afterwards nobody has to wait for this process any more.
+priv fn Order.confirm(o: Order, s: Shared, a: server.os.Account, mark: [u8], seed: [u8], typed: [u8]) -> Result<Option<Vec<Vec<u8>>>, Refusal> needs { server.os.Os, crypto.Sys, std.sys.Clock, std.sys.Stdio } {
+    let x = match open_shelf(s, a.uid, true) { .Ok(x) => x, .Err(why) => return .Err(shut(why)) }
+    defer x.close()
+    let now = seconds_now()
+    if !x.f.has_mark(mark, now) { return .Err(Refusal { text: "The enrolment code has been used or has expired.\n", why: "the enrolment code has been used or has expired" }) }
+    let got = x.f.enrol(seed, typed, now)
+    if got is .None { return .Ok(.None) }
+    if !x.save() { return .Err(shut("${x.path} cannot be written")) }
+    log("Second factor of ${o.user} set up from ${o.address}")
+    .Ok(move got)
+}
+priv fn host_name() -> str needs { server.os.Os } {
+    let b: Option<Vec<u8>> = try server.os.read_file("/proc/sys/kernel/hostname", 256)
+    let name = std.text.from_utf8_lossy(b ?? []).trim().clone()
+    if name.len() == 0 { "bssh" } else { name }
+}
+
+// Later, for a client of bssh's own protocol.
+
+/// Of auth.md A10. 0 is [[DONE]].
+priv const FRESH_NEEDED: u8 = 1
+priv const BAD_TICKET: u8 = 2
+priv const BAD_CODE: u8 = 3
+priv const NOT_BY_POLICY: u8 = 4
+priv const LATER: u8 = 5
+
+/// Does one thing for the helper and ends. Its descriptors: the helper, the settings.
+priv fn factor_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } {
+    let _ = crypto.harden()
+    let .Some(s) = read_shared(FIRST + 1) else { return 1 }
+    let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    let said = change_factor(s, m)
+    wipe(move m)
+    let sent = tell(FIRST, said)
+    wipe(move said)
+    if sent { 0 } else { 1 }
+}
+priv fn factor_answer(status: u8) -> server.rules.Msg { .FactorResult { serial: 0, status, policy: 0, enrolled: false, left: 0, fresh: false, ticket: [], all: [] } }
+
+priv fn bytes_of(s: str) -> Vec<u8> { let b: Vec<u8> = []; b.push_bytes(s); b }
+
+priv fn change_factor(s: Shared, m: server.rules.Msg) -> server.rules.Msg needs { server.os.Os, crypto.Sys, std.sys.Clock } {
+    let .FactorOrder { what, user, text, seed, ticket, fresh } = m else { return factor_answer(LATER) }
+    let .Some(a) = account(s, user) else { return factor_answer(LATER) }
+    let .Ok(rule) = mfa_rule(s, a) else { return factor_answer(LATER) }
+    if rule.mfa == .Off { return factor_answer(if what == .Status { DONE } else { NOT_BY_POLICY }) }
+    let .Ok(x) = open_shelf(s, a.uid, what == .Confirm || what == .Remove || what == .NewCodes) else { return factor_answer(LATER) }
+    defer x.close()
+    let now = seconds_now()
+    match what {
+        .Status => .FactorResult { serial: 0, status: DONE, policy: if rule.mfa == .Required { 2 } else { 1 }, enrolled: x.f.is_enrolled(), left: x.f.codes_left().to_u8(), fresh, ticket: [], all: [] },
+        .Start => {
+            let mark = ticket.clone()
+            // The first one takes a ticket, also after a FIDO key or whatever else there may be: nothing that is in the account's own hands
+            // tells its owner from a thief (A7.3).
+            if text.len() > 0 {
+                if !x.f.judge("ticket", text, true, now).is_good() || text.len() < server.rules.TICKET_LEN { return factor_answer(BAD_TICKET) }
+                mark = x.f.ticket_mark(now)
+            } else if mark.len() > 0 {
+                if !x.f.has_mark(mark, now) { return factor_answer(BAD_TICKET) }
+            } else if !x.f.is_enrolled() { return factor_answer(BAD_TICKET) } else if !fresh { return factor_answer(FRESH_NEEDED) }
+            let .Some(new) = server.rules.new_seed() else { return factor_answer(LATER) }
+            let host = host_name()
+            .FactorResult { serial: 0, status: DONE, policy: 0, enrolled: false, left: 0, fresh, ticket: mark, all: [new, bytes_of("$user@$host"), bytes_of(host)] }
+        }
+        .Confirm => {
+            if seed.len() != server.rules.SEED_LEN || !(if ticket.len() > 0 { x.f.has_mark(ticket, now) } else { fresh && x.f.is_enrolled() }) { return factor_answer(BAD_TICKET) }
+            let .Some(codes) = x.f.enrol(seed, text, now) else { return factor_answer(BAD_CODE) }
+            given(x, codes)
+        }
+        .Remove => {
+            if rule.mfa == .Required { return factor_answer(NOT_BY_POLICY) }
+            let some = x.f.is_enrolled()
+            if some && !fresh { return factor_answer(FRESH_NEEDED) }
+            x.f.remove()
+            if some && !x.save() { return factor_answer(LATER) }
+            // `enrolled` says here what was.
+            .FactorResult { serial: 0, status: DONE, policy: 0, enrolled: some, left: 0, fresh, ticket: [], all: [] }
+        }
+        .NewCodes => {
+            if !fresh || !x.f.is_enrolled() { return factor_answer(FRESH_NEEDED) }
+            let .Some(codes) = x.f.new_codes() else { return factor_answer(LATER) }
+            given(x, codes)
+        }
+    }
+}
+/// Recovery codes, once the file has them.
+priv fn given(x: Shelf, move codes: Vec<Vec<u8>>) -> server.rules.Msg needs { server.os.Os, crypto.Sys } {
+    if !x.save() { let c = move codes; server.rules.wipe_codes(mut c); return factor_answer(LATER) }
+    .FactorResult { serial: 0, status: DONE, policy: 0, enrolled: true, left: codes.len().to_u8(), fresh: true, ticket: [], all: codes }
+}

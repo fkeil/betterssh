@@ -1,4 +1,4 @@
-/// The host list of `bssh` without arguments (docs/cli.md section 11): which hosts there are, the screen that shows them, and what a key
+/// The host list of `bssh` without arguments (docs/cli.md section 12): which hosts there are, the screen that shows them, and what a key
 /// or the mouse does there. It connects to nothing itself: a chosen host is handed back, and the caller starts the ordinary client for it.
 Package {
     name: "bssh.cockpit"

@@ -1,0 +1,48 @@
+/// The way from a password to a key, as far as it can be decided without a server.
+namespace bssh.plan
+
+test "without an answer nothing changes" {
+    for x in ["", " ", "no", "N", "No "] { assert read_reply(x) == .Some(.No) }
+    for x in ["yes", "Y", " YES"] { assert read_reply(x) == .Some(.Yes) }
+    assert read_reply("never") == .Some(.Never)
+    for x in ["ls", "yes please", "new", "1"] { assert read_reply(x) is .None }
+    assert read_choice("", 3, 1) == .Some(1)
+    assert read_choice("", 3, 0) == .Some(0)
+    assert read_choice("NEW", 3, 1) == .Some(0)
+    assert read_choice(" 3 ", 3, 1) == .Some(3)
+    for x in ["0", "4", "-1", "1x", "99999999999999999999"] { assert read_choice(x, 3, 1) is .None }
+}
+
+test "a key's file has the account in its name, on every system" {
+    assert key_file("anna", "web1.example.org", 22, 1) == "id_ed25519_anna@web1.example.org"
+    assert key_file("anna", "web1", 2222, 1) == "id_ed25519_anna@web1_2222"
+    assert key_file("anna", "web1", 22, 2) == "id_ed25519_anna@web1.2"
+    assert key_file("FIRM\\an na", "fe80::1%eth0", 22, 1) == "id_ed25519_FIRM_an_na@fe80__1_eth0"
+    assert key_file("a/../b", "*", 22, 1) == "id_ed25519_a_.._b@_"
+    assert key_file(std.text.repeat("ü", 300), "h", 65535, 9).len() < 255
+    let me = Local { user: "anna", home: "/h", uid: "1", computer: "lap top.lan", system: "/etc/ssh" }
+    assert key_comment(me) == "anna@lap_top.lan"
+    me.user = std.text.repeat("x", 300)
+    assert key_comment(me).len() == 64
+}
+
+test "a system is known by its answer, or not at all" {
+    for x in ["Linux\n", "Darwin", "welcome!\nFreeBSD\r\n", "CYGWIN_NT-10.0-19045\n"] { assert is_posix(x) }
+    for x in ["", "\n", "MINGW64_NT-10.0", "MSYS_NT-10.0", "% Unknown command", "Linux is not allowed here", "linux", "'uname' is not recognized"] { assert !is_posix(x) }
+}
+
+test "only what the script says counts" {
+    let all = answers("hello\r\nm1 loose /home/a b\r\n  m1 added\nm1\nm12 have\nxm1 have\nm1 limited from=\"\x1b[2J\" ssh-ed25519 AAAA\n", "m1")
+    assert all.len() == 3
+    assert answer_to(all, "loose") == .Some("/home/a b")
+    assert answer_to(all, "added") == .Some("")
+    assert answer_to(all, "have") is .None
+    assert answer_to(all, "limited") == .Some("from=\"\\033[2J\" ssh-ed25519 AAAA")
+}
+
+test "what goes to a server fits its shell" {
+    let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea bssh:anna@laptop:0011223344556677"
+    for c in [Chore.Add, .AddShared, .Remove, .Close] { assert power_command(c, "bssh-0011223344556677").len() < 8000 }
+    let script = shell_script(.Add, line, "bssh-0011223344556677", "20261230T101112Z")
+    assert script.starts_with("mark='bssh-0011223344556677' chore='add' new='$line' key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea' blob='AAAAC3")
+}

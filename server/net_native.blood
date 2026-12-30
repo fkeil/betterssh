@@ -217,11 +217,17 @@ fn Native.obey(mut x: Native, mut c: native.ServerConn, m: server.rules.Msg) -> 
             let text = std.bytes.of_str(instruction)
             c.reply(now, .Prompt { text: text[0..std.num.min(text.len(), 1024)], n: questions.len().to_u8(), prompts })
         }
+        .AskCode { text, label } => {
+            let prompts: [native.Prompt; 4] = [native.Prompt { kind: CODE_PROMPT, echo: false, label: std.bytes.of_str(label) }, native.Prompt.blank(), native.Prompt.blank(), native.Prompt.blank()]
+            c.reply(now, .Prompt { text: start_of(text, 1024), n: 1, prompts })
+        }
         .NoRoom => { c.refuse(now, .Busy); true }
         .Step { parcel } => x.go_on(mut c, parcel, now),
         _ => false,
     }
 }
+/// Of an AuthPrompt (auth.md A3.1).
+priv const CODE_PROMPT: u8 = 2
 priv fn start_of(b: [u8], most: u64) -> [u8] { b[0..std.num.min(b.len(), most)] }
 priv fn prompt_at(all: Vec<server.rules.Question>, i: u64) -> native.Prompt {
     if i < all.len() { native.Prompt { kind: 0, echo: all[i].echo, label: start_of(all[i].text, 255) } } else { native.Prompt.blank() }

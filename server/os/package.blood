@@ -6,6 +6,6 @@ Package {
     deps: [Dep { name: "crypto", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["bssh_os_*", "bssh_old_limits", "bssh_pam_*"]
-        linux: Link { c_sources: ["c/process.c", "c/channel.c", "c/confine.c", "c/command.c", "c/keyfile.c", "c/pam.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+        linux: Link { c_sources: ["c/process.c", "c/channel.c", "c/confine.c", "c/command.c", "c/keyfile.c", "c/store.c", "c/pam.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
     }
 }

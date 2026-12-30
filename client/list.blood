@@ -1,4 +1,4 @@
-/// What a session owes the list of hosts that started it (client/cockpit, docs/cli.md section 11): a reminder before the shell appears, and
+/// What a session owes the list of hosts that started it (client/cockpit, docs/cli.md section 12): a reminder before the shell appears, and
 /// word of what the list cannot see from outside. The list names a file for that in the environment. A plain `bssh host` has neither.
 namespace bssh
 

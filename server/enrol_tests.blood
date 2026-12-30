@@ -1,0 +1,105 @@
+/// The helper's part in changes of the second factor, with a session that lies and in the place of the process that does the work.
+namespace server
+
+priv fn factor(what: server.rules.FactorWork, text: str) -> server.rules.Msg { .Factor { serial: 7, what, text: bytes_of(text) } }
+priv fn outcome(status: u8, move all: Vec<Vec<u8>>) -> server.rules.Msg { .FactorResult { serial: 0, status, policy: 1, enrolled: true, left: 3, fresh: true, ticket: b"mark", all } }
+/// The status that the session hears.
+priv fn heard(fd: i32) -> u8 needs { server.os.Os, crypto.Sys } { match next_message(fd).0 { .FactorResult { serial: 7, status, ticket, .. } if ticket.len() == 0 => status, _ => 99 } }
+/// As if the process had said this. Only then the session may go on.
+fn Helper.worked(mut h: Helper, k: u64, its: i32, move m: Option<server.rules.Msg>) -> u8 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    assert h.lives[k].is_at_factor()
+    assert h.finds(k, move m) && !h.lives[k].is_at_factor()
+    heard(its)
+}
+
+test "setting up an app goes from step to step, and the seed stays with the helper" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        h.lives[0].pass.factor = .Ticket
+        let seed: Vec<u8> = Vec.filled<u8>(20, 9)
+        // Nothing to confirm.
+        assert h.say(0, a, factor(.Confirm, "123456")) && heard(a) == BAD_TICKET && !h.lives[0].is_at_factor()
+        assert h.say(0, a, factor(.Start, "")) && h.worked(0, a, .Some(outcome(DONE, [seed.clone(), b"label", b"issuer"]))) == DONE
+        assert h.lives[0].papers.seed == seed && h.lives[0].papers.ticket == b"mark"
+        // No session, no list and no attach with such a login.
+        assert !h.say(0, a, new_id(1)) && !h.say(0, a, .Attach { handle: name(1), force: true })
+        for wrong in 1u32..6 {
+            assert h.say(0, a, factor(.Confirm, "000000")) && h.worked(0, a, .Some(outcome(BAD_CODE, []))) == BAD_CODE
+            assert (h.lives[0].papers.seed.len() == 0) == (wrong == 5)
+        }
+        assert h.say(0, a, factor(.Confirm, "000000")) && heard(a) == BAD_TICKET
+        // Again, and a process that dies.
+        assert h.say(0, a, factor(.Start, "")) && h.worked(0, a, .Some(outcome(DONE, [seed.clone(), b"label", b"issuer"]))) == DONE
+        assert h.say(0, a, factor(.Confirm, "123456")) && h.worked(0, a, .None) == LATER && h.lives[0].papers.seed.len() == 0 && h.lives[0].pass.factor == .Ticket
+        // Too late.
+        assert h.say(0, a, factor(.Start, "")) && h.worked(0, a, .Some(outcome(DONE, [seed.clone(), b"label", b"issuer"]))) == DONE
+        h.lives[0].papers.until = 0
+        assert h.say(0, a, factor(.Confirm, "123456")) && heard(a) == BAD_TICKET && h.lives[0].papers.seed.len() == 0
+        // To the end: from here on it is a login like any other, and a fresh one.
+        assert h.say(0, a, factor(.Start, "")) && h.worked(0, a, .Some(outcome(DONE, [seed.clone(), b"label", b"issuer"]))) == DONE
+        assert h.say(0, a, factor(.Confirm, "123456")) && h.worked(0, a, .Some(outcome(DONE, [b"CODE"]))) == DONE
+        let now = server.os.Os.ms()
+        assert h.lives[0].pass.factor == .Code && h.lives[0].pass.keys_ms(now) > 590000 && h.lives[0].papers.seed.len() == 0 && h.lives[0].papers.ticket.len() == 0
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+        // Five of these for one login.
+        assert h.say(0, a, factor(.Start, "")) && h.worked(0, a, .Some(outcome(DONE, [seed.clone(), b"label", b"issuer"]))) == DONE
+        assert h.say(0, a, factor(.Start, "")) && heard(a) == LATER && h.lives[0].papers.seed.len() == 0
+        // Without an end, neither.
+        while h.lives[0].papers.asked < QUESTIONS { assert h.say(0, a, factor(.Status, "")) && h.worked(0, a, .Some(outcome(DONE, []))) == DONE }
+        assert h.say(0, a, factor(.Status, "")) && heard(a) == LATER
+        server.os.Os.close(a)
+    }
+}
+
+test "a session that does not wait for the answer, or says too much, is over" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        assert h.say(0, a, factor(.Status, "")) && h.lives[0].is_at_factor()
+        // Whatever it says meanwhile is not heard. Only its end wakes the helper.
+        let pid = h.lives[0].pid
+        for m in [factor(.Status, ""), new_id(1), .List { serial: 1 }] { assert !h.say(0, a, m) && h.lives[0].pid == pid && !h.lives[0].listed }
+        h.bury(0)
+        assert h.lives[0].child == -1 && h.lives[0].pid == 0
+        server.os.Os.close(a)
+        let b = h.begin()
+        let long = Vec.filled<u8>(256, '1')
+        assert !h.say(1, b, .Factor { serial: 1, what: .Start, text: long })
+        server.os.Os.close(b)
+    }
+}
+
+test "a restricted key changes nothing, and a resume ends what a code is good for" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        h.lives[0].pass.restricted = true
+        for what in [server.rules.FactorWork.Start, .Confirm, .Remove, .NewCodes] { assert h.say(0, a, factor(what, "AAAA")) && heard(a) == NOT_BY_POLICY && !h.lives[0].is_at_factor() }
+        assert h.say(0, a, factor(.Status, "")) && h.worked(0, a, .Some(outcome(DONE, []))) == DONE
+        h.lives[0].pass.restricted = false
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+        h.lives[0].pass.factor = .Code
+        h.lives[0].pass.fresh = server.os.Os.ms() + 1000
+        h.lives[0].papers.seed = Vec.filled<u8>(20, 9)
+        h.lives[0].coming = .Some(("10.0.0.1", 5))
+        assert h.say(0, a, new_id(2)) && h.finds(0, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false, counter: 0 }))
+        assert next_parcel(a) == [11u8, 0] && h.lives[0].pass.fresh == 0 && h.lives[0].papers.seed.len() == 0 && h.lives[0].pass.factor == .Code
+        assert h.lives[0].pass.keys_ms(server.os.Os.ms()) == 0
+        server.os.Os.close(a)
+    }
+}
+
+test "for how long keys may be registered, and when a login is too old" {
+    let p = Pass { key: [], alg: "", line: [0u8; 32], restricted: false, stamp: [], granted: [], address: "", port: 0, at: 1000, fresh: 601000 }
+    for (factor, soon, later) in [(server.rules.Factor.None, server.rules.ALWAYS, server.rules.ALWAYS), (.Ticket, 0u32, 0u32), (.Code, 599000, 0), (.Key, 599000, 0)] {
+        p.factor = factor
+        assert p.keys_ms(2000) == soon && p.keys_ms(700000) == later
+    }
+    let s = server.rules.Settings.parse("Mfa required\nMfaMaxAge 1m\n") catch { _ => { assert false; return } }
+    let off = server.rules.Settings.parse("Mfa required\n") catch { _ => { assert false; return } }
+    for (factor, limited) in [(server.rules.Factor.None, false), (.Code, true), (.Key, true)] {
+        p.factor = factor
+        assert !p.is_too_old(s, 60999) && p.is_too_old(s, 61000) == limited && !p.is_too_old(off, 99999999)
+    }
+}

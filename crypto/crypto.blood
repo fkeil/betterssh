@@ -143,11 +143,13 @@ pub fn hmac(h: Hash, key: [u8], d: [u8], mut out: [u8]) needs { Sys } fails { Er
     x.sign(d, "", mut out)?
 }
 
-/// HMAC-SHA1 of a host name, as hashed `known_hosts` lines store it. SHA-1 has no other use here.
-pub fn known_hosts_hash(salt: [u8], host: [u8], mut out: [u8]) needs { Sys } fails { Error } {
-    let .Some(ctx) = Sys.hmac_new(1, salt) else { fail Error.Backend }
+/// HMAC-SHA1 of a host name, as hashed `known_hosts` lines store it.
+pub fn known_hosts_hash(salt: [u8], host: [u8], mut out: [u8]) needs { Sys } fails { Error } { hmac_sha1(salt, host, mut out)? }
+/// For those lines and the codes of authenticator apps (RFC 6238), which are made of nothing else. SHA-1 has no other use here.
+pub fn hmac_sha1(key: [u8], d: [u8], mut out: [u8]) needs { Sys } fails { Error } {
+    let .Some(ctx) = Sys.hmac_new(1, key) else { fail Error.Backend }
     defer Sys.hmac_free(ctx)
-    check(Sys.hmac(ctx, host, "", mut out))?
+    check(Sys.hmac(ctx, d, "", mut out))?
 }
 
 /// RFC 5869 with SHA-256. `prk` is 32 bytes.

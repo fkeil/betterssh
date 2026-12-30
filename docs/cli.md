@@ -40,7 +40,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 
 ## 2. Host or subcommand
 
-bssh has commands of its own: `attach`, `sessions`, `vault`, `mfa`, `scp`, `sftp`, `help`, `version`.
+bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `help`, `version`.
 
 - They count only as the **very first** argument. After any option, or with `user@`, a word is a host:
   `bssh me@vault` and `bssh -- vault` connect to a host named `vault`.
@@ -114,7 +114,7 @@ hosts.toml keeps its place: command line first, then hosts.toml, then ssh_config
 ## 5. Scripts and other programs
 
 - With a command, or when input or output is not a terminal, there is no interface of bssh's own: no colours, no
-  status line, no offers. Only the remote program's bytes go to stdout.
+  status line, no offers of a key (section 11). Only the remote program's bytes go to stdout.
 - Questions go to the terminal device, messages to stderr. With `BatchMode=yes` or without a terminal nothing is
   asked: bssh fails with a message.
 - Exit status: that of the remote command, or 255 if bssh itself failed.
@@ -187,6 +187,8 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
   the Windows client.
+- Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
+  and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
 
@@ -226,6 +228,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | `~` | `%USERPROFILE%`, so `%USERPROFILE%\.ssh\config`, `known_hosts` and the keys. `/` and `\` both work in paths |
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
+| Accounts never to ask about (section 11) | `%APPDATA%\bssh\no_key_offer` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
 | `TERM` | `xterm-256color`, unless the variable is set |
@@ -299,7 +302,62 @@ of the session only when it knows:
 | It has ended | That nothing was left that could go on | 255 |
 | None, the connection was lost | That it should go on but is not certain, and the `bssh sessions` command to look | 255 |
 
-## 11. The list of hosts
+## 11. A key instead of the password
+
+After a login with a password, bssh offers to use a key from then on, once and before the shell begins:
+
+```
+You logged in to anna@web1 with a password. A key is safer: nobody can guess it, and it never leaves you. Once the key has
+worked, web1 takes no password for anna any more.
+Use a key for anna@web1 from now on? (yes/no/never) [no] yes
+Passphrase for the new key, or nothing for none:
+The new key is in /home/anna/.ssh/id_ed25519_anna@web1.
+Trying the key on a connection of its own.
+The key works. From now on web1 takes no password for anna any more, only the key in /home/anna/.ssh/id_ed25519_anna@web1.
+```
+
+**Answers.** Enter and Ctrl-D mean no, and the shell begins as always. `never` writes `anna@web1` (`anna@[web1]:2222` for another port) to
+`no_key_offer`, one account per line: in `$XDG_CONFIG_HOME/bssh` or `~/.config/bssh`, on macOS in `~/Library/Application Support/bssh`.
+Take the line out to be asked again. What was typed before the question is not taken as an answer.
+
+**When it does not ask:** with a command, `-N`, `-T`, `-W`, `-s`, `-q` or `BatchMode=yes`; if stdin or stdout is no terminal, or one that belongs to
+another program, such as `sshpass`; if a key had a part in the login; if `PubkeyAuthentication=no` or `PreferredAuthentications` rules keys
+out; and on a bssh server that does not recommend a key for this login (auth.md A6).
+
+**`bssh key add [option ...] HOST`** does the same at any time, also after a login with a key, and also for an account on the list. It starts no
+shell. Status 0: the key works. 1: it does not, or the user said no, and bssh has said why. 255: there was no login, the connection was lost, or there is
+nobody to ask.
+
+**Which key.** If there are keys that fit, in files or in the agent, bssh lists them, and `new` makes another one. After a login with a
+password Enter takes the first of the list; after one with a key it means `new`, because one of them is there already.
+
+**A new key** is an Ed25519 key in OpenSSH's format, encrypted if there is a passphrase. Its file is `~/.ssh/id_ed25519_USER@HOST`, with `_PORT` at the
+end for another port than 22, and `.2` to `.9` if there is one already: no file is ever written over. Only the user may read it (0600; on Windows the user,
+SYSTEM and Administrators). bssh finds these files by their names, for the user, host and port they were made for, and offers them first. `ssh` does
+not, and needs `-i` or an `IdentityFile` line.
+
+**The configuration.** Only if the next login would not find the key, because it was named with `-i` or because of `IdentitiesOnly`, bssh shows three
+lines and asks whether to add them to the end of `~/.ssh/config`: a comment, `Match originalhost HOST user USER` and `IdentityFile`. Lines that are there are
+never changed. With `-F` it only says what is missing.
+
+**How it gets to the server.** On the connection there is, so the password is not needed again. A bssh server has messages for it (auth.md
+A6). On other servers bssh adds a line to the account's key file, as vaults.md section 10.4 says. If all administrators of a Windows server share one file, bssh asks
+first. If bssh does not know the system, it changes nothing and shows the line and a command.
+
+**The proof** is a second login that offers only this key, to a server with the same host key. If it works, the session goes on over that
+connection, and only then does bssh say that the password is closed, if it is. If it does not work, bssh takes the line off the server
+again, deletes the new key, says that the password works as before, and goes on with the first connection.
+
+| What happens | What bssh does |
+| --- | --- |
+| The disk of the server is full | The key file there is as before. The new key is deleted |
+| Others may write to the home directory, `.ssh` or the key file, and the key does not work | Names them and asks whether to run `chmod go-w` on them, then tries again |
+| The key file has the key already | Nothing is added. If that line has restrictions, bssh shows it and stops |
+| The connection is lost before there was an answer | bssh tries the key. If it works, the session goes on. If not, it says that nobody can tell whether the server has the key, and keeps the file |
+| The first connection is lost later, and the key does not work | bssh says that the key is still on the server, and keeps the file |
+| The disk here is full, or nobody may write to `~/.ssh` | Says so. The server has seen nothing |
+
+## 12. The list of hosts
 
 `bssh` without arguments, with a terminal on stdin and stdout and a `TERM` that is not `dumb`, shows a list of hosts to choose from. Called as
 `ssh`, without a terminal or with arguments nothing changes: `bssh user@server` is `ssh user@server`, and does not load the code that paints.

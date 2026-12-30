@@ -104,7 +104,8 @@ pub fn ServerSession.output(s: ServerSession) -> [u8] from { s } { s.link.output
 /// Call [[ServerSession.next]] again after this, before waiting for anything: the stream may hold more than the output had room for.
 pub fn ServerSession.wrote(mut s: ServerSession, n: u64) { s.link.wrote(n) }
 
-priv fn ServerSession.is_live(s: ServerSession) -> bool { s.stage is .EnrolOnly | .Select | .Attaching | .Open }
+/// A client is connected, as far as anybody knows.
+pub fn ServerSession.is_live(s: ServerSession) -> bool { s.stage is .EnrolOnly | .Select | .Attaching | .Open }
 
 /// The connection ended or failed.
 pub fn ServerSession.lost(mut s: ServerSession, now: u64) needs { crypto.Sys } {

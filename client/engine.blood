@@ -35,8 +35,9 @@ enum Event {
     Refused { ch: u32, why: str },
     /// The session has no terminal, though one was wanted.
     NoTerminal,
-    /// The session's program runs.
+    /// The session's program runs, or the server does not start it.
     Started,
+    NotStarted(str),
     Exited(u32),
     Killed(str),
     /// The bytes are in [[Engine.data]].
@@ -66,6 +67,8 @@ enum Event {
     AttachRefused(u8),
     /// What became of the session after [[Engine.detach]].
     Left(Fate),
+    /// The answer to [[Engine.register_key]] or [[Engine.remove_key]], from auth.md A6.1.
+    KeyAnswer { status: u8, text: str },
 }
 /// A terminal that was there before this client. `term` can be printed.
 struct Shared { ch: u32, term: str, history: u32 }
@@ -247,6 +250,18 @@ fn Engine.list_sessions(mut e: Engine) needs { bssh.os.Os, crypto.Sys } fails { 
 /// Asks for a session, before there is one here: [[Event.Attached]], [[Event.AttachRefused]] or [[Event.SessionLost]]. `force`: somebody else
 /// may be in it.
 fn Engine.attach(mut e: Engine, handle: [u8], force: bool, size: ssh2.Size) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } { e.native[0].attach(handle, force, size)? }
+/// Whether this login may give the account a key, and whether the server wants it to have one, after which it takes no password any more.
+/// An ordinary server says nothing about that.
+fn Engine.takes_keys(e: Engine) -> bool { !e.is_native() || e.native[0].client.grant().flags & native.LOGIN_MAY_REGISTER != 0 }
+fn Engine.wants_key(e: Engine) -> bool { e.is_native() && e.takes_keys() && e.native[0].client.grant().flags & native.LOGIN_SHOULD_REGISTER != 0 }
+/// What a new key has to sign for [[Engine.register_key]].
+fn Engine.key_proof(e: Engine, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> { e.native[0].key_proof(alg, blob) }
+/// Asks a server with bssh's own protocol to take the key: [[Event.KeyAnswer]]. `shared`: also into a file that lets in several accounts.
+fn Engine.register_key(mut e: Engine, alg: keys.UserAlg, blob: [u8], comment: str, signature: [u8], shared: bool) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    e.native[0].change_keys(.KeyRegister { shared_file_ok: shared, sig_alg: alg.name(), pubkey: blob, comment, signature })?
+}
+/// Takes it back, unless somebody has logged in with it.
+fn Engine.remove_key(mut e: Engine, blob: [u8]) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } { e.native[0].change_keys(.KeyRemove { pubkey: blob })? }
 /// The server's name for this session, or nothing.
 fn Engine.handle(e: Engine) -> [u8] from { e } { if e.is_native() { e.native[0].handle.view_of() } else { "" } }
 /// The session goes on without this client: [[Event.Left]]. False if that cannot be said now, because there is no connection.

@@ -34,7 +34,8 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 | What | How |
 | --- | --- |
 | Unit tests | `windows/test.ps1` in the VM |
-| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py` or `attach.py` |
+| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py`, `attach.py` or `register.py` |
+| bssh on Linux puts a key on the OpenSSH server of Windows | `client/windows/enrol.py`, with an sshd of its own for each case in the VM |
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
 
 `run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of
@@ -63,7 +64,7 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
 - **The client, 2026-12-30**, on the same laptop (Windows build 28000): every line of `check.cmd` is ok, built from `77c207d`. That includes the
   locked memory, the clock that counts sleep, the check of key files, the console, and `bssh.exe` itself against a server in the check. No agent
   ran there. **Next:** a login to a real server.
-- **The list of hosts** (`bssh` without arguments, cli.md section 11) has not run on Windows yet, on x64 or on Arm: every test run generates
+- **The list of hosts** (`bssh` without arguments, cli.md section 12) has not run on Windows yet, on x64 or on Arm: every test run generates
   its code for both, and its C compiles for both, nothing more. Open there: the console's keys and mouse through Blood's `terminal` library,
   starting `bssh` for the chosen host with the console inherited, Ctrl-C at a question of that client (it may end the list too), and the
   settings of the console after a kill. To build there, the machine needs the Blood packages `tui`, `terminal` and `ui.tokens` in its cache

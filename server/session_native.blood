@@ -48,6 +48,8 @@ struct Stay {
     /// For registering a key, see `server/keeper.blood`: whether that may be over this connection, and who is at it.
     desk: Option<Desk> = .None
     keeper: Option<Keeper> = .None
+    /// What its client has asked the helper about the second factor, see `server/enrol.blood`.
+    papers: Option<server.rules.FactorWork> = .None
 }
 /// A connection that wants to take over, and the net process that has its handshake.
 @derive(Copy)
@@ -118,7 +120,11 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     if x.ready[3] != 0 { x.on_guest(mut c, mut h) }
     if x.ready[2] != 0 { if !x.on_net(mut c, mut h) { h.drop_coming() } }
     let good = x.ready[1] == 0 || x.on_helper(mut c, mut h)
-    for m in std.mem.replace(mut h.later, []) { if good { good = x.on_message(mut c, mut h, m.0, m.1) } else { server.os.close_all(m.1) } }
+    let later = std.mem.replace(mut h.later, [])
+    for (m, fds) in move later {
+        if good { good = x.on_message(mut c, mut h, m, fds) } else { server.os.close_all(fds) }
+        wipe(move m)
+    }
     good
 }
 /// Reads once from the connection.
@@ -259,7 +265,6 @@ priv fn serve_native(mut t: Task, mut c: Channels, mut buffer: Vec<u8>, now: u64
         }
     }
 }
-/// Second factors are not there yet.
 fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs { server.os.Os, crypto.Sys } {
     let .Some(m) = native.SessionMsg.decode(c.s.body()) else { return }
     let answer: native.SessionMsg = match m {
@@ -269,7 +274,7 @@ fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64
             return
         }
         .Attach { handle, force, .. } => {
-            if h.is_keeping() { return c.s.end(now, .ProtocolError) }
+            if h.is_keeping() || h.is_asking() { return c.s.end(now, .ProtocolError) }
             h.asks = h.helper >= 0 && tell(h.helper, .Attach { handle: handle.to_vec(), force })
             if h.asks { return }
             .AttachFail { reason: NOT_FOUND }
@@ -280,13 +285,19 @@ fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64
             let .Some(status) = x.change_keys(mut h, m, now) else { return }
             if m is .KeyRegister { .. } { .KeyRegisterReply { status, text: "" } } else { .KeyRemoveReply { status, text: "" } }
         }
-        .MfaStatus => .MfaStatusReply { policy: 0, totp: false, recovery_left: 0, fresh: false },
-        .MfaEnrolStart { .. } => .MfaEnrolChallenge { status: 4, seed: [0u8; 20], digits: 6, period: 30, label: "", issuer: "" },
-        .MfaEnrolConfirm { .. } | .MfaNewRecovery => .MfaCodes { status: 4, codes: native.List.empty() },
-        _ => .MfaReply { status: 4 },
+        _ => {
+            if h.is_asking() { return c.s.end(now, .ProtocolError) }
+            let (what, text): (server.rules.FactorWork, Vec<u8>) = match m {
+                .MfaEnrolStart { ticket } => (.Start, ticket.to_vec()), .MfaEnrolConfirm { code } => (.Confirm, code.to_vec()),
+                .MfaRemove => (.Remove, []), .MfaNewRecovery => (.NewCodes, []), _ => (.Status, []),
+            }
+            let said = h.ask_factor(what, text)
+            crypto.cleanse(mut text)
+            if said is .Some(no) { say_result(mut c, what, no, now) }
+            return
+        }
     }
-    // Without room for the answer the client has asked too much ahead.
-    if !c.s.reply(now, answer) { c.s.end(now, .ProtocolError) }
+    c.answer(now, answer)
 }
 
 // The helper, and other connections.
@@ -350,7 +361,7 @@ fn Session.on_helper(mut x: Session, mut c: Channels, mut h: Stay) -> bool needs
     let fds: [i32; 2] = [-1; 2]
     match move hear(h.helper, mut fds) {
         .Nothing => true,
-        .Msg(m) => x.on_message(mut c, mut h, m, fds),
+        .Msg(m) => { let good = x.on_message(mut c, mut h, m, fds); wipe(move m); good }
         .Gone => { server.os.close_all(fds); h.leave_helper() }
     }
 }
@@ -365,7 +376,8 @@ fn Session.on_message(mut x: Session, mut c: Channels, mut h: Stay, m: server.ru
             good || h.leave_helper()
         }
         .Sessions { serial, entries } => { h.on_sessions(serial, entries); true }
-        .Visit { granted, force } => x.on_visit(c, mut h, granted, force, fds[0]) || h.leave_helper(),
+        .Visit { granted, force, keys_ms } => x.on_visit(c, mut h, granted, force, keys_ms, fds[0]) || h.leave_helper(),
+        .FactorResult { .. } => { h.on_factor_result(mut c, m, server.os.Os.ms()); true }
         .Welcome { reason } if h.asks => h.on_welcome(mut c, reason, fds[0]),
         _ => { server.os.close_all(fds); h.leave_helper() }
     }
@@ -450,7 +462,7 @@ fn Session.move_to(mut x: Session, mut h: Stay, wire: i32) needs { server.os.Os 
 }
 
 /// The session process from the point where it knows who it is for, until its end.
-priv fn native_session(s: Shared, u: User, grant: [u8]) -> i32 needs { server.os.Os, crypto.Sys } {
+priv fn native_session(s: Shared, u: User, grant: [u8], keys_ms: u32) -> i32 needs { server.os.Os, crypto.Sys } {
     let .Some(.Success { grant: granted }) = native.AuthMsg.decode(grant) else { return 1 }
     let m = wait_for(FIRST + 2, server.os.Os.ms() + PATIENCE)
     server.os.Os.close(FIRST + 2)
@@ -463,7 +475,7 @@ priv fn native_session(s: Shared, u: User, grant: [u8]) -> i32 needs { server.os
     let admitted = native.session.open_login(b.content() ?? "", granted, server.os.Os.ms())
     b.close()
     let .Some(a) = move admitted else { return 1 }
-    let desk = desk_of(granted, a.session_id)
+    let desk = desk_of(granted, a.session_id, keys_ms)
     let c = Channels.new(native.session.ServerSession.new(move a, granted.replay_buffer.to_u64(), server.os.Os.ms()))
     let x = Session { s: s.settings.clone(), u: u.clone(), signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
     let h = Stay { helper: FIRST + 3, settings: FIRST + 4, desk, wire: FIRST + 1, resume_ms: granted.resume_timeout.to_u64() * 1000 }

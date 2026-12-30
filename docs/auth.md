@@ -1,6 +1,7 @@
 # bssh authentication beyond plain keys: passwords, key registration, second factors
 
-Status: design draft for review, part of [protocol.md](protocol.md). Nothing here is implemented.
+Status: part of [protocol.md](protocol.md). The server for Linux has A2 to A11 and A13; what is still missing is in
+[server.md](server.md), section 6.
 Statements marked **unconfirmed** were not checked against a source or a real system.
 
 protocol.md §5 defines public-key login and the `Auth` frame. This file adds what a server needs when
@@ -44,6 +45,7 @@ protocol.md. Sections here are numbered A1, A2, ... so that references cannot be
 | `MfaAfter` | `any`, `password` | server, group, user |
 | `MfaSkVerified` | `yes`, `no` (does a FIDO key with user verification satisfy the second factor) | server |
 | `MfaMaxAge` | `0` (off), or a duration | server |
+| `MfaStore` | `/var/lib/bssh/mfa` (A8.4) | server |
 
 All of it applies to both protocols.
 
@@ -221,7 +223,8 @@ protocol.md §13 and the push towards a key.
 | Listener | root / LocalSystem, tiny | Accepts sockets, applies connection limits, starts a net process per connection | Parses protocol bytes |
 | **Net process** (one per connection, until login; for a resume until `ClientFinished`) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login; holds `resume_psk` or a `Finished` key of a resume (protocol.md §8.2) |
 | **Signer** | Owns the host private keys | For each connection first a `session_id` that it computes itself, native (protocol.md §4.7) or SSH-2, over inputs that hold its own random part (below). After that, for new keys of an SSH-2 connection, an exchange hash of exactly 32, 48 or 64 bytes that does not begin with `"SSHSIG"` (a 64-byte `sshsig` input exists, protocol.md §4.8). | Signs 40 bytes that somebody gives it, any other length, or a hash before the `session_id`. Anything else. |
-| **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
+| **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
+| Login process (one per login), and a process for each change of a second factor | root / LocalSystem | PAM; the code of the second factor, its store and its counters (A8) | Holds a seed longer than it takes to check a code |
 | Reserve process (one) | Unprivileged, sandboxed | Reads one `ClientHello` from each connection in the resume reserve and asks the helper about its binder (protocol.md §11.3) | Anything else; holds no secret |
 | Session process | The logged-in account | Channels, ptys, forwards (after login). Holds the session's `resume_psk`; for a resume it checks the binder, runs the key schedule and verifies `ClientFinished` (protocol.md §8.2). Decides about key registration and checks the proof (A6). | Touches helper state |
 | Key file process (one per change) | The account | Adds, removes or marks a line in the account's key file (A6.4) | Talks to a client |
@@ -239,7 +242,12 @@ Consequences:
   know yet. The helper takes a login request with a signature only if the signed bytes begin with that
   `session_id` (as an SSH string), and otherwise ends the connection. So a signature that the user made for
   another connection or another server is worth nothing to one who has taken over a net process.
-- The helper is the only reader of second-factor seeds (A8.4) and the only writer of counters.
+- The seeds (A8.4) are read only by short processes that are root: the login process, the checker before it becomes the
+  account, and one for each change (A10). The helper, which lives as long as the server and hears from everybody, never sees
+  one, except that of an app that is being set up, for at most 10 minutes.
+- **The login process has the last word on the second factor.** It works out by itself, from the settings, the account's groups,
+  the store and the kind of the first factor, whether one is needed, whatever the helper has asked for before. So there is one
+  place that decides, for both protocols and every first factor, and a process that dies lets nobody in.
 
 **The `session_id` comes from the signer.** If the net process handed over a finished hash, one that an attacker
 has taken over could name an old `session_id`, or that of a server of the attacker's own where the user has just
@@ -442,9 +450,9 @@ The connection must have done a **full** handshake and login itself (not a resum
 - a password login, or
 - a login with an **unrestricted** key (protocol.md §8.8.5).
 
-A restricted key never may. If the account has a second factor enrolled, or `Mfa required` applies to
-it, the connection must have passed a second factor at this login and be at most 10 minutes old
-(A13); otherwise NEED_FRESH. `AuthSuccess` flag bit 1 tells the client whether it may register.
+A restricted key never may. If the login passed a second factor, or has set one up since, that must be at most 10 minutes ago
+(A13); otherwise NEED_FRESH. A login that needed none is not limited: whoever has an exempt key (A7.2) has one that opens the
+account alone anyway. `AuthSuccess` flag bit 1 tells the client whether it may register.
 
 ### A6.3 Proof of possession
 
@@ -501,7 +509,8 @@ ownership inside the home directory can only affect the account itself.
 
 `KeyRemove` takes the same lock. The line goes by cutting the file if it is the last one. Any other is
 overwritten in place with a comment of the same length (`#` and blanks), because nothing behind it may
-move: a program that appends without the lock would lose what it writes.
+move: a program that appends without the lock would lose what it writes. First the `#` is written and
+synced, then the blanks: otherwise a crash could leave the key without its tag.
 
 **Proving the key.** The client then opens a **new** connection with a full handshake, offers only
 this key and no password, and requires `AuthSuccess` (as `docs/vaults.md` §10.5). Only after that does
@@ -510,7 +519,8 @@ it rely on the key.
 **When password login closes under `until-key`.** At the first successful public-key login with the
 new key on a connection other than the one that registered it, the server replaces `bssh-new:` by
 `bssh-key:` in place (same length, written at the line's offset under the file lock, after checking
-the bytes are still the expected ones). A login with SSH-2 counts as well. The client may see
+the bytes are still the expected ones). If it does not get the lock within 3 s it goes on without:
+whoever may read the file can hold its lock for ever, and must not keep passwords open with that. A login with SSH-2 counts as well. The client may see
 `AuthSuccess` a moment before that is done; the login does not wait for it. From that moment the line is
 a closing key (A2.2) and the password is closed. Not earlier:
 
@@ -522,7 +532,9 @@ a closing key (A2.2) and the password is closed. Not earlier:
 | The test login succeeds | closed from now on |
 | The tag cannot be rewritten (read-only file system, a path that is unsafe by now) | still open; logged; tried again at the next login with the key |
 
-The connection that registered the key, and its session, are not affected by the closing.
+The connection that registered the key, and its session, are not affected by the closing. But no login
+with a password, this one included, can attach to another session from then on (protocol.md §8.8.4):
+whoever has logged in with the password before that and waits gets no further than a new login would.
 
 A key added by any other means (a shell, `ssh-copy-id`, the route of `docs/vaults.md` §10.4) has no tag
 and closes password login as soon as the line is in the file. That is safe for the same reason: the
@@ -532,6 +544,7 @@ key the server would accept.
 **An ordinary `ssh`** cannot be asked. After a login with a password under `until-key` the server shows, in
 the first shell with a terminal, that the password works only until the account has a key, and the
 `ssh-copy-id` command that adds one. Such a line has no tag, so it closes the password at once, as above.
+Therefore the text also says: log in once with the key in a second window before you close this one.
 Commands without a terminal say nothing of it, because that would get into their output.
 
 **Unsure:** the in-place tag (protocol.md Q18). The user can edit the tag by hand; that only affects
@@ -585,6 +598,16 @@ Off by default.
 Set per server, per group and per user. The most specific wins: user, then group, then server. If
 several groups of a user have a setting, the strictest applies.
 
+```
+Mfa available
+Mfa required group=admins group=wheel
+Mfa off user=backup
+MfaAfter password group=deploy
+```
+
+Each line has one value and any number of `user=` and `group=`; without any it is for everybody. If the groups of an account cannot
+be found out, nobody gets in with it. A name that does not exist is written to the log at the start.
+
 ### A7.1 After which first factor
 
 | `MfaAfter` | A second factor is needed after |
@@ -624,8 +647,8 @@ A second factor proves little if whoever holds the first factor can set it up. S
 
 **The first second factor of an account can only be enrolled with an enrolment ticket.** A ticket is a
 one-time code created by root on the server (`bssh-server mfa ticket <user>`), valid 24 hours, single
-use, 16 characters from the base-32 alphabet (80 bits), stored only as a salted hash in the helper's
-state. The administrator gives it to the user by another channel.
+use, 16 characters from the base-32 alphabet (80 bits), stored only as a salted hash (A8.4). There is one for each account;
+a new one takes the place of the old. The administrator gives it to the user by another channel.
 
 This holds for every first factor and for `available` as well as `required`:
 
@@ -634,21 +657,25 @@ This holds for every first factor and for `available` as well as `required`:
 | Password login, also a first-contact one | refused | allowed |
 | Unrestricted key login | refused | allowed |
 | Restricted key login | refused | refused |
-| Login that already passed a second factor, at most 10 minutes ago | allowed (replace, add recovery codes) | |
-| Login with a recovery code | allowed (the phone is lost) | |
+| Login with a code of the app at most 10 minutes ago | allowed (replace, new recovery codes) | allowed |
+| Login with a recovery code at most 10 minutes ago | allowed (the phone is lost) | allowed |
+| Login with a verified FIDO key (A11.3), nothing enrolled or no code shown | refused | allowed |
+| A resumed connection | refused | allowed |
 
 Why so strict: with a first-contact password, a thief could otherwise log in, register a key of their
 own (A6), log in with it and enrol their own code. Every step is legitimate for a real new user, and
 nothing in a home directory can tell the two apart, because the thief has a shell there. Only
 something from outside the account can: the ticket. On a personal server the owner creates it with
-`sudo`.
+`sudo`. A FIDO key does not replace it: the thief can register a software key that claims to have asked for a PIN (A11.3).
+Whoever has removed the second factor needs a ticket for the next one, too; to change apps, replace it instead.
 
 **`required`, not enrolled:**
 
 | First factor | Outcome |
 | --- | --- |
-| Key | The server sends `AuthPrompt` (kind 2) asking for an enrolment code. Without a valid one: `AuthFailure` reason 4 "a second factor must be set up; ask the administrator for an enrolment code". Telling a key holder this reveals nothing guessable. |
+| Key, a ticket waits | The server sends `AuthPrompt` (kind 2) asking for an enrolment code. Without a valid one: `AuthFailure` reason 4 "a second factor must be set up; ask the administrator for an enrolment code". Telling a key holder this reveals nothing guessable. |
 | Password, no ticket | The dialog of A9 asks for a code like for everyone; the login fails with the general answer. |
+| Key, no ticket waits | `AuthFailure` reason 4 at once, without a question that nobody could answer. |
 | Restricted key | `AuthFailure` reason 4 at once. No prompt, no enrol-only state, and a ticket is never evaluated for it. A tool's key cannot set up, replace or remove the owner's factor. |
 | Either, valid ticket given at the code prompt | `AuthSuccess` with flag bit 3 "enrol only": the connection may use only the messages of A10 until enrolment is complete, and is closed after 10 minutes otherwise. The ticket is used up when enrolment completes, not before. |
 
@@ -670,10 +697,12 @@ target does not matter for HMAC.
 ### A8.2 Checking a code
 
 - **Tolerance:** the steps `T-1`, `T` and `T+1` are accepted (clock difference of up to about 30 s
-  either way). The server's clock must be synchronised; there is no drift learning in v1.
-- **Single use:** the helper stores, per account, the highest step ever accepted and accepts only a
-  strictly higher one. Check and update are one operation in the single helper process, so two
-  connections presenting the same code at the same moment cannot both pass. A code seen on the wire
+  either way). The server's clock must be synchronised; there is no drift learning in v1. If the clock is wrong, no code is right. If it was ahead for a while and codes
+  were used then, no code is good until that time has come. Recovery codes work in both cases, and the administrator can reset.
+- **Single use:** the store has, per account, the highest step ever accepted, and only a strictly higher one
+  is accepted. Check and update are one operation under a lock of the store, and nobody hears a yes before the new state is on
+  the disk. So two connections presenting the same code at the same moment cannot both pass, nor can one after a crash or a
+  restart, nor on a second server with the same store. A code seen on the wire
   or over a shoulder is therefore useless afterwards.
 - **Guess limit, separate from passwords:** a code is evaluated only when the first factor was
   correct. Wrong codes are counted **per first factor**: for the account's password, and for each key
@@ -683,7 +712,10 @@ target does not matter for HMAC.
   15 minutes, doubling up to 24 h, and reset by a success. Someone without the first factor can
   therefore never lock a second factor. Someone with it gets about 5 tries at a 3-in-a-million chance
   per lock period, and each lock is logged.
-- Recovery codes and enrolment tickets fall under the same counter.
+- Recovery codes and enrolment tickets at the code prompt fall under the same counter. What is sent with the messages of A10 does
+  not, because a mistyped first code of a new app must not lock the owner out: there the limits are 5 seeds per login and 5 wrong
+  first codes per seed, and a ticket has 80 bits.
+- A wrong code is on the disk before the answer goes out. An empty answer counts for nothing.
 - **While the second factor is locked,** the dialog looks exactly as it does otherwise: the code
   prompt is shown, and every code counts as wrong. After a **password** the answer is `AuthFailure`
   reason 0 after the usual delay, as for a wrong password. It is never reason 1 ("try later"): the
@@ -695,11 +727,11 @@ target does not matter for HMAC.
 ### A8.3 Enrolment with proof
 
 1. The client asks to enrol (A10), with a ticket or a fresh second factor (A7.3).
-2. The helper creates a seed and keeps it **pending** in memory for at most 10 minutes. It sends the
+2. A process of root creates a seed, and the helper keeps it **pending** in memory for at most 10 minutes. It sends the
    seed to the client over the encrypted connection, with a label and issuer for the
    `otpauth://totp/` form that apps and vaults import.
 3. The client stores the seed (app or vault) and sends a current code.
-4. Only if the code is valid does the helper write the seed to its state, make it active, use up the
+4. Only if the code is valid does a process of root write the seed to the store, make it active, use up the
    ticket and return the recovery codes. A pending seed that is never confirmed is wiped and changes
    nothing: a mistyped setup cannot lock anyone out.
 
@@ -709,9 +741,18 @@ target does not matter for HMAC.
 | --- | --- | --- |
 | Seed, last accepted step, failure counter | `/var/lib/bssh/mfa/<uid>`, owner root, mode 0600. Windows: `%ProgramData%\bssh\mfa\<SID>`, access for SYSTEM only. | Seed in clear (the server must compute with it) |
 | Recovery codes | same file | Salted SHA-256 of each code |
-| Enrolment tickets | same directory | Salted SHA-256, expiry time |
+| Enrolment ticket | same file | Salted SHA-256, when it was made, expiry time |
 
-Only the helper reads these. The account itself cannot: a program running as the user, or someone who
+The file is text, one item per line, with a last line that says it is whole. It is replaced as a whole (new file, `fsync`, rename),
+under a lock on the directory. The directory belongs to root and nobody else may read it (0700). `MfaStore` can name another one.
+
+**If the store cannot be used, everybody is refused who may need a second factor** (every account for which `Mfa` is not `off`): the
+directory is missing, a link, somebody else's or open to others, the file is damaged, or the disk is full, so that a used code could not be
+written down. The server never creates the directory itself: if it did, a disk that is not mounted would look like a server on
+which nobody has enrolled. `bssh-server mfa` says how to make it (`install -d -m 700 /var/lib/bssh/mfa`), and the server says so in the log at its start.
+Root at the console always gets out of this: with `mfa reset`, which also takes a damaged file, or with `Mfa off user=NAME`.
+
+Only processes of root read these (A4.1). The account itself cannot: a program running as the user, or someone who
 stole a shell, does not get the seed. (This is the difference to PAM modules that keep the seed in the
 home directory.) A backup of the server that includes this directory contains the seeds.
 
@@ -724,8 +765,16 @@ ones.
 
 ### A8.6 Reset
 
-`bssh-server mfa reset <user>` (root) deletes the account's second-factor state. Under `required` the
-user then needs a new ticket. There is no remote reset.
+Root on the server, with or without a running server, and with `-f FILE` before `mfa` for other settings:
+
+| Command | Does |
+| --- | --- |
+| `bssh-server mfa status [USER]` | Whether `Mfa` applies, whether one is set up, how many recovery codes are left, whether a ticket waits or a first factor is locked. Without a name: every account in the store. |
+| `bssh-server mfa ticket USER` | Shows a new ticket (A7.3), which takes the place of an old one. |
+| `bssh-server mfa unlock USER` | Forgets the wrong codes (A8.2). |
+| `bssh-server mfa reset USER` | Deletes the account's second-factor state, a ticket too. Under `required` the user then needs a new ticket. |
+
+There is no remote reset.
 
 ## A9. The login dialog with a second factor
 
@@ -770,8 +819,10 @@ AuthAnswer { code }            -->
 The code prompt accepts a TOTP code, a recovery code or an enrolment ticket; they differ in length.
 After a **restricted** key (protocol.md §8.8.5) it accepts no ticket (A10).
 
-After a password the code prompt is sent **at once, before anything is checked**, so its timing is the
-same for every name. Prompts from the system (a forced password change) and the reasons 2 and 3 come
+After a password the code prompt is sent **before the password is checked**, at the next multiple of 15 ms after a look at
+the settings and the store, so its timing says hardly anything about the name.
+Under `available` with nothing enrolled there is no code prompt, also if a ticket waits: a native client says so itself after the
+login (`MfaEnrolStart`). Prompts from the system (a forced password change) and the reasons 2 and 3 come
 only after password **and** code passed (A4.2). A correct but expired password with a wrong code gets
 reason 0 and changes nothing.
 
@@ -782,6 +833,7 @@ Both dialogs count as one attempt. A key attempt whose code was wrong still coun
 | First factor | What the server does | Standard |
 | --- | --- | --- |
 | `publickey` succeeds, second factor needed | `SSH_MSG_USERAUTH_FAILURE` with `partial success = true` and the method list `keyboard-interactive`. Then one `keyboard-interactive` round asking for the code. | RFC 4252 §5.1, RFC 4256 |
+| `publickey` succeeds, code wrong | `SSH_MSG_USERAUTH_FAILURE` without partial success, method list `keyboard-interactive`. The client may begin that dialog again on this connection; the key still counts. | RFC 4252 §5.1 |
 | Password, name whose dialog has a code | Only through `keyboard-interactive`: first round "Password:", second round "Verification code:", then the verdict. Nothing is checked before the second answer arrived, and a password change is offered only after both passed (A4.2). No partial success is ever signalled for a password. | RFC 4256 |
 | `password` method, name whose dialog has a code | Always fails like a wrong password. | |
 | Password, no code in the dialog | `password` or `keyboard-interactive`, one round. | |
@@ -790,14 +842,16 @@ OpenSSH tries `keyboard-interactive` before `password` by default, so users see 
 (**unconfirmed** for other clients; one that only knows `password` cannot log in to an account with a
 second factor).
 
-Enrolment for SSH-2 users under `required`: the code prompt accepts the ticket; the server then shows
-the seed as an `otpauth://` line in a `keyboard-interactive` information text, asks for a first code
-and, if it is right, shows the recovery codes and completes the login. There is **no local
+Enrolment for SSH-2 users under `required`: the code prompt accepts the ticket; the server then (after a forced change of the
+password) shows the seed as an `otpauth://` line, asks for a first code, up to five times
+and, if it is right, shows the recovery codes, waits for Enter and completes the login. The user has 10 minutes for this,
+instead of what is left of the login time. All these texts stand **in the prompt itself**, not in the `instruction`
+of RFC 4256: the `ssh` of Ubuntu 26.04 (10.2p1) shows an `instruction` only with `-v`. `sshd` does the same with the texts of PAM. There is **no local
 command** for second-factor changes in v1 (an earlier draft named `bssh-mfa`): the local endpoint
 carries no such messages (protocol.md §8.8.8). An SSH-2-only user changes or enrols through the
 administrator: `mfa reset` and a new ticket. Under `available` a pending ticket puts the code prompt
-into the account's dialog until it is used or expires, so the enrolment above works there too; an
-empty answer logs in without enrolling.
+into the account's dialog of `keyboard-interactive`, and after an unrestricted key, until it is used or expires, so the enrolment above works there too; an
+empty answer logs in without enrolling. The method `password` goes on without a question, as long as nothing is enrolled.
 
 ## A10. Managing second factors: messages
 
@@ -806,13 +860,13 @@ empty answer logs in without enrolling.
 | Type | Name | Sender | Body |
 | --- | --- | --- | --- |
 | `0x0C` | MfaStatus | client | empty |
-| `0x0D` | MfaStatusReply | server | `policy u8` (0 off, 1 available, 2 required), `enrolled u8` (bit 0: TOTP), `recovery_left u8`, `fresh u8` (1: this connection may change factors now) |
+| `0x0D` | MfaStatusReply | server | `policy u8` (0 off, 1 available, 2 required), `enrolled u8` (bit 0: TOTP), `recovery_left u8`, `fresh u8` (1: this connection has shown a code at most 10 minutes ago) |
 | `0x0E` | MfaEnrolStart | client | `ticket opaque8` (empty when the connection is fresh) |
 | `0x0F` | MfaEnrolChallenge | server | `status u8`, `seed 20 bytes`, `digits u8` (6), `period u8` (30), `label opaque8`, `issuer opaque8` |
 | `0x10` | MfaEnrolConfirm | client | `code opaque8` |
 | `0x11` | MfaCodes | server | `status u8`, `n u8`, n × `code opaque8` (the recovery codes; n is 0 unless status is 0) |
 | `0x12` | MfaRemove | client | empty |
-| `0x13` | MfaReply | server | `status u8` |
+| `0x13` | MfaReply | server | `status u8` (0 also if there was none) |
 | `0x14` | MfaNewRecovery | client | empty; answered with `MfaCodes` |
 
 Status: 0 done, 1 a fresh second factor is needed, 2 ticket wrong or expired, 3 code wrong, 4 not
@@ -825,15 +879,60 @@ Rules:
   gets status 4; its tickets and codes in these messages are neither evaluated nor counted.
 - `MfaEnrolStart` without a valid ticket needs a fresh second factor (A13) and then **replaces** the
   current seed when confirmed.
-- **Ticket.** A ticket given at login (enrol-only state) is **reserved** for that connection by the
-  helper; `MfaEnrolStart` then carries an empty ticket. A second login with a reserved ticket fails.
-  The ticket is used up in the same helper operation that activates the seed. If the connection ends
-  first, the reservation ends and the ticket is valid again until it expires.
+- **Ticket.** After a ticket given at login (enrol-only state) `MfaEnrolStart` carries an empty ticket. Nothing is reserved: the
+  ticket is good for several logins at a time, and is used up in the same operation that activates the first seed. Whoever comes later gets status 2 at
+  `MfaEnrolConfirm`. If the connection ends first, the ticket is still valid until it expires. (A reservation would have to
+  survive a crash of the helper, and a client that keeps its connection open could hold it.)
 - `MfaRemove` and `MfaNewRecovery` need a fresh second factor. `MfaRemove` is refused with status 4
   under `required`.
-- At most 5 `MfaEnrolStart` per connection. Wrong tickets and codes count against A8.2.
+- At most 5 `MfaEnrolStart` per login (then status 5), 5 wrong codes per seed (then the seed is gone, status 2) and 50 of these messages
+  altogether. They do not count against A8.2.
+- One at a time: until the reply is there the client sends no other message of this table and no `SessionAttach`, which would
+  be a PROTOCOL_ERROR. Everything else goes on. The reply can take 10 s; a first `CH_OPEN` waits for it.
+- A resume in between: the reply is lost, and the pending seed with it. `MfaStatus` says whether the last change was made.
 - The seed and the recovery codes cross the connection once, encrypted. The client shows them or
   hands them to a vault and wipes them.
+
+### A10.1 All of it from the client's side
+
+At the login (`AuthPrompt` of kind 2 is always about the second factor):
+
+| The server sends | It means | The client |
+| --- | --- | --- |
+| `AuthPrompt` kind 2, empty `text` | A code is needed: of the app, or a recovery code | From the vault or the person. At most 512 bytes; blanks, `-` and small letters do not matter |
+| `AuthPrompt` kind 2, with a `text` | The account needs a second factor and has none: a ticket is asked for | Shows `text`, asks the person |
+| `AuthSuccess`, flag bit 3 not set | Logged in | As before |
+| `AuthSuccess`, flag bit 3 set | That was the ticket: this login can only set up a second factor, within 10 minutes | `MfaEnrolStart` with an empty ticket, below. After `MfaCodes` status 0 the connection is an ordinary login: `CH_OPEN` or `SessionAttach` |
+| `AuthFailure` reason 0 after a key and a code | The code was wrong, or used before. After an empty answer, too | Another `AuthRequest` with the same key; wait for the next code of the app, at most 30 s |
+| `AuthFailure` reason 1 after a key | Too many wrong codes with this key: 15 minutes, then longer. No further tries now | Says so. Another key may work, and `mfa unlock` on the server |
+| `AuthFailure` reason 4 | A second factor must be set up, and no ticket waits, or the key is restricted, or the ticket was wrong | "Ask the administrator for an enrolment code: `bssh-server mfa ticket USER`" |
+| `AuthFailure` reason 0 after a password | Password or code wrong, or the code locked. Nobody says which | Asks for both again |
+| `AuthFailure` reason 2 or 3 | Both were right, but the password has expired | As without a second factor |
+
+Afterwards, in SELECT, OPEN or enrol only:
+
+| Step | The client sends | The server answers | Then |
+| --- | --- | --- | --- |
+| Look | `MfaStatus` | `MfaStatusReply` | Policy 0: offer nothing. Not enrolled: a ticket is needed. Enrolled and `fresh` 0: changes need a new login with a code first |
+| Begin | `MfaEnrolStart` with the ticket, or empty if the login showed one or is fresh | 0, seed, label, issuer | Stores the seed (vault or `otpauth://totp/ISSUER:LABEL?secret=...&issuer=ISSUER`), computes or asks for a code |
+| | | 1 | Enrolled, no ticket, and this connection has shown no code lately. Log in again: the server asks for a code then. If it does not ask, because this first factor needs none (`MfaAfter password`, a FIDO key with a PIN), log in with a password, or ask for a ticket |
+| | | 2 | No ticket, a wrong one, one that has expired or that somebody has used |
+| | | 4 | `Mfa off`, or a restricted key |
+| | | 5 | The store cannot be used, or the fifth seed of this login is used up. Another connection, later |
+| Confirm | `MfaEnrolConfirm` with a code of the new app | 0, ten codes | It is set up, and the old one is gone. Shows the recovery codes or stores them, then wipes them |
+| | | 3 | Wrong. Nothing has changed; ask again, five times at most. If it stays wrong, a clock is |
+| | | 2 | Nothing is pending any more (10 minutes, five wrong codes), or somebody else has used the ticket. Begin again |
+| | | 5, or no answer | **Unknown.** `MfaStatus` on this or a new connection. If it is set up, the seed is good and the recovery codes are lost: `MfaNewRecovery` |
+| New recovery codes | `MfaNewRecovery` | 0, ten codes | The old ones are worth nothing now |
+| | | 1 | Not fresh, or nothing is set up |
+| Remove | `MfaRemove` | 0 | None is set up any more. The next one needs a ticket |
+| | | 1, 4, 5 | Not fresh; required or `Mfa off`; the store cannot be used |
+
+- Registering a key (A6) after a login with a second factor works for 10 minutes; then `KeyRegisterReply` 9, and a new login helps. The same after
+  an attach: what counts is the login that attached. `KeyRemove` is not limited, because it only takes back what nobody has used.
+- A resume never asks for a code, and ends `fresh`. If the server declines it because of `MfaMaxAge`, the client sees
+  what it sees when a session is gone, logs in with a code, finds the session in the list and attaches to it.
+- `SessionAttachFail` 1 also comes if the waiting login has shown no code and one is needed by now, or if it is older than `MfaMaxAge`. A new login helps.
 
 ## A11. FIDO security keys
 
@@ -866,7 +965,7 @@ verifies over these 69 bytes; ECDSA P-256 verifies over their SHA-256.
 | User presence (flag bit `0x01`, a touch) | MUST be set, unless the key's line has the option `no-touch-required`. |
 | User verification (flag bit `0x04`, PIN or biometric checked by the device) | MUST be set if the line has `verify-required`. Otherwise it is optional and, when set, noted for A11.3. |
 | Other flag bits | Bits `0x40` and `0x80` (attested data, extensions) MUST be clear; no extension is defined for SSH. |
-| Counter | The helper remembers the highest counter seen per key. A lower or equal non-zero value is **logged as a warning**, not refused. |
+| Counter | The helper remembers the highest counter that each key has shown at a login, for the last 4096 keys and until it restarts. A lower or equal non-zero value is **logged as a warning**, not refused. A try that fails changes nothing, or a stranger could set it. |
 
 Both options are added to the list honoured in protocol.md §5.7. Neither makes a key restricted in the
 sense of protocol.md §8.8.5.
@@ -928,10 +1027,13 @@ native programs for a relying party the program can legitimately claim.
 | Attach (protocol.md §8.8) | yes | An attach is a new full login by construction. |
 | Local attach with `bssh attach` (protocol.md §8.8.8) | no new code; the login it runs in must have passed it | The command acts for a login that this server authenticated. That login passed the second factor where the policy asks for one, and is not older than `MfaMaxAge` if set. A login the server did not make (another SSH server, cron) is refused. |
 | Resume after a lost connection | **no** | It continues the same authenticated session. It needs the resume secret, which exists only in the memory of the client process that passed the second factor, is never sent, and changes on every connection (protocol.md §8.1). Whoever can steal it can already use the live session. Asking for a code on every network drop would make the main use case unusable and add nothing against that attacker. |
-| Key registration, enrolling, replacing or removing a factor, new recovery codes | a **fresh** one | "Fresh" means: this connection itself did a full login that passed a second factor (TOTP, recovery code, or a verified FIDO key), and `AuthSuccess` is at most 10 minutes old. A resumed connection is never fresh. The client opens a new connection for such a change; it costs two round trips. |
+| Key registration, after a login that passed a second factor | a **fresh** one | "Fresh" means: this connection itself did a full login that passed a second factor (TOTP, recovery code, or a verified FIDO key), or has set one up, at most 10 minutes ago. A resumed connection is never fresh. A login that needed none (exempt, or `available` and not enrolled at that time) is not limited. |
+| Replacing or removing a factor, new recovery codes | a fresh **code** | The same, but a FIDO key is not enough: whoever has such a login could have made that key in software. |
+| Enrolling the first one | a ticket | A7.3 |
+| An attach with a login that waits since before the account had a second factor | yes: refused, log in again | The server asks again whether the login would still be let in (protocol.md §8.8.4). |
 
 **Maximum age.** A session that is resumed again and again never passes a second factor again. With
-`MfaMaxAge` set (off by default), a session whose last full login is older loses its resume
+`MfaMaxAge` set (off by default), a session whose last full login passed a second factor and is older loses its resume
 credentials at the next resume attempt and becomes attach-only: the user logs in fully and attaches,
 terminals survive (protocol.md §8.8.4). A connection that never dropped is not interrupted. Whether
 the default should be a value such as 7 days is open (protocol.md Q23).
@@ -959,6 +1061,8 @@ the default should be a value such as 7 days is open (protocol.md Q23).
 | A registration that does not work locks the user out | Password stays open until a login with the new key succeeded (A6.4). |
 | A restricted key registers an unrestricted key for itself | Refused (A6.2). |
 | Symlink or ownership tricks in the home directory during registration | File work runs with the account's own uid (A6.4). |
+| The clock of the server is wrong, or its store is damaged, missing or full | Codes are refused (A8.2, A8.4). Recovery codes survive a wrong clock; root at the console resets. |
+| A login process, the helper or the process that changes the store is killed at any moment | Nobody gets in by that. What was used is on the disk before anybody hears a yes. |
 | Theft of the server's second-factor directory or a backup of it | Seeds are in clear: all TOTP factors of that server must be re-enrolled. Recovery codes and tickets are hashed. Passwords are not stored by bssh at all. |
 | Software key that claims user verification | Passes as two factors under `MfaSkVerified yes`; no attestation (A11.3). |
 | Cloned FIDO authenticator | May show as a counter going backwards: logged, not refused (A11.2). |

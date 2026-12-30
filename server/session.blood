@@ -18,9 +18,9 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     server.os.Os.follow_parent(HUP)
     let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
     server.os.Os.close(FIRST)
-    let .Start { grant, .. } = m else { return 1 }
+    let .Start { grant, keys_ms, .. } = m else { return 1 }
     let .Some(u) = who(s, a, m) else { return 1 }
-    if grant.len() > 0 { return native_session(s, u, grant) }
+    if grant.len() > 0 { return native_session(s, u, grant, keys_ms) }
     server.os.Os.close(FIRST + 4)
 
     let .Some(parcel) = take_over(FIRST + 2) else { return 1 }

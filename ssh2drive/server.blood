@@ -1,4 +1,4 @@
-/// A server with fixed answers: the user keys in `authorized=FILE`, the password in `password=`, or a dialog with that password
+/// A server with fixed answers: the user keys in `authorized=FILE`, which is read for every connection, the password in `password=`, or a dialog with that password
 /// and then `code=`. Commands run as this user in `/bin/sh`; the subsystem `sftp` runs `sftp=PROGRAM`.
 /// `version=` is its first line, which offers bssh's own protocol if nothing else is said, though it does not speak it.
 /// `second=yes` wants a key and then the code. `alive=yes` asks a silent client twice a second whether it is there.
@@ -208,13 +208,12 @@ priv fn server_main(a: Args) needs { ssh2drive.os.Os, crypto.Sys, keys.Files, st
     let hosts = Vec.new_linear<keys.PrivateKey>()
     defer std.Vec.drain_with(move hosts) { move k => k.close() }
     for path in values(a, "hostkey") { hosts.push_linear(private_key(path)?) }
-    let authorized = std.sys.Fs.read(value(a, "authorized", "")) catch { _ => fail Wrong.Usage }
     let s = ssh2drive.os.Os.listen()
     std.sys.write_text(value(a, "port", "port"), "${ssh2drive.os.Os.port(s)}\n") catch { _ => fail Wrong.Usage }
     while true {
         let fd = ssh2drive.os.Os.accept(s)
         if fd < 0 { fail Wrong.Lost }
-        try { serve(fd, a, hosts, authorized)? } catch {
+        try { serve(fd, a, hosts, std.sys.Fs.read(value(a, "authorized", "")) ?? [])? } catch {
             // Clients close the connection without a word when they are done.
             Wrong.Lost => say("connection closed"),
             ssh2.Error.Disconnected { reason } => { if reason != 11 { say("disconnected $reason") } }

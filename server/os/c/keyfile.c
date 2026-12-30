@@ -48,22 +48,25 @@ static int is_at(int fd, int dir, const char *name) {
     struct stat a, b;
     return fstat(fd, &a) == 0 && fstatat(dir, name, &b, AT_SYMLINK_NOFOLLOW) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
-static int open_last(int dir, const char *name, uid_t uid, int make) {
+static int open_last(int dir, const char *name, uid_t uid, int make, int alone) {
     for (int i = 0; i < 5; i++) {
         int fd = last(dir, name, make);
         if (fd < 0) return why();
         if (!is_safe(fd, uid, 0)) { close(fd); return UNSAFE; }
-        if (!locked(fd)) { close(fd); return FAILED; }
+        if (!locked(fd) && alone) { close(fd); return FAILED; }
         /* An editor may have put another file there while this one waited for the lock. */
         if (is_at(fd, dir, name)) return fd;
         close(fd);
     }
     return FAILED;
 }
-/* The key file, open and locked. With `make` it is made if it is missing, with its directory, and every write goes to its end. Below
-   the home directory each part of the path is looked at, otherwise each from the root. `bad`: how much of the path leads to what
-   is unsafe. */
-int32_t bssh_os_open_keys(const uint8_t *path, size_t pn, const uint8_t *home, size_t hn, uint32_t uid, int32_t make, uint32_t *bad, size_t bn) {
+/* The key file, open and locked. `use`: 1 to add to it: it is made if it is missing, with its directory, and every write goes to its end.
+   0 to change it. 2 to change it even if somebody holds the lock for too long, which everybody can who may read the file: good
+   only for bssh_os_change_key, which looks at what it replaces and moves nothing.
+   Below the home directory each part of the path is looked at, otherwise each from the root. `bad`: how much of the path leads to
+   what is unsafe. */
+int32_t bssh_os_open_keys(const uint8_t *path, size_t pn, const uint8_t *home, size_t hn, uint32_t uid, int32_t use, uint32_t *bad, size_t bn) {
+    int make = use == 1;
     char p[PATH_MAX], h[PATH_MAX];
     while (hn > 0 && home[hn - 1] == '/') hn--;
     if (bn < 1 || !text(p, sizeof p, path, pn) || !text(h, sizeof h, home, hn) || p[0] != '/') return FAILED;
@@ -82,7 +85,7 @@ int32_t bssh_os_open_keys(const uint8_t *path, size_t pn, const uint8_t *home, s
         int r = UNSAFE;
         if (*name && strcmp(name, "..") != 0 && strcmp(name, ".") != 0) {
             if (!more) {
-                r = open_last(dir, name, uid, make);
+                r = open_last(dir, name, uid, make, use != 2);
                 close(dir);
                 return r;
             }

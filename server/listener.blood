@@ -24,6 +24,7 @@ priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, c
     let .Some(text) = read_config(path) else { return 1 }
     let settings = read_settings(text) catch { e => { log("$path line ${e.line}: ${e.text}"); return 1 } }
     if !is_possible(settings, path) { return 1 }
+    check_mfa(settings, path)
     if only_test { return 0 }
     let files = server.os.Os.raise_files()
     // Of few files, half are for sessions of the native protocol.

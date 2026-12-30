@@ -1217,7 +1217,7 @@ stays as it is (attached on its old connection if that still works, otherwise de
 gives its resume credentials up, so from then on the session is reached by attach (§8.8), where the rules
 of §8.8.5 decide who may:
 
-- **`MfaMaxAge`** (auth.md §A13) is set and the session's last full login is older. The server wipes the
+- **`MfaMaxAge`** (auth.md §A13) is set and the session's last full login has passed a second factor, but longer ago than that. The server wipes the
   session's resume credentials.
 - **Changed key options.** At every full login and at every attach the server records `auth_hash`:
   the SHA-256 of the options field, exactly as written, of the `authorized_keys` line that let the key
@@ -1547,7 +1547,8 @@ without one, §8.8.1 says what to do.
 A connection can wait in SELECT for days. So at every `SessionAttach` the server asks again whether the
 login behind it still counts, as at a resume (§8.3 items 4 and "Checks that decline"): the key is still in
 `authorized_keys`, on a line with the same options, and lets in from this address; the password has not been
-changed since; the account is open. If not, the answer is NOT_FOUND, too, and the connection stays in SELECT.
+changed since, and could still be used for a login (`until-key`: the account has no key that counts by
+now; auth.md §A6.4); the account is open. If not, the answer is NOT_FOUND, too, and the connection stays in SELECT.
 At most 10 such checks in 10 s for one connection; then the answer is LIMIT.
 
 Otherwise it does all of the following as one step:
@@ -1750,7 +1751,7 @@ peer says, and none from environment variables (any process of the account can s
 | 2 | The peer's executable is the installed `bssh` binary (same device and inode as the file at the installed path, looked up at every check, so that an upgrade under a running server does not break it). | **Connect-only access.** Another SSH server on the machine can forward a connection to a Unix socket for a key that may do nothing else, and that connection arrives with the account's uid. Such a peer is the SSH server's process, not `bssh`. Also processes in containers, whose files are different files. |
 | 3 | The peer's controlling terminal is a pty that **this bssh server** allocated, and its login L is **open and still valid**. For a terminal of an SSH-2 login, L is that login and its connection exists. For a terminal of a native session, L is the session's **current login** (the last full login or attach) and a client is attached to that session now: programs of a detached session can attach nothing. L's account is the peer's uid, and L passes the re-check of §8.3 item 4 (account, key still listed with the same options, password unchanged). Windows: the peer's logon session is the one created for L. | Everything that did not come in through bssh's own login: another SSH server, a console, cron, a service, `su` and `sudo -u` (the terminal belongs to another account's login), terminals made by a multiplexer. For these the server has no record of how the user authenticated. Also logins that have ended or lost their right since. |
 | 4 | The rules of §8.8.5 for the target session are passed by L **and**, when the peer's terminal belongs to a native session, by that session's own **grant** (its creating credential): unrestricted key, password, or the creating key under identical options; `AttachPolicy same-key` if set. A login whose key has `no-pty` has no terminal and fails check 3 already. | A restricted key or a forced command gaining a terminal it was not given. A program inside a session that a restricted key created stays bound by that key, also while an unrestricted key is attached to it. |
-| 5 | L passed the second factor wherever the policy asks for one at a login (auth.md §A7), and L is not older than `MfaMaxAge` if that is set. No new code is asked at attach time. | Using a login that never passed the second factor. |
+| 5 | L passed the second factor wherever the policy asks for one at a login (auth.md §A7), and, if it has shown one, is not older than `MfaMaxAge` if that is set. No new code is asked at attach time. | Using a login that never passed the second factor. |
 | 6 | L's terminal is not a terminal of the target session (reason LOOP). | Attaching a session from inside itself. |
 
 Sessions L may not attach answer NOT_FOUND and are missing from the list, as on the wire. A failure
@@ -2097,7 +2098,7 @@ server closes the TCP connection without a frame (§9).
 | | `AuthRequest` signed, valid, no second factor needed → `AuthSuccess` | S5 |
 | | a login that is good in any way, without a place for it (§11.3) → `Close(BUSY)` | closed |
 | | `AuthRequest` signed, valid, second factor needed → `AuthPrompt` | S4D |
-| | `AuthRequest` signed, valid, second factor required but not set up → `AuthPrompt` asking for an enrolment code; without a valid one `AuthFailure` reason 4 (auth.md §A7.3) | S4D |
+| | `AuthRequest` signed, valid, second factor required but not set up → if the administrator has issued an enrolment code, `AuthPrompt` that asks for it; without one, or without a valid one, `AuthFailure` reason 4 (auth.md §A7.3) | S4D |
 | | the same with a **restricted** key → `AuthFailure` reason 4 at once, no prompt (auth.md §A7.3) | S4 |
 | | `AuthRequest` signed, invalid → `AuthFailure`, or `Close(AUTH_LIMIT)` | S4 or closed |
 | | `AuthMethods` (once) → `AuthMethodsReply` | S4 |
@@ -2377,7 +2378,7 @@ These were given as fixed. They are safe as specified here, with these condition
 | Resume without the private key | The resume secret is a bearer secret in client memory | Never sent, never stored, ratcheted, bound to a fresh key exchange, access re-checked (§8). Attach from a new process uses a fresh login instead (§8.8). |
 | Private key wiped right after login | A declined resume needs the key again | Stated in §5.5 and §8.4; an agent avoids the prompt |
 | Password login for first contact (changed decision; earlier: keys only) | Passwords are guessable, reusable and handed to the server | Default `until-key`, uniform answers, guessing limits, fixed-size frames, privileged accounts off, key registration with proof (auth.md §A2 to auth.md §A14) |
-| Optional second factor (added decision) | A factor that the holder of the first one can enrol or probe adds nothing | Off by default; first enrolment needs a ticket from the administrator; no "password accepted" signal; seeds readable only by the helper (auth.md §A7 to §A13) |
+| Optional second factor (added decision) | A factor that the holder of the first one can enrol or probe adds nothing | Off by default; first enrolment needs a ticket from the administrator; no "password accepted" signal; seeds readable only by short-lived processes of root's (auth.md §A7 to §A13) |
 | Crypto only from OpenSSL 3 libcrypto | ML-KEM needs 3.5+; sntrup761 is not available at all | Hybrid group optional; SSH-2 list without sntrup761 (§4.3, §13) |
 
 ## 16. Open questions

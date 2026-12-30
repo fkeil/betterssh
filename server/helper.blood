@@ -11,7 +11,11 @@ priv const CHECK_MS: u64 = 10000
 
 /// What the helper waits for. For a resume that is its turn, then the session, then the lines of the account's key files.
 @derive(Copy, Eq)
-priv enum Step { Request, Answers, Key, Door, Login, Answering, Turn, Asked, Lines }
+priv enum Step { Request, Answers, Key, Policy, Door, Login, Answering, Turn, Asked, Lines }
+
+/// Whether a code belongs to a password: it may, for whoever has a ticket, or it must.
+@derive(Copy, Eq)
+enum Code { None, Offered, Needed }
 
 /// A connection without a login yet.
 struct Link {
@@ -43,6 +47,7 @@ struct Link {
     password: Vec<u8> = []
     waive_touch: bool = false
     need_verified: bool = false
+    verified: bool = false
     /// Such an account exists, so its name may be in the log (A5.4).
     known: bool = false
     /// The answer to it, and when it may go out.
@@ -57,6 +62,17 @@ struct Link {
     /// It is new, and this login is its proof (auth.md A6.4).
     new: bool = false
     alg: str = ""
+    /// The answer to come, or to be asked for next, is the code that goes with the password.
+    coding: bool = false
+    code: Vec<u8> = []
+    /// The line of a key that was right, while only the code after it was wrong: a client of SSH-2 may try that again.
+    proven: Vec<u8> = []
+    line_text: Vec<u8> = []
+    /// What the login has shown as a second factor, and what its ticket is known by.
+    factor: server.rules.Factor = .None
+    ticket: Vec<u8> = []
+    /// Somebody sets up a second factor, and has got more time for it.
+    longer: bool = false
     /// The client has left properly before there was anything to judge.
     left: bool = false
     /// The login was good, and there was no place for it.
@@ -77,6 +93,7 @@ struct Helper {
     most: u64
     last: u32 = 0
     binders: server.rules.Binders
+    counters: server.rules.Counters
     reserve: i32
     /// The last number for a connection from there.
     last_late: u32 = 0
@@ -92,7 +109,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let files = server.os.Os.raise_files().to_u64()
     let _ = crypto.harden()
     let .Some(key) = random_key() else { return 1 }
-    let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key), over: [], most: lives_for(files, s.settings.startups.full), binders: server.rules.Binders.new(), reserve: FIRST + 3 }
+    let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key), over: [], most: lives_for(files, s.settings.startups.full), binders: server.rules.Binders.new(), counters: server.rules.Counters.new(), reserve: FIRST + 3 }
     let fds: Vec<i32> = []
     let ready: Vec<i32> = []
     let tidied = server.os.Os.ms()
@@ -116,7 +133,8 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
             if l.child >= 0 || l.step == .Turn || l.step == .Asked { next = std.num.min(next, l.child_until) }
         }
         for v in h.lives {
-            for fd in [v.steady, v.child] { fds.push(fd); ready.push(1) }
+            // A session that may still talk waits until its last question about the second factor is answered.
+            for fd in [v.steady, v.child] { fds.push(fd); ready.push(if fd == v.steady && v.is_at_factor() { 0 } else { 1 }) }
             if v.child >= 0 { next = std.num.min(next, v.child_until) }
             next = std.num.min(next, v.thinks_until())
         }
@@ -245,9 +263,11 @@ fn Link.let_go(mut l: Link) needs { server.os.Os, crypto.Sys } {
     l.steady = -1
     l.child = -1
     l.pid = 0
-    crypto.cleanse(mut l.password)
+    l.forget_secrets()
     l.id = 0
 }
+
+fn Link.forget_secrets(mut l: Link) needs { crypto.Sys } { crypto.cleanse(mut l.password); crypto.cleanse(mut l.code); l.password = []; l.code = []; l.coding = false }
 
 /// Who may have said something: the net process or the session, and the process that works for it.
 @derive(Copy)
@@ -263,6 +283,12 @@ fn Helper.step(mut h: Helper, i: u64, by: Woken) -> bool needs { server.os.Os, c
     // First what the other process has said, even if the time is over or the net process gone by now: a login that is ready is.
     if h.links[i].child >= 0 && (by.child || by.other || late) {
         match move hear(h.links[i].child, mut none) {
+            .Msg(.MoreTime) if h.links[i].step == .Login && !h.links[i].longer => {
+                h.links[i].longer = true
+                h.links[i].until += SETTING_UP.to_u64()
+                h.links[i].child_until = h.links[i].until
+                return true
+            }
             .Msg(m) => { let pid = h.links[i].pid; h.links[i].dismiss(); return h.verdict(i, pid, m, now) }
             .Nothing => {}
             .Gone if h.links[i].step == .Lines => return false,
@@ -272,10 +298,12 @@ fn Helper.step(mut h: Helper, i: u64, by: Woken) -> bool needs { server.os.Os, c
     if late { return false }
     if h.links[i].step == .Answering && now >= h.links[i].reply_at {
         if !tell(h.links[i].net, h.links[i].reply) { return false }
-        h.links[i].step = .Request
+        h.links[i].step = if h.links[i].coding { .Answers } else { .Request }
         return true
     }
     if by.other {
+        // This process does not listen at any other time, see [[helper_main]]. Whoever is heard all the same is not what it was.
+        if h.links[i].step != .Request && h.links[i].step != .Answers { return false }
         match move hear(h.links[i].net, mut none) {
             .Msg(m) => { let goes_on = h.request(i, m, now); wipe(move m); return goes_on }
             .Nothing => {}
@@ -307,10 +335,12 @@ fn Helper.request(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool 
         // The client may drop a dialog and begin something else (RFC 4256 section 3.1). That is a try that failed.
         h.links[i].failures += 1
         h.links[i].step = .Request
+        h.links[i].forget_secrets()
         if h.links[i].failures >= h.s.settings.attempts { return false }
     }
     h.links[i].began = now
     let native = h.links[i].is_native()
+    if !(m is .Dialog { .. }) { h.links[i].proven = [] }
     match m {
         .Left if h.links[i].step == .Request => { h.links[i].left = true; false }
         .Step { parcel } if !asked => h.on_ask(i, parcel, now),
@@ -331,6 +361,13 @@ fn Helper.request(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool 
             h.ask_checker(i, .Key, what, now)
         }
         .Password { user, password } if !asked => h.try_password(i, user, password, false, now),
+        // The next code after the same key.
+        .Dialog { user } if !asked && !native && h.links[i].proven.len() > 0 => {
+            h.links[i].requests += 1
+            if user != h.links[i].user || h.links[i].requests > REQUESTS { return false }
+            let line = std.mem.replace(mut h.links[i].proven, [])
+            h.start_login(i, line, true, now)
+        }
         .Dialog { user } if !asked && !native => {
             if !h.count_password(i) { return false }
             h.links[i].user = user.clone()
@@ -340,6 +377,7 @@ fn Helper.request(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool 
         }
         .Answers { all } if asked => {
             if all.len() != 1 { return false }
+            if h.links[i].coding { h.links[i].coding = false; h.links[i].code = all[0].clone(); return h.check_password(i, now) }
             let user = h.links[i].user.clone()
             h.links[i].passwords -= 1
             h.links[i].requests -= 1
@@ -361,8 +399,27 @@ fn Helper.try_password(mut h: Helper, i: u64, user: str, password: [u8], dialog:
     h.links[i].method = if dialog { "keyboard-interactive/pam" } else { "password" }
     h.links[i].dialog = dialog
     h.links[i].known = false
-    crypto.cleanse(mut h.links[i].password)
+    h.links[i].forget_secrets()
     h.links[i].password = password.to_vec()
+    if !h.s.settings.uses_mfa() { return h.check_password(i, now) }
+    h.ask_checker(i, .Policy, server.rules.Msg.Policy { user: user.clone() }.pack(), now)
+}
+/// What the checker says about the dialog for this name. Whether the password is right plays no part in it (auth.md A9.1).
+fn Helper.on_dialogue(mut h: Helper, i: u64, code: Code, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let (native, dialog) = (h.links[i].is_native(), h.links[i].dialog)
+    // The plain password method of SSH-2 has no room for a second question.
+    if code == .Needed && !native && !dialog { h.refuse(i, "", "a second factor needs keyboard-interactive", now); return true }
+    // A client of the native protocol says by itself that it has a ticket, after the login.
+    if code == .None || (code == .Offered && !dialog) { return h.check_password(i, now) }
+    h.links[i].coding = true
+    h.links[i].reply = .AskCode { text: if code == .Offered { bytes_of("${BY_TICKET}Without one just press Enter.\n") } else { [] }, label: CODE_LABEL }
+    h.links[i].reply_at = after_a_check(h.links[i].began, now)
+    h.links[i].step = .Answering
+    true
+}
+/// The password, and the code if there is one, are here.
+fn Helper.check_password(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let user = h.links[i].user.clone()
     let busy = h.links.count { l => l.step == .Door || (l.step == .Login && l.method != "publickey") }
     let source = h.links[i].source.clone()
     if h.links[i].password.len() == 0 { h.refuse(i, "", "an empty password", now); return true }
@@ -383,6 +440,7 @@ fn Helper.ask_checker(mut h: Helper, i: u64, step: Step, move what: Vec<u8>, now
 }
 /// A process that works for this connection, with a channel to it and `more` descriptors.
 fn Helper.start(mut h: Helper, i: u64, role: str, more: [i32], until: u64) -> bool needs { server.os.Os } {
+    if h.links[i].child >= 0 { return false }
     let .Some((mine, its)) = server.os.pair() else { return false }
     let fds: Vec<i32> = [its]
     for fd in more { fds.push(fd) }
@@ -402,50 +460,77 @@ fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64
     let native = h.links[i].is_native()
     match m {
         _ if step == .Lines => h.on_lines(i, m, now),
-        .Allowed { line, waive_touch, need_verified, restricted, new } if step == .Key || step == .Door => {
+        .Dialogue { code, offer, known } if step == .Policy => { h.links[i].known = known; h.on_dialogue(i, if code { .Needed } else if offer { .Offered } else { .None }, now) }
+        .Allowed { line, waive_touch, need_verified, restricted, new, verified, counter } if step == .Key || step == .Door => {
             h.links[i].known = true
             h.links[i].restricted = restricted
             h.links[i].new = new
             h.links[i].line = hash_of(line)
             h.links[i].waive_touch = waive_touch
             h.links[i].need_verified = need_verified
+            h.links[i].verified = verified
             if step == .Key && !h.links[i].signed { return h.answer(i, .Yes { waive_touch, need_verified, grant: [] }, now, now) }
-            let steady: i32 = -1
-            if native {
-                let .Some((mine, its)) = server.os.pair() else { return false }
-                h.links[i].steady = mine
-                steady = its
-            }
-            let l = h.links[i]
-            let started = h.start(i, "=login", [l.client, l.net, if native { steady } else { l.signer }], h.links[i].until)
-            server.os.Os.close(steady)
-            if !started { return false }
-            h.links[i].step = .Login
-            let order: server.rules.Msg = .Login {
-                user: h.links[i].user.clone(), address: h.links[i].address.clone(), line: line.clone(), blob: if step == .Key { h.links[i].blob.clone() } else { [] },
-                password: std.mem.replace(mut h.links[i].password, []), dialog: native || (h.links[i].dialog && step == .Door),
-                until: (h.links[i].until - now).to_u32(), grant: h.grant(i), new,
-            }
-            let sent = tell(h.links[i].child, order)
-            wipe(move order)
-            sent
+            if step == .Key { h.look_at_counter(i, counter) }
+            h.start_login(i, line, false, now)
         }
-        .Denied { why, known } if step == .Key || step == .Door => { h.links[i].known = known; h.refuse(i, "", why, now); true }
+        .Denied { why, known } if step == .Key || step == .Door || step == .Policy => { h.links[i].known = known; h.refuse(i, "", why, now); true }
         // Not before this, so that nobody learns how full it is, or takes another's place, without having proven who he is.
-        .Ready { stamp } if step == .Login => {
+        .Ready { stamp, factor, ticket } if step == .Login => {
+            h.links[i].factor = factor
+            h.links[i].ticket = ticket.clone()
             if native && !h.find_place(i) { return h.no_place(i, pid) }
             h.let_in(i, stamp, now)
             true
         }
-        .Refused { text, why, reason } if step == .Login => { h.refuse_for(i, text, why, reason, now); true }
+        .Refused { text, why, reason, again } if step == .Login => {
+            if again && !native && h.links[i].method == "publickey" { h.links[i].proven = h.links[i].line_text.clone() }
+            h.refuse_for(i, text, why, reason, now)
+            true
+        }
         _ => false,
     }
+}
+/// The key has signed for this login. That its counter has not gone up is weak evidence, so it is only news (auth.md A11.2).
+fn Helper.look_at_counter(mut h: Helper, i: u64, counter: u32) needs { crypto.Sys, std.sys.Stdio } {
+    let l = h.links[i]
+    let key = hash_of(l.blob)
+    if h.counters.behind(key, counter) is .Some(highest) {
+        log("warning: the counter of the security key ${describe(l.blob)} of ${l.user} from ${l.address} port ${l.port} has not gone up ($counter after $highest), so somebody may have a copy of it")
+    }
+}
+/// The first factor is right, or the account may have a password at all: the rest is for the login process. `asked` as in
+/// [[server.rules.Msg.Login]].
+fn Helper.start_login(mut h: Helper, i: u64, line: [u8], asked: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    let by_key = h.links[i].method == "publickey"
+    let native = h.links[i].is_native()
+    let steady: i32 = -1
+    if native {
+        let .Some((mine, its)) = server.os.pair() else { return false }
+        h.links[i].steady = mine
+        steady = its
+    }
+    let l = h.links[i]
+    let started = h.start(i, "=login", [l.client, l.net, if native { steady } else { l.signer }], h.links[i].until)
+    server.os.Os.close(steady)
+    if !started { return false }
+    h.links[i].step = .Login
+    h.links[i].line_text = if by_key { line.to_vec() } else { [] }
+    let l = h.links[i]
+    let order: server.rules.Msg = .Login {
+        user: l.user.clone(), address: l.address.clone(), line: line.to_vec(), blob: if by_key { l.blob.clone() } else { [] },
+        password: l.password.clone(), dialog: native || (l.dialog && !by_key), until: (l.until - now).to_u32(), grant: h.grant(i),
+        new: l.new, restricted: l.restricted, verified: l.verified, code: l.code.clone(), asked,
+    }
+    h.links[i].forget_secrets()
+    let sent = tell(h.links[i].child, order)
+    wipe(move order)
+    sent
 }
 /// The login process has everything ready, and holds the connection. This process is through with it.
 fn Helper.let_in(mut h: Helper, i: u64, stamp: [u8], now: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let l = h.links[i]
     let what = if l.blob.len() > 0 && l.method == "publickey" { ": ${describe(l.blob)}" } else { "" }
-    log("Accepted ${l.method} for ${l.user} from ${l.address} port ${l.port} ${l.protocol()}$what")
+    log("Accepted ${l.method} for ${l.user} from ${l.address} port ${l.port} ${l.protocol()}$what${l.factor.words()}")
     let user = l.user.clone()
     let source = l.source.clone()
     h.guesses.logged_in(user, source, now)
@@ -466,6 +551,7 @@ fn Helper.no_place(mut h: Helper, i: u64, pid: i32) -> bool needs { server.os.Os
     h.links[i].step = .Request
     tell(h.links[i].net, .NoRoom)
 }
+priv fn server.rules.Factor.words(f: server.rules.Factor) -> str { match f { .None => "", .Code => ", with a second factor", .Key => ", which has asked for a PIN or a finger", .Ticket => ", only to set up a second factor" } }
 fn Link.protocol(l: Link) -> str { if l.is_native() { "bssh" } else { "ssh2" } }
 /// The AuthSuccess of a login of the native protocol, which this process decides on: the net process sends it, and the session
 /// compares it with what the net process hands over. Empty for SSH-2.
@@ -476,6 +562,7 @@ fn Helper.grant(h: Helper, i: u64) -> Vec<u8> {
     // The key goes to the account's first key file.
     let has_file = h.s.settings.key_files(h.links[i].user, "/", 0).len() > 0
     let flags = if password { native.LOGIN_PASSWORD } else { 0 }
+    if h.links[i].factor == .Ticket { flags |= native.LOGIN_ENROL_ONLY }
     if has_file && !h.links[i].restricted {
         flags |= native.LOGIN_MAY_REGISTER
         // It would not have been let in if there was a key already.
@@ -516,17 +603,21 @@ fn Helper.refuse_for(mut h: Helper, i: u64, text: str, why: str, reason: u8, now
 /// that the time says little about how far the check went.
 fn Helper.answer_no(mut h: Helper, i: u64, text: str, reason: u8, now: u64) needs { server.os.Os, crypto.Sys } {
     let began = h.links[i].began
-    let at = if h.links[i].method == "publickey" { began + ((now - began) / 15 + 1) * 15 } else { began + 2000 + dice(500).to_u64() }
-    let _ = h.answer(i, .No { text: text.clone(), reason }, std.num.max(at, now), now)
+    let at = if h.links[i].method == "publickey" { after_a_check(began, now) } else { began + 2000 + dice(500).to_u64() }
+    // What takes longer than that is as late as everything else that does.
+    while at < now { at += 500 }
+    let _ = h.answer(i, .No { text: text.clone(), reason }, at, now)
 }
 fn Helper.answer(mut h: Helper, i: u64, move m: server.rules.Msg, at: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
-    crypto.cleanse(mut h.links[i].password)
+    h.links[i].forget_secrets()
     if at <= now { h.links[i].step = .Request; return tell(h.links[i].net, m) }
     h.links[i].reply = move m
     h.links[i].reply_at = at
     h.links[i].step = .Answering
     true
 }
+/// An answer that does not depend on a password. Its time says little about how far a check went.
+priv fn after_a_check(began: u64, now: u64) -> u64 { began + ((now - began) / 15 + 1) * 15 }
 /// A random number below `n`, which is small.
 priv fn dice(n: u32) -> u32 needs { crypto.Sys } {
     let b: [u8; 4] = [0u8; 4]
