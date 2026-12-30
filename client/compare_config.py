@@ -23,6 +23,10 @@ SAME = [
     ("Port 1\nPort 2\n", "foo"), ("Host foo\n Port 1\nHost *\n Port 2\n User u\n", "foo"), ("Host FOO\nPort 1\n", "foo"), ("Host f?o\nPort 1\n", "foo"), ("Host *o !foo\nPort 1\n", "foo"),
     ("Host !foo\nPort 1\n", "bar"), ("Host !foo *\nPort 1\n", "bar"), ("Host \"a b\" foo\nPort 1\n", "foo"), ("Host *.example.org\nHostName %h.lan\nPort 3\n", "a.example.org"),
     ("Host a,b\nPort 1\n", "a"), ("Host f*f*o\nPort 1\n", "fxfoo"), ("HostName Real\nHostName Other\n", "foo"), ("HostName 10.0.0.%h\n", "7"), ("HostName %%x\n", "foo"), ("HostName %z\n", "foo"),
+    # Tokens in User: only from files and -o.
+    *[(f"User {u}\nPort 5\nHostName real\nUserKnownHostsFile /k-%r-%C", "foo") for u in ("%u-x", "%h", "%r", "%n-%p-%k-%L", "%C", "%j-j", "%%a", "%z", "a%", "${TEST_DIR}", "$TEST_DIR", "${NOPE}", "${TEST", "${TOKEN}-%u", "${BAD}", "%u;b", "a;b", "~/x", "%i%d%l")],
+    *[(f"User other\nUserKnownHostsFile /k-%r-%C", line) for line in ("-l %u-x foo", "%u-x@foo", "ssh://%25u-x@foo", "-oUser=%u-x foo", "-oUser=%u-x -l b foo", "-l %z foo", "-oUser=%z foo")],
+    ("User %u-x\nMatch user @ME-x\nPort 9\nMatch user %u-x\nIdentityFile seen", "foo"), ("UserKnownHostsFile /k-${TOKEN}", "foo"), ("User %u-x\nInclude @DIR/sub/%u.conf", "foo"),
     # Match
     ("Match all\nPort 1\n", "foo"), ("Match host foo\nPort 1\n", "foo"), ("Match host FOO,x\nPort 1\n", "foo"), ("Match host *,!foo\nPort 1\n", "foo"), ("Match !host foo\nPort 1\n", "foo"),
     ("Match !host bar\nPort 1\n", "foo"), ("HostName Bar\nMatch host bar\nPort 1\n", "foo"), ("HostName Bar\nMatch originalhost bar\nPort 1\n", "foo"),
@@ -98,7 +102,7 @@ files |= {f"set/{name}": f"IdentityFile set{n}\n" for n, name in enumerate(("a",
 for name, text in files.items():
     with open(f"{base}/{name}", "w") as f: f.write(text)
     os.chmod(f"{base}/{name}", 0o666 if name == "open.conf" else 0o600)
-env = {"PATH": os.environ["PATH"], "HOME": me.pw_dir, "TEST_DIR": base, "LC_ALL": "C.UTF-8"}
+env = {"PATH": os.environ["PATH"], "HOME": me.pw_dir, "TEST_DIR": base, "TOKEN": "a%u%z", "BAD": "a;b", "LC_ALL": "C.UTF-8"}
 
 def words(line):
     import shlex

@@ -19,7 +19,7 @@ priv fn fill(s: str, tokens: Vec<(str, str)>) -> str fails { Wrong } {
     std.text.from_utf8_lossy(out)
 }
 
-/// Replaces `${NAME}` by the environment variable, which must exist.
+/// Replaces `${NAME}` by the environment variable, which must exist. [[fill]] comes after it.
 priv fn fill_env(s: str) -> str needs { Place } fails { Wrong } {
     let out = ""
     let at: u64 = 0
@@ -30,7 +30,8 @@ priv fn fill_env(s: str) -> str needs { Place } fails { Wrong } {
         let end = std.text.find_from(s, "}", start) catch { _ => fail wrong("missing } in \"$s\"") }
         let name = s[start + 2..end].clone()
         let .Some(value) = Place.env(name) else { fail wrong("env var $name has no value") }
-        out.push(value)
+        // It is not looked at for tokens.
+        out.push(std.text.replace(value, "%", "%%"))
         at = end + 1
     }
     out
@@ -49,19 +50,33 @@ priv fn expand(s: str, tokens: Vec<(str, str)>, local: Local) -> str needs { Pla
     home_path(fill(fill_env(s)?, tokens)?, local)?
 }
 
+/// The user's name on the server. In a file and after `-o` it may have tokens, except for those that need the name itself. After `-l` and
+/// in `user@host` it is as it was typed.
+priv fn user_name(o: Options, tokens: Vec<(str, str)>, local: Local) -> str needs { Place } fails { Wrong } {
+    let .Some(e) = o.entry("user") else { return local.user.clone() }
+    let written = e.args[0].clone()
+    if e.at == LINE || e.at == JUMP { return written }
+    let name = fill(fill_env(written)?, tokens) catch { Wrong { text } => fail wrong("${e.at}: $text") }
+    if name != written && !is_user_name(name) { fail wrong("remote username contains invalid characters") }
+    name
+}
+
 /// The tokens of `ssh_config(5)`, with the values known so far.
-priv fn tokens(o: Options, typed: str, local: Local) -> Vec<(str, str)> fails { Wrong } {
+priv fn tokens(o: Options, typed: str, local: Local) -> Vec<(str, str)> needs { Place } fails { Wrong } {
     let host = host_so_far(o, typed)?
     let port = word_of(o, "port") ?? "22"
-    let user = word_of(o, "user") ?? local.user.clone()
     // Only the last stop's name, as in OpenSSH.
     let jump = ""
     if o.entry("proxy") is .Some(e) { if e.args[0] == "jump" { for j in parse_jumps(e.args[1]) ?? [] { jump = j.host.clone() } } }
     let short = std.text.split(local.computer, ".")[0].clone()
-    let sum = std.crypto.sha1(std.bytes.of_str("${local.computer}$host$port$user$jump"))
-    [
-        ("C", std.enc.hex_str(sum)), ("d", local.home.clone()), ("h", host), ("i", local.uid.clone()), ("j", jump),
-        ("k", match word_of(o, "hostkeyalias") { .Some(a) => std.text.ascii_lower_str(a), .None => typed.clone() }), ("L", short), ("l", local.computer.clone()), ("n", typed.clone()), ("p", port),
-        ("r", user), ("u", local.user.clone()),
+    let all: Vec<(str, str)> = [
+        ("d", local.home.clone()), ("h", host.clone()), ("i", local.uid.clone()), ("j", jump.clone()),
+        ("k", match word_of(o, "hostkeyalias") { .Some(a) => std.text.ascii_lower_str(a), .None => typed.clone() }), ("L", short), ("l", local.computer.clone()), ("n", typed.clone()), ("p", port.clone()),
+        ("u", local.user.clone()),
     ]
+    let user = user_name(o, all, local)?
+    let sum = std.crypto.sha1(std.bytes.of_str("${local.computer}$host$port$user$jump"))
+    all.push(("C", std.enc.hex_str(sum)))
+    all.push(("r", user))
+    all
 }

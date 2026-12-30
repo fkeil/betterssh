@@ -127,7 +127,7 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
     let host = host_so_far(o, typed)?
     if (try std.sys.IpAddr.parse(host)).is_err() { host = std.text.ascii_lower_str(host) }
     if !is_host_name(host) { fail wrong("hostname contains invalid characters") }
-    let user = word_of(o, "user") ?? local.user.clone()
+    let user = fill("%r", tokens)?
 
     let written = words_of(o, "identityfile")
     let asked = written.len() > 0

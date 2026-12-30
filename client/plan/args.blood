@@ -112,6 +112,7 @@ priv fn join_words(words: [Vec<u8>]) -> Vec<u8> {
 }
 
 priv const LINE: str = "command-line"
+priv const JUMP: str = "ProxyJump"
 
 /// False for a letter `ssh` does not have.
 priv fn letter_alone(mut c: Command, letter: u8) -> bool fails { Wrong } {
@@ -215,10 +216,10 @@ priv fn read_host(mut c: Command, word: str) -> bool fails { Wrong } {
 pub fn jump_options(jumps: Vec<Stop>, target: Options) -> Options {
     let o = Options.new()
     let stop: view Stop = jumps[jumps.len() - 1]
-    if stop.user is .Some(u) { o.offer("user", [u.clone()], "ProxyJump") }
-    if stop.port is .Some(p) { o.offer("port", ["$p"], "ProxyJump") }
-    if jumps.len() > 1 { o.offer("proxy", ["jump", std.text.join([jump_text(j) for j in jumps.view_of()[0..jumps.len() - 1]], ",")], "ProxyJump") }
+    if stop.user is .Some(u) { o.offer("user", [u.clone()], JUMP) }
+    if stop.port is .Some(p) { o.offer("port", ["$p"], JUMP) }
+    if jumps.len() > 1 { o.offer("proxy", ["jump", std.text.join([jump_text(j) for j in jumps.view_of()[0..jumps.len() - 1]], ",")], JUMP) }
     if target.entry("loglevel") is .Some(e) { if e.at == LINE { o.offer("loglevel", e.args, LINE) } }
-    o.offer("clearallforwardings", ["yes"], "ProxyJump")
+    o.offer("clearallforwardings", ["yes"], JUMP)
     o
 }
