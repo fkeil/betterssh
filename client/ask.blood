@@ -31,21 +31,22 @@ priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bss
 }
 /// False at the end of input. What is longer than the buffer is cut off.
 priv fn read_line(mut w: Way, tty: i32, mut s: Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
-    let more = std.bytes.Bytes.new()
+    // For what is cut off. It may be the end of a secret.
+    let more: [u8; 256] = [0u8; 256]
+    defer crypto.cleanse(mut more)
     while true {
         w.idle()?
         let events: Vec<i32> = [bssh.os.READ]
         w.wait([tty], mut events, .None)?
         if events[0] == 0 { continue }
         let full = s.len == s.typed.len()
-        if full { more.resize(256, 0) }
         let at = s.len
-        let n = if full { bssh.os.Os.read(tty, mut more.slice_mut(0, 256)) } else { bssh.os.Os.read(tty, mut s.typed.slice_mut(at, LONGEST)) }
+        let n = if full { bssh.os.Os.read(tty, mut more) } else { bssh.os.Os.read(tty, mut s.typed.slice_mut(at, LONGEST)) }
         if n == bssh.os.AGAIN { continue }
         if n <= 0 { return false }
-        let last = if full { more.view_of()[n.to_u64() - 1] } else { s.typed[at + n.to_u64() - 1] }
+        let last = if full { more[n.to_u64() - 1] } else { s.typed[at + n.to_u64() - 1] }
         if !full { s.len += n.to_u64() }
-        if last == '\n' { if !full { s.len -= 1 }; crypto.cleanse(mut more.slice_mut(0, more.len())); return true }
+        if last == '\n' { if !full { s.len -= 1 }; return true }
     }
     false
 }
