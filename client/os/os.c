@@ -465,6 +465,37 @@ int32_t bssh_os_agent(const uint8_t *path, size_t n) {
     fcntl(fd, F_SETFL, O_NONBLOCK);
     return fd;
 }
+int32_t bssh_os_local_server(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
+#ifdef __linux__
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (pn == 0 || pn >= sizeof a.sun_path || memchr(path, 0, pn)) return MISSING;
+    memcpy(a.sun_path, path, pn);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return FAILED;
+    /* For the connection, too. */
+    struct timeval most = {.tv_sec = 10};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof most);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        int why = errno;
+        close(fd);
+        return why == EAGAIN || why == EINTR ? FAILED : MISSING;
+    }
+    struct ucred who;
+    socklen_t size = sizeof who;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size) != 0 || (who.uid != 0 && who.uid != geteuid())) { close(fd); return INSECURE; }
+    for (size_t at = 0; at < n;) {
+        ssize_t r = read(fd, out + at, n - at);
+        if (r <= 0) { close(fd); return FAILED; }
+        at += (size_t)r;
+    }
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    return fd;
+#else
+    (void)path, (void)pn, (void)out, (void)n;
+    return MISSING;
+#endif
+}
 
 uint64_t bssh_os_now(void) {
     struct timespec t;

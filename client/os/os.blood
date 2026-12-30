@@ -98,6 +98,9 @@ pub extern service Os {
     fn accept(fd: i32) -> i32 = "bssh_os_accept"
     /// The ssh-agent at this path. [[INSECURE]]: it belongs to somebody else, and was told nothing.
     fn agent(path: [u8]) -> i32 = "bssh_os_agent"
+    /// The bssh server of this machine behind this socket, and all of what it says first, which has as many bytes as `greeting`. It is told
+    /// nothing. [[MISSING]]: nobody is there. [[INSECURE]]: it is neither root nor this user. [[FAILED]]: it says too little. Only on Linux.
+    fn local_server(path: [u8], mut greeting: [u8]) -> i32 = "bssh_os_local_server"
     /// For a socket that carries a connection: small pieces go out at once, and the system asks now and then whether the other
     /// computer is still there.
     fn tune(fd: i32) = "bssh_os_tune"

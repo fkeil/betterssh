@@ -189,7 +189,7 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Algorithm lists that leave one algorithm, none, or only unknown ones, for both protocols.
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
-  the Windows client.
+  the Windows client. On the server itself (10.1): `client/here.py`.
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
@@ -314,6 +314,16 @@ of the session only when it knows:
 
 In a shell on the server, after a login with any SSH program, the same two commands work **without HOST**: `bssh sessions` and
 `bssh attach [SESSION]`. There is no network and no login: the server gives them the rights of the login that the shell belongs to (protocol.md 8.8.8).
+
+- `bssh attach WORD` means a session on the server itself if WORD has at least six digits as in the names that `sessions` shows (`0` to `9`, `a` to `f`), no
+  option leads to a server, and WORD is no host in ssh_config. For a host with such a name: `bssh attach -- WORD`.
+- ssh_config does not count here. Of the options `-v`, `-q`, `-E`, `-e` and `-o` have a meaning; `-L` is refused.
+- The session that the command runs in is "you are here" in the list. Without a name it is never taken, and it does not count as one of several.
+- **`~d`** detaches as always. In a session that is shown in another bssh the outer one takes the first `~` at the beginning of a line, so it is `~~d`
+  there, and then `~d` as bssh says. `~~.` ends the session that is shown.
+- Only that and the end of its program **end the session**. If the terminal goes away, the login ends, somebody ends bssh with a signal, or nobody reads
+  its output any more, the session goes on. (Over the network the client ends the session in these cases, as `ssh` does.)
+- Without a server, and on Windows and macOS, bssh says so in one sentence that also names the form with a HOST: 255.
 
 How a client does it (`native.Client.local` has the protocol):
 

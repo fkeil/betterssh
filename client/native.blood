@@ -3,6 +3,8 @@ namespace bssh
 
 /// The kind of a question about the second factor (auth.md A3.1).
 priv const ABOUT_FACTOR: u8 = 2
+/// The state of the session that this program runs in (protocol.md 8.8.1).
+priv const HERE_NOW: u8 = 2
 
 linear struct Native {
     client: native.Client
@@ -39,6 +41,8 @@ linear struct Native {
     /// The goodbye was ours.
     leaving: bool
     logged_in: bool
+    /// The server is that of this machine, and the session goes on when the connection ends: see [[enter]].
+    here: bool
 }
 
 priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Native needs { bssh.os.Os, crypto.Sys } {
@@ -46,16 +50,20 @@ priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
     let lacking = if offers.hostkey_algs.len() == 0 { "host key type" } else if offers.suites.len() == 0 { "cipher" } else if offers.groups.len() == 0 { "key exchange method" } else { "" }
     let time = now()
     // Without something to offer the first message cannot be built, and this may still be an ordinary server.
-    let config = native.ClientConfig.default(if lacking.len() > 0 && mode is .Auto { .. } { .Auto { cached: false } } else { mode }, time ^ (bssh.os.Os.uid().to_u64() << 32))
+    let config = client_config(if lacking.len() > 0 && mode is .Auto { .. } { .Auto { cached: false } } else { mode })
     config.offers = offers
-    let c = Native {
-        client: native.Client.new(move config, time), channels: bssh.plan.Channels.new(), user: s.user.clone(), events: std.VecDeque.new<Event>(), stirred: true,
-        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, handle: [], lists: 0, attaching: false, detaching: false, changing: false, changing_factor: false, given: bssh.plan.Given {}, leaving: false, logged_in: false,
-    }
+    let c = native_with(native.Client.new(move config, time), s.user, lacking)
     // The caller has made the first connection already.
     let _ = c.client.next(time)
     c.client.connected(1, time)
     move c
+}
+priv fn client_config(mode: native.Mode) -> native.ClientConfig needs { bssh.os.Os } { native.ClientConfig.default(mode, now() ^ (bssh.os.Os.uid().to_u64() << 32)) }
+priv fn native_with(move client: native.Client, user: str, lacking: str) -> Native {
+    Native {
+        client: move client, channels: bssh.plan.Channels.new(), user: user.clone(), events: std.VecDeque.new<Event>(), stirred: true,
+        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, handle: [], lists: 0, attaching: false, detaching: false, changing: false, changing_factor: false, given: bssh.plan.Given {}, leaving: false, logged_in: false, here: false,
+    }
 }
 fn Native.close(move c: Native) needs { crypto.Sys } {
     let Native { client, .. } = move c
@@ -127,6 +135,7 @@ fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.pla
     match why {
         // The engine means anything that was sent.
         .Expired => fail c.expired(name),
+        .Lost { .. } if c.here => fail wrong("The connection to $name was lost. The sessions there should go on. To see them: bssh sessions"),
         .Lost { maybe_started: true } | .SessionGone if c.asked => fail wrong(nobody_knows(name)),
         .Lost { maybe_started: true } => fail passing("Connection to $name was lost, and this server does not keep a session without one"),
         .Closed { code } => fail closed(code, name, more),
@@ -168,7 +177,7 @@ fn Native.hears_of_sessions(mut c: Native, name: str) -> Option<Event> needs { b
             c.lists -= 1
             let all: Vec<bssh.plan.Visit> = []
             for i in 0..entries.n {
-                if entries.entry(i) is .Some(e) { all.push(bssh.plan.Visit { handle: e.handle.to_vec(), used: e.state != 0, age: e.age, left: e.detached, terminals: e.ptys, cols: e.cols, rows: e.rows }) }
+                if entries.entry(i) is .Some(e) { all.push(bssh.plan.Visit { handle: e.handle.to_vec(), used: e.state != 0, here: e.state == HERE_NOW, age: e.age, left: e.detached, terminals: e.ptys, cols: e.cols, rows: e.rows }) }
             }
             .Some(Event.Sessions(all))
         }

@@ -128,6 +128,16 @@ priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
     e.native.push_linear(new_native(s, algorithms, mode))
     move e
 }
+/// For the server of this machine: see [[enter]].
+priv fn local_engine(s: bssh.plan.Settings, move client: native.Client) -> Engine {
+    let e = Engine { native: Vec.new_linear<Native>(), ordinary: Vec.new_linear<Ordinary>(), line: 0, settings: s.clone(), algorithms: s.algorithms.clone(), early: new_queue() }
+    let c = native_with(move client, s.user, "")
+    c.here = true
+    e.native.push_linear(move c)
+    move e
+}
+/// Whether the session goes on when the connection ends, whatever the reason, unless the user has said that it is to end.
+fn Engine.is_here(e: Engine) -> bool { e.is_native() && e.native[0].here }
 fn Engine.close(move e: Engine) needs { crypto.Sys } {
     let Engine { native, ordinary, .. } = move e
     native.drain_with { move x => x.close() }

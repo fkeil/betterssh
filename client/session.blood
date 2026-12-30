@@ -328,6 +328,8 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
         if x.out_fd >= 0 { complain(n) }
         // Nobody reads what the command writes, so there is no use for the command: `bssh host yes | head`.
         x.out = new_queue()
+        // On the server itself the session goes on.
+        if w.hops[i].engine.is_here() { x.closed = true }
         if x.out_fd >= 0 && !x.closed { x.closing = true; w.hops[i].engine.close_channel(x.ch)? }
         x.out_fd = -1
         return
@@ -364,6 +366,7 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
     if most == 0 { return true }
     let got = new_queue()
     let .Some(n) = got.read_from(0, most) else { return true }
+    if n <= 0 && w.hops[w.last()].engine.is_here() { return false }
     if n <= 0 { x.me.reading = false; x.me.ended = true } else if x.me.terminal { w.hurry() }
     x.me.make_room(got.len())
     let at: u64 = 0
@@ -373,6 +376,7 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
         let press = if x.detach is .Wanted | .Said { x.me.escapes.read(got.bytes(), mut at, mut nowhere) } else { x.me.press(got, mut at) }
         match press {
             .Some(.Disconnect) => {
+                w.ends = true
                 if w.silent_since() is .Some(_) { x.me.serve(.Disconnect) }
                 return false
             }

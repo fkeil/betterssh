@@ -58,6 +58,8 @@ linear struct Way {
     hint: str
     /// The session can go on after another login: see [[Session.come_back]].
     returns: bool
+    /// The user has said that the session is to end.
+    ends: bool = false
     mending: Mending
 }
 
@@ -503,6 +505,8 @@ fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
     engine.close()
 }
 fn Way.say_goodbye(mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    // A terminal that is gone or a signal must not end what is only shown here (docs/cli.md section 10.1).
+    if w.hops[i].engine.is_here() && !w.ends { return }
     // A session that could go on without this client has to hear that it is over.
     let matters = w.hops[i].engine.survives()
     // Unless there is no way to say so.

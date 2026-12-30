@@ -2,7 +2,7 @@
 """From a password to a key, and a second factor after a password, with real accounts, their passwords, and the real servers: bssh-server and sshd, both as root, in a small virtual
 machine of server/tests/machine.py. client/passwords.py [PATTERN ...]. It takes the programs that
 test.sh leaves in out/, needs what machine.py needs, and runs for a minute."""
-import base64, concurrent.futures, glob, hashlib, hmac, os, pty, re, select, shutil, struct, subprocess, sys, tempfile, time
+import base64, concurrent.futures, glob, hashlib, hmac, os, pty, re, select, shutil, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SSHD = "/usr/sbin/sshd"
@@ -42,7 +42,7 @@ def outside():
             subprocess.run(["cpio", "-o", "-0", "-H", "newc", "-R", "0:0", "--quiet"], input=names, stdout=out, cwd=root, check=True)
         # A machine for each at the same time, because they are slow without /dev/kvm.
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            good = list(pool.map(lambda part: machine.boot(kernel, t + "/image", part), sys.argv[1:] or ["our_server", "sshd_and_bash", "sshd_and_other", "others_may", "disk", "only_after", "after_both", "for_a_change"]))
+            good = list(pool.map(lambda part: machine.boot(kernel, t + "/image", part), sys.argv[1:] or ["our_server", "sshd_and_bash", "sshd_and_other", "others_may", "disk", "only_after", "after_both", "for_a_change", "on_the_server"]))
         sys.exit(0 if all(good) else 1)
 
 
@@ -86,7 +86,7 @@ def servers():
     # One server where a key alone is enough, and one that lets nobody in without a second factor.
     for port, mfa in ((2203, "Mfa available\nMfaAfter password"), (2204, "Mfa required"), (2205, "Mfa available\nMfaAfter password\nPasswordLogin always")):
         os.makedirs(f"/var/mfa{port}", mode=0o700)
-        write(f"/etc/ssh/ours{port}", f"Port {port}\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nPerSourcePenalties no\n{mfa}\nMfaStore /var/mfa{port}\n")
+        write(f"/etc/ssh/ours{port}", f"Port {port}\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nPerSourcePenalties no\nLocalAttach no\n{mfa}\nMfaStore /var/mfa{port}\n")
     write("/etc/ssh/theirs", "Port 2202\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nUsePAM yes\nPasswordAuthentication yes\nStrictModes yes\nPerSourcePenalties no\nPidFile none\n")
     env = {"PATH": os.environ["PATH"]}
     for argv in (*(["/usr/sbin/bssh-server", "-f", f] for f in ("/etc/ssh/ours", "/etc/ssh/ours2203", "/etc/ssh/ours2204", "/etc/ssh/ours2205")), [SSHD, "-D", "-e", "-f", "/etc/ssh/theirs"]):
@@ -113,10 +113,11 @@ def as_me():
 
 
 class Terminal:
-    def __init__(self, *args):
+    def __init__(self, *args, more={}):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             as_me()
+            os.environ.update(more)
             os.execv("/test/bssh", ["bssh", *args])
         self.out, self.at = b"", 0
 
@@ -312,11 +313,39 @@ def a_code_after_both():
     equal(t.end()[0], 6, out)
 
 
+def on_the_server_itself():
+    """`bssh sessions` without a HOST: the server is root there, and somebody else's program at such a place is told nothing."""
+    t = Terminal("ben@web1").expect("assword: ").send(PASSWORD + "\r").expect(ASKS).send("no\r").expect("$ ").send("/test/bssh sessions; echo status=$?\r")
+    t.expect("SESSION  STARTED").expect("you are here").expect("status=0").send("exit\r").end()
+    code, out = Terminal("sessions").end()
+    equal((code, "only in a login to the bssh server of this machine" in out), (255, True), out)
+    ready, heard = os.pipe(), os.pipe()
+    if os.fork() == 0:
+        os.setgid(1002)
+        os.setuid(1002)
+        s = socket.socket(socket.AF_UNIX)
+        s.bind("/tmp/theirs")
+        os.chmod("/tmp/theirs", 0o666)
+        s.listen()
+        os.write(ready[1], b"x")
+        c = s.accept()[0]
+        try:
+            c.sendall(b"BSSHLOC1\x00" + bytes(32))
+            os.write(heard[1], b"%d" % len(c.recv(100)))
+        except OSError:
+            os.write(heard[1], b"0")
+        os._exit(0)
+    os.read(ready[0], 1)
+    code, out = Terminal("sessions", more={"BSSH_ATTACH": "/tmp/theirs"}).end()
+    equal((code, out.strip()), (255, "The program behind /tmp/theirs belongs to another user. It was told nothing."))
+    equal(os.read(heard[0], 9), b"0")
+
+
 def inside():
     accounts()
     servers()
     failed = 0
-    for f in (our_server_closes_the_password, sshd_and_bash, sshd_and_other_shells, others_may_write, a_full_disk, a_code_only_after_a_password, a_code_after_both, a_code_for_a_change):
+    for f in (our_server_closes_the_password, sshd_and_bash, sshd_and_other_shells, others_may_write, a_full_disk, a_code_only_after_a_password, a_code_after_both, a_code_for_a_change, on_the_server_itself):
         if not re.search(sys.argv[1], f.__name__):
             continue
         try:
