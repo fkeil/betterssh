@@ -421,8 +421,10 @@ def escape_keys():
     # Without a terminal there are no such keys.
     equal(run(home, "-p", plain, "127.0.0.1", "cat", input=b"~.\n~?\n")[0], "~.\n~?\n")
     # Output without end keeps neither these keys nor Ctrl-C waiting.
-    Terminal(home, "-p", plain, "127.0.0.1", "-t", "yes").expect("y").send("\r~.").end(255, 3)
-    Terminal(home, "-p", plain, "127.0.0.1", "-t", "trap : INT; yes; exit 6").expect("y").send("\x03").end(6, 3)
+    # What `yes` writes, and not the y in the title of the window (cli.md section 15).
+    YES = "y\r\ny\r\n"
+    Terminal(home, "-p", plain, "127.0.0.1", "-t", "yes").expect(YES).send("\r~.").end(255, 3)
+    Terminal(home, "-p", plain, "127.0.0.1", "-t", "trap : INT; yes; exit 6").expect(YES).send("\x03").end(6, 3)
     # They work as soon as Ctrl-C does not, and what is typed waits.
     home = new_home([nasty["mute"]])
     is_raw = lambda t: not termios.tcgetattr(t.fd)[3] & termios.ISIG
