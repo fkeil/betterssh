@@ -36,6 +36,13 @@ priv fn read_settings(text: str) -> server.rules.Settings needs { server.os.Os }
     s
 }
 
+/// An account as this server sees it.
+priv fn account(s: Shared, name: str) -> Option<server.os.Account> needs { server.os.Os } {
+    let .Some(a) = server.os.account(name) else { return .None }
+    if s.settings.home.len() > 0 && server.os.Os.uid() != 0 { a.home = s.settings.home.clone() }
+    .Some(a)
+}
+
 priv enum Heard { Msg(server.rules.Msg), Nothing, Gone }
 
 /// The next message, with the descriptors that came along. Nonsense ends the channel like the other side's end.

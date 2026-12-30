@@ -1,10 +1,29 @@
 """A bssh-server of its own for tests: throwaway keys, 127.0.0.1, a high port, and a copy of the program under a path that
-nothing else has, so that its processes can be found afterwards."""
+nothing else has, so that its processes can be found afterwards. Without root the account is that of whoever runs the test, so
+the server gets an empty home for it (HomeDirectory), and nothing starts before that has been seen to work."""
 import concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 OPTIONS = ["-F", "none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
 ME = pwd.getpwuid(os.getuid()).pw_name
+
+REAL_HOME = os.path.expanduser("~")
+
+
+def private():
+    """Size and time of what no test may touch. In the virtual machine all accounts are the test's own."""
+    seen = {}
+    if os.getuid() == 0:
+        return seen
+    for name in (".bash_history", ".ssh", ".ssh/known_hosts", ".ssh/authorized_keys", ".profile", ".bashrc"):
+        try:
+            st = os.stat(os.path.join(REAL_HOME, name))
+            seen[name] = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            seen[name] = None
+    return seen
+
+
+before = private()
 
 checks, failures, lock = 0, [], threading.Lock()
 
@@ -43,17 +62,23 @@ def eventually(f, seconds=5):
 
 
 class Server:
-    def __init__(self, exe, settings="", home=None):
-        # The checks of sshd's StrictModes refuse key files below /tmp, which everybody may write to.
-        base = home or os.path.expanduser("~/.cache")
-        os.makedirs(base, exist_ok=True)
+    def __init__(self, exe, settings="", base=None):
         self.dir = tempfile.mkdtemp(prefix="bssh-test.", dir=base)
+        # Below the home, because key files elsewhere in /tmp are refused: everybody may write there.
+        self.authorized = self.dir + "/authorized"
         if os.getuid() == 0:
             os.chmod(self.dir, 0o755)
+        else:
+            self.home = self.dir + "/home"
+            os.mkdir(self.home, 0o700)
+            self.authorized = self.home + "/authorized"
+            for name in (".bash_profile", ".bashrc", ".profile", ".zshenv"):
+                open(self.home + "/" + name, "w").write("unset HISTFILE\nPS1='$ '\n")
         self.exe = shutil.copy(exe, self.dir + "/bssh-server")
         self.host = keygen(self.dir + "/host")
         self.key = keygen(self.dir + "/key")
-        self.lines = [self.key]
+        # Only for the look at the home, whatever the test makes of the others.
+        self.lines = [self.key, keygen(self.dir + "/first")]
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         self.port = s.getsockname()[1]
@@ -69,11 +94,13 @@ class Server:
         if "HostKey" not in self.settings:
             text += "HostKey %s/host\n" % self.dir
         if "AuthorizedKeysFile" not in self.settings:
-            text += "AuthorizedKeysFile %s/authorized\n" % self.dir
+            text += "AuthorizedKeysFile %s\n" % self.authorized
+        if os.getuid() != 0:
+            text += "HomeDirectory %s\n" % self.home
         open(self.dir + "/conf", "w").write(text + self.settings)
-        with open(self.dir + "/authorized", "w") as f:
+        with open(self.authorized, "w") as f:
             f.write("\n".join(self.lines) + "\n")
-        os.chmod(self.dir + "/authorized", 0o644)
+        os.chmod(self.authorized, 0o644)
 
     def start(self):
         self.write()
@@ -82,6 +109,12 @@ class Server:
         if not eventually(lambda: "listening" in self.log() or self.process.poll() is not None, 20) or self.process.poll() is not None:
             print(self.log())
             sys.exit("the server does not start")
+        if os.getuid() != 0:
+            # Not a login shell yet, and its own start files are the test's.
+            r = self.ssh("echo $HOME $HISTFILE", key="first")
+            if r[1].decode() != self.home + "\n":
+                self.stop()
+                sys.exit("a shell of this test would see the real home: %r" % (r,))
         self.at_rest = {p: self.descriptors(p) for p in self.processes()}
         return self
 
@@ -159,5 +192,6 @@ def all_at_once(functions, workers=8):
 
 
 def finish(name):
+    check("the real home is untouched", private() == before, (before, private()))
     print("%s %s: %d checks, %d failed" % ("FAIL" if failures else "ok  ", name, checks, len(failures)))
     sys.exit(1 if failures else 0)

@@ -56,7 +56,7 @@ test "a session's data allocates nothing: to a program and back, with a terminal
         let grant = hostfiles.Grant {
             command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
         }
-        let u = User { account: me, grant, client: place, here: place, environment: [], texts: "" }
+        let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
         let settings = server.rules.Settings.parse("")?
         let x = Session { s: settings, u, signer: -1, wire: move far, tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
 

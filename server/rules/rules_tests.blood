@@ -46,12 +46,19 @@ test "damaged messages never trap, and names and texts cannot steer a terminal" 
                 r = r ^ (r << 17)
                 b[r % b.len()] = (r >> 32).to_u8()
             }
-            if (try Msg.unpack(b)) is .Ok(x) { taken += 1; assert std.bytes.eq(x.pack(), b) }
+            if (try Msg.unpack(b)) is .Ok(x) {
+                taken += 1
+                // The text of a question is made fit for a terminal instead of refused.
+                assert x is .Ask || std.bytes.eq(x.pack(), b)
+            }
         }
     }
     assert taken > 0
     for bad in ["a\nb", "a\x1bb", "a\x7f"] { assert (try Msg.unpack(Msg.Dialog { user: bad.clone() }.pack())) is .Err(_) }
     assert (try Msg.unpack(Msg.Dialog { user: "x".repeat(256) }.pack())) is .Err(_)
+    let odd: Msg = .Ask { name: "", instruction: "a\x1b[2J\n", questions: [] }
+    let .Ask { instruction, .. } = Msg.unpack(odd.pack())? else { fail Bad.Message }
+    assert instruction == "a[2J\n"
     assert (try Msg.unpack(Msg.No { text: "a\x1b[2J" }.pack())) is .Err(_)
     assert printable(b"a\x1b[2J\r\nb\xff\t", true) == "a[2J\nb\u{fffd}\t" && printable(b"a\nb", false) == "ab"
 }
@@ -132,6 +139,7 @@ test "settings: the defaults, every keyword, and mistakes" {
         UsePAM no
         PAMServiceName sshd
         NetUser sshd
+        HomeDirectory /tmp/home
         LoginGraceTime 1m30s
         MaxAuthTries 3
         MaxStartups 5:50:20
@@ -146,7 +154,7 @@ test "settings: the defaults, every keyword, and mistakes" {
         """)?
     assert s.listen == [Listen { address: "127.0.0.1", port: 2222 }, Listen { address: "127.0.0.1", port: 2223 }, Listen { address: "::1", port: 2224 }]
     assert s.host_keys == ["/a", "/b c"] && s.root_login == .ForcedCommands && s.password_login == .Never && s.password_login_privileged
-    assert !s.password_change && !s.use_pam && s.pam_service == "sshd" && s.net_user == "sshd" && s.login_ms == 90000 && s.attempts == 3
+    assert !s.password_change && !s.use_pam && s.pam_service == "sshd" && s.net_user == "sshd" && s.home == "/tmp/home" && d.home == "" && s.login_ms == 90000 && s.attempts == 3
     assert s.startups == Startups { begin: 5, rate: 50, full: 20 } && !s.penalties && s.key_environment && !s.tcp_forwarding && !s.terminals
     assert s.sftp == "/bin/x -l INFO"
     assert s.accepts_env("A") && s.accepts_env("B_x") && s.accepts_env("C") && !s.accepts_env("AB") && !s.accepts_env("LANG") && !s.accepts_env("B")
@@ -155,7 +163,7 @@ test "settings: the defaults, every keyword, and mistakes" {
 
     for (line, bad) in [
         (1u64, "Nonsense 1"), (2, "\nPort 0"), (1, "Port 65536"), (1, "Port"), (1, "Port 1 2"), (1, "Port x"), (1, "ListenAddress example.org"),
-        (1, "PermitRootLogin yes"), (1, "PasswordLogin yes"), (1, "UsePAM maybe"), (1, "LoginGraceTime 0"), (1, "LoginGraceTime 2x"),
+        (1, "PermitRootLogin yes"), (1, "PasswordLogin yes"), (1, "UsePAM maybe"), (1, "HomeDirectory here"), (1, "LoginGraceTime 0"), (1, "LoginGraceTime 2x"),
         (1, "LoginGraceTime 99999999999999999999s"), (1, "MaxStartups 20:30:10"), (1, "MaxStartups 1:2"), (1, "AcceptEnv *_X"), (1, "HostKey \"/a"),
         (1, "Subsystem other /bin/x"), (1, "AllowTcpForwarding remote"), (3, "UsePAM yes\n\nUsePAM maybe"), (1, "ListenAddress [::1"), (1, "ListenAddress [::1]x"),
     ] {

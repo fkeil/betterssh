@@ -78,20 +78,20 @@ def cuts():
         for n in sorted({1, 2, 22, 24, size - 1} | {luck.randrange(1, size) for _ in range(35)}):
             for how in ("cut", "damage"):
                 jobs.append((way, n, how))
-        jobs += [(way, luck.randrange(1, size), "stall") for _ in range(8)]
+        jobs += [(way, size * k // 8, "stall") for k in range(8)]
     slow = []
 
     def one(way, n, how):
         p = Proxy(s.port, **{("there", "back")[way]: n}, how=how)
         began = time.monotonic()
-        r = through(s, p, "cat", input=b"xyz", timeout=12)
+        r = through(s, p, "cat", input=b"xyz", timeout=5 if how == "stall" else 12)
         p.gone = True
         if how == "stall":
             slow.append((way, n, p.closed_after and p.closed_after - began))
 
     all_at_once([lambda j=j: one(*j) for j in jobs], 24)
-    # A stall after the login is no crime; before it the server gives up after its 3 s, and after 10 s without a first byte.
-    check("%d connections with something wrong" % len(jobs), all(t is None or t < 6 for _, _, t in slow), slow)
+    # Before the login the server gives up after 3 s.
+    check("%d connections with something wrong" % len(jobs), slow and all(t and 2.5 < t < 4 for _, _, t in slow), slow)
     r = s.ssh("echo after")
     check("the server works afterwards", r[1] == b"after\n", r)
     check("nothing is left of any of them", eventually(s.is_at_rest, 10), (s.at_rest, {p: (r, s.descriptors(p)) for p, r in s.processes().items()}))
@@ -119,8 +119,10 @@ def is_closed(c, seconds):
 
 def strangers():
     """What needs no SSH at all."""
-    s = Server(EXE, "PerSourcePenalties no\nPerSourceMaxStartups none\nMaxStartups 200\nLoginGraceTime 12\n").start()
+    s = Server(EXE, "PerSourcePenalties no\nPerSourceMaxStartups none\nMaxStartups 200\nLoginGraceTime 11\n").start()
     silent = [s.connect() for _ in range(5)]
+    half = s.connect()
+    half.sendall(b"SSH-2.0-x\r\n")
     began = time.monotonic()
     for name, b in {"HTTP": b"GET / HTTP/1.1\r\n\r\n", "TLS": b"\x16\x03\x01\0\xa5", "a zero": b"\0"}.items():
         c = s.connect()
@@ -147,11 +149,8 @@ def strangers():
     sizes = [int(l.split()[1]) for p in s.role("=net") for l in open("/proc/%d/status" % p) if l.startswith("VmHWM")]
     check("little memory for a flood of ignored messages", sizes and max(sizes) < 30000, (sent, sizes))
     c.close()
-    half = s.connect()
-    half.sendall(b"SSH-2.0-x\r\n")
-    since = time.monotonic()
-    check("without a first byte it is over after 10 s", all(is_closed(c, 12) for c in silent) and 9 < time.monotonic() - began < 12, time.monotonic() - began)
-    check("without a login after LoginGraceTime", is_closed(half, 14) and 11 < time.monotonic() - since < 13, time.monotonic() - since)
+    check("without a first byte it is over after 10 s", all(is_closed(c, 12) for c in silent) and 9 < time.monotonic() - began < 11, time.monotonic() - began)
+    check("without a login after LoginGraceTime", is_closed(half, 5) and 10.5 < time.monotonic() - began < 13, time.monotonic() - began)
     check("nothing is left of the strangers", eventually(s.is_at_rest), s.processes())
     check("no process has crashed", "crashed" not in s.log())
     end(s)
@@ -220,6 +219,7 @@ def kills():
         p, session = shell(s, options=["-o", "RekeyLimit=100K"])
         c = s.connect()
         eventually(lambda: s.role("=net"))
+        everybody = s.processes()
         os.kill(s.role(role)[0], signal.SIGKILL)
         code = s.process.wait(5)
         check("the server ends without " + role, code == (1 if role != "listener" else -9), code)
@@ -229,25 +229,8 @@ def kills():
             check("new keys without " + role, says(p, b"x" * 1000000))
         p.stdin.close()
         check("it ends as always, without " + role, p.wait(5) == 0)
-        check("no process is left, without " + role, eventually(lambda: not everywhere(s)), everywhere(s))
+        check("no process is left, without " + role, eventually(lambda: not any(map(alive, everybody))), {p: r for p, r in everybody.items() if alive(p)})
         s.remove()
-
-
-def everywhere(s):
-    """Also those that have lost their parent."""
-    found = []
-    for p in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            if os.readlink("/proc/%s/cwd" % p) and open("/proc/%s/cmdline" % p, "rb").read().startswith(b"bssh-server\0=") and p not in before:
-                found.append(p)
-        except OSError:
-            # What nobody may look into is not a kernel thread if it has a command line.
-            try:
-                if open("/proc/%s/cmdline" % p, "rb").read().startswith(b"bssh-server\0=") and p not in before:
-                    found.append(p)
-            except OSError:
-                pass
-    return found
 
 
 def memory():
@@ -277,10 +260,6 @@ def memory():
 
 if __name__ == "__main__":
     EXE = sys.argv[1]
-    parts = [f for f in (cuts, strangers, crowds, memory) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
-    before = set()
+    parts = [f for f in (cuts, strangers, crowds, memory, kills) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
     all_at_once(parts)
-    # By itself, because it looks at all processes of this machine that have the server's name.
-    if len(sys.argv) < 3 or "kills" in sys.argv[2:]:
-        kills()
     finish("attacks")

@@ -258,6 +258,9 @@ def secrets(s):
 
 
 def other_settings():
+    write("/tmp/conf", "HomeDirectory /tmp\n")
+    r = run(["/usr/sbin/bssh-server", "-t", "-f", "/tmp/conf"])
+    check("no other homes with root", r[0] == 1 and b"only for a server without root" in r[2], r)
     s = Server("/usr/sbin/bssh-server", QUIET + "PermitRootLogin forced-commands-only\nPasswordLogin always\nPasswordChange no\n", "/srv")
     prepare(s, "root", "anna")
     s.start()

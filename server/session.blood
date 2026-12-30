@@ -38,7 +38,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
 }
 priv fn who(s: Shared, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
     let .Start { user, line, blob, texts, environment } = m else { return .None }
-    let .Some(account) = server.os.account(user) else { return .None }
+    let .Some(account) = account(s, user) else { return .None }
     let .Some(client) = server.os.place(FIRST + 1, false) else { return .None }
     let .Some(here) = server.os.place(FIRST + 1, true) else { return .None }
     // A password allows everything the account may do.

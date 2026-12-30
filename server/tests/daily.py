@@ -54,7 +54,7 @@ class Terminal:
 class Daily:
     def __init__(self, server, user=ME, home=None):
         self.s, self.user = server, user
-        self.home = home or os.path.expanduser("~")
+        self.home = home or server.home
         self.keys = {}
         self.work = server.dir + "/work"
         os.mkdir(self.work)
@@ -152,6 +152,8 @@ class Daily:
         check("the exit status from a terminal", t.end() == 5)
 
         t = Terminal(self.client())
+        t.type("echo at$HOME.$HISTFILE.\n")
+        check("the shell of a test is at the test's home and keeps no history", os.getuid() == 0 or t.until("at%s..\r" % self.home), t.seen)
         t.type("echo $0 one$((1+1)); shopt -q login_shell && echo it is a login shell\n")
         check("a login shell", t.until("-bash one2") and t.until("\nit is a login shell"), t.seen)
         t.type("sleep 100\n")

@@ -23,6 +23,8 @@ pub struct Settings {
     pub use_pam: bool
     pub pam_service: str
     pub net_user: str
+    /// Instead of the account's own, for a server without root. Empty: the account's own.
+    pub home: str
     pub login_ms: u64
     pub attempts: u32
     pub startups: Startups
@@ -42,7 +44,7 @@ pub fn Settings.standard() -> Settings {
     Settings {
         listen: [], host_keys: ["/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_rsa_key"],
         authorized_keys: [".ssh/authorized_keys", ".ssh/authorized_keys2"], root_login: .WithoutPassword, password_login: .UntilKey,
-        password_login_privileged: false, password_change: true, use_pam: true, pam_service: "bssh", net_user: "bssh", login_ms: 120000,
+        password_login_privileged: false, password_change: true, use_pam: true, pam_service: "bssh", net_user: "bssh", home: "", login_ms: 120000,
         attempts: 6, startups: Startups { begin: 10, rate: 30, full: 100 }, per_source: 8, penalties: true, accept_env: ["LANG", "LC_*"],
         key_environment: false, tcp_forwarding: true, terminals: true, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
     }
@@ -129,6 +131,7 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
         "passwordchange" => { s.password_change = yes(value)? }
         "usepam" => { s.use_pam = yes(value)? }
         "pamservicename" => { s.pam_service = value.clone() }
+        "homedirectory" => { if !std.text.starts_with(value, "/") { fail wrong("a path from the root is needed") }; s.home = value.clone() }
         "netuser" => { s.net_user = value.clone() }
         "logingracetime" => { s.login_ms = seconds(value)? * 1000 }
         "maxauthtries" => { s.attempts = whole(value, 1, 64)? }

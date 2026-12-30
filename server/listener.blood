@@ -47,6 +47,7 @@ priv fn read_config(path: str) -> Option<str> needs { server.os.Os, std.sys.Stdi
 /// What only this machine can tell about the settings.
 priv fn is_possible(s: server.rules.Settings, path: str) -> bool needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
     if server.os.Os.uid() == 0 {
+        if s.home.len() > 0 { log("$path: HomeDirectory is only for a server without root"); return false }
         let known = match server.os.account(s.net_user) { .Some(a) => a.uid != 0, .None => false }
         if !known { log("$path: NetUser ${s.net_user}: there is no such account, or it is root"); return false }
         let places: [str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"]

@@ -1,6 +1,9 @@
 /// Owns the host's private keys (auth.md A4.1). Its descriptors: the listener, the settings.
 namespace server
 
+/// Whoever may ask at the same time: every session and every connection without a login. A poll takes 8192.
+priv const ASKERS: u64 = 8000
+
 priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
     let listener = FIRST
     let .Some(s) = read_shared(FIRST + 1) else { return 1 }
@@ -30,7 +33,7 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
         if ready[0] != 0 {
             let asker: [i32; 1] = [-1]
             match move hear(fds[0], mut asker) {
-                .Msg(m) => if m is .Asker { if asker[0] >= 0 { fds.push(asker[0]) } } else { return 1 },
+                .Msg(m) => if m is .Asker { if asker[0] >= 0 && fds.len() < ASKERS { fds.push(asker[0]) } else { server.os.Os.close(asker[0]) } } else { return 1 },
                 .Nothing => {}
                 // Sessions go on without the listener, and need new keys now and then.
                 .Gone => { server.os.Os.close(fds[0]); fds[0] = -1 }

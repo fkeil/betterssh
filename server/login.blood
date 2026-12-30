@@ -13,7 +13,7 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
     let _ = crypto.harden()
     let .Some(m) = wait_for(helper, server.os.Os.ms() + 5000) else { return 1 }
     let .Login { user, address, line, blob, password, dialog, until } = m else { return 1 }
-    let .Some(a) = server.os.account(user) else { return 1 }
+    let .Some(a) = account(s, user) else { return 1 }
     let order = Order { user: user.clone(), address: address.clone(), key: blob.len() > 0, dialog, until: server.os.Os.ms() + until.to_u64() }
     let result: Result<Welcome, Refusal> = .Ok(Welcome { texts: [], environment: [] })
     if s.settings.use_pam { result = ask_pam(s, order, password, a, net) }
