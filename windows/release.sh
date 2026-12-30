@@ -9,6 +9,8 @@ list=$(mktemp) && trap 'rm -f "$list"' EXIT
 git ls-files -z | tar -czf "$list" --null -T -
 $vm/push "$list" $there.tgz
 $vm/ssh "if (Test-Path $there) { Remove-Item -Recurse -Force $there }; New-Item -ItemType Directory $there | Out-Null; tar -xzf $there.tgz -C $there; Remove-Item $there.tgz"
+# Once for the VM, as openssl.ps1.
+$vm/ssh "if (-not (Test-Path C:/bssh-rust/rustup/toolchains)) { & $there/windows/rust.ps1 }"
 $vm/ssh "& $there/windows/release.ps1 arm64" & arm=$!
 $vm/ssh "& $there/windows/release.ps1 x86_64"
 wait $arm

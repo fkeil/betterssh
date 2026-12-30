@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-license = "MIT"
 description = "What bssh asks Keeper Secrets Manager with, over Keeper's official SDK"
 
 [dependencies]

@@ -1,5 +1,5 @@
 # Builds what is given to others: out/bssh-windows-arm64.zip and out/bssh-windows-x86_64.zip, on an x64 Windows computer after openssl.ps1.
-# release.sh beside this file does it in the VM. With arm64 or x86_64 it makes only that one. The programs run on every 64-bit processor that Windows 11 runs on.
+# With a Rust (rust.ps1) they have bssh-ksm.exe in them, for vaults of Keeper. release.sh beside this file does it in the VM. With arm64 or x86_64 it makes only that one. The programs run on every 64-bit processor that Windows 11 runs on.
 param([string[]]$only = @('arm64', 'x86_64'))
 $ErrorActionPreference = 'Stop'
 $env:BLOOD_CPU = 'generic'   # Otherwise x64 needs AVX2, and Arm needs ARMv8.1.
@@ -35,6 +35,8 @@ foreach ($a in @(@{ to = 'arm64'; vs = 'arm64'; machine = 'AA64' }, @{ to = 'x86
     & blood build $p[0] --release @target -o "$to/$($p[1])"
     if ($LASTEXITCODE -ne 0) { throw "$($p[0]) for $($a.to) does not build" }
   }
+  & "$PSScriptRoot/helper.ps1" $a.vs "$to/bssh-ksm.exe"
+  if ($LASTEXITCODE -eq 0) { Copy-Item ksm/LICENCES.txt "$to/bssh-ksm-licences.txt" } elseif ($LASTEXITCODE -ne 3) { throw "bssh-ksm for $($a.to) does not build" }
   foreach ($f in Get-ChildItem -Recurse $to -Include *.exe, *.dll) {
     $m = Machine $f.FullName
     "$($a.to) $($f.Name): $m"
