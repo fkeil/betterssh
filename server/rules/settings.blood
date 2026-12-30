@@ -38,6 +38,8 @@ pub struct Settings {
     pub native: bool
     /// How long a session of it waits for its client. 0: not at all.
     pub resume_ms: u64
+    /// How many bytes of its newest output each terminal of such a session keeps (protocol.md 8.6).
+    pub history: u64
     /// Empty: there is no such subsystem.
     pub sftp: str
     /// Not a setting: `sshd_config` has none of these names, but the defaults of HostKey depend on it.
@@ -50,7 +52,7 @@ pub fn Settings.standard() -> Settings {
         authorized_keys: [".ssh/authorized_keys", ".ssh/authorized_keys2"], root_login: .WithoutPassword, password_login: .UntilKey,
         password_login_privileged: false, password_change: true, use_pam: true, pam_service: "bssh", net_user: "bssh", home: "", login_ms: 120000,
         attempts: 6, startups: Startups { begin: 10, rate: 30, full: 100 }, per_source: 8, penalties: true, accept_env: ["LANG", "LC_*"],
-        key_environment: false, tcp_forwarding: true, terminals: true, native: true, resume_ms: 86400000, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
+        key_environment: false, tcp_forwarding: true, terminals: true, native: true, resume_ms: 86400000, history: 262144, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
     }
 }
 
@@ -162,6 +164,7 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
         "logingracetime" => { s.login_ms = time(value, 86400, "from one second to one day")? * 1000 }
         "nativeprotocol" => { s.native = yes(value)? }
         "resumetimeout" => { s.resume_ms = if value == "0" { 0 } else { time(value, 604800, "from one second to one week, or 0")? * 1000 } }
+        "terminalhistory" => { s.history = whole(value, 0, 4194304)?.to_u64() }
         "maxauthtries" => { s.attempts = whole(value, 1, 64)? }
         "maxstartups" => { s.startups = startups(value)? }
         "persourcemaxstartups" => { s.per_source = if value == "none" { 0xffff_ffff } else { whole(value, 1, 65535)? } }

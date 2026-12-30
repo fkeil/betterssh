@@ -38,6 +38,7 @@ server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it 
     server/tests/daily.py out/bssh-server --client out/bssh-for-server --ssh2 & all+=($!)
     blood build nativedrive.main -o out/nativedrive || bad=1
     server/tests/native.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
+    server/tests/attach.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/liar.py out/bssh-server & all+=($!)
     server/tests/attack.py out/bssh-server cuts crowds files waiting memory kills & all+=($!) # `strangers` and `stuck` wait for time limits
     for p in "${all[@]}"; do wait "$p" || bad=1; done

@@ -40,6 +40,7 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     let .Some(_) = x.pump(mut c, mut h, now) else { return false }
     c.pay()
     for i in 0u64..x.tasks.len() { serve_native(mut x.tasks[i], mut c, mut x.scratch, now) }
+    for i in 0u64..x.tasks.len() { if x.tasks[i].over { x.tasks[i].forget() } }
     x.tasks.retain { t => !t.over }
     // What the tasks have said goes out now. If the client has said something meanwhile, the tasks have more to do.
     let .Some(busy) = x.pump(mut c, mut h, now) else { return false }
@@ -110,7 +111,7 @@ fn Session.pump(mut x: Session, mut c: Channels, mut h: Stay, now: u64) -> Optio
                     server.os.Os.shut(h.wire, 1)
                     server.os.Os.close(h.wire)
                     h.wire = -1
-                    h.alone = .Some(now)
+                    x.set_alone(mut h, .Some(now))
                     if h.listed && !tell(h.helper, .Alone) { return .None }
                 }
                 .Ended { .. } => return .None,
@@ -120,10 +121,23 @@ fn Session.pump(mut x: Session, mut c: Channels, mut h: Stay, now: u64) -> Optio
     }
 }
 
+/// Since when nobody is there. The terminals have to know.
+fn Session.set_alone(mut x: Session, mut h: Stay, since: Option<u64>) {
+    h.alone = since
+    for i in 0u64..x.tasks.len() { x.tasks[i].alone = since is .Some(_) }
+}
 /// False if the client broke the rules.
 fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool needs { server.os.Os, crypto.Sys } {
     let .Some((id, m)) = native.ChannelMsg.decode(.Client, c.s.body()) else { return false }
-    match take(mut c.all, mut c.last, id, m) { .Foul => return false, .Nothing => return true, .New | .Known => {} }
+    match take(mut c.all, mut c.last, id, m) {
+        .Foul => return false,
+        .New | .Known => {}
+        .Nothing => {
+            // The answer to this side's Close, so nothing is left of the channel.
+            if m is .Close { if x.find(id) is .Some(i) { x.tasks[i].over = true } }
+            return true
+        }
+    }
     match m {
         .OpenSession { mode, command, pty, env, .. } => {
             let t = Task { end_last: true, ..Task.new(id) }
@@ -169,7 +183,7 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
     }
     x.tasks.push(move t)
     let i = x.tasks.len() - 1
-    if terminal is .Some(p) { if !x.give_terminal(i, p.0, p.1, p.2) { x.tasks.truncate(i); return c.say(id, .Refuse(1)) } }
+    if terminal is .Some(p) { if !x.give_terminal(i, p.0, p.1, p.2) { x.tasks.truncate(i); return c.say(id, .Refuse(1)) }; x.tasks[i].keep(x.s.history) }
     if !x.start(i, program, mode == 3) {
         x.tasks[i].stop()
         x.tasks.truncate(i)
@@ -178,7 +192,7 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
     c.say(id, .Open)
     let text = x.greeting()
     let n = std.num.min(text.len(), c.room(id))
-    if n > 0 { c.send_data(id, false, std.bytes.of_str(text)[0..n]) }
+    if n > 0 { c.send_data(id, false, std.bytes.of_str(text)[0..n]); x.tasks[i].ring.add(std.bytes.of_str(text)[0..n]) }
 }
 /// Says what a task has to say.
 priv fn serve_native(mut t: Task, mut c: Channels, mut buffer: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } {
@@ -346,7 +360,7 @@ fn Session.take_over(mut x: Session, mut c: Channels, mut h: Stay, k: Coming, pa
     }
     link.close()
     h.wire = k.client
-    h.alone = .None
+    x.set_alone(mut h, .None)
     h.coming = .None
     let _ = tell_parcel(k.net, native.pack_result(true))
     server.os.Os.close(k.net)

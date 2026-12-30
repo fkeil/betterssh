@@ -16,6 +16,8 @@ priv enum Word {
     Refuse(u32)
     /// So much of the client's data has been passed on.
     Took(u64)
+    /// So many bytes of a terminal's output are lost for this client. What it gets from here on is newer.
+    Gap(u64)
     /// The first `n` bytes of the buffer.
     Data { stderr: bool, n: u64 }
     /// The exit status, or 256 and the number of a signal.
@@ -51,6 +53,15 @@ pub struct Task {
     environment: Vec<(str, Vec<u8>)> = []
     terminal: Option<server.os.Terminal> = .None
     term: str = ""
+    cols: u32 = 0
+    rows: u32 = 0
+    /// Of bssh's own protocol, whose clients come back: what the terminal has shown. `keeps`: so its program never waits because
+    /// nobody is there. `alone`: nobody is.
+    ring: Ring = Ring {}
+    keeps: bool = false
+    alone: bool = false
+    /// The program is asked to paint its screen again once the client has all that is in the ring.
+    repaint: bool = false
     /// As in OpenSSH, a client may not send signals to what it did not choose.
     chosen: bool = true
 
@@ -66,6 +77,10 @@ pub struct Task {
 }
 pub fn Task.new(ch: u32) -> Task { Task { ch, input: std.bytes.Bytes.new() } }
 
+/// Keeps the newest `size` bytes of the terminal's output from now on.
+fn Task.keep(mut t: Task, size: u64) { t.keeps = true; t.ring = Ring { b: Vec.filled<u8>(size, 0) } }
+/// Nobody will ask for what is in the ring any more.
+fn Task.forget(mut t: Task) needs { crypto.Sys } { crypto.cleanse(mut t.ring.b); t.ring = Ring {} }
 pub fn Task.stop(t: Task) needs { server.os.Os } {
     if t.pid > 0 && t.ended is .None { server.os.Os.kill_group(t.pid, HUP) }
     server.os.close_all(t.fds)
@@ -80,8 +95,13 @@ fn Task.closed_by_client(mut t: Task) needs { server.os.Os } {
     if !t.started { t.stop(); t.over = true }
     for k in 1u64..3 { server.os.Os.close(t.fds[k]); t.fds[k] = -1 }
 }
-fn Task.resize(t: Task, cols: u32, rows: u32, width: u32, height: u32) needs { server.os.Os } {
-    if t.terminal is .Some(x) { if !t.done { server.os.Os.resize(if t.started { t.fds[0] } else { x.fd }, cols, rows, width, height) } }
+/// The kernel tells the program, if this is another size than before.
+fn Task.resize(mut t: Task, cols: u32, rows: u32, width: u32, height: u32) needs { server.os.Os } {
+    if t.terminal is .Some(x) {
+        t.cols = cols
+        t.rows = rows
+        if !t.done { server.os.Os.resize(if t.started { t.fds[0] } else { x.fd }, cols, rows, width, height) }
+    }
 }
 fn Task.signal(t: Task, name: str) needs { server.os.Os } {
     let sig: i32 = match name { "HUP" => 1, "INT" => 2, "QUIT" => 3, "KILL" => 9, "USR1" => 10, "USR2" => 12, "TERM" => 15, _ => 0 }
@@ -125,20 +145,36 @@ fn Task.next(mut t: Task, room: u64, mut buffer: Vec<u8>, now: u64) -> Word need
         t.fds[0] = -1
     }
     if t.ended is .Some(_) && !t.said_end && !t.end_last { t.said_end = true; return .Ended(t.how) }
-    // From the program.
+    // First what a client has missed.
+    if t.ring.behind > 0 && !t.alone {
+        if room == 0 { return .Nothing }
+        let lost = t.ring.lost()
+        if lost > 0 { t.ring.behind -= lost; t.repaint = true; return .Gap(lost) }
+        return .Data { stderr: false, n: t.ring.take(mut buffer.slice_mut(0, std.num.min(buffer.len(), room))) }
+    }
+    if t.repaint && !t.alone { t.repaint = false; if t.fds[0] >= 0 { server.os.Os.repaint(t.fds[0]) } }
+    // From the program. While nobody is there and nothing more can wait on its way, what a terminal shows goes into the ring only.
+    let aside = t.keeps && t.alone && (room == 0 || t.ring.behind > 0)
+    let reads: u32 = 0
     for which in 1u64..3 {
-        if t.fds[which] < 0 || room == 0 { continue }
-        let n = server.os.Os.read(t.fds[which], mut buffer.slice_mut(0, std.num.min(buffer.len(), room)))
-        if n == server.os.BLOCKED { continue }
-        if n >= 0 { return .Data { stderr: which == 2, n: n.to_u64() } }
-        server.os.Os.close(t.fds[which])
-        t.fds[which] = -1
+        while t.fds[which] >= 0 && (room > 0 || aside) {
+            let n = server.os.Os.read(t.fds[which], mut buffer.slice_mut(0, if aside { buffer.len() } else { std.num.min(buffer.len(), room) }))
+            if n == server.os.BLOCKED { break }
+            if n < 0 { server.os.Os.close(t.fds[which]); t.fds[which] = -1; break }
+            let got = n.to_u64()
+            if t.keeps { t.ring.add(buffer.view_of()[0..got]) }
+            if !aside { return .Data { stderr: which == 2, n: got } }
+            t.ring.behind += got
+            reads += 1
+            // Others want their turn, too.
+            if reads == 32 { return .Nothing }
+        }
     }
     if t.ended is .Some(at) {
         // Something in the background may hold the terminal open for ever. What the program wrote last has long arrived.
-        if t.terminal is .Some(_) && t.fds[1] >= 0 && room > 0 && now > at + 200 { server.os.Os.close(t.fds[1]); t.fds[1] = -1 }
+        if t.terminal is .Some(_) && t.fds[1] >= 0 && (room > 0 || aside) && now > at + 200 { server.os.Os.close(t.fds[1]); t.fds[1] = -1 }
     }
-    if t.fds[1] >= 0 || t.fds[2] >= 0 { return .Nothing }
+    if t.fds[1] >= 0 || t.fds[2] >= 0 || t.ring.behind > 0 { return .Nothing }
     if t.ended is .Some(_) && !t.said_end { t.said_end = true; return .Ended(t.how) }
     if !t.said_eof { t.said_eof = true; return .Eof }
     // A connection is over once both directions are: after its end from the client, or when nobody takes what the client sends.

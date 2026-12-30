@@ -1,0 +1,30 @@
+/// The ring against a list of all that was written.
+namespace server
+
+test "a ring gives back the newest bytes, in pieces of any size, and says how many are lost" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for size in [0u64, 1, 5, 64] {
+        let r = Ring { b: Vec.filled<u8>(size, 0) }
+        let all: Vec<u8> = []
+        // What the client has: everything up to here.
+        let seen: u64 = 0
+        for _ in 0..400u32 {
+            if rng.below(2) == 0 {
+                let new = [rng.next().to_u8() for _ in 0u64..rng.below(40)]
+                r.add(new)
+                all.push_bytes(new)
+                r.behind += new.len()
+            } else {
+                let lost = r.lost()
+                r.behind -= lost
+                seen += lost
+                assert lost == 0 || r.behind == size
+                let out = Vec.filled<u8>(rng.below(50), 0)
+                let n = r.take(mut out)
+                assert std.bytes.eq(out.view_of()[0..n], all.view_of()[seen..seen + n])
+                seen += n
+            }
+            assert r.total == all.len() && r.held() == std.num.min(all.len(), size) && seen + r.behind == all.len()
+        }
+    }
+}

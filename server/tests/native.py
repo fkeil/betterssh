@@ -518,7 +518,7 @@ def rules():
     def requests():
         d = session()
         d.do("list", "register", "mfa")
-        check("rules: the lists are empty, and keys are not taken", d.wait("list") and d.wait("register 3") and d.wait("mfa 0"), d.said)
+        check("rules: the lists are empty, and keys are not taken", d.wait("list 0") and d.wait("register 3") and d.wait("mfa 0"), d.said)
         d.do("rekey")
         d.type(1, "new keys")
         check("rules: goes on with new keys", d.has(1, b"new keys"), d.said)
@@ -537,7 +537,7 @@ def rules():
     def attach():
         d = Drive(s)
         d.login()
-        d.do("attach")
+        d.do("attach %s 0 80 24 1000" % (b"0123456789abcdef".hex()))
         check("rules: there is nothing to attach to", d.wait("attachfail 1"), d.said)
         d.run("echo fine")
         check("rules: a session after that", d.wait("exit 1 0 "), d.said)

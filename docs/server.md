@@ -99,6 +99,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `PermitTTY` | `yes` | |
 | `NativeProtocol` | `yes` | Whether the server announces and speaks bssh's own protocol. SSH-2 is always there. |
 | `ResumeTimeout` | `1d` | How long a session of bssh's own protocol waits for its client after the connection is lost. Its programs run on meanwhile. At most a week; `0`: it ends with its connection. |
+| `TerminalHistory` | 262144 | How many bytes of its newest output each terminal of such a session keeps, for a client that comes back later. At most 4194304; `0`: none. |
 | `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`, and no `internal-sftp`. The user's shell runs the program. |
 | `HomeDirectory` | | Only without root: a home directory instead of the account's own, for tests. |
 
@@ -136,8 +137,9 @@ Without root all of them run as the one account, and are confined just the same.
   only then the connection changes hands. The options of the line count as they were at the login; if they have changed since,
   the client has to log in anew.
 - A user has at most 32 such sessions, 8 of them without a connection. One more ends the one that has waited longest.
-- A session without a connection keeps what its programs say until 4 MB are full. Then they wait, as they would for a slow
-  client.
+- A session without a connection keeps what its programs say until 4 MB are full. Then those without a terminal wait, as they
+  would for a slow client. Those with one never do: the newest 256 KB of each terminal are kept, and the client hears how much is
+  lost. With at most 8 terminals this takes at most 6 MB for each session and 192 MB for each user.
 - A session has the account's groups and, with PAM, those that a module adds, but never those of whoever started the server.
 - Descriptors that a process does not need are closed. Passwords are wiped as soon as they have been checked.
 - As root, the processes with keys in them lock their memory, so that nothing reaches the swap space, if the system allows it.

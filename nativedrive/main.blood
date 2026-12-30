@@ -2,7 +2,7 @@
 ///
 ///     query | key | password HEX | methods | answer HEX...
 ///     open N shell|exec|sub PTY(0|1) HEX | tcp N HOST PORT | data N HEX | flood N BYTES | eof N | close N | window N ADD | signal N NAME | resize N COLS ROWS
-///     list | attach | detach | register | mfa
+///     list | attach HANDLE FORCE(0|1) COLS ROWS WINDOW | detach | register | mfa
 ///     cut | offline | online | wake | rekey | leave | quit | fork INPUT OUTPUT | hold | take
 ///
 /// `cut` drops the connection and gets a new one without a wait, `wake` asks at once whether it is still good or gets a new one, `hold` gives back no window from then on.
@@ -142,7 +142,18 @@ priv fn say_auth(m: native.AuthMsg) needs { std.sys.Stdio } {
 }
 priv fn say_session(m: native.SessionMsg) needs { std.sys.Stdio } {
     match m {
-        .ListReply { .. } => say("list"),
+        .ListReply { entries } => {
+            for i in 0u8..entries.n {
+                if entries.entry(i) is .Some(e) { say("entry ${hex(e.handle)} ${e.state} ${e.age} ${e.detached} ${e.ptys} ${e.cols} ${e.rows}") }
+            }
+            say("list ${entries.n}")
+        }
+        .Opened { handle } => say("opened ${hex(handle)}"),
+        .AttachOk { next_channel, ptys } => {
+            let at: u64 = 0
+            while ptys.pty(mut at) is .Some(p) { say("pty ${p.channel} ${p.window} ${std.text.from_utf8_lossy(p.term)} ${p.history}") }
+            say("attached $next_channel")
+        }
         .AttachFail { reason } => say("attachfail $reason"),
         .KeyRegisterReply { status, .. } => say("register $status"),
         .MfaStatusReply { policy, .. } => say("mfa $policy"),
@@ -158,6 +169,7 @@ priv fn say_channel(id: u32, m: native.ChannelMsg) needs { std.sys.Stdio } {
         .Eof => say("eof $id"),
         .Close => say("close $id"),
         .Window { add } => say("window $id $add"),
+        .Gap { lost } => say("gap $id $lost"),
         _ => {}
     }
 }
@@ -210,7 +222,10 @@ fn Drive.obey(mut d: Drive, mut c: native.Client, w: Vec<str>, now: u64) -> bool
         "resize" => c.send(id, .Resize { cols: number(w, 2).to_u16(), rows: number(w, 3).to_u16(), xpixel: 0, ypixel: 0 }),
         "signal" if w.len() == 3 => c.send(id, .Signal { name: w[2] }),
         "list" => c.send_session(now, .List),
-        "attach" => c.send_session(now, .Attach { handle: "0123456789abcdef", force: false, window: window(), cols: 80, rows: 24, xpixel: 0, ypixel: 0 }),
+        "attach" if w.len() == 6 => {
+            let handle = bytes_at(w, 1)
+            c.send_session(now, .Attach { handle, force: w[2] == "1", window: number(w, 5), cols: number(w, 3).to_u16(), rows: number(w, 4).to_u16(), xpixel: 0, ypixel: 0 })
+        }
         "detach" => c.send_session(now, .Detach),
         "register" => c.send_session(now, .KeyRegister { shared_file_ok: false, sig_alg: "ssh-ed25519", pubkey: "x", comment: "", signature: "x" }),
         "mfa" => c.send_session(now, .MfaStatus),
