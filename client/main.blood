@@ -8,7 +8,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         let _ = crypto.harden()
         bssh.os.Os.start()
         provide { HerePlace } {
-            try { run()? } catch { bssh.plan.Wrong { text } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
+            try { run()? } catch { bssh.plan.Wrong { text, .. } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
         }
     }
 }
@@ -44,7 +44,7 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
                 for w in c.warnings { info(w) }
                 for w in s.warnings { info("bssh: $w") }
                 for r in s.remarks { debug(r) }
-                if c.print { put(1, s.dump(o)); 0 } else { connect_to(c, move s, me) catch { bssh.plan.Wrong { text } => { error(text); 255 } } }
+                if c.print { put(1, s.dump(o)); 0 } else { connect_to(c, move s, me) catch { bssh.plan.Wrong { text, .. } => { error(text); 255 } } }
             }
         }
     }

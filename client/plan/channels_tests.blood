@@ -1,0 +1,119 @@
+/// The rules for channels, against a server that keeps them and one that does not.
+namespace bssh.plan
+
+priv fn notices(mut c: Channels) -> str {
+    let out: Vec<str> = []
+    while c.notice() is .Some(n) {
+        out.push(match n.1 {
+            .Tcp { host, port, .. } => "${n.0} to $host $port",
+            .Window(add) => "${n.0} +$add",
+            .Eof => "${n.0} eof",
+            .Close => "${n.0} close",
+            .Resize(s) => "${n.0} ${s.cols}x${s.rows}",
+        })
+    }
+    std.text.join(out, ", ")
+}
+/// A session on channel 1 that the server opened with this window.
+priv fn opened(window: u32) -> Channels fails { Foul } {
+    let c = Channels.new()
+    let id = c.add(true)
+    let _ = c.take(id, .OpenOk { window })?
+    c
+}
+priv fn data(n: u64) -> Vec<u8> { Vec.filled<u8>(n, 'x') }
+
+test "data goes as far as the window, and comes as far as ours" {
+    let c = Channels.new()
+    let id = c.add(true)
+    assert id == 1 && c.room(id) == 0
+    c.end(id)
+    assert notices(mut c) == ""
+    assert c.take(id, .OpenOk { window: 100 })? is .Some(.Opened(1))
+    assert c.room(id) == 100 && c.room(2) == 0
+    c.sent(id, 60)
+    assert c.room(id) == 40
+    assert c.take(id, .Window { add: 10 })? is .None
+    assert c.room(id) == 50
+
+    let all = data(32768)
+    for _ in 0..64u32 { assert c.take(id, .Data { stderr: false, bytes: all })? is .Some(.Data { ch: 1, stderr: false }) }
+    // The window is used up.
+    let too_much = try c.take(id, .Data { stderr: false, bytes: "x" })
+    assert too_much is .Err(_)
+    for _ in 0..31u32 { c.consumed(id, 32768) }
+    assert notices(mut c) == ""
+    c.consumed(id, 32768)
+    assert notices(mut c) == "1 +1048576"
+    assert c.take(id, .Data { stderr: true, bytes: "x" })? is .Some(.Data { ch: 1, stderr: true })
+}
+
+test "what has to be said goes before data" {
+    let c = opened(100)?
+    c.resize(1, ssh2.Size { cols: 80, rows: 24 })
+    assert c.room(1) == 0
+    let .Some(n) = c.notice() else { fail Foul {} }
+    c.unsaid(move n)
+    let id = c.add_tcp("inner", 22, "127.0.0.1", 5)
+    assert id == 2 && notices(mut c) == "1 80x24, 2 to inner 22" && c.room(1) == 100
+    c.end(1)
+    c.end(1)
+    c.close(1)
+    c.close(1)
+    c.resize(1, ssh2.Size { cols: 1, rows: 1 })
+    assert notices(mut c) == "1 eof, 1 close" && c.room(1) == 0
+}
+
+test "a channel ends when both sides have closed it, and its number stays unknown" {
+    let c = opened(100)?
+    assert c.take(1, .Exit { signalled: false, status: 3, signal: "", core: false, text: "" })? is .Some(.Exited(3))
+    assert c.take(1, .Eof)? is .Some(.Eof(1))
+    assert c.take(1, .Close)? is .Some(.Closed(1))
+    assert notices(mut c) == "1 close" && c.len() == 0
+    let after = try c.take(1, .Eof)
+    assert after is .Err(_)
+    assert c.add(false) == 2
+    // The client closes first: everything but the answer is late, even what would be wrong.
+    let c = opened(100)?
+    c.close(1)
+    assert c.take(1, .Data { stderr: false, bytes: data(9) })? is .None
+    assert c.take(1, .OpenOk { window: 1 })? is .None
+    assert c.take(1, .Close)? is .Some(.Closed(1))
+    assert notices(mut c) == "1 close"
+}
+
+test "a channel that nobody wants any more is closed once the server has answered" {
+    let c = Channels.new()
+    let id = c.add_tcp("h", 1, "", 0)
+    c.close(id)
+    assert notices(mut c) == "1 to h 1"
+    assert c.take(id, .OpenOk { window: 1 })? is .None
+    assert notices(mut c) == "1 close"
+    let id = c.add_tcp("h", 1, "", 0)
+    c.close(id)
+    assert c.take(id, .OpenFail { reason: 2, text: "no" })? is .Some(.Refused { ch: 2, reason: 2, .. })
+    assert c.len() == 1
+}
+
+test "a server that breaks the rules" {
+    let bad = [
+        (true, native.ChannelMsg.OpenOk { window: 1 }), (true, native.ChannelMsg.OpenFail { reason: 1, text: "" }), (true, native.ChannelMsg.Window { add: 0xFFFF_FFFF }),
+        (false, native.ChannelMsg.Exit { signalled: false, status: 0, signal: "", core: false, text: "" }), (false, native.ChannelMsg.Gap { lost: 1 }),
+        (false, native.ChannelMsg.Data { stderr: true, bytes: "x" }), (true, native.ChannelMsg.Signal { name: "INT" }),
+    ]
+    for (session, m) in bad {
+        let c = Channels.new()
+        let id = c.add(session)
+        if !(m is .OpenOk { .. } | .OpenFail { .. }) { let early = try c.take(id, m); assert early is .Err(_) }
+        let _ = c.take(id, .OpenOk { window: 1 })?
+        let got = try c.take(id, m)
+        assert got is .Err(_)
+        let unknown = try c.take(id + 1, m)
+        assert unknown is .Err(_)
+    }
+    let c = opened(1)?
+    let _ = c.take(1, .Eof)?
+    let twice = try c.take(1, .Eof)
+    let late = try c.take(1, .Data { stderr: false, bytes: "x" })
+    assert twice is .Err(_) && late is .Err(_)
+}

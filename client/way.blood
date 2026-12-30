@@ -169,7 +169,7 @@ fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } {
     let hop = w.hops.pop_linear() catch { std.NotFound { .. } => { return } }
     let Hop { engine, ch, .. } = move hop
     engine.close()
-    if i > 0 { w.hops[i - 1].engine.close_channel(ch) catch { bssh.plan.Wrong { text } => debug(text) } } else {
+    if i > 0 { w.hops[i - 1].engine.close_channel(ch) catch { bssh.plan.Wrong { text, .. } => debug(text) } } else {
         bssh.os.Os.close(w.socket)
         w.socket = -1
     }

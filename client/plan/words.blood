@@ -3,7 +3,11 @@ namespace bssh.plan
 
 /// A message for the user. Nothing goes on after it.
 @derive(Eq, Show)
-pub struct Wrong { pub text: str }
+pub struct Wrong {
+    pub text: str
+    /// The same may work in a moment: a server was not there or did not answer.
+    pub passing: bool = false
+}
 
 priv fn wrong(text: str) -> Wrong { Wrong { text: text.clone() } }
 

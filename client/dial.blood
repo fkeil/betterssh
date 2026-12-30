@@ -18,7 +18,7 @@ priv fn dial(s: bssh.plan.Settings) -> (i32, str) needs { bssh.os.Os, std.sys.Ne
             match try dial_one(to, source, s.connect_timeout) {
                 .Ok(fd) => {
                     let raw = std.os.into_raw(move fd)
-                    bssh.os.Os.keep_alive(raw)
+                    bssh.os.Os.tune(raw)
                     return (raw, place_name("${to.ip()}", s.port))
                 }
                 .Err(e) => {

@@ -33,7 +33,7 @@ priv fn listen(f: bssh.plan.Forward, family: bssh.plan.Family, mut out: Vec<List
     }
     let any = false
     for h in hosts {
-        let all = addresses(h, f.from_port, .Any) catch { bssh.plan.Wrong { text } => { error(text); continue } }
+        let all = addresses(h, f.from_port, .Any) catch { bssh.plan.Wrong { text, .. } => { error(text); continue } }
         for a in all {
             let is_v4 = a.family() == .V4
             if family != .Any && is_v4 != (family == .V4) { continue }
@@ -72,7 +72,7 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys
             let to = f.listeners[l].to.clone()
             debug("a connection to port ${to.from_port} goes to ${to.host} port ${to.port}")
             let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port) catch {
-                bssh.plan.Wrong { text } => { info("a forwarded connection was not possible: $text"); bssh.os.Os.cut(raw); return }
+                bssh.plan.Wrong { text, .. } => { info("a forwarded connection was not possible: $text"); bssh.os.Os.cut(raw); return }
             }
             f.pipes.push(Pipe { fd: raw, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
         }
