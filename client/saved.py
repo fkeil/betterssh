@@ -13,6 +13,18 @@ KEY_NO = "no\r"
 SENT = "Send the saved password to this server? (yes/no): "
 
 
+no_escapes = clean
+
+
+def unpainted(text):
+    """The console of Windows breaks long lines itself and paints the last letter again, and moves its cursor as it likes."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", re.sub(r"(.)\n\x1b\[\d+;\d+H\1", r"\1", text)) if WINDOWS else text
+
+
+def clean(text):
+    no_escapes(unpainted(text))
+
+
 def new_key(name, passphrase="", comment="bssh test"):
     """A key that is in no other test. Returns its file."""
     f = dir / f"{name}-{uuid4()}"
@@ -210,10 +222,7 @@ def keys_go_from_files_into_a_vault():
             else:
                 change(ssh / name)
                 t.send("yes\r").expect("was not deleted: it was changed meanwhile")
-        text = t.end(0)
-        if WINDOWS:
-            # The console breaks long lines itself and paints the last letter again, and moves its cursor as it likes.
-            text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", re.sub(r"(.)\n\x1b\[\d+;\d+H\1", r"\1", text))
+        text = unpainted(t.end(0))
         clean(text)
         equal(text.count(WARNS), 3)
         equal([n for n in order if is_there(ssh / n)], [n for n in order if n != "work"])
