@@ -29,7 +29,8 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
   connects again after the answer and insists on the same key.
 - bssh keeps in `~/.cache/bssh/native_hosts` (or under `$XDG_CACHE_HOME`) which servers have proven to speak its protocol,
   in the format of `known_hosts`. With them it does not wait for the server's first line. Deleting the file costs a moment and
-  nothing else. If such a server suddenly speaks ordinary SSH only, bssh says so in one line and goes on (protocol.md 3.3).
+  nothing else. bssh uses it only if it is a plain file, no link, that belongs to the user and that nobody else can write to, in
+  such a directory; `~/.cache` itself may be a link. If such a server suddenly speaks ordinary SSH only, bssh says so in one line and goes on (protocol.md 3.3).
 - If the bssh protocol fails with a server that offers it, bssh reports the error. It does not fall back to ordinary SSH.
 - Vaults, hosts.toml and offers to save a login are additions. Without them everything above works. An offer comes
   only in an interactive session and can be turned off for good.
@@ -161,6 +162,8 @@ that the **jump host** refused, not the target.
 
 While bssh logs in to a jump host again, everything of section 8 holds: the row at the top, `~.`, and a key that brings the next
 try forward. If a password or an answer is needed, the question appears in the terminal, which is the program's again afterwards.
+It comes on a line of its own, names the server that asks, and waits until no key was pressed for a second: what you were typing is
+for the program on the target and does not become the answer.
 Without a terminal nobody can be asked, and the session ends. So it does if the login is refused or the jump host shows another
 host key.
 
@@ -193,12 +196,17 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - **In a terminal** nothing is shown for a pause of less than three seconds. After that the top row says for how long the server
   has not answered. What you type is kept and sent later. The row disappears when the connection is back, and the program gets a
   change of size, so that it paints the screen again.
-- **`~.` gives up**, also while there is no connection. Then the server cannot be told, bssh says so, and the session ends there
+- **A paste is never sent with a hole.** bssh keeps up to 4 MiB of what you type while the server does not take it. If that is not
+  enough, it says so, keeps the whole lines it has, and drops everything after them with a bell. Once the server has got what was
+  kept, and nothing was typed for a moment, bssh says that typing counts again. A pipe or a file as stdin just waits, also with `-tt`.
+- **`~.` gives up**, also while there is no connection and however much was typed. Then the server cannot be told, bssh says so, and the session ends there
   after the server's time limit.
 - **In scripts** nothing is shown without `-v`; the command only takes longer.
 - A second connection is tried as soon as the first one looks dead, and the first that works carries on. After suspend, or when
   this computer's address changes, that happens at once. Tries come after 0.5, 1, 2, 4 and up to 30 seconds.
   In a terminal **a key brings the next try forward**, at most one try every 2 seconds.
+- The server's name is looked up again for every try. bssh does not wait for that: the last address is tried at once, and a new
+  one after it. A name server that is slow or fails stops nothing.
 - A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
 - It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
   bssh says that **nobody can tell whether it was started**; look before you repeat it.

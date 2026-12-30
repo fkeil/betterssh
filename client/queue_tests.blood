@@ -26,3 +26,14 @@ test "nothing read is no end if nothing was asked for" {
         assert q.len() == 0
     }
 }
+
+test "only what comes after the last line end is taken back" {
+    for (text, left) in [("one\rtwo\nthr", "one\rtwo\n"), ("one\r", "one\r"), ("one", "one"), ("", "")] {
+        let q = new_queue()
+        q.push("away\r")
+        q.push(std.bytes.of_str(text))
+        q.drop(5)
+        q.drop_last_line()
+        assert std.bytes.eq(q.bytes(), left)
+    }
+}

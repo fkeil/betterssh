@@ -53,7 +53,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     let escape: Option<u8> = if terminal { s.escape } else { .None }
     let tells = terminal && bssh.os.Os.is_terminal(2) != 0 && !((std.sys.Env.var("TERM") ?? "dumb") is "dumb" | "")
     let x = Session {
-        me: Person { host: s.host.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), typed: new_queue(), reading: false, ended: false, err_fd: bssh.os.Os.output(2), tells, told: .None },
+        me: Person { host: s.host.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), keys: bssh.os.Os.is_terminal(0) != 0, typed: new_queue(), reading: false, ended: false, err_fd: bssh.os.Os.output(2), tells, told: .None },
         ch: 0, program: program.clone(), out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), running: false, ends: false,
         closing: false, closed: false, code: 255, detach: .No,
     }
@@ -104,7 +104,8 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
             if x.out.len() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
-        let next = sooner(f.patience(), x.tell_silence(mut w)?)
+        let through = x.me.typed.len() == 0 && w.silent_since() is .None
+        let next = sooner(sooner(f.patience(), x.me.find_again(through)), x.tell_silence(mut w)?)
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
         if x.me.terminal && x.talks() && bssh.os.Os.resized() != 0 { if window() is .Some(size) { w.hops[i].engine.resize(x.ch, size)? } }
@@ -225,7 +226,7 @@ fn Session.drain(mut x: Session) needs { bssh.os.Os, Say } {
 
 /// How much of stdin there is room for. What is typed waits here if it must, so that the escape keys always work; the rest waits outside.
 fn Session.takes(x: Session, w: Way) -> u64 {
-    if x.me.escape.is_some() { return TYPED - std.num.min(x.me.typed.len(), TYPED) }
+    if x.me.escape.is_some() { return x.me.takes() }
     if x.me.typed.len() > 0 { 0 } else { std.num.min(w.hops[w.last()].engine.room(x.ch), TYPED) }
 }
 /// Reads stdin once. False if the user ends the connection. `forwards`: how many forwarded connections there are.
@@ -236,10 +237,11 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
     let got = new_queue()
     let .Some(n) = got.read_from(0, most) else { return true }
     if n <= 0 { x.me.reading = false; x.me.ended = true } else if x.me.terminal { w.hurry() }
+    x.me.make_room(got.len())
     let at: u64 = 0
     let nowhere = std.bytes.Bytes.new()
     while at < got.len() {
-        let press = if x.detach is .Wanted | .Said { x.me.escapes.read(got.bytes(), mut at, mut nowhere) } else { x.me.escapes.read(got.bytes(), mut at, mut x.me.typed.b) }
+        let press = if x.detach is .Wanted | .Said { x.me.escapes.read(got.bytes(), mut at, mut nowhere) } else { x.me.press(got, mut at) }
         match press {
             .Some(.Disconnect) => {
                 if w.silent_since() is .Some(_) { x.me.serve(.Disconnect) }

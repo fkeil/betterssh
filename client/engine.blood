@@ -79,6 +79,8 @@ struct Screen { term: str, size: ssh2.Size, modes: Vec<u8> }
 
 priv const MAX_BANNER: u64 = 65536
 priv const MAX_LINE: u64 = 1024
+/// Of the engine for ordinary SSH.
+priv const MAX_CHANNELS: u64 = 64
 
 /// For a connection that is there, with the number 1. `mode`: what is known about the server.
 priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Engine needs { bssh.os.Os, crypto.Sys } {
@@ -195,6 +197,9 @@ fn Engine.answer(mut e: Engine, answers: Vec<Vec<u8>>) needs { bssh.os.Os, crypt
 fn Engine.open_session(mut e: Engine, move w: Wanted) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
     if e.is_native() { e.native[0].open_session(w)? } else { e.ordinary[0].open_session(move w)? }
 }
+/// How many channels the server lets this client have at a time, and whether there can be another one now.
+fn Engine.channels(e: Engine) -> u64 { if e.is_native() { e.native[0].client.grant().max_channels.to_u64() } else { MAX_CHANNELS } }
+fn Engine.may_open(e: Engine) -> bool { !e.is_native() || e.native[0].channels.len() < e.channels() }
 /// Asks the server to connect to `host`. `from` is where the connection came from.
 fn Engine.open_tcp(mut e: Engine, host: str, port: u16, from: str, from_port: u16) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
     if e.is_native() { e.native[0].open_tcp(host, port, from, from_port) } else { e.ordinary[0].open_tcp(host, port, from, from_port)? }
@@ -222,7 +227,7 @@ fn Engine.close_channel(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bss
 fn Engine.keeps(e: Engine) -> u32 { if e.is_native() { e.native[0].client.grant().resume_timeout } else { 0 } }
 /// The session goes on without this client: [[Event.Detached]]. False if that cannot be said now, because there is no connection.
 fn Engine.detach(mut e: Engine) -> bool needs { bssh.os.Os, crypto.Sys } { e.is_native() && e.native[0].detach() }
-fn Engine.goodbye(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.leave(now(), .Normal) } else { e.ordinary[0].goodbye() } }
+fn Engine.goodbye(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].goodbye() } else { e.ordinary[0].goodbye() } }
 
 priv fn wrong(text: str) -> bssh.plan.Wrong { bssh.plan.Wrong { text: text.clone() } }
 /// Something that may work in a moment.

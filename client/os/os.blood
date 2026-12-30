@@ -27,10 +27,11 @@ pub extern service Os {
     fn account(what: i32, mut out: [u8]) -> i64 = "bssh_os_account"
     /// The path without links of a directory that belongs to this user and that nobody else may write to.
     fn own_directory(path: [u8], mut out: [u8]) -> i64 = "bssh_os_own_directory"
-    /// Reads a file up to the length of `out`. `checked`: only if nobody but this user and root can write to it.
+    /// Reads a file up to the length of `out`. `checked` 1: only if nobody but this user and root can write to it; 2: only
+    /// a plain file of this user's that nobody else can write to, and not through a link. That one never waits.
     fn read_file(path: [u8], checked: i32, mut out: [u8]) -> i64 = "bssh_os_read_file"
-    /// Adds a line to the end of a text file, and a line end before it if one is missing.
-    fn append(path: [u8], line: [u8]) -> i64 = "bssh_os_append"
+    /// Adds a line to the end of a text file, and a line end before it if one is missing. `own` 1: as `checked` 2.
+    fn append(path: [u8], line: [u8], own: i32) -> i64 = "bssh_os_append"
 
     fn is_terminal(fd: i32) -> i32 = "bssh_os_is_terminal"
     /// The terminal the user sits at, whatever stdin and stdout are.
@@ -45,6 +46,8 @@ pub extern service Os {
     fn raw(fd: i32) -> i32 = "bssh_os_raw"
     /// What is typed stays invisible.
     fn quiet(fd: i32) -> i32 = "bssh_os_quiet"
+    /// What was typed and that nobody has read yet is gone.
+    fn forget_typed(fd: i32) = "bssh_os_forget_typed"
     /// Undoes [[Os.raw]] and [[Os.quiet]].
     fn restore() = "bssh_os_restore"
     /// Stops the program as Ctrl-Z does, and comes back once it goes on.

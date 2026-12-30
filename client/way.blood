@@ -265,7 +265,7 @@ fn Way.dial_again(mut w: Way, i: u64, id: u32) needs { bssh.os.Os, crypto.Sys, s
 }
 /// Connects to one address of the first server after the other, and nobody waits for it.
 fn Way.dial_spots(mut w: Way, move l: Line) needs { bssh.os.Os, std.sys.Net, Say } {
-    // The server may have moved. The answer is for the next try.
+    // The server may have moved. Nobody waits for the answer: see [[Way.read_lookup]].
     if w.lookup < 0 { w.lookup = bssh.os.Os.look_up(w.hops[0].engine.settings.host) }
     l.spots = w.spots.clone()
     w.hops[0].lines.push(move l)
@@ -332,6 +332,15 @@ fn Way.read_lookup(mut w: Way) needs { bssh.os.Os, std.sys.Dns, Say } {
     let good = w.spots[0].clone()
     w.spots = found
     if w.spots.any({ x => x.to == good.to }) { w.prefer(good) }
+    // Whoever is still waiting for an old address goes on to the new ones after it.
+    for k in 0..w.hops[0].lines.len() {
+        if w.hops[0].lines[k].up || w.hops[0].lines[k].fd < 0 { continue }
+        let tried = w.hops[0].lines[k].spots[0].clone()
+        let more = [x.clone() for x in w.spots if x.to != tried.to]
+        if more.len() > 0 && w.hops[0].lines[k].next_at is .None { w.hops[0].lines[k].next_at = .Some(now() + ONE_SPOT) }
+        w.hops[0].lines[k].spots = [tried]
+        w.hops[0].lines[k].spots.append_cloned(more)
+    }
 }
 fn Way.prefer(mut w: Way, spot: Spot) {
     let rest = [x.clone() for x in w.spots if x.to != spot.to]
@@ -382,7 +391,7 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
     ready.push(if nothing || w.network < 0 { 0 } else { bssh.os.READ })
     let sits = w.mending.on && !w.mending.asking
     all.push(0)
-    ready.push(if sits && w.mending.person.terminal && w.mending.person.reading && w.mending.person.typed.len() < TYPED { bssh.os.READ } else { 0 })
+    ready.push(if sits && w.mending.person.terminal && w.mending.person.reading && w.mending.person.takes() > 0 { bssh.os.READ } else { 0 })
     if sits { end = sooner(end, w.look_after()) }
     let time = now()
     // One more millisecond, or a wait of less than one goes round and round.

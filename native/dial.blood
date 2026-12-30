@@ -123,6 +123,8 @@ pub fn Dial.forget(mut d: Dial) needs { crypto.Sys } {
 
 /// Queues the ClientHello, with the resume extension if there are credentials.
 pub fn Dial.greet(mut d: Dial, now: u64, offers: Offers, mut creds: Credentials) needs { crypto.Sys } fails { ShakeError } {
+    // Without one of each kind it would be against the rules, and the server would say so and count it.
+    if offers.suites.len() == 0 || offers.groups.len() == 0 || offers.hostkey_algs.len() == 0 { fail .Quiet }
     creds.drop_spent()
     let built = try d.build_hello(offers, creds)
     if built is .Err(_) { fail .Quiet }

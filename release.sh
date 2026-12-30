@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Builds what is given to others: out/bssh-linux-x86_64.tar.gz with both programs and the installer of the server. They run on every
+# 64-bit Intel or AMD processor, and with glibc 2.34 or newer (Ubuntu 22.04, Debian 12) and OpenSSL 3.
+cd "$(dirname "$0")" || exit 1
+set -e
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_NO_RELR=1    # Otherwise glibc 2.36 is needed.
+export BLOOD_CPU=generic  # Otherwise the processor needs AVX2.
+to=out/bssh-linux-x86_64
+rm -rf "$to" && mkdir -p "$to"
+blood build bssh.main --release -o "$to/bssh" & a=$!
+blood build server.main --release -o "$to/bssh-server" & b=$!
+wait "$a" && wait "$b"
+for p in "$to/bssh" "$to/bssh-server"; do
+    if objdump -p -T "$p" | grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|ABI)'; then echo "$p needs a newer glibc than 2.34"; exit 1; fi
+done
+cp server/install/install.sh server/install/bssh.service "$to/"
+tar -C out -czf "$to.tar.gz" "$(basename "$to")"
+echo "ok: $to.tar.gz"

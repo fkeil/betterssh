@@ -4,43 +4,70 @@ namespace bssh
 
 priv const MAX_NATIVES: u64 = 1048576
 
-priv fn natives_file(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
+/// Where the file is, as it is written.
+priv fn natives_dir(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
     let place = "$home/.cache"
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { if x.starts_with("/") && !has_test_home() { place = x } }
-    "$place/bssh/native_hosts"
+    "$place/bssh"
 }
+/// The file, if nobody else can put another one there. The way to its directory may have links in it: some people keep `~/.cache` elsewhere.
+priv fn natives_file(home: str) -> Option<str> needs { bssh.os.Os, std.sys.Env, Say } {
+    let dir = natives_dir(home)
+    let buf: [u8; 4096] = [0u8; 4096]
+    match bssh.os.Os.own_directory(dir, mut buf) {
+        bssh.os.MISSING => .None,
+        n if n <= 0 => { debug("$dir is not used: it is no directory of yours, or others may write to it"); .None }
+        n => .Some("${std.text.from_utf8_lossy(buf[0..n.to_u64()])}/native_hosts"),
+    }
+}
+/// What is in the file. `long`: only the later half of what fits, because there is too much.
+struct Natives { text: str = "", long: bool = false }
 /// Whoever keeps no list of hosts wants none here either.
 priv fn keeps_hosts(s: bssh.plan.Settings) -> bool { s.user_known.len() > 0 && s.user_known[0] != "/dev/null" }
-priv fn read_natives(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
+/// `.None`: leave it alone.
+priv fn read_natives(home: str) -> Option<Natives> needs { bssh.os.Os, std.sys.Env, Say } {
+    let .Some(file) = natives_file(home) else { return .Some(Natives {}) }
     let buf = Vec.filled<u8>(MAX_NATIVES, 0)
-    let n = std.num.max(bssh.os.Os.read_file(natives_file(home), 0, mut buf), 0).to_u64()
-    if n == MAX_NATIVES { "" } else { std.text.from_utf8_lossy(buf.view_range(0, n)) }
+    let n = bssh.os.Os.read_file(file, 2, mut buf)
+    if n == bssh.os.MISSING { return .Some(Natives {}) }
+    if n < 0 { debug("$file is not used: it is no plain file of yours, or others may write to it"); return .None }
+    if n.to_u64() < MAX_NATIVES { return .Some(Natives { text: std.text.from_utf8_lossy(buf.view_range(0, n.to_u64())) }) }
+    let (from, to) = (MAX_NATIVES / 2, MAX_NATIVES)
+    while from < to && buf[from - 1] != '\n' { from += 1 }
+    while to > from && buf[to - 1] != '\n' { to -= 1 }
+    .Some(Natives { text: std.text.from_utf8_lossy(buf.view_range(from, to)), long: true })
 }
 priv fn names(text: str, s: bssh.plan.Settings) -> bool needs { crypto.Sys, Say } {
     let k = hostfiles.KnownHosts.new()
     try { let _ = k.add(text)?; k.kinds(s.host, s.port)?.len() > 0 } catch { e => { debug("native_hosts: $e"); false } }
 }
 
-priv fn is_native_host(s: bssh.plan.Settings, home: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Env, Say } { keeps_hosts(s) && names(read_natives(home), s) }
+priv fn is_native_host(s: bssh.plan.Settings, home: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Env, Say } { keeps_hosts(s) && names((read_natives(home) ?? Natives {}).text, s) }
 
 /// After a verified handshake in bssh's own protocol (`native`), or a verified key exchange of ordinary SSH.
 priv fn note_protocol(s: bssh.plan.Settings, key: keys.PublicKey, native: bool, home: str) needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } {
     if !keeps_hosts(s) { return }
-    let text = read_natives(home)
-    if names(text, s) == native { return }
-    let file = natives_file(home)
+    let .Some(old) = read_natives(home) else { return }
+    if names(old.text, s) == native { return }
     if native {
         let .Some(line) = hostfiles.known_line(s.host, s.port, key, s.hash_names) ?? .None else { return }
         // Every directory on the way that is missing.
-        let parts = std.text.split(file, "/")
-        for n in 2..parts.len() {
+        let parts = std.text.split(natives_dir(home), "/")
+        for n in 2..parts.len() + 1 {
             let dir = std.text.join(parts[0..n].to_vec(), "/")
             if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir, 448) catch { e => debug("$dir: ${e.kind.message()}") } }
         }
-        if bssh.os.Os.append(file, line) != 0 { debug("cannot write $file") }
+        let .Some(file) = natives_file(home) else { return }
+        if old.long { rewrite(file, "${old.text}$line\n") } else if bssh.os.Os.append(file, line, 1) != 0 { debug("cannot write $file") }
         return
     }
     info("${place_name(s.host, s.port)} offered bssh's own protocol before, and now it speaks ordinary SSH only.")
-    let left: Vec<str> = [l.clone() for l in std.text.split(text, "\n") if l.len() > 0 && !names(l, s)]
-    std.sys.Fs.write_atomic(file, std.text.join([ "$l\n" for l in left ], "")) catch { e => debug("cannot write $file: ${e.kind.message()}") }
+    let left: Vec<str> = [l.clone() for l in std.text.split(old.text, "\n") if l.len() > 0 && !names(l, s)]
+    if natives_file(home) is .Some(file) { rewrite(file, std.text.join([ "$l\n" for l in left ], "")) }
+}
+priv fn rewrite(file: str, text: str) needs { std.sys.Fs, Say } {
+    try {
+        let f = std.sys.AtomicFile.create(file, 384)?
+        match try f.write_all(std.bytes.of_str(text)) { .Ok(_) => f.commit()?, .Err(e) => { f.abort(); fail e } }
+    } catch { e => debug("cannot write $file: ${e.kind.message()}") }
 }

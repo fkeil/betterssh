@@ -394,8 +394,8 @@ def terminal():
     time.sleep(0.3)
     has(t.send("\r").expect("44 88").end(9), "Connection to 127.0.0.1 closed.")
     # The settings of the terminal are the same there.
-    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty -a; echo end", shell='old=$(stty -g); stty -ixon intr ^g; "$@"; stty $old')
-    has(t.expect("end").end(0), " cs8 ", " -ixon ", "intr = ^G")
+    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty -a; echo end", shell='old=$(stty -g); stty 19200 -ixon intr ^g; "$@"; stty $old')
+    has(t.expect("end").end(0), "speed 19200 baud", " cs8 ", " -ixon ", "intr = ^G")
     # A shell, and Ctrl-C goes to it and not to bssh.
     t = Terminal(home, "-p", plain, "127.0.0.1", env={"PS1": "$ "})
     t.send("echo a$((1+1))b\r").expect("a2b").send("sleep 9\r")

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Every check: ./test.sh   Needs blood, clang, gcc, python3, openssl, OpenSSH with its sshd, git, rsync and
+# Every check: ./test.sh   Needs blood, clang, gcc, objdump, python3, openssl, OpenSSH with its sshd, git, rsync and
 # setsid. Logs stay in out/.
 cd "$(dirname "$0")" || exit 1
 export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_NO_RELR=1 # Otherwise a release build needs glibc 2.36.
 mkdir -p out && rm -rf out/*.log
 keys=$(mktemp -d) # Throwaway private keys: not in the repository's folder.
 trap 'rm -rf "$keys"' EXIT
@@ -14,7 +15,7 @@ run() { local name=$1; shift; "$@" >"out/$name.log" 2>&1 & job[$name]=$!; }
 c_warnings() { # COMPILER
     local flags=(-std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only)
     "$1" "${flags[@]}" -Icrypto/c -Icrypto/vendor/compat -Icrypto/vendor/openssh crypto/c/*.c crypto/vendor/openssh/*.c &&
-        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c ssh2drive/os/drive.c nativedrive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/os.c
+        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c client/names.c ssh2drive/os/drive.c nativedrive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/os.c
 }
 memory() { # NAME MODE: looks for key material left in memory
     blood build memtest.main "$2" -o "out/memtest-$1" && wait_for_fixtures && MEMTEST_DIR=$keys "out/memtest-$1" &&
@@ -37,6 +38,7 @@ server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it 
     server/tests/daily.py out/bssh-server --client out/bssh-for-server & all+=($!)
     server/tests/daily.py out/bssh-server --client out/bssh-for-server --ssh2 & all+=($!)
     blood build nativedrive.main -o out/nativedrive || bad=1
+    for_older out/bssh-server && for_older out/bssh-for-server || bad=1
     server/tests/native.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/attach.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/liar.py out/bssh-server & all+=($!)
@@ -48,10 +50,16 @@ windows() { # ARCH: compiles, but does not link or run
     rm -rf "out/windows-$1" && mkdir "out/windows-$1" && blood build smoke.main --target "windows-$1" --emit ir -o "out/windows-$1/smoke.ll" &&
         blood build bssh.main --target "windows-$1" --emit ir -o "out/windows-$1/bssh.ll"
 }
+for_older() { # PROGRAM: it needs nothing newer than glibc 2.34, so it starts on Ubuntu 22.04 and Debian 12
+    local names
+    names=$(objdump -p -T "$1") && [[ $names == *GLIBC_2.* ]] || return 1
+    ! grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|ABI)' <<<"$names" || { echo "$1 does not start with an older glibc"; return 1; }
+}
 client() { # against sshd, against a small server with bssh's own protocol, and `-G` against that of `ssh`
     blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver &&
         blood build ssh2drive.main --release -o out/ssh2drive || return 1
     local all=() bad=0 p
+    for_older out/bssh || bad=1
     export BUILT=yes
     client/against_openssh.py & all+=($!)
     client/native.py & all+=($!)

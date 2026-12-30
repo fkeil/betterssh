@@ -1,5 +1,5 @@
-/// The client program: `blood build bssh.main -o bssh` (docs/cli.md). What is decided is in `bssh.plan`; what needs the
-/// operating system is in `bssh.os` and in Blood's std; this package brings the two together.
+/// The client program: `BLOOD_NO_RELR=1 blood build bssh.main -o bssh` (docs/cli.md); without that variable it needs
+/// glibc 2.36, not 2.34. What is decided is in `bssh.plan`; what needs the operating system is in `bssh.os` and in Blood's std; this package brings the two together.
 Package {
     name: "bssh"
     entry: "bssh.main"

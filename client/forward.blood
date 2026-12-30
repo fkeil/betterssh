@@ -19,7 +19,7 @@ struct Pipe {
     told: bool
 }
 
-/// So many at a time; the rest waits in the system's queue. The engine has 64 channels.
+/// So many at a time, or fewer if the server says so; the rest waits in the system's queue. The engine has 64 channels.
 priv const MAX_PIPES: u64 = 60
 priv const PORTION: u64 = 65536
 /// Milliseconds for a program that reads nothing at all to take the rest of what came for it.
@@ -70,6 +70,11 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys
         .Ok(fd) => {
             let raw = std.os.into_raw(move fd)
             let to = f.listeners[l].to.clone()
+            if !w.hops[w.last()].engine.may_open() {
+                info("a forwarded connection was not possible: the server allows only ${w.hops[w.last()].engine.channels()} at a time, and the session counts")
+                bssh.os.Os.cut(raw)
+                return
+            }
             debug("a connection to port ${to.from_port} goes to ${to.host} port ${to.port}")
             let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port) catch {
                 bssh.plan.Wrong { text, .. } => { info("a forwarded connection was not possible: $text"); bssh.os.Os.cut(raw); return }
@@ -143,9 +148,11 @@ fn Forwards.read(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto
     f.serve(mut w, i)?
 }
 
+/// Whether to look at the listeners. Where the server has no room, a connection waits for the end of another one, if there is one.
+fn Forwards.has_room(f: Forwards, w: Way) -> bool { f.pipes.len() < MAX_PIPES && (f.pipes.len() == 0 || w.hops[w.last()].engine.may_open()) }
 /// What to wait for: first the listeners, then the connections.
 fn Forwards.watch(f: Forwards, w: Way, mut fds: Vec<i32>, mut events: Vec<i32>) {
-    for l in f.listeners { fds.push(l.fd); events.push(if f.pipes.len() < MAX_PIPES { bssh.os.READ } else { 0 }) }
+    for l in f.listeners { fds.push(l.fd); events.push(if f.has_room(w) { bssh.os.READ } else { 0 }) }
     for p in f.pipes {
         fds.push(p.fd)
         let reads = p.open && !p.our_end && w.hops[w.last()].engine.room(p.ch) > 0
@@ -170,5 +177,5 @@ fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs 
     }
     f.sweep()
     // Several listeners may be ready at once.
-    for l in 0..f.listeners.len() { if events[at + l] != 0 && f.pipes.len() < MAX_PIPES { take(mut f, mut w, l) } }
+    for l in 0..f.listeners.len() { if events[at + l] != 0 && f.has_room(w) { take(mut f, mut w, l) } }
 }

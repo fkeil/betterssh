@@ -482,6 +482,22 @@ test "client: a ServerHello may only choose from what was offered" {
     }
 }
 
+test "client: with nothing to offer it says nothing" {
+    provide { crypto.Sys } {
+        for lacks in 0..4 {
+            let c = Client.new(ClientConfig.default(.Auto { cached: false }, 1), 0)
+            defer c.close()
+            match lacks { 1 => c.config.offers.suites.clear(), 2 => c.config.offers.groups.clear(), 3 => c.config.offers.hostkey_algs.clear(), _ => {} }
+            let _ = c.next(0)
+            c.connected(1, 0)
+            feed(mut c, 1, "SSH-2.0-bssh_0.1 native=1\r\n")
+            let e = c.next(0)
+            assert (c.output(1).len() > 0) == (lacks == 0)
+            if lacks > 0 { assert e == .Some(.Hangup { id: 1 }) && c.next(0) == .Some(BROKEN) }
+        }
+    }
+}
+
 test "client: a host key of another algorithm than the ServerHello said" {
     provide { crypto.Sys } {
         let d = Duo.new(.Native)?

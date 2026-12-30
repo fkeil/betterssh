@@ -8,8 +8,16 @@ struct Person {
     terminal: bool
     escape: Option<u8>
     escapes: bssh.plan.Escapes
+    /// Stdin is a terminal, so what it gives was typed or pasted. Nobody waits with that, as a program that writes to a pipe does.
+    keys: bool
     /// Typed, and not yet taken by the engine.
     typed: Queue
+    /// There was too much of it. What is typed goes nowhere until this is over.
+    lost: bool = false
+    /// When something went there last.
+    lost_at: u64 = 0
+    /// The last key.
+    pressed_at: u64 = 0
     reading: bool
     /// Stdin has ended, and the server is told once it has everything before that.
     ended: bool
@@ -21,8 +29,12 @@ struct Person {
 
 /// A pause that nobody notices is not worth a word.
 priv const NOTICED: u64 = 3000
-/// So much may be typed while the server takes nothing.
+/// So much of stdin waits here while the server takes nothing.
 priv const TYPED: u64 = 65536
+/// The same for a terminal. Enough for everything but a file that is pasted.
+priv const KEPT: u64 = 4194304
+/// After such a pause the paste that was too long is over.
+priv const QUIET: u64 = 1500
 
 /// An answer to an escape key, whatever the log level is.
 fn Person.say(p: Person, text: str) needs { bssh.os.Os } {
@@ -38,6 +50,36 @@ fn Person.serve(p: Person, k: bssh.plan.Press) needs { bssh.os.Os } {
         .Disconnect => p.say("${p.host} cannot be told that this is the end. The session there goes on until the server gives it up."),
     }
 }
+/// How much of stdin to read now. At a terminal it never stops, so that the escape keys always work.
+fn Person.takes(p: Person) -> u64 { if p.keys { TYPED } else { TYPED - std.num.min(p.typed.len(), TYPED) } }
+/// Before [[Person.press]]: `n` more bytes were read. If that is too much, all of it goes, and all that follows: a server that got the end
+/// of a paste without its middle could do anything with it.
+fn Person.make_room(mut p: Person, n: u64) needs { bssh.os.Os } {
+    if n > 0 { p.pressed_at = now() }
+    if !p.keys || n == 0 || (!p.lost && p.typed.len() + n <= KEPT) { return }
+    if !p.lost {
+        p.lost = true
+        p.typed.drop_last_line()
+        p.say(bssh.plan.lost_line(p.host, p.escape))
+    }
+    if now() >= p.lost_at + 500 { put(p.err_fd, "\x07") }
+    p.lost_at = now()
+}
+/// The next escape key in `got`. What is before it waits for the server.
+fn Person.press(mut p: Person, got: Queue, mut at: u64) -> Option<bssh.plan.Press> {
+    if !p.lost { return p.escapes.read(got.bytes(), mut at, mut p.typed.b) }
+    let nowhere = std.bytes.Bytes.new()
+    p.escapes.read(got.bytes(), mut at, mut nowhere)
+}
+/// `through`: the server answers and has got everything that was kept. Returns after how many ms to look again.
+fn Person.find_again(mut p: Person, through: bool) -> Option<u64> needs { bssh.os.Os } {
+    if !p.lost || !through { return .None }
+    let left = (p.lost_at + QUIET).saturating_sub(now())
+    if left > 0 { return .Some(left) }
+    p.lost = false
+    p.say("[What you type goes to ${p.host} again.]")
+    .None
+}
 /// Says in the first line that the server has not answered for so many ms, at least [[NOTICED]]. `busy`: not now, or it lands in the middle
 /// of something. Returns after how many ms there is something new to say.
 fn Person.tell(mut p: Person, silent: u64, busy: bool) -> Option<u64> needs { bssh.os.Os } {
@@ -48,17 +90,18 @@ fn Person.tell(mut p: Person, silent: u64, busy: bool) -> Option<u64> needs { bs
     let n: [u32; 4] = [0u32; 4]
     let width = if bssh.os.Os.size(0, mut n) == 0 { n[0].to_u64() } else { 80 }
     // Saves the cursor, goes to the top, clears that line, and comes back.
-    put(p.err_fd, "\x1b7\x1b[1;1H\x1b[0;7m\x1b[2K${bssh.plan.silence_line(p.host, silent / 1000, p.escape, width)}\x1b[0m\x1b8")
+    put(p.err_fd, "\x1b7\x1b[1;1H\x1b[0;7m\x1b[2K${bssh.plan.silence_line(p.host, silent / 1000, !p.lost, p.escape, width)}\x1b[0m\x1b8")
     next
 }
 /// Reads stdin once while there is no session to pass it on to. False if the user gives up.
 fn Person.read_aside(mut p: Person) -> bool needs { bssh.os.Os } {
     let got = new_queue()
-    let .Some(n) = got.read_from(0, TYPED - std.num.min(p.typed.len(), TYPED)) else { return true }
+    let .Some(n) = got.read_from(0, p.takes()) else { return true }
     if n <= 0 { p.reading = false; p.ended = true }
+    p.make_room(got.len())
     let at: u64 = 0
     while at < got.len() {
-        if p.escapes.read(got.bytes(), mut at, mut p.typed.b) is .Some(k) {
+        if p.press(got, mut at) is .Some(k) {
             p.serve(k)
             if k == .Disconnect { return false }
         }

@@ -1,11 +1,11 @@
 /// `testserver HOSTKEY PORTFILE native AUTHORIZED name=value...`: a server with bssh's own protocol for client/native.py. Many connections
 /// and sessions in one process, which runs commands as this user; no privileges and no helper. Settings:
 /// `password=`, `code=` (asked for after the password), `resume=` (seconds that a session outlives its connection, 3600), `replay=` (bytes),
-/// `failed=` (a number of failed logins to tell), `keys=` (a file that gets the secrets of every login, for the search in the client's
+/// `failed=` (a number of failed logins to tell), `channels=` (how many there may be at a time, 64), `keys=` (a file that gets the secrets of every login, for the search in the client's
 /// memory), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
 namespace bssh.testserver
 
-struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64 }
+struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64, channels: u64 }
 
 /// A channel with a process or a connection behind it.
 struct Task {
@@ -222,7 +222,7 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
         _ => false,
     }
     if !good { let _ = v.peers[i].conn.reply(now, no); return }
-    let grant = native.AuthSuccess { max_channels: 64, resume_timeout: v.setup.resume.to_u32(), replay_buffer: v.setup.replay.to_u32(), idle_timeout: 90, flags: 0, failed_logins: v.setup.failed.to_u16() }
+    let grant = native.AuthSuccess { max_channels: v.setup.channels.to_u16(), resume_timeout: v.setup.resume.to_u32(), replay_buffer: v.setup.replay.to_u32(), idle_timeout: 90, flags: 0, failed_logins: v.setup.failed.to_u16() }
     let conn = std.mem.replace(mut v.peers[i].conn, native.ServerConn.new(v.config, now))
     // The end of the handshake may still be on its way out.
     let early = conn.output().to_vec()
@@ -245,7 +245,7 @@ fn told(move a: native.Admitted, grant: native.AuthSuccess, now: u64, file: str)
     defer s.close()
     // Behind the header.
     let content = s.bytes()[6..]
-    let _ = bssh.os.Os.append(std.bytes.of_str(file), std.bytes.of_str(std.enc.hex_str(content)))
+    let _ = bssh.os.Os.append(std.bytes.of_str(file), std.bytes.of_str(std.enc.hex_str(content)), 0)
     native.session.open_login(content, grant, now)
 }
 /// Protocol.md section 5.3, written down here a second time on purpose.
@@ -335,6 +335,9 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
     let body = v.lives[k].s.body().to_vec()
     let .Some((ch, m)) = native.ChannelMsg.decode(.Client, body) else { return }
     let at = v.lives[k].tasks.find_index({ t => t.ch == ch })
+    // One that both sides have closed does not count, though it is still in the list.
+    let open: u64 = 0
+    for t in v.lives[k].tasks { if !t.left || !t.said_close { open += 1 } }
     match m {
         .OpenSession { window, mode, command, pty, env } => {
             if v.misbehave(k, ch, now) { return }
@@ -350,6 +353,7 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
             t.fds = fds
             v.lives[k].tasks.push(move t)
         }
+        .OpenTcp { .. } if open >= v.setup.channels => { let _ = v.lives[k].s.send(ch, .OpenFail { reason: 4, text: "" }) }
         .OpenTcp { window, port, .. } => {
             let fd = ssh2drive.os.Os.connect(port.to_u32())
             v.lives[k].tasks.push(Task { ch, fds: [fd, if fd < 0 { -1 } else { ssh2drive.os.Os.dup(fd) }, -1], refused: fd < 0, input: std.bytes.Bytes.new(), credit: window.to_u64() })
@@ -517,5 +521,6 @@ fn setup_from(args: Vec<str>) -> Setup needs { std.sys.Fs } {
     Setup {
         authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), keys: value(args, "keys"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
         replay: std.text.parse_u64(value(args, "replay")) ?? 1048576, failed: std.text.parse_u64(value(args, "failed")) ?? 0,
+        channels: std.text.parse_u64(value(args, "channels")) ?? 64,
     }
 }

@@ -1,0 +1,11 @@
+[Unit]
+After=network.target
+
+[Service]
+ExecStartPre=/usr/local/sbin/bssh-server -t
+ExecStart=/usr/local/sbin/bssh-server
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

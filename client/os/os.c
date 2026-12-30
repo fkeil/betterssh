@@ -21,7 +21,7 @@ int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8
     (void)path; (void)pn; (void)checked; (void)out; (void)n; return FAILED;
 }
 int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) { (void)path; (void)pn; (void)out; (void)n; return FAILED; }
-int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) { (void)path; (void)pn; (void)line; (void)n; return FAILED; }
+int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n, int32_t own) { (void)path; (void)pn; (void)line; (void)n; (void)own; return FAILED; }
 int32_t bssh_os_is_terminal(int32_t fd) { (void)fd; return 0; }
 int32_t bssh_os_open_terminal(void) { return -1; }
 int32_t bssh_os_output(int32_t fd) { return fd; }
@@ -29,6 +29,7 @@ int32_t bssh_os_size(int32_t fd, uint32_t *out, size_t n) { (void)fd; (void)out;
 int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
 int32_t bssh_os_raw(int32_t fd) { (void)fd; return FAILED; }
 int32_t bssh_os_quiet(int32_t fd) { (void)fd; return FAILED; }
+void bssh_os_forget_typed(int32_t fd) { (void)fd; }
 void bssh_os_restore(void) {}
 void bssh_os_suspend(void) {}
 int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
@@ -192,12 +193,22 @@ static int c_path(char *to, const uint8_t *path, size_t n) {
     to[n] = 0;
     return 1;
 }
+/* A plain file of this user's that nobody else may write to, and no link to one. Never waits, whatever there is instead. */
+static int open_own(const char *p, int flags) {
+    struct stat st;
+    int fd = open(p, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY, 0600);
+    if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? MISSING : INSECURE;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 022) == 0) return fd;
+    close(fd);
+    return INSECURE;
+}
 int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8_t *out, size_t n) {
     char p[PATH_MAX];
     struct stat st;
     size_t at = 0;
     if (!c_path(p, path, pn)) return MISSING;
-    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    int fd = checked == 2 ? open_own(p, O_RDONLY) : open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    if (checked == 2 && fd < 0) return fd;
     if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? MISSING : FAILED;
     if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) { close(fd); return FAILED; }
     if (checked && ((st.st_uid != 0 && st.st_uid != getuid()) || (st.st_mode & 022) != 0)) { close(fd); return INSECURE; }
@@ -222,10 +233,11 @@ int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size
     memcpy(out, real, len);
     return (int64_t)len;
 }
-int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) {
+int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n, int32_t own) {
     char p[PATH_MAX], last = '\n';
     if (!c_path(p, path, pn) || n == 0) return FAILED;
-    int fd = open(p, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOCTTY, 0644);
+    int flags = O_RDWR | O_APPEND | O_CREAT;
+    int fd = own ? open_own(p, flags) : open(p, flags | O_CLOEXEC | O_NOCTTY, 0644);
     if (fd < 0) return FAILED;
     /* Other copies of bssh wait here. ssh does not, but one write at the end never tears a line. */
     while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
@@ -305,6 +317,7 @@ int32_t bssh_os_quiet(int32_t fd) {
     to.c_lflag &= ~(tcflag_t)(ECHO | ECHOE | ECHOK | ECHONL);
     return change(fd, TCSAFLUSH, &was, &to);
 }
+void bssh_os_forget_typed(int32_t fd) { tcflush(fd, TCIFLUSH); }
 void bssh_os_suspend(void) {
     int again = changed;
     struct sigaction now, usual;
@@ -328,27 +341,32 @@ void bssh_os_suspend(void) {
 #else
 #define OFF_CHAR 0
 #endif
-static uint32_t speed_of(speed_t s) {
-    static const struct { speed_t code; uint32_t baud; } all[] = {
-        {B50, 50}, {B110, 110}, {B300, 300}, {B1200, 1200}, {B2400, 2400}, {B4800, 4800}, {B9600, 9600}, {B19200, 19200}, {B38400, 38400},
-        {B57600, 57600}, {B115200, 115200}, {B230400, 230400},
-#ifdef B460800
-        {B460800, 460800}, {B921600, 921600},
+/* In and out, in baud. cfgetispeed and cfgetospeed are other functions from glibc 2.42 on, and a program built there does not start with
+   an older one. So the kernel is asked, which also knows speeds without a name. */
+static void speeds_of(int fd, const struct termios *t, uint32_t *speeds) {
+#ifdef __linux__
+    struct { uint32_t flags[4]; uint8_t line, keys[19]; uint32_t speeds[2]; } k; /* struct termios2; its header does not go with termios.h */
+    int known = ioctl(fd, _IOR('T', 0x2A, k), &k) == 0; /* TCGETS2 */
+    (void)t;
+    for (int i = 0; i < 2; i++) speeds[i] = known ? k.speeds[i] : 38400;
+#else
+    (void)fd;
+    speeds[0] = (uint32_t)cfgetispeed(t);
+    speeds[1] = (uint32_t)cfgetospeed(t);
 #endif
-    };
-    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (all[i].code == s) return all[i].baud;
-    return 38400;
 }
 int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) {
     struct termios t;
+    uint32_t speeds[2];
     size_t at = 0;
     if (tcgetattr(fd, &t) != 0 || n < 512) return FAILED;
 #define PUT(op, value) do { uint32_t v = (uint32_t)(value); out[at++] = (op); out[at++] = (uint8_t)(v >> 24); out[at++] = (uint8_t)(v >> 16); \
         out[at++] = (uint8_t)(v >> 8); out[at++] = (uint8_t)v; } while (0)
 #define KEY(op, name) PUT(op, t.c_cc[name] == OFF_CHAR ? 255 : t.c_cc[name])
 #define FLAG(op, field, name) PUT(op, (t.field & (name)) != 0)
-    PUT(128, speed_of(cfgetispeed(&t)));
-    PUT(129, speed_of(cfgetospeed(&t)));
+    speeds_of(fd, &t, speeds);
+    PUT(128, speeds[0]);
+    PUT(129, speeds[1]);
     KEY(1, VINTR); KEY(2, VQUIT); KEY(3, VERASE); KEY(4, VKILL); KEY(5, VEOF); KEY(6, VEOL); KEY(7, VEOL2);
     KEY(8, VSTART); KEY(9, VSTOP); KEY(10, VSUSP);
 #ifdef VDSUSP

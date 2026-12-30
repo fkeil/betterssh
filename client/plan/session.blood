@@ -49,9 +49,13 @@ pub fn terminal_name(s: Settings, own: Option<str>) -> str {
 }
 
 /// What a terminal shows while the server does not answer. It fits into `width` columns, or the end of it is missing.
-pub fn silence_line(host: str, seconds: u64, escape: Option<u8>, width: u64) -> str {
+pub fn silence_line(host: str, seconds: u64, kept: bool, escape: Option<u8>, width: u64) -> str {
     let since = if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }
     let way_out = match escape { .Some(k) => " (Enter ${shown_key(k)}. gives up)", .None => "" }
-    let all = "bssh: no answer from $host for $since. A key tries again now, and is kept.$way_out"
+    let all = "bssh: no answer from $host for $since. A key tries again now, and is ${if kept { "kept" } else { "dropped" }}.$way_out"
     std.text.from_utf8_lossy(std.bytes.of_str(all)[0..std.num.min(all.len(), width)])
+}
+pub fn lost_line(host: str, escape: Option<u8>) -> str {
+    let way_out = match escape { .Some(k) => " Enter ${shown_key(k)}. gives up.", .None => "" }
+    "[$host does not take what you typed or pasted, and it became too much. From here on it is dropped, and bssh says when that is over.$way_out]"
 }

@@ -11,6 +11,8 @@ fn Secret.close(move s: Secret) needs { crypto.Sys } {
 }
 
 priv const LONGEST: u64 = 1024
+/// Whoever has not touched a key for so long is not in the middle of a word.
+priv const PAUSE: u64 = 1000
 
 /// `.None`: there is no terminal, or the answer was the end of input. `hidden`: what is typed is not shown.
 priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
@@ -19,8 +21,10 @@ priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bss
     defer bssh.os.Os.close(tty)
     // In the middle of a session the terminal is not as people know it.
     let raw = w.mending.on && w.mending.person.terminal
+    if raw { w.let_type()? }
     w.mending.asking = true
-    if raw { bssh.os.Os.restore() }
+    if raw { put(tty, "\r\n"); bssh.os.Os.restore() }
+    if w.mending.on { bssh.os.Os.forget_typed(tty) }
     defer {
         w.mending.asking = false
         if raw { let _ = bssh.os.Os.raw(0) }
@@ -37,6 +41,20 @@ priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bss
     s.close()
     .None
 }
+/// A question in the middle of a session comes as a surprise. Until the person has seen it, their keys are for the program on the server,
+/// and not half of them for a jump host that wants a password.
+priv fn Way.let_type(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let none: Vec<i32> = []
+    w.wait([], mut none, .Some(0))?
+    while true {
+        w.idle()?
+        let left = (w.mending.person.pressed_at + PAUSE).saturating_sub(now())
+        if left == 0 { return }
+        w.wait([], mut none, .Some(left))?
+    }
+}
+/// Goes before a question that does not say who asks. At the start of bssh there is only one it can be.
+fn Way.asker(w: Way, host: str) -> str { if w.mending.on { "($host) " } else { "" } }
 /// False at the end of input. What is longer than the buffer is cut off.
 priv fn read_line(mut w: Way, tty: i32, mut s: Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     // For what is cut off. It may be the end of a secret.
