@@ -1,0 +1,136 @@
+/// The keys people log in with: ordinary ones, and those that live in a FIDO security key (OpenSSH PROTOCOL.u2f, auth.md
+/// A11). Hosts have ordinary ones only, so everything about host keys takes a [[PublicKey]].
+namespace keys
+
+/// A signature algorithm of user keys.
+@derive(Copy, Eq, Show)
+pub enum UserAlg { Plain(SigAlg), SkEd25519, SkEcdsa }
+
+/// For security keys this is the name of the key type, too.
+pub fn UserAlg.name(a: UserAlg) -> str {
+    match a {
+        .Plain(p) => p.name(),
+        .SkEd25519 => "sk-ssh-ed25519@openssh.com",
+        .SkEcdsa => "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+}
+pub fn UserAlg.from_name(name: [u8]) -> Option<UserAlg> {
+    if SigAlg.from_name(name) is .Some(a) { return .Some(.Plain(a)) }
+    security_from_name(name)
+}
+priv fn security_from_name(name: [u8]) -> Option<UserAlg> {
+    for a in [UserAlg.SkEd25519, UserAlg.SkEcdsa] { if std.bytes.eq(name, a.name()) { return .Some(a) } }
+    .None
+}
+/// Whether a line of `authorized_keys` or `known_hosts` may have this word where the key type stands.
+pub fn is_key_type(name: [u8]) -> bool { kind_from_name(name) is .Some(_) || security_from_name(name) is .Some(_) }
+
+/// Checked like a [[PublicKey]]: equal keys have equal blobs.
+@derive(Eq)
+pub struct UserKey {
+    /// `.None` for an ordinary key.
+    priv security: Option<UserAlg>
+    priv blob: Vec<u8>
+}
+
+/// Views into a blob: the Ed25519 key or the P-256 point, and whom the device made the key for.
+@derive(Copy)
+priv struct SecurityParts { alg: UserAlg, point: [u8], application: [u8] }
+
+priv fn split_security(blob: [u8]) -> SecurityParts from { blob } fails { Error } {
+    let at: u64 = 0
+    let .Some(name) = read_string(blob, mut at) else { fail Error.Malformed }
+    let .Some(alg) = security_from_name(name) else { fail Error.Unsupported }
+    let ecdsa = alg == .SkEcdsa
+    if ecdsa {
+        let .Some(curve) = read_string(blob, mut at) else { fail Error.Malformed }
+        if !std.bytes.eq(curve, "nistp256") { fail Error.Malformed }
+    }
+    let .Some(point) = read_string(blob, mut at) else { fail Error.Malformed }
+    let .Some(application) = read_string(blob, mut at) else { fail Error.Malformed }
+    if at != blob.len() || point.len() != (if ecdsa { 65 } else { 32 }) || (ecdsa && point[0] != 4) { fail Error.Malformed }
+    // Security keys sign for web sites, too. Only this prefix is for SSH (auth.md A11.2). OpenSSH takes any here.
+    if !std.bytes.starts_with(application, "ssh:") { fail Error.Unsupported }
+    SecurityParts { alg, point, application }
+}
+
+pub fn UserKey.from_blob(blob: [u8]) -> UserKey fails { Error } {
+    if blob.len() > MAX_BLOB { fail Error.Unsupported }
+    let at: u64 = 0
+    if security_from_name(read_string(blob, mut at) ?? "") is .None { return UserKey.ordinary(PublicKey.from_blob(blob)?) }
+    UserKey { security: .Some(split_security(blob)?.alg), blob: blob.to_vec() }
+}
+pub fn UserKey.ordinary(k: PublicKey) -> UserKey { UserKey { security: .None, blob: k.blob.clone() } }
+/// As [[PublicKey.from_text]].
+pub fn UserKey.from_text(name: [u8], base64: [u8]) -> UserKey fails { Error } {
+    let .Some(alg) = security_from_name(name) else { return UserKey.ordinary(PublicKey.from_text(name, base64)?) }
+    let blob = blob_from_text(base64)?
+    if split_security(blob)?.alg != alg { fail Error.Malformed }
+    UserKey { security: .Some(alg), blob }
+}
+pub fn UserKey.blob(k: UserKey) -> [u8] from { k } { k.blob }
+/// Whether it lives in a device that can tell whether somebody is there.
+pub fn UserKey.is_security(k: UserKey) -> bool { k.security is .Some(_) }
+/// The key type's name in blobs and text files.
+pub fn UserKey.type_name(k: UserKey) -> str {
+    let at: u64 = 0
+    std.text.from_utf8_lossy(read_string(k.blob, mut at) ?? "")
+}
+pub fn UserKey.to_text(k: UserKey) -> str { "${k.type_name()} ${std.enc.base64_str(k.blob, .Standard)}" }
+pub fn UserKey.fingerprint(k: UserKey) -> str needs { crypto.Sys } fails { Error } { fingerprint_of(k.blob)? }
+/// Whether the key makes signatures of this kind.
+pub fn UserKey.fits(k: UserKey, alg: UserAlg) -> bool {
+    match alg { .Plain(a) => k.type_name() == kind_name(a.kind()), _ => k.security == .Some(alg) }
+}
+
+/// What a signature says about the person at the key. Ordinary keys say nothing: they count as touched, because there
+/// is nothing to touch, and never as verified, which can stand for a second factor (auth.md A11.3).
+@derive(Copy, Eq, Show)
+pub struct Presence {
+    pub touched: bool = true
+    /// The device checked a PIN or a finger.
+    pub verified: bool = false
+    /// Goes up with every signature of most devices; many always say 0 (auth.md A11.2).
+    pub counter: u32 = 0
+}
+
+/// Checks an SSH signature blob that must use exactly `alg`. What the answer is good for is up to the caller: a
+/// signature without a touch is a right one, too.
+pub fn UserKey.verify(k: UserKey, alg: UserAlg, message: [u8], signature: [u8]) -> Presence needs { crypto.Sys } fails { Error } {
+    if !k.fits(alg) { fail Error.BadSignature }
+    if alg is .Plain(a) {
+        PublicKey.from_blob(k.blob)?.verify(a, message, signature)?
+        return Presence {}
+    }
+    verify_security(split_security(k.blob)?, message, signature)?
+}
+priv fn verify_security(p: SecurityParts, message: [u8], signature: [u8]) -> Presence needs { crypto.Sys } fails { Error } {
+    let at: u64 = 0
+    let .Some(name) = read_string(signature, mut at) else { fail Error.BadSignature }
+    let .Some(body) = read_string(signature, mut at) else { fail Error.BadSignature }
+    let .Some(flags) = read_bytes(signature, mut at, 1) else { fail Error.BadSignature }
+    let .Some(counter) = read_u32(signature, mut at) else { fail Error.BadSignature }
+    if at != signature.len() || !std.bytes.eq(name, p.alg.name()) { fail Error.BadSignature }
+    // These bits announce data that is not here, so the signature covers something else.
+    if flags[0] & 0xc0 != 0 { fail Error.BadSignature }
+    let signed = Vec.with_capacity<u8>(69)
+    let sum: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, p.application, mut sum) catch { _ => fail Error.Backend }
+    signed.push_bytes(sum)
+    signed.push(flags[0])
+    signed.push_u32_be(counter)
+    crypto.digest(.Sha256, message, mut sum) catch { _ => fail Error.Backend }
+    signed.push_bytes(sum)
+    try {
+        if p.alg == .SkEcdsa {
+            let rs: [u8; 64] = [0u8; 64]
+            if !read_ecdsa(body, mut rs) { fail Error.BadSignature }
+            crypto.ecdsa_verify(.EcdsaP256, p.point, signed, rs)?
+        } else { crypto.ed25519_verify(p.point, signed, body)? }
+    } catch {
+        crypto.Error.Refused => fail Error.BadSignature,
+        crypto.Error.Backend | crypto.Error.Unsupported => fail Error.Backend,
+        _ => ?
+    }
+    Presence { touched: flags[0] & 1 != 0, verified: flags[0] & 4 != 0, counter }
+}

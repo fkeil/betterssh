@@ -128,19 +128,22 @@ pub fn PublicKey.from_blob(blob: [u8]) -> PublicKey fails { Error } {
 /// The two fields of a `.pub`, `known_hosts` or `authorized_keys` entry: type name and base64.
 pub fn PublicKey.from_text(name: [u8], base64: [u8]) -> PublicKey fails { Error } {
     let .Some(kind) = kind_from_name(name) else { fail Error.Unsupported }
-    if base64.len() > MAX_BLOB / 3 * 4 { fail Error.Unsupported }
-    let blob = std.enc.base64_decode_vec(base64, .Standard) catch { std.Malformed { .. } => fail Error.Malformed }
-    let k = PublicKey.from_blob(blob)?
+    let k = PublicKey.from_blob(blob_from_text(base64)?)?
     if k.kind != kind { fail Error.Malformed }
     k
+}
+priv fn blob_from_text(base64: [u8]) -> Vec<u8> fails { Error } {
+    if base64.len() > MAX_BLOB / 3 * 4 { fail Error.Unsupported }
+    std.enc.base64_decode_vec(base64, .Standard) catch { std.Malformed { .. } => fail Error.Malformed }
 }
 /// `ssh-ed25519 AAAA...`, without a comment.
 pub fn PublicKey.to_text(k: PublicKey) -> str { "${kind_name(k.kind)} ${std.enc.base64_str(k.blob, .Standard)}" }
 
 /// `SHA256:` and unpadded base64, as `ssh-keygen -l` prints it.
-pub fn PublicKey.fingerprint(k: PublicKey) -> str needs { crypto.Sys } fails { Error } {
+pub fn PublicKey.fingerprint(k: PublicKey) -> str needs { crypto.Sys } fails { Error } { fingerprint_of(k.blob)? }
+priv fn fingerprint_of(blob: [u8]) -> str needs { crypto.Sys } fails { Error } {
     let sum: [u8; 32] = [0u8; 32]
-    crypto.digest(.Sha256, k.blob, mut sum) catch { _ => fail Error.Backend }
+    crypto.digest(.Sha256, blob, mut sum) catch { _ => fail Error.Backend }
     "SHA256:${std.enc.base64_str(sum, .StandardNoPad)}"
 }
 
@@ -157,14 +160,9 @@ pub fn PublicKey.verify(k: PublicKey, alg: SigAlg, message: [u8], signature: [u8
         match k.kind {
             .Ed25519 => crypto.ed25519_verify(p.a, message, body)?,
             .EcdsaP256 | .EcdsaP384 | .EcdsaP521 => {
-                let field = k.kind.field_len()
-                let inner: u64 = 0
-                let .Some(x) = read_mpint(body, mut inner) else { fail Error.BadSignature }
-                let .Some(y) = read_mpint(body, mut inner) else { fail Error.BadSignature }
-                if inner != body.len() || x.len() > field || y.len() > field { fail Error.BadSignature }
-                put_right(x, mut sig[0..field])
-                put_right(y, mut sig[field..2 * field])
-                crypto.ecdsa_verify(k.kind, p.a, message, sig[0..2 * field])?
+                let len = 2 * k.kind.field_len()
+                if !read_ecdsa(body, mut sig[0..len]) { fail Error.BadSignature }
+                crypto.ecdsa_verify(k.kind, p.a, message, sig[0..len])?
             }
             .Rsa => {
                 // Some signers drop leading zeros; OpenSSH puts them back, too.
@@ -178,6 +176,17 @@ pub fn PublicKey.verify(k: PublicKey, alg: SigAlg, message: [u8], signature: [u8
         crypto.Error.Backend | crypto.Error.Unsupported => fail Error.Backend,
         _ => ?
     }
+}
+/// The two numbers of an ECDSA signature, each in one half of the zeroed `out`.
+priv fn read_ecdsa(body: [u8], mut out: [u8]) -> bool {
+    let field = out.len() / 2
+    let at: u64 = 0
+    let .Some(r) = read_mpint(body, mut at) else { return false }
+    let .Some(s) = read_mpint(body, mut at) else { return false }
+    if at != body.len() || r.len() > field || s.len() > field { return false }
+    put_right(r, mut out[0..field])
+    put_right(s, mut out[field..2 * field])
+    true
 }
 /// Copies `b` to the end of the zeroed `out`.
 priv fn put_right(b: [u8], mut out: [u8]) {

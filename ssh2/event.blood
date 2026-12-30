@@ -24,8 +24,8 @@ pub enum Event {
     LoggedIn,
 
     /// Server: may `user` log in with this key? Answer with [[Conn.accept_login]], [[Conn.partial_login]] or
-    /// [[Conn.refuse_login]]. Without `proof` the client only asks whether it is worth signing.
-    Key { user: str, alg: UserAlg, blob: Vec<u8>, proof: Option<Proof> },
+    /// [[Conn.refuse_login]]; for a key whose line has `no-touch-required`, [[Conn.waive_touch]] comes first. Without `proof` the client only asks whether it is worth signing.
+    Key { user: str, alg: keys.UserAlg, key: keys.UserKey, proof: Option<Proof> },
     /// Server: is the password in [[Conn.data]] the one of `user`? Answered like [[Event.Key]].
     Password { user: str },
     /// Server: the client wants a dialog. Answer with [[Conn.ask]] or like [[Event.Key]].
@@ -75,10 +75,8 @@ pub struct Prompt { pub text: Vec<u8>, pub echo: bool }
 pub struct Proof {
     /// It is right. The engine never logs in anyone without this.
     pub valid: bool
-    /// Security keys: the user touched it, and gave its PIN. Both true for other keys.
-    pub touched: bool
-    pub verified: bool
-    pub counter: u32
+    /// What it says about the person. A line with `verify-required` needs a look at this.
+    pub presence: keys.Presence
     pub message: Vec<u8>
     pub signature: Vec<u8>
 }

@@ -101,7 +101,7 @@ priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, hos
     code
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let all: Vec<str> = []
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(x) { all.push(x); i += 1 }

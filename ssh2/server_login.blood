@@ -115,22 +115,23 @@ priv fn on_key(mut c: Conn, p: [u8], start: u64, bound: bool, move user: str) ->
     let covered = at
     let signature: [u8] = if signed { take_string(p, mut at)? } else { "" }
     finish(p, at)?
-    let alg = UserAlg.from_name(name)
-    let .Some(alg) = alg else { deny(mut c)?; return .None }
-    let .Some(key) = parse_user_key(alg, blob) else { deny(mut c)?; return .None }
-    if !c.algs.user_keys.contains(alg) { deny(mut c)?; return .None }
+    let .Some(alg) = keys.UserAlg.from_name(name) else { deny(mut c)?; return .None }
+    let .Ok(key) = try keys.UserKey.from_blob(blob) else { deny(mut c)?; return .None }
+    if !key.fits(alg) || !c.algs.user_keys.contains(alg) { deny(mut c)?; return .None }
     if !signed {
         c.login.alg = name.to_vec()
         c.login.blob = blob.to_vec()
         decide(mut c, .Query)
-        return .Some(Event.Key { user, alg, blob: blob.to_vec(), proof: .None })
+        return .Some(Event.Key { user, alg, key, proof: .None })
     }
     let m = Vec.with_capacity<u8>(covered + 68)
     keys.push_string(mut m, c.kex.session)
     m.push_bytes(p[0..covered])
-    let proof = check_signature(key, move m, signature)?
-    decide(mut c, .Key { valid: proof.valid, touched: proof.touched })
-    .Some(Event.Key { user, alg, blob: blob.to_vec(), proof: .Some(move proof) })
+    // Any failure means no: libcrypto reports a point off its curve only now, and not as a wrong signature.
+    let checked: Option<keys.Presence> = try key.verify(alg, m, signature)
+    let presence = checked ?? keys.Presence { touched: false }
+    decide(mut c, .Key { valid: checked is .Some(_), touched: presence.touched })
+    .Some(Event.Key { user, alg, key, proof: .Some(Proof { valid: checked is .Some(_), presence, message: m, signature: signature.to_vec() }) })
 }
 
 priv fn on_answers(mut c: Conn, p: [u8]) -> Event fails { Error } {
@@ -155,29 +156,32 @@ pub fn Conn.answer_at(c: Conn, i: u64) -> [u8] from { c } {
 
 priv fn is_deciding(c: Conn) -> bool { c.over is .None && c.login.phase == .Deciding }
 /// Whether the proof on the table can log anyone in.
-priv fn is_proven(c: Conn, untouched: bool) -> bool {
-    match c.login.trial { .Query => false, .Key { valid, touched } => valid && (touched || untouched), .Password | .Dialog => true }
+priv fn is_proven(c: Conn) -> bool {
+    match c.login.trial { .Query => false, .Key { valid, touched } => valid && touched, .Password | .Dialog => true }
 }
 
 /// Yes. A key that the client only asked about is called welcome; everything else completes the login. A key with a wrong
-/// signature, or a security key nobody touched, is refused all the same.
-pub fn Conn.accept_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .Yes, false)? }
-/// Like [[Conn.accept_login]], for a key whose line has `no-touch-required`.
-pub fn Conn.accept_untouched(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .Yes, true)? }
+/// signature, or a security key nobody touched, is refused all the same, also by [[Conn.partial_login]].
+pub fn Conn.accept_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .Yes)? }
+/// The key's line has `no-touch-required`: the decision that follows does not ask for a touch.
+pub fn Conn.waive_touch(mut c: Conn) fails { Error } {
+    if !is_deciding(c) { fail Error.Misuse }
+    if c.login.trial is .Key { valid, .. } { c.login.trial = .Key { valid, touched: true } }
+}
 /// This step was right, but one of `next` must follow.
-pub fn Conn.partial_login(mut c: Conn, next: Methods) needs { crypto.Sys } fails { Error } { decided(mut c, .More(next), false)? }
-pub fn Conn.refuse_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .No, false)? }
+pub fn Conn.partial_login(mut c: Conn, next: Methods) needs { crypto.Sys } fails { Error } { decided(mut c, .More(next))? }
+pub fn Conn.refuse_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .No)? }
 
 @derive(Copy)
 priv enum Verdict { Yes, More(Methods), No }
 
-priv fn decided(mut c: Conn, v: Verdict, untouched: bool) needs { crypto.Sys } fails { Error } {
+priv fn decided(mut c: Conn, v: Verdict) needs { crypto.Sys } fails { Error } {
     if !is_deciding(c) { fail Error.Misuse }
-    settle(mut c, v, untouched) catch { e => fail stopped(mut c, e) }
+    settle(mut c, v) catch { e => fail stopped(mut c, e) }
     // A password is not needed any longer.
     forget(mut c.rx)
 }
-priv fn settle(mut c: Conn, v: Verdict, untouched: bool) needs { crypto.Sys } fails { Error } {
+priv fn settle(mut c: Conn, v: Verdict) needs { crypto.Sys } fails { Error } {
     c.login.answers.clear()
     if c.login.trial == .Query {
         if v is .No { return deny(mut c)? }
@@ -188,7 +192,7 @@ priv fn settle(mut c: Conn, v: Verdict, untouched: bool) needs { crypto.Sys } fa
         c.login.phase = .Request
         return
     }
-    if !is_proven(c, untouched) { return deny(mut c)? }
+    if !is_proven(c) { return deny(mut c)? }
     match v {
         .No => deny(mut c)?,
         .More(next) => { c.login.methods = next; push_failure(mut c, true)? }

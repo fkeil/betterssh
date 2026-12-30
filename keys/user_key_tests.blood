@@ -1,0 +1,99 @@
+/// Security keys. OpenSSH made the signatures; see testdata/README.md.
+namespace keys
+
+priv struct Sample { alg: UserAlg, blob: Vec<u8>, message: Vec<u8>, signature: Vec<u8> }
+priv fn samples() -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Sample> = []
+    for line in std.text.split(std.sys.Fs.read_text("keys/testdata/security_keys.txt")?, "\n") {
+        let f = std.text.split(line, "|")
+        if f.len() != 4 { continue }
+        out.push(Sample {
+            alg: if f[0] == "ed25519_sk" { .SkEd25519 } else { .SkEcdsa },
+            blob: std.enc.hex_decode_vec(f[1])?, message: std.enc.hex_decode_vec(f[2])?, signature: std.enc.hex_decode_vec(f[3])?,
+        })
+    }
+    out
+}
+priv fn refuses(k: UserKey, alg: UserAlg, message: [u8], signature: [u8]) -> bool needs { crypto.Sys } { (try k.verify(alg, message, signature)) is .Err(.BadSignature) }
+
+test "security keys: openssh's own signatures, and what breaks them" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let all = samples()?
+        assert all.len() == 2
+        for s in all {
+            let key = UserKey.from_blob(s.blob)?
+            let p = key.verify(s.alg, s.message, s.signature)?
+            assert p.touched && !p.verified && p.counter > 0
+            // The flags, the counter, the signature, its name: one bit anywhere.
+            for i in 0..s.signature.len() {
+                let bad = s.signature.clone()
+                bad[i] = bad[i] ^ 1
+                assert refuses(key, s.alg, s.message, bad) && refuses(key, s.alg, s.message, s.signature.view_of()[0..i])
+            }
+            let more = s.signature.clone()
+            more.push(0)
+            assert refuses(key, s.alg, s.message, more) && refuses(key, s.alg, "another", s.signature)
+            for other in [UserAlg.SkEd25519, .SkEcdsa, .Plain(.Ed25519), .Plain(.EcdsaP256)] {
+                if other != s.alg { assert !key.fits(other) && refuses(key, other, s.message, s.signature) }
+            }
+        }
+    }
+}
+
+test "what the person did is read from the signed flags" {
+    provide { crypto.Sys } {
+        // An ordinary key plays the device.
+        let k = PrivateKey.parse(openssh(envelope(ed_blob(), section(.Ed25519))), .None)?
+        defer k.close()
+        let blob: Vec<u8> = []
+        push_string(mut blob, UserAlg.SkEd25519.name())
+        blob.push_bytes(ed_blob().view_of()[15..])
+        push_string(mut blob, "ssh:")
+        let key = UserKey.from_blob(blob)?
+        for flags in [0u8, 1, 4, 5, 0x3a, 0x41, 0x81] {
+            let signed = Vec.filled<u8>(69, 0)
+            crypto.digest(.Sha256, "ssh:", mut signed.slice_mut(0, 32))?
+            signed[32] = flags
+            signed[36] = 7
+            crypto.digest(.Sha256, "message", mut signed.slice_mut(37, 69))?
+            let plain = k.sign(.Ed25519, signed)?
+            let sig: Vec<u8> = []
+            push_string(mut sig, UserAlg.SkEd25519.name())
+            sig.push_bytes(plain.view_of()[15..])
+            sig.push_bytes([flags, 0, 0, 0, 7])
+            // The upper two announce data that is not there.
+            if flags > 0x3f { assert refuses(key, .SkEd25519, "message", sig) }
+            else { assert key.verify(.SkEd25519, "message", sig)? == Presence { touched: flags & 1 != 0, verified: flags & 4 != 0, counter: 7 } }
+        }
+        let own = k.sign(.Ed25519, "message")?
+        assert UserKey.from_blob(ed_blob())?.verify(.Plain(.Ed25519), "message", own)? == Presence { touched: true, verified: false, counter: 0 }
+    }
+}
+
+test "user keys as blobs and as text" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for s in samples()? {
+            let key = UserKey.from_blob(s.blob)?
+            let text = key.to_text()
+            let cut = std.text.find(text, " ") ?? 0
+            assert text[0..cut] == s.alg.name() && UserKey.from_text(text[0..cut], text[cut + 1..])? == key && std.bytes.eq(key.blob(), s.blob)
+            assert key.fingerprint()?.starts_with("SHA256:") && key.type_name() == s.alg.name()
+            // Neither a host key nor the other type, by either name.
+            assert (try PublicKey.from_blob(s.blob)) is .Err(.Unsupported) && (try PublicKey.from_text(text[0..cut], text[cut + 1..])) is .Err(.Unsupported)
+            for other in ["sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "ssh-ed25519"] {
+                if other != s.alg.name() { assert (try UserKey.from_text(other, text[cut + 1..])) is .Err(_) }
+            }
+            for i in 0..s.blob.len() { assert (try UserKey.from_blob(s.blob.view_of()[0..i])) is .Err(_) }
+            let bad = s.blob.clone()
+            bad.push(0)
+            assert (try UserKey.from_blob(bad)) is .Err(.Malformed)
+            // Made for a web site.
+            let site = s.blob.clone()
+            site[s.blob.len() - 4] = 'x'
+            assert (try UserKey.from_blob(site)) is .Err(.Unsupported)
+        }
+        let plain = UserKey.from_blob(ed_blob())?
+        assert plain == UserKey.ordinary(PublicKey.from_blob(ed_blob())?) && !plain.is_security() && plain.type_name() == "ssh-ed25519" && plain.to_text().starts_with("ssh-ed25519 ")
+        assert is_key_type("ssh-rsa") && is_key_type("sk-ssh-ed25519@openssh.com") && !is_key_type("sk-ssh-ed25519") && !is_key_type("restrict")
+    }
+}

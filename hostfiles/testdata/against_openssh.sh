@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs both case tables against the installed ssh and sshd. Not part of test.sh: for a few seconds it runs
-# an sshd on 127.0.0.1 as this user, which lets in one throwaway key.
+# Runs the case tables against the installed ssh and sshd. Not part of test.sh: for a few seconds it runs
+# an sshd on 127.0.0.1 as this user, which lets in throwaway keys only. Security keys are played by soft_key.c.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 sshd=$(command -v sshd || echo /usr/sbin/sshd)
@@ -10,6 +10,8 @@ daemon=
 trap '[ -z "$daemon" ] || kill "$daemon" 2>/dev/null; rm -rf "$dir"' EXIT
 for k in host other user; do ssh-keygen -q -t ed25519 -N '' -C '' -f "$dir/$k"; done
 ssh-keygen -q -t ecdsa -N '' -C '' -f "$dir/ecdsa"
+cc -shared -fPIC -Wall -Wextra -O1 -o "$dir/soft_key.so" "$here/soft_key.c" -lcrypto
+for t in ed25519 ecdsa; do ssh-keygen -q -t "$t-sk" -w "$dir/soft_key.so" -N '' -C '' -f "$dir/sk-$t" >/dev/null; done
 public() { cut -d' ' -f1,2 "$dir/$1.pub"; }
 host=$(public host) other=$(public other) ecdsa=$(public ecdsa) user=$(public user)
 cat >"$dir/sshd_config" <<C
@@ -54,10 +56,35 @@ known_table() {
     report known_hosts
 }
 
+# Each pair of a key type and a case has its own file, so its own sshd, too.
+security_table() { # KEY-TYPE
+    sed "s|^AuthorizedKeysFile.*|AuthorizedKeysFile $dir/authorized-$1|" "$dir/sshd_config" >"$dir/$1_config"
+    echo "sk.test $host" >"$dir/known-$1"
+    while IFS= read -r line; do
+        case $line in '#'* | '') continue ;; esac
+        read -r _ want flags _ <<<"$line"
+        text=${line#* * * } text=${text//SK/$(public "sk-$1")}
+        printf '%s\n' "${text// ;; /$'\n'}" >"$dir/authorized-$1"
+        out=$(SOFT_KEY_FLAGS=$flags ssh -v "${options[@]}" -o IdentityFile="$dir/sk-$1" -o SecurityKeyProvider="$dir/soft_key.so" -o PubkeyAcceptedAlgorithms='sk-*' \
+            -o UserKnownHostsFile="$dir/known-$1" -o ProxyCommand="$sshd -i -f $dir/$1_config" sk.test true 2>&1 </dev/null) || true
+        case $out in
+            *'Authenticated to sk.test'*) got=yes ;;
+            *'Permission denied (publickey)'*) got=no ;;
+            *) got="? $out" ;;
+        esac
+        check "$got" "$want" "$1 $line"
+    done <"$here/security_cases.txt"
+    report "authorized_keys with $1 security keys"
+}
+
 "$sshd" -D -f "$dir/sshd_config" 2>"$dir/log" &
 daemon=$!
 known_table &
 known=$!
+security_table ed25519 &
+security=$!
+security_table ecdsa &
+security="$security $!"
 printf '[127.0.0.1]:%s %s\n' "$port" "$host" >"$dir/known"
 for _ in $(seq 50); do ssh-keyscan -p "$port" 127.0.0.1 >/dev/null 2>&1 && break; sleep 0.1; done
 while IFS= read -r line; do
@@ -75,6 +102,6 @@ while IFS= read -r line; do
 done <"$here/authorized_cases.txt"
 status=0
 report authorized_keys || status=1
-wait "$known" || status=1
+for p in $known $security; do wait "$p" || status=1; done
 ssh -V
 exit "$status"

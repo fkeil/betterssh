@@ -1,0 +1,36 @@
+# BSSH OPENSSH FLAGS lines, separated by " ;; ". SK is a key in a security key, of either type, whose signature says
+# FLAGS: 1 for a touch, plus 4 for a PIN. Checked by the tests and, with against_openssh.sh, by the real ssh and sshd
+# with soft_key.c as the device. Where the two differ bssh is the stricter one.
+yes yes 1 SK
+yes yes 1 SK a comment
+yes yes 5 SK
+no no 0 SK
+no no 4 SK
+yes yes 0 no-touch-required SK
+yes yes 1 no-touch-required SK
+yes yes 4 No-Touch-Required SK
+no no 1 verify-required SK
+no no 0 verify-required SK
+no no 4 verify-required SK
+yes yes 5 verify-required SK
+yes yes 5 VERIFY-REQUIRED SK
+no no 0 no-touch-required,verify-required SK
+no no 1 no-touch-required,verify-required SK
+yes yes 4 no-touch-required,verify-required SK
+yes yes 1 restrict SK
+no no 0 restrict SK
+yes yes 0 restrict,no-touch-required SK
+no no 1 restrict,verify-required SK
+no yes 1 touch-required SK
+no yes 1 no-verify-required SK
+no no 5 no-touch-required="yes" SK
+no no 5 verify-required="yes" SK
+no no 5 no-no-touch-required SK
+no no 5 cert-authority SK
+no no 5 from="10.0.0.0/8" SK
+yes yes 5 from="*",verify-required SK
+# The first line that lists the key counts.
+no no 1 verify-required SK ;; SK
+no no 0 SK ;; no-touch-required SK
+yes yes 1 SK ;; verify-required SK
+yes yes 1 from="10.0.0.1",verify-required SK ;; SK

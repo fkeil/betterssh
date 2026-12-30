@@ -76,12 +76,12 @@ priv fn may_ask(c: Conn) -> bool { c.over is .None && !c.server && !c.login.done
 /// Asks which methods there are. The answer is [[Event.LoginFailed]], or a login without any proof.
 pub fn Conn.login_none(mut c: Conn) needs { crypto.Sys } fails { Error } { ask(mut c, login_request(c, "none", 0), "", 0, .None_)? }
 /// Whether the server says it knows this algorithm. `.None` if it says nothing about them.
-pub fn Conn.server_takes(c: Conn, alg: UserAlg) -> Option<bool> {
+pub fn Conn.server_takes(c: Conn, alg: keys.UserAlg) -> Option<bool> {
     let .Some(list) = c.login.server_algs else { return .None }
     .Some(has_name(list, alg.name()))
 }
 
-priv fn key_request(c: Conn, alg: UserAlg, blob: [u8], signed: bool) -> Vec<u8> {
+priv fn key_request(c: Conn, alg: keys.UserAlg, blob: [u8], signed: bool) -> Vec<u8> {
     let bound = c.login.host_bound
     let m = login_request(c, if bound { "publickey-hostbound-v00@openssh.com" } else { "publickey" }, 2 * blob.len() + keys.MAX_BLOB + 64)
     push_bool(mut m, signed)
@@ -91,13 +91,13 @@ priv fn key_request(c: Conn, alg: UserAlg, blob: [u8], signed: bool) -> Vec<u8> 
     m
 }
 /// Asks whether a signature with this key is worth the trouble.
-pub fn Conn.query_key(mut c: Conn, alg: UserAlg, blob: [u8]) needs { crypto.Sys } fails { Error } {
+pub fn Conn.query_key(mut c: Conn, alg: keys.UserAlg, blob: [u8]) needs { crypto.Sys } fails { Error } {
     ask(mut c, key_request(c, alg, blob, false), "", 0, .Query)?
     c.login.alg = std.bytes.of_str(alg.name())
     c.login.blob = blob.to_vec()
 }
 /// What the key must sign for [[Conn.login_key]].
-pub fn Conn.key_message(c: Conn, alg: UserAlg, blob: [u8]) -> Vec<u8> fails { Error } {
+pub fn Conn.key_message(c: Conn, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> fails { Error } {
     if !may_ask(c) { fail Error.Misuse }
     let request = key_request(c, alg, blob, true)
     let m = Vec.with_capacity<u8>(request.len() + 68)
@@ -106,7 +106,7 @@ pub fn Conn.key_message(c: Conn, alg: UserAlg, blob: [u8]) -> Vec<u8> fails { Er
     m
 }
 /// `signature` is the signature blob over [[Conn.key_message]], as `keys.PrivateKey.sign` and agents make it.
-pub fn Conn.login_key(mut c: Conn, alg: UserAlg, blob: [u8], signature: [u8]) needs { crypto.Sys } fails { Error } {
+pub fn Conn.login_key(mut c: Conn, alg: keys.UserAlg, blob: [u8], signature: [u8]) needs { crypto.Sys } fails { Error } {
     let m = key_request(c, alg, blob, true)
     keys.push_string(mut m, signature)
     ask(mut c, m, "", 0, .Key)?

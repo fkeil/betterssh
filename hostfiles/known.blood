@@ -22,7 +22,8 @@ priv enum Hosts { Patterns(Vec<u8>), Hashed { salt: Vec<u8>, hash: Vec<u8> } }
 priv struct HostLine {
     revoked: bool
     hosts: Hosts
-    /// `.None` for a key OpenSSH accepts and bssh does not. It still means that the host has a key.
+    /// `.None` for a key OpenSSH accepts and bssh does not: RSA of another size, or a security key. It still means
+    /// that the host has a key.
     key: Option<keys.PublicKey>
 }
 
@@ -65,18 +66,11 @@ priv fn host_line(line: [u8]) -> Option<HostLine> {
     let key: Option<keys.PublicKey> = match try keys.PublicKey.from_text(name, field(line, mut at)) {
         .Ok(k) => .Some(k),
         .Err(e) => {
-            if e != .Unsupported || !openssh_reads(name) { return .None }
+            if e != .Unsupported || !keys.is_key_type(name) { return .None }
             .None
         }
     }
     .Some(HostLine { revoked, hosts, key })
-}
-
-/// Host key types of OpenSSH: ours, with an RSA size we refuse, and security keys.
-priv fn openssh_reads(name: [u8]) -> bool {
-    keys.kind_from_name(name) is .Some(_)
-        || std.bytes.eq(name, "sk-ssh-ed25519@openssh.com")
-        || std.bytes.eq(name, "sk-ecdsa-sha2-nistp256@openssh.com")
 }
 
 /// `|1|salt|hash`, both base64 of 20 bytes, or a pattern list.

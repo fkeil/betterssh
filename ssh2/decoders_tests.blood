@@ -198,26 +198,26 @@ test "keys and signatures of users" {
     provide { crypto.Sys, std.sys.SystemFs } {
         let all = test_keys()?
         defer std.Vec.drain_with(move all) { move k => k.close() }
-        let samples: Vec<(UserAlg, Vec<u8>)> = []
+        let samples: Vec<(keys.UserAlg, Vec<u8>)> = []
         for i in 0..all.len_linear() {
             let alg: keys.SigAlg = match all[i].public().kind() { .Ed25519 => .Ed25519, .EcdsaP256 => .EcdsaP256, .EcdsaP384 => .EcdsaP384, .EcdsaP521 => .EcdsaP521, .Rsa => .RsaSha512 }
             samples.push((.Plain(alg), all[i].public().blob().to_vec()))
         }
-        for line in std.text.split(std.sys.Fs.read_text("ssh2/testdata/security_keys.txt")?, "\n") {
+        for line in std.text.split(std.sys.Fs.read_text("keys/testdata/security_keys.txt")?, "\n") {
             let f = std.text.split(line, "|")
             if f.len() == 4 { samples.push((if f[0] == "ed25519_sk" { .SkEd25519 } else { .SkEcdsa }, std.enc.hex_decode_vec(f[1])?)) }
         }
         for (alg, blob) in samples {
-            assert parse_user_key(alg, blob) is .Some(_)
-            for cut in 0..blob.len() { assert parse_user_key(alg, blob.view_of()[0..cut]) is .None }
+            assert keys.UserKey.from_blob(blob)?.fits(alg)
+            for cut in 0..blob.len() { assert (try keys.UserKey.from_blob(blob.view_of()[0..cut])) is .Err(_) }
             let more = blob.clone()
             more.push(0)
-            assert parse_user_key(alg, more) is .None
+            assert (try keys.UserKey.from_blob(more)) is .Err(_)
             for i in 0..blob.len() {
                 let bad = blob.clone()
                 bad[i] = bad[i] ^ 0x80
                 // A changed key may still look like one, but never works.
-                if parse_user_key(alg, bad) is .Some(k) { assert !check_signature(k, [], "nonsense")?.valid }
+                if (try keys.UserKey.from_blob(bad)) is .Ok(k) { assert (try k.verify(alg, "", "nonsense")) is .Err(.BadSignature) }
             }
         }
     }

@@ -25,7 +25,13 @@ done
 head -c 100000000 /dev/urandom >"$dir/big" &
 wait
 head -c 5000000 "$dir/big" >"$dir/small"
-cat "$dir"/user-*.pub >"$dir/authorized"
+cc -shared -fPIC -O1 -o "$dir/soft_key.so" hostfiles/testdata/soft_key.c -lcrypto || exit 1
+for t in ed25519 ecdsa; do for n in 1 2 3; do ssh-keygen -q -t "$t-sk" -w "$dir/soft_key.so" -N '' -C '' -f "$dir/sk-$t-$n" >/dev/null || exit 1; done; done
+{
+    cat "$dir"/user-*.pub "$dir"/sk-*-1.pub
+    sed 's/^/no-touch-required /' "$dir"/sk-*-2.pub
+    sed 's/^/verify-required /' "$dir"/sk-*-3.pub
+} >"$dir/authorized"
 
 sshd_on() { # NAME EXTRA-LINE: writes the port to $dir/NAME.port
     local port
@@ -58,9 +64,9 @@ C
 }
 drive_on() { # NAME ARGS..: one connection at a time
     local name=$1; shift
-    local hosts=() users=()
-    for k in "${!made[@]}"; do hosts+=("hostkey=$dir/host-$k"); users+=("user=$dir/user-$k.pub"); done
-    "$drive" server "${hosts[@]}" "${users[@]}" port="$dir/$name.port" sftp="$sftp_server" "$@" 2>"$dir/$name.log" &
+    local hosts=()
+    for k in "${!made[@]}"; do hosts+=("hostkey=$dir/host-$k"); done
+    "$drive" server "${hosts[@]}" authorized="$dir/authorized" port="$dir/$name.port" sftp="$sftp_server" "$@" 2>"$dir/$name.log" &
     for _ in $(seq 50); do [ -s "$dir/$name.port" ] && break; sleep 0.05; done
 }
 report() { # NAME GOT WANT
@@ -130,6 +136,18 @@ server_ciphers() {
         report "server user key $x" "$(timeout 20 ssh "${opts[@]}" -i "$dir/user-$x" -o UserKnownHostsFile="$dir/known-$port" -p "$port" 127.0.0.1 'echo hello; exit 3' 2>&1 </dev/null; echo "=$?")" "$hi"
     done
 }
+# Real sk-* keys of ssh-keygen, with a device made of software. The number behind the type is the line in `authorized`.
+server_security_keys() {
+    local port case key flags want
+    port=$(cat "$dir/sk.port"); known "$port"
+    for t in ed25519 ecdsa; do
+        for case in "1 1 in" "1 0 no" "1 5 in" "2 0 in" "2 1 in" "3 1 no" "3 5 in" "3 4 no"; do
+            read -r key flags want <<<"$case"
+            wanted "server security key $t $case" || continue
+            report "server security key $t $case" "$(SOFT_KEY_FLAGS=$flags timeout 20 ssh "${opts[@]}" -q -i "$dir/sk-$t-$key" -o SecurityKeyProvider="$dir/soft_key.so" -o UserKnownHostsFile="$dir/known-$port" -p "$port" 127.0.0.1 'echo in' 2>/dev/null </dev/null || echo no)" "$want"
+        done
+    done
+}
 server_sessions() {
     theirs "server signal" "=255" sessions 127.0.0.1 'kill -TERM $$'
     theirs "server pty" $'xterm-test\n0 0\nConnection to 127.0.0.1 closed.\n=0' sessions -o SetEnv=LANG=C -tt 127.0.0.1 'echo xterm-test; stty size'
@@ -189,7 +207,7 @@ sftp_batch() {
 
 sshd_on sshd ""
 sshd_on often "RekeyLimit 16M"
-drive_on alive alive=yes; drive_on plain; drive_on ciphers; drive_on sessions; drive_on sftp
+drive_on alive alive=yes; drive_on sk; drive_on plain; drive_on ciphers; drive_on sessions; drive_on sftp
 drive_on password password="right answer"
 drive_on code password="right answer" code=123456
 drive_on second password=x code=123456 second=yes
@@ -197,7 +215,7 @@ drive_on scp1; drive_on scp2 rekey=16000000
 
 run() { "$@" >"$dir/result/$1-$BASHPID" 2>&1 & jobs_+=($!); }
 jobs_=()
-run client_algorithms; run client_sessions; run server_algorithms; run server_ciphers; run server_sessions; run server_dialogs; run sftp_batch
+run client_algorithms; run client_sessions; run server_algorithms; run server_ciphers; run server_sessions; run server_security_keys; run server_dialogs; run sftp_batch
 wait "${jobs_[@]}"; jobs_=()
 run through "client 100 MB, own rekeying" sshd rekey=16000000
 run through "client 100 MB, sshd rekeying" often cipher=aes256-gcm@openssh.com

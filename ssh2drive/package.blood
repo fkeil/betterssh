@@ -2,7 +2,7 @@
 /// Fixed test answers, no privileges, one connection at a time per process. Linux only.
 Package {
     name: "ssh2drive"
-    deps: [Dep { name: "ssh2", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+    deps: [Dep { name: "ssh2", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", allow_ffi: true, caps: [.Clock] }, Dep { name: "crypto", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["drive_*"]
         linux: Link { c_sources: ["drive.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"], libs: ["util"] }

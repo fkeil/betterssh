@@ -92,7 +92,7 @@ priv fn trust() needs { crypto.Sys, keys.Files, std.sys.Clock } fails { keys.Err
     let _ = hosts.add("example.org $PUBLIC\n")?
     want(hosts.check("example.org", 22, k.public())? == .Known && hosts.kinds("example.org", 22)?.len() == 1, "known_hosts")?
     let login = hostfiles.Login { address: .V4(std.sys.Ipv4Addr.LOCALHOST), host: .None, now: 0, allow_environment: false }
-    let grant = hostfiles.authorize("from=\"127.0.0.0/8\",expiry-time=\"20990101\" $PUBLIC\n", k.public(), login)?
+    let grant = hostfiles.authorize("from=\"127.0.0.0/8\",expiry-time=\"20990101\" $PUBLIC\n", keys.UserKey.ordinary(k.public().to_owned()), login)?
     want(grant.is_unrestricted() && grant.may_open("localhost", 80), "authorized_keys")?
 
     let out: [u8; 8] = [0u8; 8]

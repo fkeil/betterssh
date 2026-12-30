@@ -417,11 +417,15 @@ test "a signature counts for one user, one connection and one server" {
             d.c.login.user = "ann"
             d.c.login_key(.Plain(.Ed25519), blob, bob)?
             talk(mut d)?
-            d.s.accept_untouched()?
+            // Not even like this.
+            d.s.waive_touch()?
+            d.s.accept_login()?
             talk(mut d)?
             expect(mut d, "s Key ann ssh-ed25519 wrong; c LoginFailed false true true true")
             d.c.login_key(.Plain(.Ed25519), blob, d.host_keys[0].sign(.Ed25519, d.c.key_message(.Plain(.Ed25519), blob)?)?)?
             talk(mut d)?
+            // An ordinary key never counts as two factors.
+            assert d.events[0] is .Key { proof: .Some(p), .. } && p.presence == keys.Presence { touched: true, verified: false, counter: 0 }
             d.s.accept_login()?
             talk(mut d)?
             expect(mut d, "s Key ann ssh-ed25519 valid; c LoggedIn")
@@ -439,42 +443,9 @@ test "a signature counts for one user, one connection and one server" {
     }
 }
 
-test "security keys: openssh's own signatures, and what breaks them" {
-    provide { crypto.Sys, std.sys.SystemFs } {
-        for line in std.text.split(std.sys.Fs.read_text("ssh2/testdata/security_keys.txt")?, "\n") {
-            let f = std.text.split(line, "|")
-            if f.len() != 4 { continue }
-            let alg = if f[0] == "ed25519_sk" { UserAlg.SkEd25519 } else { UserAlg.SkEcdsa }
-            let blob = std.enc.hex_decode_vec(f[1])?
-            let message = std.enc.hex_decode_vec(f[2])?
-            let sig = std.enc.hex_decode_vec(f[3])?
-            let .Some(key) = parse_user_key(alg, blob) else { fail Error.Protocol }
-            let good = check_signature(key, message.clone(), sig)?
-            assert good.valid && good.touched && good.counter > 0
-            // The flags, the counter, the signature, its name: one bit anywhere.
-            for i in 0..sig.len() {
-                let bad = sig.clone()
-                bad[i] = bad[i] ^ 1
-                assert !check_signature(key, message.clone(), bad)?.valid
-                assert !check_signature(key, message.clone(), sig.view_of()[0..i])?.valid
-            }
-            let more = sig.clone()
-            more.push(0)
-            assert !check_signature(key, message.clone(), more)?.valid
-            message[5] = message[5] ^ 1
-            assert !check_signature(key, message.clone(), sig)?.valid
-            // A key made for a web site, and the other type's name.
-            let site = blob.clone()
-            site[blob.len() - 4] = 'x'
-            assert parse_user_key(alg, site) is .None
-            assert parse_user_key(if alg == .SkEd25519 { .SkEcdsa } else { .SkEd25519 }, blob) is .None
-        }
-    }
-}
-
 test "a security key nobody touched does not log in unless the caller allows it" {
     provide { crypto.Sys, std.sys.SystemFs } {
-        for allowed in [false, true] {
+        for (allowed, more) in [(false, false), (false, true), (true, false), (true, true)] {
             let d = new_duo(standard())?
             defer close_duo(move d)
             talk(mut d)?
@@ -494,10 +465,12 @@ test "a security key nobody touched does not log in unless the caller allows it"
             d.c.login_key(.SkEd25519, blob, sig)?
             talk(mut d)?
             expect(mut d, "s Key ann sk-ssh-ed25519@openssh.com valid")
-            assert d.events[0] is .Key { proof: .Some(p), .. } && !p.touched && !p.verified && p.counter == 9
-            if allowed { d.s.accept_untouched()? } else { d.s.accept_login()? }
+            assert d.events[0] is .Key { proof: .Some(p), .. } && p.presence == keys.Presence { touched: false, verified: false, counter: 9 }
+            if allowed { d.s.waive_touch()? }
+            // Alone, or with a code to follow.
+            if more { d.s.partial_login(Methods { interactive: true })? } else { d.s.accept_login()? }
             talk(mut d)?
-            expect(mut d, if allowed { "c LoggedIn" } else { "c LoginFailed false true true true" })
+            expect(mut d, if !allowed { "c LoginFailed false true true true" } else if more { "c LoginFailed true false false true" } else { "c LoggedIn" })
         }
     }
 }

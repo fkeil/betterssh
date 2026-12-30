@@ -1,4 +1,4 @@
-/// A server with fixed answers: the user keys in `user=FILE`, the password in `password=`, or a dialog with that password
+/// A server with fixed answers: the user keys in `authorized=FILE`, the password in `password=`, or a dialog with that password
 /// and then `code=`. Commands run as this user in `/bin/sh`; the subsystem `sftp` runs `sftp=PROGRAM`.
 /// `alive=yes` asks a silent client twice a second whether it is there.
 namespace ssh2drive
@@ -30,14 +30,17 @@ priv fn end_task(t: Task) needs { Os } {
 priv fn end_all(tasks: Vec<Task>) needs { Os } { for t in tasks { end_task(t) } }
 
 /// One step of a dialog: password first, then the code.
-priv struct Login { users: Vec<Vec<u8>>, password: str, code: str, round: u64 = 0, second: bool }
+priv struct Login { authorized: Vec<u8>, password: str, code: str, round: u64 = 0, second: bool }
 
-priv fn decide(mut c: ssh2.Conn, mut l: Login, e: ssh2.Event) needs { crypto.Sys, std.sys.Stdio } fails { ssh2.Error } {
+priv fn decide(mut c: ssh2.Conn, mut l: Login, e: ssh2.Event) needs { crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error } {
     match e {
-        .Key { user, alg, blob, proof } => {
-            let known = l.users.any { b => std.bytes.eq(b, blob) }
-            if proof is .Some(p) { say("key of $user ${alg.name()} valid ${p.valid} known $known") }
-            if !known { return c.refuse_login()? }
+        .Key { user, alg, key, proof } => {
+            let from = hostfiles.Login { address: .V4(std.sys.Ipv4Addr.from_bits(0x7f000001)), host: .None, now: 0, allow_environment: false }
+            let grant = try hostfiles.authorize(l.authorized, key, from)
+            if proof is .Some(p) { say("key of $user ${alg.name()} valid ${p.valid} known ${grant is .Ok(_)}") }
+            let .Ok(g) = move grant else { return c.refuse_login()? }
+            if proof is .Some(p) { if !g.accepts(p.presence) { return c.refuse_login()? } }
+            if !g.touch_required { c.waive_touch()? }
             if l.second && proof is .Some(_) { return c.partial_login(ssh2.Methods { interactive: true })? }
             c.accept_login()?
         }
@@ -65,7 +68,7 @@ priv fn begin(mut c: ssh2.Conn, mut t: Task, command: [u8]) needs { Os, crypto.S
 }
 
 priv fn on_event(mut c: ssh2.Conn, mut tasks: Vec<Task>, mut l: Login, hosts: Vec<keys.PrivateKey>, sftp: str, e: ssh2.Event)
-    needs { Os, crypto.Sys, std.sys.Stdio } fails { ssh2.Error, Wrong }
+    needs { Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
 {
     match e {
         .SignHost { alg, hash } => {
@@ -151,11 +154,11 @@ priv fn work(mut c: ssh2.Conn, mut t: Task, mut scratch: Vec<u8>) needs { Os, cr
 /// A session without a command yet has nothing to end.
 priv fn started(t: Task) -> bool { t.pid != 0 || t.fds[0] >= 0 || t.input_over }
 
-priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, users: Vec<Vec<u8>>)
-    needs { Os, crypto.Sys, std.sys.Stdio } fails { ssh2.Error, Wrong }
+priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, authorized: Vec<u8>)
+    needs { Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } fails { ssh2.Error, Wrong }
 {
     let public = [hosts[i].public().to_owned() for i in 0..hosts.len_linear()]
-    let l = Login { users: users.clone(), password: value(a, "password", ""), code: value(a, "code", ""), second: value(a, "second", "") == "yes" }
+    let l = Login { authorized: authorized.clone(), password: value(a, "password", ""), code: value(a, "code", ""), second: value(a, "second", "") == "yes" }
     let c = ssh2.Conn.server(ssh2.ServerOptions {
         version: "SSH-2.0-drive native=1", host_keys: public, algorithms: algorithms(a)?, limits: limits(a),
         methods: ssh2.Methods { publickey: true, password: l.password.len() > 0 && l.code.len() == 0, interactive: l.password.len() > 0 },
@@ -194,19 +197,19 @@ priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, users: Vec<Vec<u8>>
     }
 }
 
-priv fn server_main(a: Args) needs { Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Fs }
+priv fn server_main(a: Args) needs { Os, crypto.Sys, keys.Files, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { Wrong }
 {
     let hosts = Vec.new_linear<keys.PrivateKey>()
     defer std.Vec.drain_with(move hosts) { move k => k.close() }
     for path in values(a, "hostkey") { hosts.push_linear(private_key(path)?) }
-    let users = [public_key(path)? for path in values(a, "user")]
+    let authorized = std.sys.Fs.read(value(a, "authorized", "")) catch { _ => fail Wrong.Usage }
     let s = Os.listen()
     std.sys.write_text(value(a, "port", "port"), "${Os.port(s)}\n") catch { _ => fail Wrong.Usage }
     while true {
         let fd = Os.accept(s)
         if fd < 0 { fail Wrong.Lost }
-        try { serve(fd, a, hosts, users)? } catch {
+        try { serve(fd, a, hosts, authorized)? } catch {
             // Clients close the connection without a word when they are done.
             Wrong.Lost => say("connection closed"),
             ssh2.Error.Disconnected { reason } => { if reason != 11 { say("disconnected $reason") } }
