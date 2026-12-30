@@ -11,14 +11,23 @@ priv fn natives_dir(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { if x.starts_with("/") && !has_test_home() { place = x } }
     "$place/bssh"
 }
-/// The file, if nobody else can put another one there. The way to its directory may have links in it: some people keep `~/.cache` elsewhere.
-priv fn natives_file(home: str) -> Option<str> needs { bssh.os.Os, std.sys.Env, Say } {
-    let dir = natives_dir(home)
+priv fn natives_file(home: str) -> Option<str> needs { bssh.os.Os, std.sys.Env, Say } { own_file(natives_dir(home), "native_hosts") }
+/// A file of bssh's own, if nobody else can put another one there. The way to its directory may have links in it: some people keep `~/.cache`
+/// elsewhere.
+priv fn own_file(dir: str, name: str) -> Option<str> needs { bssh.os.Os, Say } {
     let buf: [u8; 4096] = [0u8; 4096]
     match bssh.os.Os.own_directory(dir, mut buf) {
         bssh.os.MISSING => .None,
         n if n <= 0 => { debug("$dir is not used: it is no directory of yours, or others may write to it"); .None }
-        n => .Some("${std.text.from_utf8_lossy(buf[0..n.to_u64()])}/native_hosts"),
+        n => .Some("${std.text.from_utf8_lossy(buf[0..n.to_u64()])}/$name"),
+    }
+}
+/// Makes every directory on the way that is missing.
+priv fn make_directories(dir: str) needs { std.sys.Fs, Say } {
+    let parts = std.text.split(dir, "/")
+    for n in 2..parts.len() + 1 {
+        let d = std.text.join(parts[0..n].to_vec(), "/")
+        if !(std.sys.Fs.exists(d) ?? false) { std.sys.Fs.create_dir_mode(d, 448) catch { e => debug("$d: ${e.kind.message()}") } }
     }
 }
 /// What is in the file. `long`: only the later half of what fits, because there is too much.
@@ -52,12 +61,7 @@ priv fn note_protocol(s: bssh.plan.Settings, key: keys.PublicKey, native: bool, 
     if names(old.text, s) == native { return }
     if native {
         let .Some(line) = hostfiles.known_line(s.host, s.port, key, s.hash_names) ?? .None else { return }
-        // Every directory on the way that is missing.
-        let parts = std.text.split(natives_dir(home), "/")
-        for n in 2..parts.len() + 1 {
-            let dir = std.text.join(parts[0..n].to_vec(), "/")
-            if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir, 448) catch { e => debug("$dir: ${e.kind.message()}") } }
-        }
+        make_directories(natives_dir(home))
         let .Some(file) = natives_file(home) else { return }
         if old.long { rewrite(file, "${old.text}$line\n") } else if bssh.os.Os.append(file, line, 1) != 0 { debug("cannot write $file") }
         return

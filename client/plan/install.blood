@@ -1,0 +1,168 @@
+/// Adding a public key on a server with ordinary SSH only (docs/vaults.md section 10.4): what runs there, and what it answers.
+namespace bssh.plan
+
+/// What to do with the key file there.
+@derive(Copy, Eq, Show)
+pub enum Chore {
+    /// Windows: answers only `shared` if this is the file of all administrators, and changes nothing.
+    Add,
+    /// Windows only: also that one, because the user agrees.
+    AddShared,
+    /// Takes the line that [[Chore.Add]] has written away again.
+    Remove,
+    /// Takes the right to write from others where that keeps sshd from using the file.
+    Close,
+}
+priv fn chore_name(c: Chore) -> str { match c { .Add => "add", .AddShared => "share", .Remove => "remove", .Close => "close" } }
+
+/// The harmless question that shows whether there is a POSIX shell, and what every system with one answers. Something else that answers like
+/// this by chance does not exist: a menu or a forced command says more, or something else.
+pub const WHICH_SYSTEM: str = "uname -s"
+priv const POSIX: [str; 13] = ["Linux", "Darwin", "FreeBSD", "OpenBSD", "NetBSD", "DragonFly", "SunOS", "AIX", "HP-UX", "GNU", "GNU/kFreeBSD", "Haiku", "QNX"]
+/// The last line counts, because the user's own start files may say something, too. Git for Windows has a `uname`, but the server there is that
+/// of Windows; Cygwin has one of its own.
+pub fn is_posix(answer: str) -> bool {
+    let lines = std.text.split(std.text.trim(answer), "\n")
+    let last = std.text.trim(lines[lines.len() - 1])
+    POSIX.any({ x => x == last }) || last.starts_with("CYGWIN_NT-")
+}
+
+/// The command for a POSIX system. The script goes to its stdin, so that it does not matter which shell the user has or how that one quotes.
+pub const SHELL: str = "exec sh"
+/// `line`: the whole line for the file, which has nothing but letters that mean nothing between single quotes. `mark` begins every answer.
+/// `stamp`: for the name of the backup.
+pub fn shell_script(chore: Chore, line: str, mark: str, stamp: str) -> str {
+    let words = std.text.split(line, " ")
+    "mark='$mark' chore='${chore_name(chore)}' new='$line' key='${words[0]} ${words[1]}' blob='${words[1]}' save='.ssh/authorized_keys.bssh-backup-$stamp'\n$SCRIPT"
+}
+/// All of it is one function, so that nothing runs if only a part of it arrives.
+priv const SCRIPT: str = r#"main() {
+    say() { printf '%s\n' "$mark $*"; }
+    size() { echo $(($(wc -c <"$1"))); }
+    cut_to() { dd if=/dev/null of="$file" bs=1 seek="$1" count=0 2>/dev/null; }
+    # Those that others may write to, which sshd does not like.
+    loose() {
+        for p in "$PWD" "$PWD/.ssh" "$PWD/$file"; do
+            case $(ls -ldL "$p" 2>/dev/null) in ?????w*|????????w*) "$@" "$p";; esac
+        done
+    }
+    close() { chmod go-w "$1" && say closed "$1"; }
+    file=.ssh/authorized_keys
+    umask 077
+    [ -n "$HOME" ] && cd "$HOME" 2>/dev/null || { say home "$HOME"; return; }
+    if [ "$chore" = close ]; then loose close; return; fi
+    if [ "$chore" = remove ]; then
+        # Only at the end: what somebody has written behind it does not move.
+        if [ "$(tail -n 1 "$file")" = "$new" ]; then
+            want=$(($(size "$file") - ${#new} - 1))
+            cut_to $want
+            [ "$(size "$file")" = $want ] && say removed || say stays
+        else
+            say stays
+        fi
+        return
+    fi
+    [ -d .ssh ] || mkdir .ssh 2>/dev/null || { say write "$PWD/.ssh"; return; }
+    if [ -e $file ]; then
+        [ -f $file ] && [ -r $file ] && [ -w $file ] || { say write "$PWD/$file"; return; }
+        while read -r l || [ -n "$l" ]; do
+            case $l in
+            '#'*) ;;
+            "$key"|"$key "*) say have; loose say loose; return;;
+            *"$blob"*) say limited "$l"; return;;
+            esac
+        done <$file
+    fi
+    old=0 gap=''
+    [ -e $file ] && old=$(size $file)
+    if [ "$old" -gt 0 ]; then
+        cp $file "$save" 2>/dev/null && [ "$(size "$save")" = "$old" ] || { rm -f "$save"; say write "$PWD/$save"; return; }
+        [ -n "$(tail -c 1 $file)" ] && gap='
+'
+    fi
+    want=$((old + ${#gap} + ${#new} + 1))
+    { printf '%s%s\n' "$gap" "$new" >>$file; } 2>/dev/null
+    if [ "$(tail -n 1 $file 2>/dev/null)" = "$new" ] && [ "$(size $file)" = $want ]; then
+        rm -f "$save"
+        command -v restorecon >/dev/null 2>&1 && restorecon -F .ssh $file >/dev/null 2>&1
+        say added
+        loose say loose
+        return
+    fi
+    # The disk is full, for example. Part of a line goes, unless somebody else has written behind it.
+    [ -e $file ] && [ "$(size $file)" -gt "$old" ] && [ "$(size $file)" -lt $want ] && cut_to "$old"
+    if [ ! -e $file ] || [ "$(size $file)" = "$old" ]; then rm -f "$save"; say write "$PWD/$file"; else say damaged "$PWD/$save"; fi
+}
+main
+exit
+"#
+
+/// The same for the OpenSSH server of Windows, as one command. The line goes to its stdin.
+pub fn power_command(chore: Chore, mark: str) -> str {
+    let raw: Vec<u8> = []
+    for c in std.bytes.of_str("$$mark='$mark';$$chore='${chore_name(chore)}'\n$POWER") { raw.push(c); raw.push(0) }
+    "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${std.enc.base64_str(raw, .Standard)}"
+}
+/// cmd takes 8191 letters, so there is not much room for this.
+priv const POWER: str = r#"$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+function say($t){[Console]::Out.WriteLine("$mark $t")}
+$new=[Console]::In.ReadLine()
+$blob=$new.Split(' ')[1]
+$key=$new.Split(' ')[0]+' '+$blob
+$file="$env:USERPROFILE\.ssh\authorized_keys"
+$all=$false
+try{
+if([Security.Principal.WindowsIdentity]::GetCurrent().Groups.Value -contains 'S-1-5-32-544'){
+$c="$env:ProgramData\ssh\sshd_config"
+$all=!(Test-Path $c) -or [bool](Select-String -Path $c -Pattern '^\s*AuthorizedKeysFile\s.*administrators_authorized_keys')
+if($all){$file="$env:ProgramData\ssh\administrators_authorized_keys"}}
+if($all -and $chore -eq 'add'){say "shared $file";exit}
+$there=Test-Path $file
+if($chore -eq 'remove'){if(!$there){say stays;exit}}else{$null=New-Item -ItemType Directory -Force (Split-Path $file)}
+$s=[IO.File]::Open($file,'OpenOrCreate','ReadWrite','Read')
+$old=$s.Length
+$b=New-Object byte[] $old
+$null=$s.Read($b,0,$old)
+if($b -contains 0){say utf16;exit}
+$text=[Text.Encoding]::UTF8.GetString($b)
+if($chore -eq 'remove'){
+if($text.EndsWith("$new`n")){$s.SetLength($old-$new.Length-1);say removed}else{say stays}
+exit}
+foreach($l in $text.Split("`n")){$l=$l.Trim([char]0xFEFF,' ',"`t","`r")
+if($l.StartsWith('#')){continue}
+if($l -ceq $key -or $l.StartsWith("$key ")){say have;exit}
+if($l.Contains($blob)){say "limited $l";exit}}
+if($all -and !$there){$null=icacls $file /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F'}
+$w=[Text.Encoding]::ASCII.GetBytes($(if($old -and $b[-1] -ne 10){"`n"})+"$new`n")
+try{$s.Write($w,0,$w.Length);$s.Flush($true)}catch{$s.SetLength($old);throw}
+say added
+}catch{say "write $file"}
+finally{if($s){$s.Close()}}
+"#
+
+/// What the script said, a word and the rest of its line each. Everything else that came is not from it.
+pub fn answers(out: str, mark: str) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for line in std.text.split(out, "\n") {
+        let l = std.text.trim(line)
+        if !l.starts_with("$mark ") { continue }
+        let rest = std.text.trim(l[mark.len() + 1..l.len()].clone())
+        let cut = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        all.push((rest[0..cut].clone(), harmless_line(std.text.trim(rest[cut..rest.len()].clone()), 1024)))
+    }
+    all
+}
+/// Why nothing was added.
+pub fn install_refused(all: Vec<(str, str)>, host: str) -> str {
+    let (word, rest) = if all.len() > 0 { all[0].clone() } else { ("", "") }
+    match word {
+        "limited" => "The key is in the key file on $host already, with restrictions that only you can take away there: $rest",
+        "home" => "There is no home directory $rest on $host, so no key can be kept there.",
+        "write" => "$host could not write $rest. Is the disk full, or is it somebody else's? Nothing was changed.",
+        "damaged" => "The key file on $host could not be written, and something is left of the try. As it was before: $rest",
+        "utf16" => "The key file on $host is in UTF-16, which its server does not read. bssh leaves it alone.",
+        _ => "$host does not take the key.",
+    }
+}
+pub fn answer_to(all: Vec<(str, str)>, word: str) -> Option<str> { match all.find({ x => x.0 == word }) { .Some(x) => .Some(x.1.clone()), .None => .None } }

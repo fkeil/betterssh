@@ -44,6 +44,46 @@ test "words of bssh count only in front" {
     }
 }
 
+test "bssh key add takes a server and nothing to run there" {
+    provide { Files(Map.new<str, str>()) } {
+        let c = connect("key add -p 2222 me@web1")?
+        assert c.task == .AddKey && c.host == "web1"
+        assert connect("-- key add")?.host == "key"
+        for words in ["key", "key web1", "key add", "key add web1 ls"] { assert call("bssh", words)? is .Usage(_) }
+        for words in ["key add -t web1", "key add -N web1", "key add -L 1:h:2 web1"] { assert failure(words, "").contains("means nothing here") }
+        assert call("ssh", "key add")? is .Connect(_)
+    }
+}
+
+priv fn made(words: str) -> Vec<str> needs { Place } fails { Wrong } {
+    let c = connect(words)?
+    [i.path[14..i.path.len()].clone() for i in c.options.settle(c.host, me())?.identities if i.made]
+}
+test "a key that bssh made is found by its name" {
+    let all = Map.new<str, str>()
+    for f in ["/home/me/.ssh/id_ed25519_me@web1", "/home/me/.ssh/id_ed25519_me@web1.3", "/home/me/.ssh/id_ed25519_me@web1_2222", "/home/me/.ssh/id_ed25519_anna@web1", "/home/me/.ssh/x"] { all.insert(f.clone(), "") }
+    provide { Files(all) } {
+        assert made("web1")? == ["id_ed25519_me@web1", "id_ed25519_me@web1.3"]
+        assert made("-p 2222 WEB1")? == ["id_ed25519_me@web1_2222"]
+        assert made("anna@web1")? == ["id_ed25519_anna@web1"]
+        assert made("-o hostname=web1 other")? == ["id_ed25519_me@web1", "id_ed25519_me@web1.3"]
+        assert made("-i /home/me/.ssh/x web1")?.len() == 2
+        // Whoever wants to try exactly one key gets that.
+        assert made("-i /home/me/.ssh/x -o IdentitiesOnly=yes web1")?.len() == 0
+        assert made("-p 23 web1")?.len() == 0
+    }
+}
+
+test "the lines for the configuration do what they say" {
+    let s = settled("-l anna web1", "Host web1\n HostName 10.0.0.1")?
+    let .Some(lines) = config_lines(s, "~/.ssh/k") else { fail wrong("no lines") }
+    let config = "Host web1\n HostName 10.0.0.1\n$lines\n"
+    assert settled("-l anna web1", config)?.identities.any({ i => i.path == "/home/me/.ssh/k" })
+    assert !settled("web1", config)?.identities.any({ i => i.path == "/home/me/.ssh/k" })
+    assert !settled("anna@web2", config)?.identities.any({ i => i.path == "/home/me/.ssh/k" })
+    for path in ["", "~/.ssh/a b", "~/.ssh/%h", "~/.ssh/a\nHost *"] { assert config_lines(s, path) is .None }
+}
+
 test "the command keeps its bytes" {
     provide { Files(Map.new<str, str>()) } {
         let args: Vec<Vec<u8>> = [std.bytes.of_str("-p"), std.bytes.of_str("5"), std.bytes.of_str("host"), std.bytes.of_str("echo"), [0xffu8, 0x20u8], std.bytes.of_str("-p")]

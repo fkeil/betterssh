@@ -27,6 +27,8 @@ linear struct Native {
     /// The server was asked for a session that is there already, and has not answered yet.
     attaching: bool
     detaching: bool
+    /// The server was asked to change the account's keys, and has not answered yet.
+    changing: bool
     /// The goodbye was ours.
     leaving: bool
     logged_in: bool
@@ -41,7 +43,7 @@ priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
     config.offers = offers
     let c = Native {
         client: native.Client.new(move config, time), channels: bssh.plan.Channels.new(), user: s.user.clone(), events: std.VecDeque.new<Event>(), stirred: true,
-        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, handle: [], lists: 0, attaching: false, detaching: false, leaving: false, logged_in: false,
+        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, handle: [], lists: 0, attaching: false, detaching: false, changing: false, leaving: false, logged_in: false,
     }
     // The caller has made the first connection already.
     let _ = c.client.next(time)
@@ -81,6 +83,7 @@ fn Native.next(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, cr
             }
             .Ready { session_lost } => {
                 let untouched = c.attaching
+                if session_lost && !untouched && c.channels.len() == 0 && c.session == 0 { fail passing("Connection to $name was lost") }
                 c.lists = 0
                 c.attaching = false
                 .Some(if session_lost { Event.SessionLost { maybe_started: c.asked, untouched } } else { Event.LoginReady })
@@ -167,6 +170,7 @@ fn Native.hears_of_sessions(mut c: Native, name: str) -> Option<Event> needs { b
             }
             .Some(Event.Attached(all))
         }
+        .KeyRegisterReply { status, text } | .KeyRemoveReply { status, text } if c.changing => { c.changing = false; .Some(Event.KeyAnswer { status, text: bssh.plan.harmless_line(text, MAX_LINE) }) }
         .AttachFail { reason } if c.attaching => { c.attaching = false; .Some(Event.AttachRefused(reason)) }
         _ => .None,
     }
@@ -175,6 +179,11 @@ fn Native.list_sessions(mut c: Native) needs { bssh.os.Os, crypto.Sys } fails { 
     c.stirred = true
     if !c.client.send_session(now(), .List) { fail wrong("internal error (list)") }
     c.lists += 1
+}
+fn Native.change_keys(mut c: Native, m: native.SessionMsg) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    c.stirred = true
+    c.changing = c.client.send_session(now(), m)
+    if !c.changing { fail wrong("internal error (keys)") }
 }
 fn Native.attach(mut c: Native, handle: [u8], force: bool, s: ssh2.Size) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     c.stirred = true
@@ -272,17 +281,23 @@ fn Native.send_key(mut c: Native, alg: keys.UserAlg, blob: [u8], signature: Opti
 }
 /// Protocol.md section 5.3.
 fn Native.key_message(c: Native, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> {
+    let m = c.signed_text("publickey-hostbound-v00@openssh.com", alg, blob)
+    keys.push_string(mut m, c.client.host_key())
+    m
+}
+/// Auth.md A6.3.
+fn Native.key_proof(c: Native, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> { c.signed_text("publickey", alg, blob) }
+priv fn Native.signed_text(c: Native, method: str, alg: keys.UserAlg, blob: [u8]) -> Vec<u8> {
     let m: Vec<u8> = []
     let id = c.client.session_id()
     keys.push_string(mut m, id)
     m.push(50)
     keys.push_string(mut m, c.user)
     keys.push_string(mut m, "ssh-connection")
-    keys.push_string(mut m, "publickey-hostbound-v00@openssh.com")
+    keys.push_string(mut m, method)
     m.push(1)
     keys.push_string(mut m, alg.name())
     keys.push_string(mut m, blob)
-    keys.push_string(mut m, c.client.host_key())
     m
 }
 /// Protocol.md section 5.4: the same message as for ordinary SSH, with this protocol's session id.

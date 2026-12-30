@@ -51,7 +51,7 @@ test "the table" {
 
 priv fn asked_for(words: str) -> str {
     match move (try { provide { Files(Map.new<str, str>()) } { call("bssh", words)? } }) {
-        .Ok(.Connect(c)) => "${match c.task { .Run => "run", .Sessions => "sessions", .Attach(n) => "attach $n" }}: ${again("attach", c.way)}",
+        .Ok(.Connect(c)) => "${match c.task { .Run => "run", .Sessions => "sessions", .Attach(n) => "attach $n", .AddKey => "key add" }}: ${again("attach", c.way)}",
         .Ok(.Usage(_)) => "usage",
         .Ok(_) => "other",
         .Err(e) => e.text,

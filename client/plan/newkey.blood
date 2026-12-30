@@ -1,0 +1,86 @@
+/// A key instead of the password (docs/cli.md section 11): what is asked, and what the key and its files are called.
+namespace bssh.plan
+
+@derive(Copy, Eq, Show)
+pub enum Reply { Yes, No, Never }
+/// Without an answer everything stays as it is.
+pub fn read_reply(text: str) -> Option<Reply> {
+    match std.text.ascii_lower_str(std.text.trim(text)) { "yes" | "y" => .Some(.Yes), "no" | "n" | "" => .Some(.No), "never" => .Some(.Never), _ => .None }
+}
+
+/// The account on the server, in messages and in the list of those that bssh never asks about.
+pub fn account_name(s: Settings) -> str { "${s.user}@${hostfiles.known_name(s.host, s.port)}" }
+
+/// `closes`: the server takes no password any more once a key has worked.
+pub fn offer(s: Settings, closes: bool) -> str {
+    let who = account_name(s)
+    let end = if closes { "Once the key has worked, ${s.host} takes no password for ${s.user} any more." } else { "The password goes on working." }
+    "\nYou logged in to $who with a password. A key is safer: nobody can guess it, and it never leaves you. $end\nUse a key for $who from now on? (yes/no/never) [no] "
+}
+
+/// The name of a key that bssh makes for one account, without its directory. `n`: 1, or more if there is one already. Every system can have a
+/// file of this name.
+pub fn key_file(user: str, host: str, port: u16, n: u64) -> str {
+    let plain = [if is_plain(c) { c } else { '_' } for c in std.bytes.of_str("$user@$host")]
+    plain.truncate(200)
+    "id_ed25519_${std.text.from_utf8_lossy(plain)}${if port == 22 { "" } else { "_$port" }}${if n > 1 { ".$n" } else { "" }}"
+}
+priv fn is_plain(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '@' | '.' | '_' | '-' }
+/// So many keys for one account are enough.
+pub const MOST_KEYS: u64 = 9
+/// The keys that were made for this account and are still there. bssh finds them by their names, without a line in the configuration.
+priv fn made_keys(user: str, host: str, port: u16, home: str) -> Vec<str> needs { Place } {
+    let all: Vec<str> = []
+    for n in 1..MOST_KEYS + 1 {
+        let path = "$home/.ssh/${key_file(user, host, port, n)}"
+        if Place.exists(path) { all.push(path) }
+    }
+    all
+}
+
+/// Whose key it is, for the line on the server: who reads that file later wants to know where the key is.
+pub fn key_comment(me: Local) -> str {
+    let c = [if is_plain(c) || c is '+' | ':' { c } else { '_' } for c in std.bytes.of_str("${me.user}@${me.computer}")]
+    c.truncate(64)
+    std.text.from_utf8_lossy(c)
+}
+
+/// Why a server with bssh's own protocol did not take the key (auth.md A6.1), and what can be done about it.
+pub fn register_refused(status: u8, text: str, host: str) -> str {
+    match status {
+        2 => "The key is in the key file on $host already, with restrictions that only you can take away there.",
+        3 => "$host does not let this login add a key. A new login may be allowed to.",
+        4 => "$host does not write to $text: it is a link, or others may write to it, too. On $host, chmod go-w takes that right from them.",
+        5 => "$host could not write the key file${if text.len() > 0 { " ($text)" } else { "" }}. Is the disk full, or is it read-only?",
+        8 => "$host does not take keys of this kind.",
+        9 => "$host wants a second factor for that, right after the login. This version of bssh cannot do that.",
+        _ => "$host does not take the key (${"$status"}).",
+    }
+}
+
+/// Which one of `n` keys, or a new one (`.Some(0)`). `usual` is what no answer means.
+pub fn read_choice(text: str, n: u64, usual: u64) -> Option<u64> {
+    let t = std.text.ascii_lower_str(std.text.trim(text))
+    if t == "" { return .Some(usual) }
+    if t == "new" { return .Some(0) }
+    match whole(t, n) { .Some(i) if i > 0 => .Some(i), _ => .None }
+}
+
+/// The lines for ~/.ssh/config with which this account gets the key, or nothing if one of the names would need more care.
+pub fn config_lines(s: Settings, path: str) -> Option<str> {
+    if [s.typed.clone(), s.user.clone(), path.clone()].any({ t => t.len() == 0 || !std.bytes.of_str(t).all({ c => is_plain(c) || c is '/' | ':' | '~' | '+' }) }) { return .None }
+    .Some("\n# The key of ${s.user}@${s.typed}, from bssh\nMatch originalhost ${s.typed} user ${s.user}\n    IdentityFile $path")
+}
+/// The same command line without what it says about keys.
+pub fn Options.forget_keys(mut o: Options) { o.all.retain { e => !(e.key is "identityfile" | "identitiesonly") } }
+
+/// For a server that bssh does not know how to deal with.
+pub fn by_hand(s: Settings, line: str) -> str {
+    let who = account_name(s)
+    "bssh cannot tell what kind of system ${s.host} is, so it has changed nothing there. The account ${s.user} needs this line in its key file:
+
+$line
+
+With a POSIX shell that is done by: mkdir -p -m 700 ~/.ssh && echo '$line' >> ~/.ssh/authorized_keys
+After that the next login to $who uses the key."
+}

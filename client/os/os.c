@@ -223,6 +223,33 @@ int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size
     if (!good && done > 0 && fstat(fd, &st) == 0 && st.st_size == end + (off_t)done && ftruncate(fd, end) != 0) {}
     return close(fd) == 0 && good ? 0 : FAILED;
 }
+/* The name of a new file is safe on the disk once its directory is. */
+static void sync_directory(char *path) {
+    char *slash = strrchr(path, '/');
+    if (!slash) return;
+    slash[slash == path ? 1 : 0] = 0;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    if (fsync(fd) != 0) {}
+    close(fd);
+}
+int64_t bssh_os_create_private(const uint8_t *path, size_t pn, const uint8_t *b, size_t n) {
+    char p[PATH_MAX];
+    size_t done = 0;
+    if (!c_path(p, path, pn)) return FAILED;
+    int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOCTTY, 0600);
+    if (fd < 0) return errno == EEXIST ? EXISTS : FAILED;
+    while (done < n) {
+        ssize_t r = write(fd, b + done, n - done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        done += (size_t)r;
+    }
+    int good = done == n && fsync(fd) == 0;
+    if (close(fd) != 0 || !good) { unlink(p); return FAILED; }
+    sync_directory(p);
+    return 0;
+}
 
 int32_t bssh_os_open_log(const uint8_t *path, size_t pn) {
     char p[PATH_MAX];
@@ -230,6 +257,7 @@ int32_t bssh_os_open_log(const uint8_t *path, size_t pn) {
 }
 
 int32_t bssh_os_is_terminal(int32_t fd) { return isatty(fd) == 1; }
+int32_t bssh_os_sits_here(void) { return isatty(1) == 1 && tcgetpgrp(0) >= 0 && tcgetpgrp(1) >= 0; }
 int32_t bssh_os_open_terminal(void) { return open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY); }
 int32_t bssh_os_output(int32_t fd) {
     /* A second opening of the terminal has flags of its own; O_NONBLOCK on `fd` would reach every program that shares it. */

@@ -60,16 +60,21 @@ pub struct Login {
     priv dialogs: u64 = 0
     /// The server asked something in a dialog.
     priv asked: bool = false
+    /// A key was right, and something else had to follow.
+    priv keyed: bool = false
 }
 
 pub fn Login.new(methods: Vec<Method>, keys: u64, prompts: u64) -> Login { Login { left: methods.clone(), keys, prompts } }
 /// The server asked at least one question.
 pub fn Login.was_asked(mut l: Login) { l.asked = true }
 
+/// After the login: whether what the user typed was enough for it, without a key.
+pub fn Login.by_typing(l: Login) -> bool { !l.keyed && (l.at == .Some(.Password) || (l.at == .Some(.Dialog) && l.asked)) }
+
 /// What to try next. `methods` are those the server would take now; `partial`: the last step was right, but another one must follow.
 pub fn Login.next(mut l: Login, methods: ssh2.Methods, partial: bool) -> Step {
     // Every key counts again, for servers that want two of them.
-    if partial { l.key = 0 }
+    if partial { l.key = 0; l.keyed = l.keyed || l.at == .Some(.Key) }
     // Another list, another start. What is used up stays used up.
     if l.offered != .Some(methods) { l.offered = .Some(methods); l.at = .None }
     while true {

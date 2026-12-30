@@ -2,28 +2,32 @@
 namespace bssh
 
 /// Connects to the servers one after the other, each through the one before. `native`: only bssh's own protocol has what is wanted there.
-priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str, native: bool)
+/// Returns whether the last login took nothing but what the user typed.
+priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str, native: bool) -> bool
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
+    let typed = false
     for i in 0..route.len() {
         let s = route[i].clone()
-        meet(mut w, s, home)?
+        meet(mut w, s, home, .None)?
         if native && i == route.len() - 1 && !w.hops[i].engine.is_native() { fail wrong("${s.host} speaks ordinary SSH only, where a session ends with its connection, so there is none to come back to.") }
-        log_in(mut w, s)?
+        typed = log_in(mut w, s)?
     }
     if w.hops[0].engine.is_native() { w.watch_network() }
+    typed
 }
 
 /// Connects to a server and makes sure that it is the right one. No connection stays open while a person thinks about its key;
-/// the next one must show the same key.
-priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
+/// the next one must show the same key. `expected`: it is known already which one that is.
+priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str, expected: Option<keys.PublicKey>)
     needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     let known = read_known(s)?
     let algorithms = s.algorithms.clone()
     algorithms.host_keys = bssh.plan.host_algorithms(algorithms.host_keys, known.kinds()?)
     let mode: native.Mode = .Auto { cached: is_native_host(s, home) }
-    let accepted: Option<keys.PublicKey> = .None
+    let accepted = expected.clone()
+    if expected is .Some(a) { algorithms.host_keys.retain { x => x.kind() == a.kind() } }
     let reduced = false
     while true {
         let address = connect(mut w, s, algorithms, mode)?
@@ -45,8 +49,8 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
         if i == 0 && w.mending.on { address = .Some(place_name("${w.spots[0].to.ip()}", s.port)) }
         let record = false
         if accepted is .Some(a) {
-            if a != key { fail wrong("The server showed another host key than the one you accepted.\nHost key verification failed.") }
-            record = true
+            if a != key { fail wrong("The server showed another host key than the one ${if expected is .Some(_) { "it had a moment ago" } else { "you accepted" }}.\nHost key verification failed.") }
+            record = expected is .None
         } else {
             match known.judge(s, key, address)? {
                 .Go => {}
@@ -68,6 +72,7 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
         let .LoginReady = w.event(end)? else { fail wrong("internal error (no login)") }
         if record { known.record(s, key, home) }
         note_protocol(s, key, mode is .Native, home)
+        w.hops[i].key = .Some(key)
         return
     }
 }
@@ -122,7 +127,8 @@ fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Dns, S
     fail wrong("unreachable")
 }
 
-priv fn log_in(mut w: Way, s: bssh.plan.Settings)
+/// Returns whether that took nothing but what the user typed.
+priv fn log_in(mut w: Way, s: bssh.plan.Settings) -> bool
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
@@ -137,7 +143,7 @@ priv fn log_in(mut w: Way, s: bssh.plan.Settings)
     let e = w.reply()?
     while true {
         e = match move e {
-            .LoggedIn => { info_verbose("Authenticated to ${w.hops[i].name}."); return }
+            .LoggedIn => { info_verbose("Authenticated to ${w.hops[i].name}."); return login.by_typing() }
             .LoginFailed { partial, methods, why } => {
                 if why.len() > 0 { info(why) }
                 offered = methods
@@ -148,6 +154,7 @@ priv fn log_in(mut w: Way, s: bssh.plan.Settings)
             _ => fail wrong("internal error (login)"),
         }
     }
+    false
 }
 /// Takes the next step that sends anything, and returns what the server says to it.
 priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, s: bssh.plan.Settings, who: str, offered: ssh2.Methods, partial: bool) -> Event

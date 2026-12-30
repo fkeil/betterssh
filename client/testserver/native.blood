@@ -1,11 +1,12 @@
 /// `testserver HOSTKEY PORTFILE native AUTHORIZED name=value...`: a server with bssh's own protocol for client/native.py. Many connections
 /// and sessions in one process, which runs commands as this user; no privileges and no helper. Settings:
 /// `password=`, `code=` (asked for after the password), `resume=` (seconds that a session outlives its connection, 3600), `replay=` (bytes),
+/// `flags=` (what a login may do, 0), `log=` (a file that gets the requests about keys), `register=` (what to say to them: see [[Srv.on_keys]]),
 /// `failed=` (a number of failed logins to tell), `channels=` (how many there may be at a time, 64), `keys=` (a file that gets the secrets of every login, for the search in the client's
 /// memory), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
 namespace bssh.testserver
 
-struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64, channels: u64 }
+struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64, channels: u64, flags: u64, register: str, log: str }
 
 /// A channel with a process or a connection behind it.
 struct Task {
@@ -34,6 +35,7 @@ struct Task {
 }
 linear struct Life {
     id: u64
+    user: str
     s: native.session.ServerSession
     tasks: Vec<Task>
     lost_at: Option<u64>
@@ -197,6 +199,7 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
     let .Some(m) = native.AuthMsg.decode(body) else { return }
     let methods: u8 = if v.setup.password.len() > 0 { 3 } else { 1 }
     let no = native.AuthMsg.Failure { attempts_left: 3, methods, reason: 0 }
+    let user = match m { .Request { ask } => std.text.from_utf8_lossy(ask.user), .Password { user: u, .. } => std.text.from_utf8_lossy(u), _ => "" }
     let good = match m {
         .Methods => { let _ = v.peers[i].conn.reply(now, .MethodsReply { methods }); return }
         .Request { ask } => {
@@ -223,7 +226,7 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
     }
     if !good { let _ = v.peers[i].conn.reply(now, no); return }
     if v.setup.bad == "busy" { v.peers[i].conn.refuse(now, .Busy); return }
-    let grant = native.AuthSuccess { max_channels: v.setup.channels.to_u16(), resume_timeout: v.setup.resume.to_u32(), replay_buffer: v.setup.replay.to_u32(), idle_timeout: 90, flags: 0, failed_logins: v.setup.failed.to_u16() }
+    let grant = native.AuthSuccess { max_channels: v.setup.channels.to_u16(), resume_timeout: v.setup.resume.to_u32(), replay_buffer: v.setup.replay.to_u32(), idle_timeout: 90, flags: v.setup.flags.to_u8(), failed_logins: v.setup.failed.to_u16() }
     let conn = std.mem.replace(mut v.peers[i].conn, native.ServerConn.new(v.config, now))
     // The end of the handshake may still be on its way out.
     let early = conn.output().to_vec()
@@ -234,7 +237,7 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
         a = move b
     }
     v.ids += 1
-    v.lives.push_linear(Life { id: v.ids, s: native.session.ServerSession.new(move a, v.setup.replay, now), tasks: [], lost_at: .None, over: false })
+    v.lives.push_linear(Life { id: v.ids, user, s: native.session.ServerSession.new(move a, v.setup.replay, now), tasks: [], lost_at: .None, over: false })
     v.peers[i].holder = .Session(v.ids)
     // This is all there is room for in the socket for sure.
     let at: u64 = 0
@@ -311,7 +314,10 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
         let id = v.lives[k].id
         match e {
             .Channel => v.on_channel(k, now),
-            .Session => if native.SessionMsg.decode(v.lives[k].s.body()) is .Some(.Detach) { v.on_detach(k, now) },
+            .Session => {
+                let body = v.lives[k].s.body().to_vec()
+                match native.SessionMsg.decode(body) { .Some(.Detach) => v.on_detach(k, now), .Some(m) => v.on_keys(k, m, now), .None => {} }
+            }
             .Created => {}
             .Detached | .Ended { .. } => {
                 for p in 0..v.peers.len_linear() { if v.peers[p].holder == .Session(id) { let rest = v.lives[k].s.output().to_vec(); v.leave(p, rest) } }
@@ -320,6 +326,52 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
             }
         }
     }
+}
+/// Auth.md A6. `register=` is a word for each request to register a key, with commas between: a status and perhaps a text (`5:/home/me/x`),
+/// `add` to do it, `lie` to say so only, `cut` and `cutafter` to lose the connection before or after doing it, `mute` to say nothing. The last
+/// one goes on for ever. A request to take a key back is always followed, unless there is a second list behind a `|`.
+fn Srv.on_keys(mut v: Srv, k: u64, m: native.SessionMsg, now: u64) needs { bssh.os.Os, crypto.Sys } {
+    let lists = std.text.split("${v.setup.register}|", "|")
+    let (add, blob) = match m { .KeyRegister { pubkey, .. } => (true, pubkey), .KeyRemove { pubkey } => (false, pubkey), _ => { return } }
+    let words = std.text.split(lists[if add { 0 } else { 1 }], ",")
+    let word = words[0].clone()
+    if words.len() > 1 { lists[if add { 0 } else { 1 }] = std.text.join(words[1..].to_vec(), ","); v.setup.register = "${lists[0]}|${lists[1]}" }
+    if word == "" { word = "add" }
+    let said = "remove"
+    if m is .KeyRegister { shared_file_ok, sig_alg, comment, signature, .. } {
+        said = "register ${std.text.from_utf8_lossy(comment)}${if shared_file_ok { " shared" } else { "" }}"
+        if !v.is_proven(k, sig_alg, blob, signature) { word = "7" }
+    }
+    if v.setup.log.len() > 0 { let _ = bssh.os.Os.append(std.bytes.of_str(v.setup.log), std.bytes.of_str("$said ${std.enc.base64_str(blob, .Standard)}"), 0) }
+    if word == "mute" { return }
+    let there = v.setup.authorized.any({ x => std.bytes.eq(x, blob) })
+    let status: u8 = if there == add { 1 } else { 0 }
+    if word == "add" || word == "cutafter" {
+        if add && !there { v.setup.authorized.push(blob.to_vec()) }
+        if !add { v.setup.authorized.retain { x => !std.bytes.eq(x, blob) } }
+    }
+    if word.starts_with("cut") {
+        let id = v.lives[k].id
+        v.lives[k].over = true
+        for p in 0..v.peers.len_linear() { if v.peers[p].holder == .Session(id) { v.leave(p, "") } }
+        return
+    }
+    let text = ""
+    if word[0..1] >= "0" && word[0..1] <= "9" { status = std.bytes.of_str(word)[0] - '0'; if word.len() > 2 { text = word[2..word.len()].clone() } }
+    let _ = v.lives[k].s.reply(now, if add { .KeyRegisterReply { status, text } } else { .KeyRemoveReply { status, text } })
+}
+/// Auth.md A6.3, written down here a second time on purpose.
+fn Srv.is_proven(v: Srv, k: u64, sig_alg: [u8], blob: [u8], signature: [u8]) -> bool needs { crypto.Sys } {
+    let m: Vec<u8> = []
+    let id = v.lives[k].s.session_id()
+    keys.push_string(mut m, id)
+    m.push(50)
+    for part in [std.bytes.of_str(v.lives[k].user), b"ssh-connection", b"publickey"] { keys.push_string(mut m, part) }
+    m.push(1)
+    keys.push_string(mut m, sig_alg)
+    keys.push_string(mut m, blob)
+    let .Some(alg) = keys.UserAlg.from_name(std.text.from_utf8_lossy(sig_alg)) else { return false }
+    match try keys.UserKey.from_blob(blob) { .Ok(u) => (try u.verify(alg, m, signature)) is .Ok(_), .Err(_) => false }
 }
 /// Protocol.md section 8.8.2: only terminals go on.
 fn Srv.on_detach(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
@@ -522,6 +574,6 @@ fn setup_from(args: Vec<str>) -> Setup needs { std.sys.Fs } {
     Setup {
         authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), keys: value(args, "keys"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
         replay: std.text.parse_u64(value(args, "replay")) ?? 1048576, failed: std.text.parse_u64(value(args, "failed")) ?? 0,
-        channels: std.text.parse_u64(value(args, "channels")) ?? 64,
+        channels: std.text.parse_u64(value(args, "channels")) ?? 64, flags: std.text.parse_u64(value(args, "flags")) ?? 0, register: value(args, "register"), log: value(args, "log"),
     }
 }
