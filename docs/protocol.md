@@ -2156,6 +2156,20 @@ CBC with EtM, the other broken mode, is not offered. Cost of the second row: a p
 without AES-GCM and with EtM MACs. OpenSSH got GCM and EtM in the same release (6.2), so no OpenSSH
 version is in that set (checked in its release notes). See Q10.
 
+**Older peers are steered to a safe pair instead of being refused.** OpenSSH before 9.6 has no strict KEX and
+likes ChaCha20 best, so with the full lists the table would refuse it by default.
+
+- **Server:** it sends its own `KEXINIT` only after the client's has arrived. If that lacks the strict marker, the
+  server leaves `chacha20-poly1305@openssh.com` and the EtM MACs out of its lists, also at later re-keys. Both
+  `KEXINIT` messages are in the signed exchange hash, so removing the marker on the way fails the
+  host key check. If the client's `KEXINIT` has not come 1 s after its version line, the server sends the full
+  lists; the table above still applies.
+- **Client:** it does not wait, or two waiting sides would never start. When the table ends a connection, it
+  connects **once** more with the reduced lists.
+
+Re-keying does not start before the login is through: OpenSSH's client cannot handle it there. A bssh client sends
+no `EXT_INFO`, because it has nothing to announce.
+
 SSH-2 sessions have no resume. Host keys, `known_hosts`, `authorized_keys` and the option handling of
 §5.7 are shared with native.
 
