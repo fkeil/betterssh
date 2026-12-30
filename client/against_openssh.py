@@ -4,7 +4,7 @@
 Runs sshd as this user on 127.0.0.1, with keys made for this run and a home directory of its own. Nothing outside a
 temporary directory is read or changed. Takes about 15 seconds; KEEP=DIR keeps the directory. Needs what test.sh needs, and
 git, rsync, scp and setsid."""
-import concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, queue, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
+import base64, concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, queue, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
 import termios, threading, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -12,9 +12,10 @@ only = re.compile(sys.argv[1] if len(sys.argv) > 1 else ".")
 blood = {**os.environ, "PATH": f"{os.environ['HOME']}/.blood/bin:{os.environ['PATH']}"}
 me = subprocess.check_output(["id", "-un"], text=True).strip()
 dir = pathlib.Path(tempfile.mkdtemp(prefix="bssh-e2e-"))
-bssh, drive, hostile = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver"))
+bssh, drive, hostile, look = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver", "look.so"))
 SFTP = next((p for p in ("/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server", "/usr/libexec/openssh/sftp-server") if os.path.exists(p)), "")
 SECRETS = ["right answer", "secret words", "another secret", "123456789012"]
+LONG = "a password that is long enough to be found again in memory"  # Not a secret: it is the same as in the servers' arguments.
 started, cases = [], []
 signal.signal(signal.SIGINT, signal.default_int_handler)  # A script's background job ignores ^C, and so would all it starts.
 
@@ -905,6 +906,43 @@ def servers_that_do_not_speak_ssh():
     has(err, "timed out")
 
 
+def pieces(label, secret):
+    """As in memtest/pieces.py: in both byte orders, inverted, and without the first bytes, where free() writes."""
+    ends = [s[i:i + 16] for s in (secret, secret[::-1]) for i in {min(16, len(s) - 16), len(s) - 16}]
+    return "".join(f"{label} {bytes(~b & 255 for b in p).hex()}\n" for p in ends)
+
+
+def in_memory(home, *args, typed=(), secrets):
+    """Logs in, and lets the client search its own memory while a command runs."""
+    file = home / "look"
+    file.write_text("".join(pieces(l, s) for l, s in secrets.items()) + pieces("control", b"nothing secret, so it is in memory"))
+    t = Terminal(home, *args, "127.0.0.1", "echo in; cat # nothing secret, so it is in memory", env={"LD_PRELOAD": look, "LOOK": str(file)})
+    for question, answer in typed:
+        t.expect(question).send(answer + "\r")
+    t.expect("in\r\n")
+    t.p.send_signal(signal.SIGUSR1)
+    found = home / "look.found"
+    wait_for(lambda: found.exists() and "done" in found.read_text(), "the search")
+    t.send("\x03").end()
+    return set(found.read_text().split()) - {"done"}
+
+
+@case
+def no_secret_stays_in_memory():
+    text = (dir / "user-long").read_text()
+    data, pub = base64.b64decode("".join(text.split("\n")[1:-2])), base64.b64decode((dir / "user-long.pub").read_text().split()[1])[-32:]
+    seed = data[data.rindex(pub) - 32:data.rindex(pub)]
+    h = bytearray(hashlib.sha512(seed).digest())
+    h[0], h[31] = h[0] & 248, h[31] & 127 | 64
+    key = {"seed": seed, "scalar": bytes(h[:32]), "prefix": bytes(h[32:]), "text": text.split("\n")[3].encode()}
+    locked = dir / "user-long-locked"
+    home = known_home(key=None)
+    # Only what is there can be missing.
+    equal(in_memory(home, "-p", long_password, "-oPreferredAuthentications=password", "-oUserKnownHostsFile=/dev/null", "-oStrictHostKeyChecking=no", typed=[("password: ", LONG)], secrets={"password": LONG.encode()}), {"control"})
+    equal(in_memory(home, "-p", plain, "-i", dir / "user-long", secrets=key), {"control"})
+    equal(in_memory(home, "-p", plain, "-i", locked, typed=[("passphrase", LONG)], secrets={**key, "passphrase": LONG.encode()}), {"control"})
+
+
 def nothing_left():
     """Runs last: no password or passphrase in any file, and none of the client's own keys copied."""
     private = {k: "".join((dir / f"user-{k}").read_text().split("\n")[2:4]) for k in ("ed25519", "rsa", "ed25519-locked")}
@@ -927,22 +965,25 @@ try:
         name = {"bssh.main": bssh, "ssh2drive.main": drive, "bssh.testserver.main": hostile}[target]
         if os.environ.get("BUILT") != "yes":
             subprocess.run(["blood", "build", target, mode, "-o", name], check=True, cwd=root, env=blood, stdout=subprocess.DEVNULL)
+    subprocess.run(["gcc", "-std=c11", "-O2", "-shared", "-fPIC", "-o", look, "memtest/look.c"], check=True, cwd=root)
     (dir / "home").mkdir()
     (dir / "remote").mkdir()
-    kinds = {"ed25519": "-ted25519", "ecdsa": "-tecdsa", "rsa": "-trsa", "other": "-ted25519", "third": "-ted25519", "stranger": "-ted25519", "ed25519-locked": "-ted25519"}
-    made = [("user", k) for k in ("ed25519", "ecdsa", "rsa", "stranger", "ed25519-locked")] + [("host", k) for k in ("ed25519", "ecdsa", "other", "third")]
+    kinds = {"ed25519": "-ted25519", "ecdsa": "-tecdsa", "rsa": "-trsa", "other": "-ted25519", "third": "-ted25519", "stranger": "-ted25519", "long": "-ted25519", "ed25519-locked": "-ted25519"}
+    made = [("user", k) for k in ("ed25519", "ecdsa", "rsa", "stranger", "long", "ed25519-locked")] + [("host", k) for k in ("ed25519", "ecdsa", "other", "third")]
     with concurrent.futures.ThreadPoolExecutor(10) as pool:
         list(pool.map(lambda x: sh("ssh-keygen", "-q", kinds[x[1]], "-N", "secret words" if x[1].endswith("locked") else "", "-C", "", "-f", dir / f"{x[0]}-{x[1]}"), made))
     sh("ssh-keygen", "-q", "-trsa", "-mPEM", "-N", "", "-C", "", "-f", dir / "user-rsa-pem")
     for f in dir.glob("*.pub"):
         f.write_text(f.read_text().strip() + "\n")
-    (dir / "authorized").write_text("".join((dir / f"user-{k}.pub").read_text() for k in ("ed25519", "ecdsa", "rsa", "ed25519-locked", "rsa-pem")))
+    (dir / "authorized").write_text("".join((dir / f"user-{k}.pub").read_text() for k in ("ed25519", "ecdsa", "rsa", "long", "ed25519-locked", "rsa-pem")))
     (dir / "user-rsa-pem.pub").unlink()
+    shutil.copy(dir / "user-long", dir / "user-long-locked")
+    sh("ssh-keygen", "-q", "-p", "-N", LONG, "-f", dir / "user-long-locked")
     prints = {k: sh("ssh-keygen", "-lf", dir / f"host-{k}.pub").split()[1] for k in ("ed25519", "ecdsa")}
     (dir / "banner").write_bytes(b"Hello \x1b]0;title\x07\r\n")
     plain, other, third = sshd("plain"), sshd("other", host_keys=["other"]), sshd("third", host_keys=["third"])
     closed, banner = sshd("closed", "AllowTcpForwarding no"), sshd("banner", f"Banner {dir}/banner")
-    password = dialog_server("password", "password=right answer")
+    password, long_password = dialog_server("password", "password=right answer"), dialog_server("long", f"password={LONG}")
     code = dialog_server("code", "password=right answer", "code=123456789012")
     second = dialog_server("second", "password=x", "code=123456789012", "second=yes")
     nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "noshell", "nosession", "cut", "bye", "reuse", "quiet")}
