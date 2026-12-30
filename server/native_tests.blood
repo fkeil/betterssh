@@ -194,7 +194,7 @@ test "a session that says what has no place now is over" {
         }
         let h = empty_helper()?
         let a = h.begin()
-        assert !h.say(0, a, .Alone)
+        assert !h.say(0, a, .Alone { left: false })
         h.bury(0)
         server.os.Os.close(a)
     }

@@ -28,7 +28,7 @@ priv fn next_message(fd: i32) -> (server.rules.Msg, bool) needs { server.os.Os, 
 }
 /// The next one that is not just news.
 priv fn next_word(fd: i32) -> server.rules.Msg needs { server.os.Os, crypto.Sys } {
-    loop { let m = next_message(fd).0; if !(m is .About { .. } | .Alone) { return m } }
+    loop { let m = next_message(fd).0; if !(m is .About { .. } | .Alone { .. }) { return m } }
 }
 priv fn why_not(fd: i32) -> u8 needs { server.os.Os, crypto.Sys } { match next_message(fd) { (.Welcome { reason }, false) => reason, _ => 0 } }
 /// The handles in a list, by their first byte.

@@ -13,6 +13,8 @@ struct Stay {
     resume_ms: u64
     /// The helper has it in its table.
     listed: bool = false
+    /// Its client is leaving on purpose.
+    left: bool = false
     /// Since when it has no connection.
     alone: Option<u64> = .None
     /// The resume that the helper thinks about: the net process's question, which has no secret in it, and which offer was good.
@@ -151,7 +153,8 @@ fn Session.pump(mut x: Session, mut c: Channels, mut h: Stay, now: u64) -> Optio
                 .Detached => {
                     h.leave(c.s.output())
                     x.set_alone(mut h, .Some(now))
-                    if h.listed && !tell(h.helper, .Alone) { return .None }
+                    if h.listed && !tell(h.helper, .Alone { left: h.left }) { return .None }
+                    h.left = false
                 }
                 .Ended { .. } => return .None,
             }

@@ -17,7 +17,7 @@ priv fn every_message() -> Vec<Msg> {
         .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0", grant: b"grant" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
         .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] }, .Random { bytes: b"random" },
         .FirstSsh2 { alg: "ssh-ed25519", inputs: b"inputs" }, .FirstNative { alg: "ssh-ed25519", banner: b"banner", client: b"hello", server: b"server" },
-        .Step { parcel: b"parcel" }, .Left, .Alone, .NoRoom, .GiveWay, .Again { user: "ann", alg: "ssh-ed25519", blob: b"blob", stamp: b"stamp" },
+        .Step { parcel: b"parcel" }, .Left, .Alone { left: true }, .NoRoom, .GiveWay, .Again { user: "ann", alg: "ssh-ed25519", blob: b"blob", stamp: b"stamp" },
         .List { serial: 3 }, .Sessions { serial: 3, entries: b"entries" }, .About { handle: b"handle", terminals: 2, cols: 80, rows: 0xffff },
         .Attach { handle: b"handle", force: true }, .Visit { granted: b"granted", force: false }, .Welcome { reason: 2 }, .NoVisit,
     ]

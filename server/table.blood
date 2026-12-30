@@ -31,9 +31,13 @@ struct Life {
     terminals: u8 = 0
     cols: u16 = 0
     rows: u16 = 0
-    /// Somebody wants to attach to it. `asks`: it waits for the answer of another session itself.
+    /// Where its client is, or was last.
+    address: str = ""
+    port: u32 = 0
+    /// Somebody wants to attach to it. `asks`: it waits for the answer of another session itself. `refused`: how often that was a no.
     visit: Option<Visit> = .None
     asks: bool = false
+    refused: u32 = 0
     /// The connection that has asked for it, while the session has not said yet whether the question is a good one.
     asking: Option<u32> = .None
     /// Where the connection is that may take over now.
@@ -86,7 +90,7 @@ fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
     let key: Vec<u8> = if l.method == "publickey" { l.blob.clone() } else { [] }
     let held = server.rules.Held { id: h.last, user: l.user.clone(), key: key.clone(), restricted: l.restricted, alone: .None }
     let pass = Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted, address: l.address.clone(), port: l.port }
-    h.lives.push(Life { held, steady: l.steady, line: l.line, pass, since: now })
+    h.lives.push(Life { held, steady: l.steady, line: l.line, pass, since: now, address: l.address.clone(), port: l.port })
     h.links[i].steady = -1
 }
 /// The session is over, or can no longer be believed. In that case it goes on on the connection it has, as without a helper.
@@ -177,6 +181,7 @@ fn Helper.look_up(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os,
     h.links[i].step = .Asked
     true
 }
+fn Life.at(v: Life) -> str { "${v.address} port ${v.port}" }
 fn Life.may_move(mut v: Life, now: u64) -> bool {
     v.moves.retain { t => now < t + MOVES_IN }
     v.moves.len() < MOVES
@@ -310,7 +315,12 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
     if !by.other { return true }
     match move hear(h.lives[k].steady, mut none) {
         .Nothing => true,
-        .Msg(.Alone) if h.lives[k].listed => { h.lives[k].held.alone = .Some(now); h.make_room(k); true }
+        .Msg(.Alone { left }) if h.lives[k].listed => {
+            if left && h.lives[k].held.alone is .None { log("Detached from session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.lives[k].at()}") }
+            h.lives[k].held.alone = .Some(now)
+            h.make_room(k)
+            true
+        }
         .Msg(.Step { parcel }) if parcel.len() > 1 && parcel[1] == NEW_ID_PARCEL => h.on_new_id(k, parcel, now),
         .Msg(.Step { parcel }) => h.on_verdict(k, parcel, now),
         .Msg(.List { serial }) => h.on_list(k, serial, now),
@@ -335,7 +345,7 @@ fn Helper.make_room(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std
 }
 fn Helper.give_way(mut h: Helper, id: u32) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(k) = h.life_of(id) else { return }
-    log("a ${if h.lives[k].listed { "session" } else { "login" }} of ${h.lives[k].held.user} without a ${if h.lives[k].listed { "connection" } else { "session" }} ends, to make room")
+    log(if h.lives[k].listed { "session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} without a connection ends, to make room" } else { "a login of ${h.lives[k].held.user} without a session ends, to make room" })
     h.lives[k].ending = true
     if !tell(h.lives[k].steady, .GiveWay) { h.bury(k) }
 }
@@ -358,6 +368,7 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
         h.lives[k].ending = false
         h.lives[k].since = now
         h.lives[k].current = .Some(id)
+        log("Session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.lives[k].at()} begins")
         return tell_parcel(h.lives[k].steady, native.Recheck.Allowed.pack())
     }
     if h.lives[k].visit is .Some(v) { if v.answered { return h.move_in(k, id) } }
@@ -397,16 +408,19 @@ fn Helper.checked(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) 
 fn Helper.recheck(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let from = (h.lives[k].coming ?? ("", 0)).clone()
     h.lives[k].coming = .None
+    let name = short(h.lives[k].handle)
     let who = "${h.lives[k].held.user} from ${from.0} port ${from.1}"
     let said: native.Recheck = match m {
         .Some(.Allowed { .. }) => if h.is_taken(h.lives[k].next) { .IdTaken } else { .Allowed },
-        .Some(.Denied { why, .. }) => { log("The session of $who ends: $why"); .Revoked }
+        .Some(.Denied { why, .. }) => { log("Session $name of $who ends: $why"); .Revoked }
         // The check itself has failed, which says nothing about the account. This answer leaves the session where it is, and the
         // client tries again.
         _ => { log("resume of $who not checked"); .IdTaken }
     }
     if said == .Allowed {
-        log("Resumed the session of $who bssh")
+        log("Resumed session $name of $who bssh")
+        h.lives[k].address = from.0.clone()
+        h.lives[k].port = from.1
         h.lives[k].current = .Some(h.lives[k].next)
         h.lives[k].held.alone = .None
         h.lives[k].ending = false

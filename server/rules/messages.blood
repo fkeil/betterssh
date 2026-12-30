@@ -80,8 +80,8 @@ pub enum Msg {
 
     /// One parcel of the steps that `native/handover.blood` describes, between whoever is named there.
     Step { parcel: Vec<u8> },
-    /// Session to helper: its connection is gone.
-    Alone,
+    /// Session to helper: its connection is gone. `left`: because its client has said so.
+    Alone { left: bool },
     /// Helper to session: this account has too many of them, so the first channel is refused.
     NoRoom,
     /// Helper to session: another one takes its place. It ends, unless it has a connection by now.
@@ -191,7 +191,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         }
         .Step { parcel } => { b.push(29); keys.push_string(mut b, parcel) }
         .Left => b.push(30),
-        .Alone => b.push(31),
+        .Alone { left } => { b.push(31); push_bool(mut b, left) }
         .NoRoom => b.push(32),
         .GiveWay => b.push(33),
         .Again { user, alg, blob, stamp } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp) }
@@ -299,7 +299,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         28 => .FirstNative { alg: text_at(b, mut at, false)?, banner: bytes_at(b, mut at)?, client: bytes_at(b, mut at)?, server: bytes_at(b, mut at)? },
         29 => .Step { parcel: bytes_at(b, mut at)? },
         30 => .Left,
-        31 => .Alone,
+        31 => .Alone { left: bool_at(b, mut at)? },
         32 => .NoRoom,
         33 => .GiveWay,
         34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)? },

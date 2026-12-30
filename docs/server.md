@@ -63,7 +63,9 @@ takes it away again. By hand, as root:
    ```
 
 The server writes its log to stderr, which systemd keeps in the journal. The lines are worded like those of `sshd`, so filters
-like fail2ban's need little change. Changed settings count after a restart; there is no reload yet.
+like fail2ban's need little change. A session of bssh's own protocol appears there with the first 8 hex digits of its name, which
+are not enough to attach to it: when it begins, when its client comes back, when somebody detaches from it or attaches to it (and
+which client that put out), and when somebody was refused, and why. Changed settings count after a restart; there is no reload yet.
 
 To update the program, `install` it again and restart the service. A restart leaves every session alone that has a connection at
 that moment, with SSH-2 and with bssh's own protocol. **Sessions without a connection end, with their programs**: those of a

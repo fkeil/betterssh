@@ -51,6 +51,7 @@ fn Stay.see_off(mut h: Stay, now: u64) needs { server.os.Os } {
 fn Session.detach(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs { server.os.Os, crypto.Sys } {
     x.keep_terminals(mut c)
     if c.all.len() == 0 || h.helper < 0 || !h.listed || h.resume_ms == 0 { return c.s.end(now, .Normal) }
+    h.left = h.alone is .None
     let _ = c.s.detach(now)
     h.drop_coming()
 }

@@ -211,6 +211,11 @@ def leave():
         talks("attach, resumed", e, "again")
         e.do("detach")
         check("detach: once more", e.wait("ended .*Detached.*"), e.said)
+        name = d.handle[:8]
+        logged = [re.sub(r"port \d+", "port N", l) for l in s.log().splitlines() if "ession " + name in l]
+        at = "of %s from 127.0.0.1 port N" % ME
+        check("detach: the log has the whole life of the session", logged == ["Session %s %s begins" % (name, at), "Detached from session %s %s" % (name, at), "Attached to session %s %s bssh" % (name, at), "Resumed session %s %s bssh" % (name, at), "Detached from session %s %s" % (name, at)], logged)
+        check("detach: but not its whole name", d.handle not in s.log() and d.handle[:9] not in s.log())
         f = login(s)
         check("attach: once more, with the same size", attach(f, d.handle, size=(100, 30)) == "attached 5", f.said)
         check("attach: the program paints its screen again", eventually(lambda: f.data(1).count(b"size 30 100\n") == 2), f.data(1))
@@ -259,6 +264,9 @@ def take():
         check("take: with force", attach(b, a.handle, 1).startswith("attached"), b.said)
         check("take: not twice in a second", attach(c, a.handle, 1) == "attachfail 3", c.said)
         check("take: the first one hears why", a.wait("ended .*TakenOver.*"), a.said)
+        name = a.handle[:8]
+        for line in (r"Session %s of %s from 127.0.0.1 port \d+ begins", r"refused session %s to %s from 127.0.0.1 port \d+: somebody is in it", r"refused session %s to %s from 127.0.0.1 port \d+: it has just changed hands", r"Attached to session %s of %s from 127.0.0.1 port (?P<b>\d+) bssh. The client from 127.0.0.1 port (?!(?P=b))\d+ is out"):
+            check("take: the log says so", re.search("(?m)^%s$" % (line % (name, ME)), s.log()), (line, s.log()))
         check("take: and does not come back", "reconnecting 0" not in a.said and "reconnecting 1" not in a.said, a.said)
         talks("take", b, "yours")
         check("take: nothing of it reaches the first one", b"yours" not in a.data(1), a.said)
@@ -425,6 +433,7 @@ def meanwhile():
         for name, line in (("without its line", ""), ("with a restriction", "no-port-forwarding " + other), ("with another option", 'environment="A=b" ' + other)):
             write(line)
             check("meanwhile: a key %s does not attach any more" % name, attach(d, a.handle) == "attachfail 1", d.said)
+        check("meanwhile: the log says why not", all("refused session %s to %s from 127.0.0.1 port " % (a.handle[:8], ME) in s.log() and ": %s\n" % why in s.log() for why in ("the key is not listed any more", "the key's options have changed")), s.log())
         write(other)
         check("meanwhile: with its line as it was it does", attach(d, a.handle).startswith("attached"), d.said)
         talks("meanwhile", d, "on")
@@ -433,6 +442,7 @@ def meanwhile():
         # Each question starts a process of root.
         c, e = login(s), start(s)
         said = [attach(c, e.handle) for _ in range(12)]
+        check("meanwhile: the log stops at ten lines", s.log().count("somebody is in it") == 10 and s.log().count("No more lines about this login") == 1 and "too many tries" not in s.log(), s.log())
         check("meanwhile: ten questions in ten seconds", said == ["attachfail 2"] * 10 + ["attachfail 3"] * 2, said)
         for x in (a, c, d, e):
             x.quit()
