@@ -1,0 +1,246 @@
+/// `nativedrive PORT USER KEYFILE`. The commands, with N for a channel and HEX for bytes:
+///
+///     query | key | password TEXT | methods | answer TEXT...
+///     open N shell|exec|sub PTY(0|1) HEX | tcp N HOST PORT | data N HEX | flood N BYTES | eof N | close N | window N ADD | signal N NAME | resize N COLS ROWS
+///     list | attach | detach | register | mfa
+///     cut | offline | online | wake | rekey | leave | quit | fork INPUT OUTPUT | hold | take
+///
+/// `cut` drops the connection and gets a new one without a wait, `wake` asks at once whether it is still good or gets a new one, `hold` gives back no window from then on.
+namespace nativedrive
+
+priv extern service Sys {
+    fn fork(input: [u8], output: [u8]) -> i32 = "native_drive_fork"
+    fn start() = "native_drive_start"
+}
+
+struct Drive {
+    port: u32
+    user: str
+    key: str
+    /// The client's connections: its number for each, and the socket.
+    wires: Vec<(u32, i32)> = []
+    online: bool = true
+    hold: bool = false
+    input: Vec<u8> = []
+    scratch: Vec<u8>
+    over: bool = false
+    /// The channel that gets this many bytes as fast as they fit.
+    flood: u32 = 0
+    left: u64 = 0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { server.os.Os, crypto.Sys, keys.Files, Sys } {
+        let a = std.os.args()
+        if a.len() != 3 { say("usage: nativedrive PORT USER KEYFILE"); return 2 }
+        server.os.Os.begin()
+        Sys.start()
+        let port: Option<u64> = try std.text.parse_u64(a[0])
+        let d = Drive { port: (port ?? 0).to_u32(), user: a[1].clone(), key: a[2].clone(), scratch: Vec.filled<u8>(32768, 'x') }
+        let config = native.ClientConfig.default(.Native, server.os.Os.ms())
+        let c = native.Client.new(move config, server.os.Os.ms())
+        while !d.over { d.round(mut c) }
+        c.close()
+        0
+    }
+}
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? {} }
+priv fn bit(b: bool) -> u8 { if b { 1 } else { 0 } }
+priv fn hex(b: [u8]) -> str { if b.len() == 0 { "-" } else { std.enc.hex_str(b) } }
+
+fn Drive.round(mut d: Drive, mut c: native.Client) needs { server.os.Os, crypto.Sys, keys.Files, Sys, std.sys.Stdio } {
+    let now = server.os.Os.ms()
+    while d.left > 0 {
+        let n = std.num.min(d.left, d.scratch.len())
+        if !c.send(d.flood, .Data { stderr: false, bytes: d.scratch.view_of()[0..n] }) { break }
+        d.left -= n
+    }
+    c.tick(now)
+    loop {
+        while c.next(now) is .Some(e) { d.on(mut c, e, now) }
+        let moved = false
+        for w in d.wires.clone() {
+            while c.output(w.0).len() > 0 {
+                let n = server.os.Os.write(w.1, c.output(w.0))
+                if n < 0 { if n != server.os.BLOCKED { d.lose(mut c, w.0, now) }; break }
+                c.wrote(w.0, n.to_u64())
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    if d.over { return }
+    let fds: Vec<i32> = [0]
+    let ready: Vec<i32> = [1]
+    for w in d.wires { fds.push(w.1); ready.push((if c.room(w.0).len() > 0 { 1 } else { 0 }) | (if c.output(w.0).len() > 0 { 2 } else { 0 })) }
+    let end = c.deadline() ?? now + 1000
+    if server.os.Os.poll(fds, mut ready, end.saturating_sub(now).to_i64()) < 0 { d.over = true; return }
+    let old = d.wires.clone()
+    for i in 0u64..old.len() {
+        if ready[i + 1] & 1 == 0 { continue }
+        let n = { let room = c.room(old[i].0); server.os.Os.read(old[i].1, mut room) }
+        if n >= 0 { c.filled(old[i].0, n.to_u64()) } else if n != server.os.BLOCKED { d.lose(mut c, old[i].0, server.os.Os.ms()) }
+    }
+    if ready[0] == 0 { return }
+    let b: [u8; 65536] = [0u8; 65536]
+    let n = server.os.Os.read(0, mut b)
+    if n < 0 { if n != server.os.BLOCKED { d.over = true }; return }
+    d.input.push_bytes(b[0..n.to_u64()])
+    while std.bytes.find_byte_opt(d.input, '\n') is .Some(at) {
+        let line = std.text.from_utf8_lossy(d.input.view_of()[0..at])
+        d.input = d.input.view_of()[at + 1..].to_vec()
+        let words = std.text.split(line, " ")
+        if !d.obey(mut c, words, server.os.Os.ms()) { say("refused $line") }
+    }
+}
+/// The client hears that a connection is gone.
+fn Drive.lose(mut d: Drive, mut c: native.Client, id: u32, now: u64) needs { server.os.Os, crypto.Sys } {
+    d.drop_wire(id)
+    c.lost(id, now)
+}
+fn Drive.drop_wire(mut d: Drive, id: u32) needs { server.os.Os } {
+    for w in d.wires { if w.0 == id { server.os.Os.close(w.1) } }
+    d.wires.retain { w => w.0 != id }
+}
+fn Drive.on(mut d: Drive, mut c: native.Client, e: native.ClientEvent, now: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    match e {
+        .Connect { id } => {
+            let fd = if d.online { server.os.Os.dial("127.0.0.1", d.port) } else { -1 }
+            if fd >= 0 { if server.os.Os.wait_for(fd, 2, 1000) == 0 || server.os.Os.is_connected(fd) == 0 { server.os.Os.close(fd); fd = -1 } }
+            if fd < 0 { c.lost(id, now) } else { d.wires.push((id, fd)); c.connected(id, now) }
+        }
+        .Hangup { id } => {
+            // Its last bytes, as far as they go at once.
+            let _ = if d.wires.find_index({ w => w.0 == id }) is .Some(i) { server.os.Os.write(d.wires[i].1, c.output(id)) } else { 0 }
+            d.drop_wire(id)
+        }
+        .HostKey => c.host_answer(now, .Known),
+        .Ready { session_lost } => say("ready ${bit(session_lost)}"),
+        .Auth => if native.AuthMsg.decode(c.body()) is .Some(m) { say_auth(m) },
+        .Session => if native.SessionMsg.decode(c.body()) is .Some(m) { say_session(m) },
+        .Channel => {
+            let .Some((id, m)) = native.ChannelMsg.decode(.Server, c.body()) else { return say("nonsense") }
+            say_channel(id, m)
+            if m is .Data { bytes, .. } { let n = bytes.len().to_u32(); if !d.hold { let _ = c.send(id, .Window { add: n }) } }
+        }
+        .Reconnecting { stolen } => say("reconnecting ${bit(stolen)}"),
+        .Resumed => say("resumed"),
+        .OtherHost => say("otherhost"),
+        .Ssh2 { .. } => { say("ssh2"); d.over = true }
+        .Ended { why } => { say("ended $why ${hex(c.last_words())}"); d.over = true }
+    }
+}
+priv fn say_auth(m: native.AuthMsg) needs { std.sys.Stdio } {
+    match m {
+        .KeyOk { .. } => say("keyok"),
+        .Failure { attempts_left, methods, reason } => say("failure $attempts_left $methods $reason"),
+        .Success { grant } => say("success ${grant.flags} ${grant.resume_timeout} ${grant.max_channels}"),
+        .MethodsReply { methods } => say("methods $methods"),
+        .Prompt { text, n, prompts } => { let labels = ""; for p in prompts[0..n.to_u64()] { labels = "$labels ${hex(p.label)}" }; say("prompt ${hex(text)}$labels") }
+        _ => say("nonsense"),
+    }
+}
+priv fn say_session(m: native.SessionMsg) needs { std.sys.Stdio } {
+    match m {
+        .ListReply { .. } => say("list"),
+        .AttachFail { reason } => say("attachfail $reason"),
+        .KeyRegisterReply { status, .. } => say("register $status"),
+        .MfaStatusReply { policy, .. } => say("mfa $policy"),
+        _ => say("session"),
+    }
+}
+priv fn say_channel(id: u32, m: native.ChannelMsg) needs { std.sys.Stdio } {
+    match m {
+        .OpenOk { .. } => say("open $id"),
+        .OpenFail { reason, .. } => say("fail $id $reason"),
+        .Data { stderr, bytes } => say("data $id ${bit(stderr)} ${hex(bytes)}"),
+        .Exit { status, signal, .. } => say("exit $id $status ${std.text.from_utf8_lossy(signal)}"),
+        .Eof => say("eof $id"),
+        .Close => say("close $id"),
+        .Window { add } => say("window $id $add"),
+        _ => {}
+    }
+}
+
+priv fn number(w: Vec<str>, i: u64) -> u32 {
+    if i >= w.len() { return 0 }
+    let n: Option<u64> = try std.text.parse_u64(w[i])
+    (n ?? 0).to_u32()
+}
+priv fn bytes_at(w: Vec<str>, i: u64) -> Vec<u8> {
+    if i >= w.len() || w[i] == "-" { return [] }
+    let b: Option<Vec<u8>> = try std.enc.hex_decode_vec(w[i])
+    b ?? []
+}
+priv fn window() -> u32 { 1048576 }
+
+/// False if the client takes no such thing now.
+fn Drive.obey(mut d: Drive, mut c: native.Client, w: Vec<str>, now: u64) -> bool needs { server.os.Os, crypto.Sys, keys.Files, Sys } {
+    let id = number(w, 1)
+    match w[0] {
+        "query" | "key" => {
+            let loaded: Option<keys.PrivateKey> = try keys.PrivateKey.load(d.key, .None)
+            let .Some(k) = move loaded else { return false }
+            defer k.close()
+            let blob = k.public().blob().to_vec()
+            let signed: Vec<u8> = []
+            if w[0] == "key" { signed = k.sign(.Ed25519, d.key_message(c, blob)) ?? [] }
+            let signature: Option<[u8]> = if signed.len() > 0 { .Some(signed.view_of()) } else { .None }
+            c.send_auth(now, .Request { ask: native.AuthRequest { user: d.user, sig_alg: "ssh-ed25519", pubkey: blob, signature } })
+        }
+        "password" if w.len() == 2 => c.send_auth(now, .Password { user: d.user, password: w[1] }),
+        "methods" => c.send_auth(now, .Methods),
+        "answer" => {
+            let answers: [[u8]; 4] = [if w.len() > 1 { std.bytes.of_str(w[1]) } else { "" }, if w.len() > 2 { std.bytes.of_str(w[2]) } else { "" }, "", ""]
+            c.send_auth(now, .Answer { n: (w.len() - 1).to_u8(), answers })
+        }
+        "open" if w.len() == 5 => {
+            let command = bytes_at(w, 4)
+            let pty: Option<native.Pty> = if w[3] == "1" { .Some(native.Pty { term: "xterm", cols: 80, rows: 24, xpixel: 0, ypixel: 0, modes: "\x00" }) } else { .None }
+            let mode: u8 = match w[2] { "shell" => 1, "exec" => 2, _ => 3 }
+            c.send(id, .OpenSession { window: window(), mode, command, pty, env: native.List.empty() })
+        }
+        "tcp" if w.len() == 4 => c.send(id, .OpenTcp { window: window(), host: w[2], port: number(w, 3).to_u16(), origin_host: "127.0.0.1", origin_port: 1 }),
+        "data" => { let b = bytes_at(w, 2); c.send(id, .Data { stderr: false, bytes: b }) }
+        "flood" => { d.flood = id; d.left = number(w, 2).to_u64(); true }
+        "eof" => c.send(id, .Eof),
+        "close" => c.send(id, .Close),
+        "window" => c.send(id, .Window { add: number(w, 2) }),
+        "resize" => c.send(id, .Resize { cols: number(w, 2).to_u16(), rows: number(w, 3).to_u16(), xpixel: 0, ypixel: 0 }),
+        "signal" if w.len() == 3 => c.send(id, .Signal { name: w[2] }),
+        "list" => c.send_session(now, .List),
+        "attach" => c.send_session(now, .Attach { handle: "0123456789abcdef", force: false, window: window(), cols: 80, rows: 24, xpixel: 0, ypixel: 0 }),
+        "detach" => c.send_session(now, .Detach),
+        "register" => c.send_session(now, .KeyRegister { shared_file_ok: false, sig_alg: "ssh-ed25519", pubkey: "x", comment: "", signature: "x" }),
+        "mfa" => c.send_session(now, .MfaStatus),
+        "cut" => { for x in d.wires.clone() { server.os.Os.shut(x.1, 1); d.lose(mut c, x.0, now) }; if d.online { c.network_changed(now, false) }; true }
+        "offline" => { d.online = false; true }
+        "online" => { d.online = true; true }
+        "wake" => { c.network_changed(now, false); true }
+        "rekey" => { c.rekey(now, true); true }
+        "leave" => { c.leave(now, .Normal); true }
+        "hold" => { d.hold = true; true }
+        "take" => { d.hold = false; true }
+        "quit" => { d.over = true; true }
+        "fork" if w.len() == 3 => {
+            let pid = Sys.fork(w[1], w[2])
+            // The copy has the same connection, which it must not use: that would garble it for both.
+            if pid == 0 { d.input = []; for x in d.wires.clone() { d.lose(mut c, x.0, now) } }
+            pid >= 0
+        }
+        _ => false,
+    }
+}
+/// What a client signs to log in (protocol.md 5.3).
+fn Drive.key_message(d: Drive, c: native.Client, blob: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    let id = c.session_id()
+    keys.push_string(mut m, id)
+    m.push(50)
+    for part in [std.bytes.of_str(d.user), b"ssh-connection", b"publickey-hostbound-v00@openssh.com"] { keys.push_string(mut m, part) }
+    m.push(1)
+    keys.push_string(mut m, "ssh-ed25519")
+    keys.push_string(mut m, blob)
+    keys.push_string(mut m, c.host_key())
+    m
+}

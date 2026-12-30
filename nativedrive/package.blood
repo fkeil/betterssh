@@ -1,0 +1,11 @@
+/// For tests only: a client of the native protocol that does what it is told on its standard input, one line for each step, and says on
+/// its standard output what happens. server/tests/native.py uses it for what the real client never does. Linux only.
+Package {
+    name: "nativedrive"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "native", allow_ffi: true }, Dep { name: "server.os", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["native_drive_*"]
+        linux: Link { c_sources: ["drive.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+}
