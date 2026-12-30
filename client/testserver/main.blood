@@ -2,7 +2,7 @@
 /// `escapes`: every text has control characters; `never`: refuses every login; `ask`: questions without end; `menu`: one of several
 /// lines, the last of which looks like another server's;
 /// `noshell`: refuses to start anything; `nosession`: refuses the session; `cut`: ends the connection in the middle of the output;
-/// `bye`: says goodbye there; `reuse`: closes the session at once and floods what the client opens next; `quiet`: sends a banner and
+/// `bye`: says goodbye there; `mute`: gives a session and then does nothing more, for ever; `reuse`: closes the session at once and floods what the client opens next; `quiet`: sends a banner and
 /// never answers the login.
 namespace bssh.testserver
 
@@ -46,7 +46,7 @@ priv fn serve(fd: i32, mode: str, host: keys.PrivateKey) needs { bssh.os.Os, cry
     }
 }
 
-priv fn answer(mut c: ssh2.Conn, mode: str, host: keys.PrivateKey, e: ssh2.Event, mut over: bool) needs { crypto.Sys } fails { ssh2.Error, Bad } {
+priv fn answer(mut c: ssh2.Conn, mode: str, host: keys.PrivateKey, e: ssh2.Event, mut over: bool) needs { bssh.os.Os, crypto.Sys } fails { ssh2.Error, Bad } {
     let prompt = ssh2.Prompt { text: std.bytes.of_str("Code$NASTY: "), echo: true }
     let menu = ssh2.Prompt { text: std.bytes.of_str("1. Push\r\n2. Call\nroot@target's password: "), echo: false }
     match e {
@@ -60,6 +60,7 @@ priv fn answer(mut c: ssh2.Conn, mode: str, host: keys.PrivateKey, e: ssh2.Event
         .Answers { .. } => { if mode == "ask" { c.ask("", "", [])? } else { c.accept_login()? } }
         .OpenSession { ch } => { if mode == "nosession" { c.refuse_channel(ch, 1)? } else { c.accept_channel(ch)? } }
         .OpenTcp { ch, .. } => { c.accept_channel(ch)?; if mode == "reuse" { let _ = c.send_data(ch, false, Vec.filled<u8>(200000, 'x'))? } }
+        .Pty { .. } if mode == "mute" => { let none: Vec<i32> = []; while true { bssh.os.Os.poll([], mut none, 1000) } }
         .Pty { .. } => c.reply(mode != "noshell")?,
         .Env { .. } => c.reply(true)?,
         .Exec { ch, .. } | .Shell { ch } | .Subsystem { ch, .. } => {

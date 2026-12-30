@@ -13,6 +13,8 @@ struct Session {
     /// Typed, and not yet taken by the engine.
     typed: Queue
     reading: bool
+    /// Stdin has ended, and the server is told once it has everything before that.
+    ended: bool
     /// Where stdout and stderr go, and what is on its way there. -1: nobody reads any more.
     out: Queue
     err: Queue
@@ -28,6 +30,8 @@ struct Session {
 
 /// So many events at a time.
 priv const TURN: u64 = 64
+/// So much may be typed while the server takes nothing.
+priv const TYPED: u64 = 65536
 
 /// Runs until the session and all forwarded connections are over. Returns the exit status.
 priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan.Program>, terminal: bool) -> u8
@@ -44,7 +48,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     let escape: Option<u8> = if terminal { s.escape } else { .None }
     let x = Session {
         host: s.host.clone(), ch: 0, program: program.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), typed: new_queue(),
-        reading: false, out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), err_fd: bssh.os.Os.output(2), running: false, ends: false,
+        reading: false, ended: false, out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), err_fd: bssh.os.Os.output(2), running: false, ends: false,
         closed: false, code: 255,
     }
     bssh.os.Os.catch_signals()
@@ -83,10 +87,9 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         if x.closed && f.pipes.len() == 0 { return }
         x.pass_on(mut w)?
         let i = w.last()
-        let room = w.hops[i].engine.room(x.ch)
         let fds: Vec<i32> = [0, x.out_fd, x.err_fd]
         let events: Vec<i32> = [
-            if x.reading && x.typed.len() == 0 && room > 0 { bssh.os.READ } else { 0 },
+            if x.reading && x.takes(w) > 0 { bssh.os.READ } else { 0 },
             if x.out.len() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
@@ -128,15 +131,22 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
         .Killed(signal) => debug("the command was ended by SIG$signal"),
         // A program's end shows in its exit status; that of a connection has to reach whoever reads stdout.
         .Eof(ch) if mine && ch == x.ch => { if x.program is .Some(.Through { .. }) { x.ends = true; x.write_out(mut w)? } }
-        .Closed(ch) if mine && ch == x.ch => { x.closed = true; x.reading = false; if x.program is .Some(.Through { .. }) { x.code = 0 } }
+        .Closed(ch) if mine && ch == x.ch => { x.shut(); if x.program is .Some(.Through { .. }) { x.code = 0 } }
         other => f.handle(mut w, other)?,
     }
+}
+/// The session is over. Forwarded connections may still be open, and Ctrl-C ends them.
+fn Session.shut(mut x: Session) needs { bssh.os.Os } {
+    x.closed = true
+    x.reading = false
+    if x.terminal { bssh.os.Os.restore() }
 }
 /// The other end is there: stdin goes to it.
 fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { crypto.Sys } fails { bssh.plan.Wrong } {
     x.running = true
     x.reading = !s.no_input
-    if s.no_input { w.hops[w.last()].engine.send_eof(x.ch)? }
+    x.ended = x.ended || s.no_input
+    x.pass_on(mut w)?
 }
 fn Session.start(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.os.Os, crypto.Sys, std.sys.Env } fails { bssh.plan.Wrong } {
     if x.program is .Some(.Through { .. }) { x.run(mut w, s)?; return }
@@ -147,8 +157,8 @@ fn Session.start(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh
         let term = bssh.plan.terminal_name(s, std.sys.Env.var("TERM"))
         // An empty list is a single 0.
         w.hops[i].engine.ask_terminal(x.ch, term, window() ?? ssh2.Size { cols: 0, rows: 0 }, modes[0..std.num.max(n, 1)])?
-        // Fails without a terminal, for `-tt`.
-        let _ = bssh.os.Os.raw(0)
+        // Fails without a terminal, for `-tt`. From here on Ctrl-C is a key like any other, so the escape keys have to work.
+        if bssh.os.Os.raw(0) == 0 { x.reading = !s.no_input }
     }
     let here = [(std.text.from_utf8_lossy(v.key.view_of()), v.value.view_of().to_vec()) for v in std.sys.Env.vars_bytes()]
     for v in bssh.plan.variables(s, here) { w.hops[i].engine.set_env(x.ch, v.0, v.1)? }
@@ -179,15 +189,19 @@ fn Session.drain(mut x: Session) needs { bssh.os.Os } {
     put(x.err_fd, x.err.bytes())
 }
 
+/// How much of stdin there is room for. What is typed waits here if it must, so that the escape keys always work; the rest waits outside.
+fn Session.takes(x: Session, w: Way) -> u64 {
+    if x.escape.is_some() { return TYPED - std.num.min(x.typed.len(), TYPED) }
+    if x.typed.len() > 0 { 0 } else { std.num.min(w.hops[w.last()].engine.room(x.ch), TYPED) }
+}
 /// Reads stdin once. False if the user ends the connection.
 fn Session.read_in(mut x: Session, mut w: Way) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
-    let i = w.last()
     // There was room when the wait began. New keys may have started since.
-    let room = w.hops[i].engine.room(x.ch)
-    if room == 0 { return true }
+    let most = x.takes(w)
+    if most == 0 { return true }
     let got = new_queue()
-    let .Some(n) = got.read_from(0, std.num.min(room, 65536)) else { return true }
-    if n <= 0 { x.reading = false; w.hops[i].engine.send_eof(x.ch)?; return true }
+    let .Some(n) = got.read_from(0, most) else { return true }
+    if n <= 0 { x.reading = false; x.ended = true }
     let at: u64 = 0
     while at < got.len() {
         match x.escapes.read(got.bytes(), mut at, mut x.typed.b) {
@@ -205,9 +219,11 @@ fn Session.read_in(mut x: Session, mut w: Way) -> bool needs { bssh.os.Os, crypt
 priv fn say_here(x: Session, text: str) needs { bssh.os.Os } {
     put(x.err_fd, "\r\n${std.text.replace(std.text.trim_end(text), "\n", "\r\n")}\r\n")
 }
+/// What was typed goes on, and after it the end.
 fn Session.pass_on(mut x: Session, mut w: Way) needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    if x.typed.len() == 0 { return }
     if x.closed { x.typed = new_queue(); return }
-    let n = w.hops[w.last()].engine.send(x.ch, x.typed.bytes())?
-    x.typed.drop(n)
+    if !x.running { return }
+    let i = w.last()
+    if x.typed.len() > 0 { let n = w.hops[i].engine.send(x.ch, x.typed.bytes())?; x.typed.drop(n) }
+    if x.ended && x.typed.len() == 0 { x.ended = false; w.hops[i].engine.send_eof(x.ch)? }
 }

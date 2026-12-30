@@ -664,6 +664,33 @@ def escape_keys():
     # Output without end keeps neither these keys nor Ctrl-C waiting.
     Terminal(home, "-p", plain, "127.0.0.1", "-t", "yes").expect("y").send("\r~.").end(255, 3)
     Terminal(home, "-p", plain, "127.0.0.1", "-t", "trap : INT; yes; exit 6").expect("y").send("\x03").end(6, 3)
+    # They work as soon as Ctrl-C does not, and what is typed waits.
+    home = new_home([nasty["mute"]])
+    is_raw = lambda t: not termios.tcgetattr(t.fd)[3] & termios.ISIG
+    t = Terminal(home, "-oPreferredAuthentications=password", "-p", nasty["mute"], "127.0.0.1").expect("password: ").send("right answer\r")
+    wait_for(lambda: is_raw(t), "a raw terminal")
+    t.send("\x03x\r~?").expect("terminate connection").send("\r~.").end(255, 3)
+    net = Net(int(plain), delay=0.15)
+    home = new_home([net.port, plain])
+    t = Terminal(home, "-p", net.port, "127.0.0.1", "-t", "echo go; read x; read y; echo $y$x; exit 3")
+    wait_for(lambda: is_raw(t), "a raw terminal")
+    equal(b"go" in t.out, False)
+    t.send("early\rbird\r").expect("go").expect("birdearly").end(3)
+    # A server that takes no more input does not keep them waiting either, and neither does a forwarded connection that is still open.
+    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty raw -echo; echo go; exec sleep 30").expect("go")
+    for _ in range(60):
+        t.send("x" * 1000)
+        time.sleep(0.002)
+    t.send("\r~.").end(255, 3)
+    echo, _ = raw_server(lambda c, n: copy_back(c))
+    port = free_port()
+    t = Terminal(home, "-p", plain, "-L", f"{port}:127.0.0.1:{echo}", "127.0.0.1", "-t", "echo go; read x").expect("go")
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        s.sendall(b"x")
+        equal(s.recv(1), b"x")
+        t.send("\r")
+        wait_for(lambda: not is_raw(t), "the terminal as it was")
+        t.send("\x03").end(255, 3)
     # Suspended, the terminal is the shell's again.
     t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "echo go; exec cat", shell='set -m; "$@"; echo stopped; fg; echo "=$?"').expect("go").send("\r~\x1a").expect("stopped")
     has(t.send("back\r").expect("back").send("\r~.").end(0), "=255")
@@ -1029,7 +1056,7 @@ try:
     password, long_password = dialog_server("password", "password=right answer"), dialog_server("long", f"password={LONG}")
     code = dialog_server("code", "password=right answer", "code=123456789012")
     second = dialog_server("second", "password=x", "code=123456789012", "second=yes")
-    nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "menu", "noshell", "nosession", "cut", "bye", "reuse", "quiet")}
+    nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "menu", "noshell", "nosession", "mute", "cut", "bye", "reuse", "quiet")}
 
     failed = 0
 
