@@ -210,14 +210,21 @@ priv fn state_of(host: Host, now: u64) -> (str, bool) {
 priv fn list(s: State, mut v: tui.View<Msg>, k: Look, framed: bool, now: u64, w: u16, h: u16) {
     let n = s.shown.len()
     let count = if n == 0 { "none" } else if s.lines.len() <= s.rows { "$n" } else { "${s.at + 1} of $n" }
-    if framed { frame(mut v, k, "hosts", "Hosts", count, false, k.edge, w, h) { mut v => list_lines(s, mut v, k, now) } } else {
+    if framed { frame(mut v, k, "hosts", "Hosts", count, false, k.edge, w, h) { mut v => list_lines(s, mut v, k, now, w.to_u64() - 4) } } else {
         let g = v.open_col_keyed("hosts", width: .fixed(w), height: .fixed(h), clip: true)
-        list_lines(s, mut v, k, now)
+        list_lines(s, mut v, k, now, w.to_u64())
         v.end(move g)
     }
 }
 
-priv fn list_lines(s: State, mut v: tui.View<Msg>, k: Look, now: u64) {
+/// Text from outside in exactly so many columns, with blanks that are written.
+priv fn to_width(text: str, wide: u64) -> str {
+    let fits = ui.tokens.fit(terminal.sanitize(text), wide, .Right)
+    "$fits${std.text.repeat(" ", wide.saturating_sub(fits.str_width()))}"
+}
+
+/// `wide`: the columns of a row.
+priv fn list_lines(s: State, mut v: tui.View<Msg>, k: Look, now: u64, wide: u64) {
     let live = s.mode == .List
     if s.shown.len() == 0 { empty(s, mut v, k); return }
     for i in s.top..std.num.min(s.top + s.rows, s.lines.len()) {
@@ -233,7 +240,13 @@ priv fn list_lines(s: State, mut v: tui.View<Msg>, k: Look, now: u64) {
                     v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
                         // The mark says which one is chosen, also where nothing can be shown in a colour.
                         v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: k.accent, background: ground)
-                        v.text_untrusted(host.name, width: .Fill, bold: turned, reverse: turned, foreground: if own { k.chosen_text } else { ui.tokens.PackedColor.default() }, background: ground)
+                        if turned {
+                            // Only what is written is turned, so the row is written to its end: an empty rest would stay as the ground is.
+                            let room = wide.saturating_sub(2 + (if state.len() > 0 { state.str_width() + 2 } else { 0 }))
+                            v.text(to_width(host.name, room), bold: true, reverse: true)
+                        } else {
+                            v.text_untrusted(host.name, width: .Fill, foreground: if own { k.chosen_text } else { ui.tokens.PackedColor.default() }, background: ground)
+                        }
                         if state.len() > 0 {
                             v.text(" $state ", reverse: turned, foreground: if look_at { k.amber } else { k.dim }, dim: k.faint && !look_at && !turned, background: ground)
                         }
@@ -579,11 +592,21 @@ priv fn sessions(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
             v.indexed(i) { mut v =>
                 v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
                     v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: k.accent, background: ground)
-                    v.text_untrusted(x.name, bold: turned, reverse: turned, foreground: ink, background: ground, width: .fixed(10))
-                    if w >= 72 { v.text_untrusted(x.started, reverse: turned, foreground: ink, background: ground, width: .fixed(18)) }
                     // In words, not by a colour alone: another client is in it, or it is free.
-                    v.text_untrusted(if x.used { "in use now" } else { "free, left ${x.last}" }, reverse: turned, foreground: if x.used { k.amber } else { ink }, background: ground, width: .Fill)
-                    if w >= 46 { v.text_untrusted(x.size, reverse: turned, foreground: ink, background: ground, width: .fixed(8)) }
+                    let state = if x.used { "in use now" } else { "free, left ${x.last}" }
+                    if turned {
+                        // As in the list: the row is written to its end, or only its letters would be turned.
+                        let rest = (w.to_u64() - 4).saturating_sub(12 + (if w >= 72 { 18 } else { 0 }) + (if w >= 46 { 8 } else { 0 }))
+                        v.text(to_width(x.name, 10), bold: true, reverse: true)
+                        if w >= 72 { v.text(to_width(x.started, 18), reverse: true) }
+                        v.text(to_width(state, rest), reverse: true, foreground: if x.used { k.amber } else { ink })
+                        if w >= 46 { v.text(to_width(x.size, 8), reverse: true) }
+                    } else {
+                        v.text_untrusted(x.name, foreground: ink, background: ground, width: .fixed(10))
+                        if w >= 72 { v.text_untrusted(x.started, foreground: ink, background: ground, width: .fixed(18)) }
+                        v.text_untrusted(state, foreground: if x.used { k.amber } else { ink }, background: ground, width: .Fill)
+                        if w >= 46 { v.text_untrusted(x.size, foreground: ink, background: ground, width: .fixed(8)) }
+                    }
                 }
                 v.on_click(.PickSession(i))
             }

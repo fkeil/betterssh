@@ -186,6 +186,14 @@ def cell(w, text, at=0):
     return w.screen.grid[row - 1][col - 1 + at]
 
 
+def turned(w, text):
+    """The row that begins with the text is inverted from there to the frame, not only where letters are."""
+    row, col = w.where(text)
+    cells = w.screen.grid[row - 1]
+    edge = next(i for i in range(col, w.screen.cols) if cells[i].ch in ("│", "|"))
+    return all("reverse" in cells[i].attrs for i in range(col - 1, edge - 1)) and edge - col > 20
+
+
 @case
 def colours():
     home = sample()
@@ -235,7 +243,7 @@ def colours():
     w.shot("list-256").quit()
     # 16 colours: the chosen line is inverted, and nothing depends on a grey that a scheme may not have.
     w = Window(home, env={"COLORTERM": "", "TERM": "xterm", **OTHER}).in_list().see("─ Network ─")
-    equal((all(isinstance(x, int) and x < 16 for x in inks(w)), "reverse" in cell(w, "► closed" if WINDOWS else "▸ closed", 2).attrs, 8 in inks(w)), (True, True, False), f"16 colours: {inks(w)}")
+    equal((all(isinstance(x, int) and x < 16 for x in inks(w)), turned(w, "► closed" if WINDOWS else "▸ closed"), 8 in inks(w)), (True, True, False), f"16 colours: {inks(w)}")
     if WINDOWS:
         # Not Windows Terminal: its font may have no round corners, and no small triangle.
         w.see("┌─ Network ─", "► closed", "● bssh").whole()
@@ -244,7 +252,7 @@ def colours():
     w = Window(home, env={"NO_COLOR": "1"}).in_list().see("╭─ Network ─")
     w.pick("closed", "closed").key("\x14").see("Reachable  no", "refused").shot("no-colour")
     painted = [s for s in re.findall(rb"\x1b\[([0-9;]*)m", w.out) if any(p and (30 <= int(p) <= 49 or 90 <= int(p) <= 107) for p in s.split(b";"))]
-    equal((painted, "reverse" in cell(w, "▸ closed", 2).attrs), ([], True), "colours with NO_COLOR")
+    equal((painted, turned(w, "▸ closed")), ([], True), "colours with NO_COLOR")
     w.quit()
     if not WINDOWS:
         # A terminal that is not known to show more than ASCII gets frames of + - |.
@@ -460,6 +468,10 @@ def a_session_is_left_running_and_found_again():
     w.resize(20, 60).see("╭─ Sessions on box ─", "free, left", "Enter Go in").whole().shot("sessions").resize(36, 120).see("STARTED", "╭─ Hosts ─")
     row = w.screen.find(f"▸ {name}")
     equal(row is not None, True, "the free session is the chosen one")
+    # With 16 colours the chosen one is inverted, and the whole row is.
+    v = Window(home, env={"COLORTERM": "", "TERM": "xterm", **OTHER}).in_list().see("session left").key("\x13").see("─ Sessions on box ─", "free, left")
+    equal(turned(v, f"{'►' if WINDOWS else '▸'} {name}"), True, "the chosen session with 16 colours")
+    v.shot("sessions-16").key(ESC).gone("─ Sessions on box ─").quit()
     # One that another client is in: bssh asks before it takes it over, as `bssh attach` does.
     w.key(UP if w.screen.find("in use now")[0] < row[0] else DOWN).see("Another client is in this one.").key("\r").in_session().see("Take it over?").key("no\r")
     w.see("press Enter for the host list.").key("\r").in_list().see("box: bssh ended with an error (255).")
