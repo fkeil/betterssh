@@ -4,7 +4,7 @@
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
 | Windows x64 | `windows-x64` | v1 | v1 | The client works, tested in the VM. No server yet |
-| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. The first test programs ran on a real laptop; the client itself has not yet |
+| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop; a login from there is still to be tried |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
 
 ## The client on Windows
@@ -34,12 +34,15 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 | What | How |
 | --- | --- |
 | Unit tests | `windows/test.ps1` in the VM |
-| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py` or `native.py` |
+| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py` or `attach.py` |
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
 
 `run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of
 `against_openssh.py` and `native.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
 shell, the exact text of a screen that the console paints again, `LD_PRELOAD`.
+
+A large paste is slow there, and not because of bssh: the console of the VM gives a program about 7 KB per second, also one that only counts
+the keys. `attach.py` skips one case on Windows for that reason.
 
 Microsoft's `ssh-keygen` and `ssh-add` 10.4 hang without a visible console, even for `ssh-keygen -?`. Microsoft's `ssh` and
 our program do not. The test that starts `ssh-keygen` is skipped on Windows for this reason.
@@ -57,7 +60,9 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
 - **First run, 2026-12-30**, on a real laptop, with `windows/try.cmd`: both test programs ended with 0. So these work on a
   real Arm computer: Blood's code, the C shims, the static OpenSSL 3.5.10 (records, hashes, key exchange, keys and host files), the
   ConPTY, and a thread that owns it and wakes the socket loop.
-- **Next:** unpack `bssh-windows-arm64.zip` there, start `check.cmd`, send back `bssh-check.txt`, then log in to a server.
+- **The client, 2026-12-30**, on the same laptop (Windows build 28000): every line of `check.cmd` is ok, built from `77c207d`. That includes the
+  locked memory, the clock that counts sleep, the check of key files, the console, and `bssh.exe` itself against a server in the check. No agent
+  ran there. **Next:** a login to a real server.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on

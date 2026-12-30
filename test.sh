@@ -60,11 +60,14 @@ for_older() { # PROGRAM: it needs nothing newer than glibc 2.34, so it starts on
 client() { # against sshd, against a small server with bssh's own protocol, and `-G` against that of `ssh`
     blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver &&
         blood build ssh2drive.main --release -o out/ssh2drive || return 1
+    # Under names of their own: the job `server` builds these meanwhile.
+    blood build server.main --dev -o out/server-for-client && blood build nativedrive.main --dev -o out/drive-for-client || return 1
     local all=() bad=0 p
     for_older out/bssh || bad=1
     export BUILT=yes
     client/against_openssh.py & all+=($!)
     client/native.py & all+=($!)
+    client/attach.py & all+=($!)
     client/compare_config.py out/bssh & all+=($!)
     for p in "${all[@]}"; do wait "$p" || bad=1; done
     [ "$bad" = 0 ] && echo "the client: all good"

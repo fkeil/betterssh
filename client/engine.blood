@@ -55,10 +55,27 @@ enum Event {
     Resumed,
     /// A new connection met a server with another key.
     OtherHost,
-    /// The server does not have the session any more. A new login would be needed.
-    SessionLost { maybe_started: bool },
-    /// The session goes on without this client.
-    Detached,
+    /// The server does not have the session any more, or not for this client. A new login would be needed. `untouched`: it had not come to
+    /// what [[Engine.attach]] asked for.
+    SessionLost { maybe_started: bool, untouched: bool },
+    /// The answer to [[Engine.list_sessions]], the newest first.
+    Sessions(Vec<bssh.plan.Visit>),
+    /// This client has the session it asked for, with these terminals. Each begins with its history.
+    Attached(Vec<Shared>),
+    /// The reason is one of protocol.md 8.8.1.
+    AttachRefused(u8),
+    /// What became of the session after [[Engine.detach]].
+    Left(Fate),
+}
+/// A terminal that was there before this client. `term` can be printed.
+struct Shared { ch: u32, term: str, history: u32 }
+@derive(Copy, Eq, Show)
+enum Fate {
+    /// It goes on.
+    Kept,
+    Ended,
+    /// The connection was lost before the server said so.
+    Unknown,
 }
 struct Dialog { name: str, instruction: str, prompts: Vec<Prompt> }
 struct Prompt { text: str, echo: bool }
@@ -225,7 +242,14 @@ fn Engine.close_channel(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bss
 }
 /// For how many seconds the server keeps a session that nobody is in. 0: not at all.
 fn Engine.keeps(e: Engine) -> u32 { if e.is_native() { e.native[0].client.grant().resume_timeout } else { 0 } }
-/// The session goes on without this client: [[Event.Detached]]. False if that cannot be said now, because there is no connection.
+/// What the user's sessions are: [[Event.Sessions]].
+fn Engine.list_sessions(mut e: Engine) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } { e.native[0].list_sessions()? }
+/// Asks for a session, before there is one here: [[Event.Attached]], [[Event.AttachRefused]] or [[Event.SessionLost]]. `force`: somebody else
+/// may be in it.
+fn Engine.attach(mut e: Engine, handle: [u8], force: bool, size: ssh2.Size) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } { e.native[0].attach(handle, force, size)? }
+/// The server's name for this session, or nothing.
+fn Engine.handle(e: Engine) -> [u8] from { e } { if e.is_native() { e.native[0].handle.view_of() } else { "" } }
+/// The session goes on without this client: [[Event.Left]]. False if that cannot be said now, because there is no connection.
 fn Engine.detach(mut e: Engine) -> bool needs { bssh.os.Os, crypto.Sys } { e.is_native() && e.native[0].detach() }
 fn Engine.goodbye(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].goodbye() } else { e.ordinary[0].goodbye() } }
 

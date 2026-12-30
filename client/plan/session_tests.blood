@@ -10,6 +10,7 @@ priv fn started(words: str, config: str) -> str fails { Wrong } {
         .Command(b) => "command ${std.text.from_utf8_lossy(b)}",
         .Subsystem(n) => "subsystem $n",
         .Through { host, port } => "$host $port",
+        .Attached { .. } => "",
     }
     let with = [match wants_terminal(s, p, at) { (true, _) => "yes", (_, true) => "missing", _ => "no" } for at in [true, false]]
     "$what, ${with[0]}, ${with[1]}"

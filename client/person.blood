@@ -25,6 +25,8 @@ struct Person {
     /// Whether to say that the server does not answer, and the seconds that are there now.
     tells: bool
     told: Option<u64>
+    /// The command that leads to the session again.
+    back: str = ""
 }
 
 /// A pause that nobody notices is not worth a word.
@@ -48,7 +50,7 @@ fn Person.serve(p: Person, k: bssh.plan.Press) needs { bssh.os.Os } {
         .Help => p.say(bssh.plan.escape_help(p.escape ?? 0, p.escapes.detaches)),
         .Missing(c) => p.say(bssh.plan.escape_missing(p.escape ?? 0, c)),
         .Detach => p.say("[not before there is a connection again]"),
-        .Disconnect => p.say("${p.host} cannot be told that this is the end. The session there goes on until the server gives it up."),
+        .Disconnect => p.say("${p.host} cannot be told that this is the end. The session there goes on until the server gives it up. To come back to it: ${p.back}"),
     }
 }
 /// How much of stdin to read now. At a terminal it never stops, so that the escape keys always work.

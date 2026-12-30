@@ -57,9 +57,12 @@ priv fn shown_key(c: u8) -> str { if c < ' ' { "^${std.text.from_utf8_lossy([c +
 /// Before the first time: there may be more to lose than it seems. `seconds`: how long the server keeps a session that nobody is in.
 pub fn detach_warning(host: str, key: u8, seconds: u32, forwards: u64) -> str {
     let more = match forwards { 0 => "", 1 => " The forwarded connection ends.", n => " The $n forwarded connections end." }
-    "[${shown_key(key)}d leaves the session on $host running without bssh, for up to ${duration(seconds)}.$more This version of bssh cannot come back to it. To do it, press ${shown_key(key)}d again.]"
+    "[${shown_key(key)}d leaves the session on $host running without bssh, for up to ${duration(seconds)}.$more bssh attach brings you back to it. To do it, press ${shown_key(key)}d again.]"
 }
-pub fn detached_line(host: str, seconds: u32) -> str { "Detached. The session on $host goes on without bssh, for up to ${duration(seconds)}." }
+/// The program may never read what was typed.
+pub fn detach_waits(key: u8) -> str { "[detaches as soon as the program has read what you typed. To leave without that, press ${shown_key(key)}d again.]" }
+/// `back`: the command that leads to the session again.
+pub fn detached_line(host: str, seconds: u32, back: str) -> str { "Detached. The session on $host goes on without bssh, for up to ${duration(seconds)}. To come back to it:\n$back" }
 priv fn duration(seconds: u32) -> str {
     let (n, unit): (u32, str) = if seconds >= 172800 { (seconds / 86400, "days") } else if seconds >= 7200 { (seconds / 3600, "hours") } else if seconds >= 120 { (seconds / 60, "minutes") } else { (seconds, "seconds") }
     "$n $unit"
