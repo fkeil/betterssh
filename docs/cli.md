@@ -229,6 +229,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
 | Accounts never to ask about (section 11) | `%APPDATA%\bssh\no_key_offer` |
+| The hosts of the list (section 12) | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
 | `TERM` | `xterm-256color`, unless the variable is set |
@@ -424,8 +425,8 @@ ask for sessions.
 **Connecting.** The list leaves the terminal as it found it (the usual screen, no mouse, the cursor, the settings) and starts `bssh` for the
 host as a program of its own: options first, then `--`, then the name. What hosts.toml states goes as `-o HostName=`, `-p`, `-l` and `-J`, so it
 wins over ssh_config, which fills in the rest. The session is the one of `bssh host`, with its questions and its `~` keys. When it ends, the
-list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. If the list is
-killed, the terminal is put back; only `kill -9` cannot be caught.
+list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. Ctrl-C at a
+question of the client ends the client and not the list. If the list is killed, the terminal is put back; only `kill -9` cannot be caught.
 
 **Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line: Enter `~` `d`
 leaves a session running, Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session, Ctrl+S shows the sessions there. A session that is started from the list says one line before the shell appears:
@@ -436,6 +437,14 @@ SESSION`, which asks before it takes a session over that another client is in.
 
 The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
 reads it.
+
+**On Windows.** The list is the same in Windows Terminal. In another console it has square corners and 16 colours, unless `COLORTERM`
+or `TERM` say more. If the colour scheme is a light one and the list does not see that by itself, `BSSH_THEME=light` says it. The session
+runs in the same window, as a `bssh.exe` of its own that the list starts from where it was started itself, also as `.\bssh`. Ctrl-C at a
+question of that client ends the client, and the list comes back; Ctrl-Break and a closed window end both. After a client that was killed
+the list puts the console back as it was. If the list itself is killed, nothing can: the window keeps the list's screen, and a new tab is the
+way out. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
+can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
 
 **Not there yet.** A status line while a session is connected, a side panel, and `Ctrl+]` as the key for both.
 
