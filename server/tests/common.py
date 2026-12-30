@@ -8,6 +8,10 @@ OPTIONS = ["-F", "none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
 ME = pwd.getpwuid(os.getuid()).pw_name
 
 REAL_HOME = os.path.expanduser("~")
+if os.getuid() != 0:
+    # For bssh as the client, which would otherwise keep its list of native servers in the real home.
+    os.environ["BSSH_TEST_HOME"] = tempfile.mkdtemp(prefix="bssh-test.")
+    atexit.register(shutil.rmtree, os.environ["BSSH_TEST_HOME"], True)
 
 
 def private():
@@ -15,7 +19,7 @@ def private():
     seen = {}
     if os.getuid() == 0:
         return seen
-    for name in (".bash_history", ".ssh", ".ssh/known_hosts", ".ssh/authorized_keys", ".profile", ".bashrc"):
+    for name in (".bash_history", ".ssh", ".ssh/known_hosts", ".ssh/authorized_keys", ".profile", ".bashrc", ".cache/bssh", ".cache/bssh/native_hosts"):
         try:
             st = os.stat(os.path.join(REAL_HOME, name))
             seen[name] = (st.st_size, st.st_mtime_ns)
