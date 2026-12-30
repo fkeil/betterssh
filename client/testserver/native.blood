@@ -335,6 +335,9 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
     let body = v.lives[k].s.body().to_vec()
     let .Some((ch, m)) = native.ChannelMsg.decode(.Client, body) else { return }
     let at = v.lives[k].tasks.find_index({ t => t.ch == ch })
+    // One that both sides have closed does not count, though it is still in the list.
+    let open: u64 = 0
+    for t in v.lives[k].tasks { if !t.left || !t.said_close { open += 1 } }
     match m {
         .OpenSession { window, mode, command, pty, env } => {
             if v.misbehave(k, ch, now) { return }
@@ -350,7 +353,7 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
             t.fds = fds
             v.lives[k].tasks.push(move t)
         }
-        .OpenTcp { .. } if v.lives[k].tasks.len() >= v.setup.channels => { let _ = v.lives[k].s.send(ch, .OpenFail { reason: 4, text: "" }) }
+        .OpenTcp { .. } if open >= v.setup.channels => { let _ = v.lives[k].s.send(ch, .OpenFail { reason: 4, text: "" }) }
         .OpenTcp { window, port, .. } => {
             let fd = ssh2drive.os.Os.connect(port.to_u32())
             v.lives[k].tasks.push(Task { ch, fds: [fd, if fd < 0 { -1 } else { ssh2drive.os.Os.dup(fd) }, -1], refused: fd < 0, input: std.bytes.Bytes.new(), credit: window.to_u64() })
