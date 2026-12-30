@@ -19,14 +19,20 @@ priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'
 fn Xml.next(mut x: Xml, b: [u8]) -> Event fails { vault.base.Error } {
     // An element like <Value/> ends where it began.
     if x.closes { x.closes = false; x.text = Span {}; x.open.truncate(x.open.len() - 1); return .Close }
-    let from = x.at
-    while x.at < b.len() && b[x.at] != '<' { x.at += 1 }
-    x.text = Span { from, to: x.at }
-    if x.at == b.len() {
-        if x.open.len() > 0 || !x.text.of(b).all({ c => is_blank(c) }) { fail no_xml(x.at) }
-        return .End
+    // Once more for each line in front that says the version and the encoding. A file can have any number of them, so this must not call itself.
+    while true {
+        let from = x.at
+        while x.at < b.len() && b[x.at] != '<' { x.at += 1 }
+        x.text = Span { from, to: x.at }
+        if x.at == b.len() {
+            if x.open.len() > 0 || !x.text.of(b).all({ c => is_blank(c) }) { fail no_xml(x.at) }
+            return .End
+        }
+        x.at += 1
+        if x.at == b.len() || b[x.at] != '?' || x.open.len() > 0 { break }
+        while x.at < b.len() && b[x.at] != '>' { x.at += 1 }
+        x.expect(b, '>')?
     }
-    x.at += 1
     if x.at < b.len() && b[x.at] == '/' {
         x.at += 1
         x.name = x.read_name(b)?
@@ -35,12 +41,6 @@ fn Xml.next(mut x: Xml, b: [u8]) -> Event fails { vault.base.Error } {
         let .Ok(opened) = try x.open.pop() else { fail no_xml(x.at) }
         if !std.bytes.eq(opened.of(b), x.name.of(b)) { fail no_xml(x.at) }
         return .Close
-    }
-    if x.at < b.len() && b[x.at] == '?' && x.open.len() == 0 {
-        // The line at the beginning, which says the version and the encoding.
-        while x.at < b.len() && b[x.at] != '>' { x.at += 1 }
-        x.expect(b, '>')?
-        return x.next(b)?
     }
     x.name = x.read_name(b)?
     if x.open.len() == DEEPEST { fail no_xml(x.at) }

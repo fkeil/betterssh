@@ -82,7 +82,9 @@ def is_noted(home, what, id, prints=None):
 def a_keepass_file():
     home, key = new_home(key=None), new_key("one", "secret words")
     f = keepass(home, register=False, kdf=kdbx.ARGON2ID, entries=lambda x: x.entry(1, "web \x1b[31m", "deploy", "secret words", "ssh://web1:2222", files=[("id_ed25519", key.read_bytes())])
-        + x.entry(2, "db", "admin", DB, "ssh://db1", more=[("KP2A_URL", "ssh://db2")]) + x.entry(3, "shop", "me", DB, "https://shop.example.com") + x.entry(4, "nobody", "", DB, "ssh://web4"))
+        + x.entry(2, "db", "admin", DB, "ssh://db1", more=[("KP2A_URL", "ssh://db2")]) + x.entry(3, "shop", "me", DB, "https://shop.example.com") + x.entry(4, "nobody", "", DB, "ssh://web4")
+        # These turn the direction of writing around, and begin a command for some terminals.
+        + x.entry(5, "odd \u202e", "ab\u202ec\x9b31md", DB, "ssh://web5") + x.entry(6, "odd too", "", DB, "ssh://ab%e2%80%aec%c2%9b31md@web6"))
     before = f.read_bytes()
     t = vault(home, "add").expect("The number: ").send("3\r").expect("A short name for it: ").send("mine\r").expect("with its whole path: ").send("mine.kdbx\r").expect("The file: ")
     t.send(f"{there(dir)}/nothing.kdbx\r").expect("is not there").expect("The file: ").send(f"{there(f)}\r")
@@ -96,7 +98,7 @@ def a_keepass_file():
     has(vault(home, "save", "password", "--target", "a@b").end(1), "")
     has(vault(home, "favourite", "mine").end(1), "KeePass")
     # What is in it for logins.
-    t = open_file(vault(home, "link", "mine")).expect("nobody: The entry does not say for which user it is.").expect("1  web ?[31m  (SSH key for deploy@web1:2222)").expect("2  db  (password for admin@db1:22, admin@db2:22)")
+    t = open_file(vault(home, "link", "mine")).expect("nobody: The entry does not say for which user it is.").expect("odd ?: ").expect("odd too: ").expect("1  web ?[31m  (SSH key for deploy@web1:2222)").expect("2  db  (password for admin@db1:22, admin@db2:22)")
     t.expect("Which ones should bssh use?").expect(": ").send("3\r").expect("Please type numbers from 1 to 2").expect(": ").send("2 1\r")
     text = t.expect("bssh uses it for admin@db1:22 from now on. Before it sends it for the first time").expect("bssh uses it for deploy@web1:2222 from now on.").end(0)
     clean(text)
@@ -131,6 +133,34 @@ def logins_with_keepass():
     at_work(with_password(open_file(login(home, simple), password="x").expect("does not open this KeePass file").expect(": ").send("\r").expect("goes on without the saved password")))
     f.unlink()
     at_work(with_password(login(home, simple).expect("goes on without the saved password").expect("is not there")))
+
+
+@case
+def a_keepass_file_that_wants_a_lot():
+    """Whoever writes a file chooses what each try of its password costs, and needs no password for that."""
+    home = new_home(key=None)
+    keepass(home, kdf=kdbx.ARGON2ID, rounds=1, kib=513 * 1024, lanes=1)
+    lot = "mine.kdbx asks for 513 MiB of memory and a second or two of work for its password."
+    has(open_file(vault(home, "test", "mine")).expect(lot).expect("Go on? Ctrl+C stops it at any time. (yes/no): ").send("no\r").end(1), "was not opened")
+    # Once is enough, also if the password is wrong the first time.
+    t = open_file(vault(home, "test", "mine"), password="x").expect(lot).expect("(yes/no): ").send("yes\r").expect("does not open this KeePass file", 60)
+    begun = t.at
+    open_file(t).expect("mine: ", 60).end(0)
+    equal(b"asks for" in t.out[begun:], False)
+    # 32 GiB of work, which takes most of a minute, or minutes.
+    numbers = struct.pack("<Q", 1 << 30), struct.pack("<Q", 32), struct.pack("<I", 1), struct.pack("<I", 0x13)
+    keepass(home, "long", kdf=kdbx.ARGON2D, settings_of=kdbx.item(0x42, "S", kdbx.SALT) + b"".join(kdbx.item(5 if len(v) == 8 else 4, k, v) for k, v in zip("MIPV", numbers)))
+    port, _ = native()
+    (home / ".ssh/known_hosts").write_text(line_for(port))
+    put_in(home, "hosts.toml", f'version = 1\n\n[host."long"]\naddress = "{HOST}"\nport = {port}\nuser = "{me}"\nauth = "key"\ncredential = "kdbx://long/uuid/{"01" * 16}"\n')
+    # Beside the connection to a server, too.
+    for start in (lambda: vault(home, "test", "long"), lambda: login(home, port)):
+        t = open_file(start(), "long").expect("asks for 1024 MiB of memory and some 38 seconds of work").expect("(yes/no): ").send("yes\r").expect("This takes a moment.")
+        begun = time.time()
+        t.send("\x03").end()
+        equal((time.time() - begun < 5, t.p.returncode == 0), (True, False))
+    # The login goes on without it.
+    at_work(with_password(open_file(login(home, port), "long").expect("(yes/no): ").send("no\r").expect("was not opened")))
 
 
 def with_key(key):
@@ -335,6 +365,59 @@ def a_password_that_was_saved_by_hand():
 
 
 @case
+def a_vault_that_puts_a_text_into_another_place():
+    """The server of a Vaultwarden cannot read the texts of an item, and can still exchange them."""
+    s, (port, _) = vaultwarden(), native()
+    home = register(new_home([port], key=None), lab=s)
+    at_work(unlock(with_password(login(home, port)).expect(KEEP).send("yes\r"), s, "lab"))
+    id = next(iter(s.items))
+    good = json.dumps(s.items[id])
+
+    def told(change, *want):
+        s.items[id] = json.loads(good)
+        change(s.items[id]["login"], s.items[id])
+        text = unpainted(at_work(with_password(unlock(login(home, port, "-vvv"), s, "lab").expect("goes on without the saved password").expect("It was not sent"))))
+        has(text, *want)
+        clean(text)
+        equal([x for x in SECRETS if x in text], [])
+    nobody = "it is for no login, and not for ssh://"
+    # Its password as the address: nobody gets to see that.
+    told(lambda l, i: l["uris"][0].update(uri=l["password"]), nobody, "One address there does not count, because the right checksum is missing", "bssh vault save password")
+    told(lambda l, i: l["uris"][0].update(uri=l["password"], uriChecksum=l["password"]), nobody)
+    told(lambda l, i: i.update(fields=[{"type": 0, "name": l["username"], "value": l["password"]}], name=l["password"], notes=l["password"], login={**l, "uris": []}), nobody)
+    # An item of an old client has an address without a checksum.
+    told(lambda l, i: l["uris"][0].pop("uriChecksum"), nobody, "Open the item in a Bitwarden client of today and save it there, or save the password again")
+    # A key that is for this login, too, in the shape of its password, under the number of the password.
+    login_ = f"{me}@{HOST}:{port}"
+    unlock(vault(home, "keygen", "shared", "--to", "lab", "--target", f"{me}@other.example:22", "--target", login_), s, "lab").expect("from now on").end(0)
+    key, = (i for i in s.items.values() if i["type"] == 5)
+    del s.items[key["id"]]
+    SECRETS.append(s.opened(key)["sshKey"]["privateKey"].split("\n")[2])
+    put(home, "hosts.toml", settings(home, "hosts.toml").replace(f"vaultwarden://lab/{key['id']}", f"vaultwarden://lab/{id}").replace('auth = "key"', 'auth = "password"').replace("password_fallback", "# password_fallback"))
+    has(settings(home, "hosts.toml"), f'credential = "vaultwarden://lab/{id}"')
+    for sum in (None, key["sshKey"]["keyFingerprint"], key["fields"][1]["value"]):
+        shape = {**key, "id": id, "type": 1, "sshKey": None, "login": {"username": None, "password": key["sshKey"]["privateKey"], "totp": None, "uris": [{"uri": f["value"], "uriChecksum": sum, "match": None} for f in key["fields"]]}}
+        told(lambda l, i: (i.clear(), i.update(shape)), nobody, "2 addresses there do not count")
+
+
+@case
+def a_private_key_is_no_password():
+    """Not from a vault, whatever it says that it is, and not into one."""
+    s, (port, _) = infisical(), native()
+    home, key = register(new_home([port], key=None), lab=s), new_key("nopw").read_text()
+    login_ = ["--to", "lab", "--target", f"{me}@{HOST}:{port}", "--name", "x"]
+    for text in (key, "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: aes256-cbc\n"):
+        text = piped(home, text, "save", "password", *login_, "--stdin").end(1)
+        has(text, "This is a private key, and not the password of a login. For a key there is: bssh vault save key FILE")
+    equal(kept(s), [])
+    unlock(vault(home, "save", "password", *login_).expect("The password: ").send(f"{PASSWORD}\r").expect("again: ").send(f"{PASSWORD}\r"), s, "lab").expect("from now on").end(0)
+    for bad, what in ((key, "a private key"), (f"{PASSWORD}\n{DB}", "a text of more than one line")):
+        next(iter(s.secrets.values())).update(value=bad)
+        text = at_work(with_password(unlock(login(home, port).expect(SENT).send("yes\r"), s, "lab").expect(f'What the vault "lab" has as the password is {what}. It was not sent')))
+        equal([x for x in (*SECRETS, key.split("\n")[2]) if x in text], [])
+
+
+@case
 def a_password_goes_to_no_other_server():
     s, (port, _), (other, log) = infisical(), native(), native()
     home = register(new_home([port, other], key=None), lab=s)
@@ -432,17 +515,20 @@ def a_key_after_the_password():
 
 @case
 def no_password_stays_in_memory():
+    """While the session runs, the one that was typed and saved, and then the one that came out of the vault. Each kind of vault reads its answers
+    with other functions, which leave other things behind. (A build for tests leaves more than one for users.)"""
     if WINDOWS:
         return
-    s, long, find = vaultwarden(), native_with(PASSWORD * 3), {"typed": PASSWORD.encode() * 3}
-    home = register(new_home([long], key=None), lab=s)
-    for first in (True, False):
-        t = Terminal(home, "-p", long, HOST, env=searching(home))
-        if first:
-            t.expect("assword: ").send(f"{PASSWORD * 3}\r").expect(KEEP).send("yes\r")
-        unlock(t, s, "lab").expect("$ ").send(f"echo i''n; cat # {CONTROL}\r").expect("in\r\n")
-        equal(search(t, home, find), {"control"}, f"first: {first}")
-        t.send("\x03").expect("$ ").send("exit 0\r").end(0)
+    for make in (vaultwarden, infisical):
+        s, long, find = make(), native_with(PASSWORD * 3), {"password": PASSWORD.encode() * 3}
+        home = register(new_home([long], key=None), lab=s)
+        for typed in (True, False):
+            t = Terminal(home, "-p", long, HOST, env=searching(home))
+            if typed:
+                t.expect("assword: ").send(f"{PASSWORD * 3}\r").expect(KEEP).send("yes\r")
+            unlock(t, s, "lab").expect("$ ").send(f"echo i''n; cat # {CONTROL}\r").expect("in\r\n")
+            equal(search(t, home, find), {"control"}, f"{make.__name__}, typed: {typed}")
+            t.send("\x03").expect("$ ").send("exit 0\r").end(0)
 
 
 def native_with(password):

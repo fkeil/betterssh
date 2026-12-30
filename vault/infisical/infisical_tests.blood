@@ -39,7 +39,7 @@ priv fn act(mut s: Script, mut v: Vault, d: Do) -> str needs { crypto.Sys } fail
             std.text.join(["${x.id.text()} for ${std.text.join(x.targets, ", ")}" for x in seen], "; ")
         }
         .Create(name, value) => {
-            let n = vault.base.NewItem { what: .Password, secret: value, targets: [vault.base.Target.parse("anna@web1")?, vault.base.Target.parse("anna@[::1]:23")?] }
+            let n = vault.base.NewItem { what: .ApiKey, secret: value, targets: [vault.base.Target.parse("anna@web1")?, vault.base.Target.parse("anna@[::1]:23")?] }
             let id = v.create(name, n, { a, t, b => answer(mut s, a, t, b) })?
             id.text()
         }

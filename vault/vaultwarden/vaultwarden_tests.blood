@@ -38,7 +38,7 @@ priv fn act(mut s: Script, v: Vault, d: Do) -> str needs { crypto.Sys } fails { 
         .Look => v.probe({ a, t, b => answer(mut s, a, t, b) })?,
         .Read(what, id) => {
             let f = v.read(vault.base.ResourceId.parse(id)?, what, { a, t, b => answer(mut s, a, t, b) })?
-            let text = "${std.text.from_utf8_lossy(f.secret.bytes())}|${f.public}|${std.text.join(f.targets, ",")}"
+            let text = "${std.text.from_utf8_lossy(f.secret.bytes())}|${f.public}|${std.text.join(f.targets, ",")}${if f.unsure > 0 { " and ${f.unsure}" } else { "" }}"
             f.close()
             text
         }
@@ -47,7 +47,7 @@ priv fn act(mut s: Script, v: Vault, d: Do) -> str needs { crypto.Sys } fails { 
             std.text.join(["${x.id.text()} for ${std.text.join(x.targets, ",")}" for x in seen], ";")
         }
         .Save(what) => {
-            let n = vault.base.NewItem { what, secret: "geheim\n", public: "ssh-ed25519 AAAA", fingerprint: "SHA256:x", targets: [vault.base.Target.parse("anna@web1")?, vault.base.Target.parse("bob@web2")?] }
+            let n = vault.base.NewItem { what, secret: if what == .Key { "geheim\n" } else { "geheim" }, public: "ssh-ed25519 AAAA", fingerprint: "SHA256:x", targets: [vault.base.Target.parse("anna@web1")?, vault.base.Target.parse("bob@web2")?] }
             let id = v.create("a name", n, { a, t, b => answer(mut s, a, t, b) })?
             id.text()
         }
@@ -55,15 +55,25 @@ priv fn act(mut s: Script, v: Vault, d: Do) -> str needs { crypto.Sys } fails { 
     }
 }
 priv fn sealed(t: str) -> str needs { crypto.Sys } fails { vault.base.Error } { "\"${seal_text(t, user_key())?}\"" }
-/// An SSH key as a client writes it, with an address of a login.
-priv fn key_item() -> str needs { crypto.Sys } fails { vault.base.Error } {
-    let top = "{\"object\":\"cipherDetails\",\"id\":\"$ITEM\",\"type\":5,\"organizationId\":null,\"key\":null,\"deletedDate\":null,\"name\":${sealed("my key")?},\"notes\":null,"
-    let fields = "\"fields\":[{\"type\":0,\"name\":${sealed("bssh.target")?},\"value\":${sealed("ssh://a@b:22")?}},{\"type\":1,\"name\":${sealed("pin")?},\"value\":${sealed("1234")?}}],\"login\":null,"
-    "$top$fields\"sshKey\":{\"privateKey\":${sealed("PRIVATE\n")?},\"publicKey\":${sealed("ssh-ed25519 AAAA")?},\"keyFingerprint\":${sealed("SHA256:x")?}}}"
+priv const PUBLIC: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKGM1SqDC7dQM3oRGeow5fuxl4PCImFogJcL8eKv4I5c"
+// printf ssh://anna@web1:22 | openssl dgst -sha256 -binary | base64
+priv const SUM: str = "VRvyDOaUBIIl0g7XfgWV2zYn/LU5+ztwziiGOw1HIo0="
+/// The texts in an SSH key as a client writes it, with an address of a login: its name, notes, a field and its value, another field and its value,
+/// the private key, the public one, and the fingerprint.
+priv fn key_texts() -> Vec<str> { ["my key", "my notes", "bssh.target", "ssh://a@b:22", "pin", "1234", "PRIVATE\n", "$PUBLIC anna@home", "SHA256:x"] }
+priv fn key_with(t: Vec<str>) -> str {
+    let top = "{\"object\":\"cipherDetails\",\"id\":\"$ITEM\",\"type\":5,\"organizationId\":null,\"key\":null,\"deletedDate\":null,\"name\":${t[0]},\"notes\":${t[1]},"
+    let fields = "\"fields\":[{\"type\":0,\"name\":${t[2]},\"value\":${t[3]}},{\"type\":1,\"name\":${t[4]},\"value\":${t[5]}}],\"login\":null,"
+    "$top$fields\"sshKey\":{\"privateKey\":${t[6]},\"publicKey\":${t[7]},\"keyFingerprint\":${t[8]}}}"
 }
-priv fn login_item() -> str needs { crypto.Sys } fails { vault.base.Error } {
-    "{\"id\":\"$ITEM\",\"type\":1,\"name\":${sealed("a login")?},\"fields\":null,\"login\":{\"username\":${sealed("anna")?},\"password\":${sealed("geheim")?},\"uris\":[{\"uri\":${sealed("ssh://anna@web1:22")?},\"match\":null}]}}"
+priv fn key_item() -> str needs { crypto.Sys } fails { vault.base.Error } { key_with(all_sealed(key_texts())?) }
+/// The same for a login: its name, notes, a field and its value, the user, the password, an address, and its checksum.
+priv fn login_texts() -> Vec<str> { ["a login", "my notes", "bssh.target", "a value", "anna", "geheim", "ssh://anna@web1:22", SUM.clone()] }
+priv fn login_with(t: Vec<str>) -> str {
+    "{\"id\":\"$ITEM\",\"type\":1,\"name\":${t[0]},\"notes\":${t[1]},\"fields\":[{\"type\":0,\"name\":${t[2]},\"value\":${t[3]}}],\"login\":{\"username\":${t[4]},\"password\":${t[5]},\"uris\":[{\"uri\":${t[6]},\"uriChecksum\":${t[7]},\"match\":null}]}}"
 }
+priv fn login_item() -> str needs { crypto.Sys } fails { vault.base.Error } { login_with(all_sealed(login_texts())?) }
+priv fn all_sealed(t: Vec<str>) -> Vec<str> needs { crypto.Sys } fails { vault.base.Error } { [sealed(x)? for x in t] }
 priv const AT: str = "vaultwarden://home/0b7c1f3e-0000-4000-8000-0000000000aa"
 
 test "the master password opens the account" {
@@ -117,7 +127,7 @@ test "a login that does not work" {
 test "items are read" {
     provide { crypto.Sys } {
         let good = login_answer(false)?
-        for (item, what, want) in [(key_item()?, vault.base.What.Key, "PRIVATE\n|ssh-ed25519 AAAA|ssh://a@b:22"), (login_item()?, vault.base.What.Password, "geheim||ssh://anna@web1:22"), (login_item()?, vault.base.What.Key, "Why.WrongItemType: The item is no SSH key"),
+        for (item, what, want) in [(key_item()?, vault.base.What.Key, "PRIVATE\n|$PUBLIC|ssh://a@b:22"), (login_item()?, vault.base.What.Password, "geheim||ssh://anna@web1:22"), (login_item()?, vault.base.What.Key, "Why.WrongItemType: The item is no SSH key"),
             (key_item()?, vault.base.What.Password, "Why.WrongItemType: The item is no password"), (std.text.replace(key_item()?, "\"deletedDate\":null", "\"deletedDate\":\"2026-01-01\""), vault.base.What.Key, "Why.NotFound: The item $ITEM is in the trash of \"home\"")] {
             let s = Script { answers: [(200, good.clone()), (200, item.clone())] }
             std.test.assert_eq("item", run(mut s, .Read(what, AT)), want)
@@ -128,7 +138,12 @@ test "items are read" {
         // An item with a key of its own.
         let own: Vec<u8> = [i.to_u8() for i in 0u64..64]
         let k = Script { answers: [(200, good.clone()), (200, "{\"id\":\"$ITEM\",\"type\":2,\"key\":\"${seal_text(own, user_key())?}\",\"notes\":\"${seal_text("note", own)?}\"}")] }
-        assert run(mut k, .Read(.Password, AT)) == "note||"
+        assert run(mut k, .Read(.ApiKey, AT)) == "note||"
+        // Nothing says for which login a note is, so it is never the password of one. Nor is a field of a key.
+        for (body, id) in [("{\"id\":\"$ITEM\",\"type\":2,\"notes\":${sealed("note")?}}", AT.clone()), (key_item()?, "$AT?field=pin")] {
+            let s = Script { answers: [(200, good.clone()), (200, body.clone())] }
+            assert run(mut s, .Read(.Password, id.clone())) == "Why.WrongItemType: The item is no password"
+        }
         for (status, body, why) in [(400u32, "{\"message\":\"Cipher doesn't exist\"}", "Why.NotFound"), (404u32, "", "Why.NotFound"), (200u32, "{}", "Why.Protocol"), (200u32, std.text.replace(key_item()?, "aa\"", "ab\""), "Why.Protocol"),
             (200u32, std.text.replace(key_item()?, "\"organizationId\":null", "\"organizationId\":\"x\""), "Why.UnsupportedFormat"), (401u32, "", "Why.Protocol"), (403u32, "<html>", "Why.Protocol"), (401u32, "{\"error\":{\"code\":401,\"reason\":\"Unauthorized\"}}", "Why.AuthenticationFailed")] {
             let s = Script { answers: [(200, good.clone()), (status, body.clone())] }
@@ -155,8 +170,65 @@ test "items are found by their names" {
     }
 }
 
+/// What `item` gives: the public half and the places that it is for, or why nothing. Both go to people.
+priv fn shown_of(item: str, what: vault.base.What) -> str needs { crypto.Sys } {
+    let f = open_item(item, vault.base.ResourceId.parse(AT)?, what, user_key()) catch { e => return e.text.clone() }
+    let text = "${f.public}|${std.text.join(f.targets, ",")}"
+    f.close()
+    text
+}
+test "no text comes out because the server has put it into another place" {
+    provide { crypto.Sys } {
+        // Every text of an item in every place of it. Nothing else than these may come out besides the secret itself.
+        let (login, key) = (all_sealed(login_texts())?, all_sealed(key_texts())?)
+        for i in 0..login.len() {
+            for j in 0..login.len() {
+                let t = login.clone()
+                t[i] = login[j].clone()
+                let said = shown_of(login_with(t), .Password)
+                if !(said is "|ssh://anna@web1:22" | "|") { std.test.fail_msg("a login, ${login_texts()[j]} in place $i: $said") }
+            }
+        }
+        for i in 0..key.len() {
+            for j in 0..key.len() {
+                let t = key.clone()
+                t[i] = key[j].clone()
+                let said = shown_of(key_with(t), .Key)
+                if !["$PUBLIC|ssh://a@b:22", "$PUBLIC|", "?|ssh://a@b:22"].to_vec().contains(said) { std.test.fail_msg("a key, ${key_texts()[j]} in place $i: $said") }
+            }
+        }
+        // A key that is made to look like the password of a login that it is for, with any of its texts as the checksum, or with none.
+        for sum in key {
+            for with in ["\"uriChecksum\":$sum", "\"uriChecksum\":null", "\"match\":null"] {
+                let like = "{\"id\":\"$ITEM\",\"type\":1,\"name\":${key[0]},\"fields\":[{\"name\":${key[2]},\"value\":${key[3]}}],\"login\":{\"password\":${key[6]},\"uris\":[{\"uri\":${key[3]},$with}]}}"
+                assert shown_of(like, .Password) == "|"
+            }
+        }
+    }
+}
+test "an address counts with its checksum only" {
+    provide { crypto.Sys } {
+        let t = all_sealed(login_texts())?
+        let item = login_with(t)
+        for (body, want) in [(item.clone(), "geheim||ssh://anna@web1:22"), (std.text.replace(item, ",\"uriChecksum\":${t[7]}", ""), "geheim|| and 1"),
+            (std.text.replace(item, t[7], "null"), "geheim|| and 1"), (std.text.replace(item, t[7], sealed("VRvyDOaUBIIl0g7XfgWV2zYn/LU5+ztwziiGOw1HIo1=")?), "geheim|| and 1"),
+            (std.text.replace(item, "\"uris\":[", "\"uris\":[{\"uri\":${sealed("https://web1")?}},{},"), "geheim||ssh://anna@web1:22 and 2")] {
+            let s = Script { answers: [(200, login_answer(true)?), (200, body.clone())] }
+            std.test.assert_eq("addresses", run(mut s, .Read(.Password, AT)), want)
+        }
+        // A field of a key counts if it looks as bssh writes it.
+        for value in ["a@b", "ssh://a@b", "SSH://a@b:22", " ssh://a@b:22", "ssh://a@b:22\n", "p4ss@word", "", "ssh://"] {
+            let k = all_sealed(key_texts())?
+            k[3] = sealed(value)?
+            assert shown_of(key_with(k), .Key) == "$PUBLIC|"
+        }
+    }
+}
+
 /// An encrypted field of what was sent.
-priv fn opened(json: [u8], name: str, key: [u8]) -> str needs { crypto.Sys } { plain_field(json, name, key) ?? "not readable" }
+priv fn opened(json: [u8], name: str, key: [u8]) -> str needs { crypto.Sys } {
+    match move try open_field(json, name, key) { .Ok(.Some(s)) => { let t = std.text.from_utf8_lossy(s.bytes()); s.close(); t }, .Ok(.None) => "", .Err(_) => "not readable" }
+}
 priv fn own_key(json: [u8]) -> Vec<u8> needs { crypto.Sys } {
     match move try open_field(json, "key", user_key()) { .Ok(.Some(k)) => { let b = k.bytes().to_vec(); k.close(); b }, .Ok(.None) => [], .Err(_) => [] }
 }
@@ -177,13 +249,14 @@ test "items are saved" {
                 assert vault.base.number_of(body, "type") == .Some(5) && opened(k, "privateKey", own) == "geheim\n" && opened(k, "publicKey", own) == "ssh-ed25519 AAAA" && opened(k, "keyFingerprint", own) == "SHA256:x"
             } else {
                 let l = vault.base.field(body, "login") ?? ""
-                assert vault.base.number_of(body, "type") == .Some(1) && opened(l, "password", own) == "geheim\n" && opened(l, "username", own) == "anna"
+                assert vault.base.number_of(body, "type") == .Some(1) && opened(l, "password", own) == "geheim" && opened(l, "username", own) == "anna"
                 let sums = ""
                 vault.base.for_each(vault.base.field(l, "uris") ?? "", { u => sums.push("${opened(u, "uriChecksum", own)} "); true })
                 // printf ssh://anna@web1:22 | openssl dgst -sha256 -binary | base64
                 assert sums == "VRvyDOaUBIIl0g7XfgWV2zYn/LU5+ztwziiGOw1HIo0= jjT8LMNxnxxzBYxRirb9LtGbt9VIs7UoPSS/IC9yyqQ= "
             }
-            assert std.text.join(targets_in(body, own), ",") == "ssh://anna@web1:22,ssh://bob@web2:22"
+            let places = places_in(body, own)
+            assert std.text.join(places.good, ",") == "ssh://anna@web1:22,ssh://bob@web2:22" && places.unsure == 0
         }
         for (status, body, why) in [(400u32, "{\"message\":\"x\"}", "Why.Protocol"), (200u32, "{}", "Why.Protocol"), (500u32, "", "Why.ServerError")] {
             let s = Script { answers: [(200, good.clone()), (status, body.clone())] }

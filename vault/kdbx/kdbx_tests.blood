@@ -143,6 +143,10 @@ test "lists of entries that somebody has made up" {
         let deep = ""
         for _ in 0..300u32 { deep.push("<Group>") }
         assert entries("<KeePassFile><Root>$deep") == "Why.IntegrityFailed"
+        // Any number of lines like the first one costs no memory of the stack.
+        let lines: Vec<u8> = []
+        for _ in 0..400000u32 { lines.push_str("<?x>") }
+        assert entries("${std.text.from_utf8_lossy(lines)}${wrap("<Entry/>")}") == "1" && entries(std.text.from_utf8_lossy(lines)) == "0" && entries("${std.text.from_utf8_lossy(lines)}<?x") == "Why.IntegrityFailed"
         let many: Vec<u8> = []
         for _ in 0..50001u32 { many.push_str("<Entry/>") }
         assert entries(wrap(std.text.from_utf8_lossy(many))) == "Why.LimitExceeded"
