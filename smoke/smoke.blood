@@ -56,7 +56,7 @@ priv fn hashes() needs { crypto.Sys } fails { crypto.Error, Broken } {
 }
 
 priv fn exchanges() needs { crypto.Sys, std.sys.Stdio } fails { crypto.Error, Broken } {
-    for g in [crypto.Group.X25519, crypto.Group.X25519MlKem768, crypto.Group.P256, crypto.Group.P384, crypto.Group.P521] {
+    for g in [crypto.Group.X25519, crypto.Group.X25519MlKem768, crypto.Group.P256, crypto.Group.P384, crypto.Group.P521, crypto.Group.Modp14, crypto.Group.Modp16] {
         let client = Vec.filled<u8>(g.client_share_len(), 0)
         let server = Vec.filled<u8>(g.server_share_len(), 0)
         let a = Vec.filled<u8>(g.secret_len(), 0)
@@ -100,6 +100,12 @@ priv fn trust() needs { crypto.Sys, keys.Files, std.sys.Clock } fails { keys.Err
     want((try keys.read_trusted_file("/nonexistent", "/", 0, 8)).is_err(), "missing file")?
 }
 
+priv fn connections() needs { crypto.Sys } fails { ssh2.Error, keys.Error, Broken } {
+    for (cipher, mac) in [(ssh2.Cipher.ChaCha20Poly1305, ssh2.Mac.Sha256), (.Aes256Gcm, .Sha256), (.Aes128Ctr, .Sha512Etm), (.Aes256Ctr, .Sha256)] {
+        want(ssh2pair.converse(ssh2pair.Choice { kex: .Curve25519, cipher, mac }, "password", || ())?, "$cipher")?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     provide { crypto.Sys, keys.Files } {
         std.sys.Stdio.eprintln("info ${crypto.harden()}")
@@ -108,10 +114,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         let b: Option<()> = try hashes()
         let c: Option<()> = try exchanges()
         let d: Option<()> = try trust()
-        for r in [("records", a.is_some()), ("hashes", b.is_some()), ("key exchange", c.is_some()), ("keys and host files", d.is_some())] {
+        let e: Option<()> = try connections()
+        for r in [("records", a.is_some()), ("hashes", b.is_some()), ("key exchange", c.is_some()), ("keys and host files", d.is_some()), ("SSH-2", e.is_some())] {
             let (name, ok) = r
             std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $name")
         }
-        if a.is_some() && b.is_some() && c.is_some() && d.is_some() { 0 } else { 1 }
+        if a.is_some() && b.is_some() && c.is_some() && d.is_some() && e.is_some() { 0 } else { 1 }
     }
 }

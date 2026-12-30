@@ -1,6 +1,7 @@
 /* Searches this process's memory for secrets. It knows each secret only as inverted 16-byte pieces, and
    handles it one byte at a time, so that the probe itself never makes a copy. */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
 #include <stdint.h>
@@ -107,4 +108,47 @@ void probe_unscrubbed_chacha(const uint8_t *key, size_t n) {
     if (n == 32 && c && EVP_EncryptInit_ex2(c, EVP_chacha20_poly1305(), key, iv, NULL) == 1)
         EVP_EncryptUpdate(c, b, &l, b, (int)sizeof b);
     EVP_CIPHER_CTX_free(c);
+}
+
+/* Secrets that a package makes and never shows: these stand in front of libcrypto's own functions and learn shared
+   secrets and keys on their way, while spying is on. */
+static int spying;
+void probe_spy(int32_t on) { spying = on; }
+#define REAL(name) static __typeof__(&name) real; if (!real) *(void **)&real = dlsym(RTLD_NEXT, #name)
+static void learn_key(const EVP_CIPHER_CTX *c, const EVP_CIPHER *ci, const unsigned char *key) {
+    if (spying && key) probe_learn(key, (size_t)(ci ? EVP_CIPHER_get_key_length(ci) : EVP_CIPHER_CTX_get_key_length(c)));
+}
+int EVP_PKEY_derive(EVP_PKEY_CTX *c, unsigned char *out, size_t *n) {
+    REAL(EVP_PKEY_derive);
+    int ok = real(c, out, n);
+    if (spying && ok == 1 && out) probe_learn(out, *n);
+    return ok;
+}
+int EVP_PKEY_encapsulate(EVP_PKEY_CTX *c, unsigned char *text, size_t *tn, unsigned char *out, size_t *n) {
+    REAL(EVP_PKEY_encapsulate);
+    int ok = real(c, text, tn, out, n);
+    if (spying && ok == 1 && out) probe_learn(out, *n);
+    return ok;
+}
+int EVP_CipherInit_ex2(EVP_CIPHER_CTX *c, const EVP_CIPHER *ci, const unsigned char *key, const unsigned char *iv, int enc, const OSSL_PARAM p[]) {
+    REAL(EVP_CipherInit_ex2);
+    learn_key(c, ci, key);
+    return real(c, ci, key, iv, enc, p);
+}
+int EVP_EncryptInit_ex2(EVP_CIPHER_CTX *c, const EVP_CIPHER *ci, const unsigned char *key, const unsigned char *iv, const OSSL_PARAM p[]) {
+    REAL(EVP_EncryptInit_ex2);
+    learn_key(c, ci, key);
+    return real(c, ci, key, iv, p);
+}
+int EVP_MAC_init(EVP_MAC_CTX *c, const unsigned char *key, size_t n, const OSSL_PARAM p[]) {
+    REAL(EVP_MAC_init);
+    /* Once for each key, not for each packet. The first four bytes are too few to be found as a copy. The shim starts a
+       Poly1305 context with zeros. */
+    static unsigned char seen[4];
+    static const unsigned char zeros[4];
+    if (spying && key && n >= 32 && memcmp(seen, key, sizeof seen) != 0 && memcmp(zeros, key, sizeof zeros) != 0) {
+        memcpy(seen, key, sizeof seen);
+        probe_learn(key, n);
+    }
+    return real(c, key, n, p);
 }

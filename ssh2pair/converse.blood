@@ -1,0 +1,68 @@
+namespace ssh2pair
+
+/// RFC 8032 section 7.1, test 1.
+priv const HOST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+
+@derive(Copy)
+pub struct Choice { pub kex: ssh2.Kex, pub cipher: ssh2.Cipher, pub mac: ssh2.Mac }
+
+priv fn carry(mut from: ssh2.Conn, mut to: ssh2.Conn) -> bool needs { crypto.Sys } {
+    let n = to.feed(from.output())
+    from.sent(n)
+    n > 0
+}
+
+/// Logs in with `password`, first by the method of that name and then again in a dialog, takes new keys, moves some data, calls
+/// `look` while all secrets are in use, and closes both sides. True if everything arrived.
+pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { crypto.Sys } fails { ssh2.Error, keys.Error } {
+    let host = keys.PrivateKey.parse(HOST_KEY, .None)?
+    defer host.close()
+    let only = ssh2.Algorithms { kex: [choice.kex], ciphers: [choice.cipher], macs: [choice.mac], ..ssh2.Algorithms.standard() }
+    let methods = ssh2.Methods { password: true, interactive: true }
+    let s = ssh2.Conn.server(ssh2.ServerOptions { version: "SSH-2.0-server", host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(), methods }, 0)?
+    defer s.close()
+    let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: only }, 0)?
+    defer c.close()
+    let right = true
+    let back: u64 = 0
+    let busy = true
+    while busy {
+        busy = carry(mut s, mut c)
+        while c.next()? is .Some(e) {
+            match e {
+                .HostKey { .. } => c.accept_host_key()?,
+                .LoginReady => c.login_password(password)?,
+                .LoginFailed { .. } => c.login_interactive()?,
+                .Questions { .. } => {
+                    let answer = Vec.with_capacity<u8>(password.len())
+                    answer.push_bytes(password)
+                    let all: Vec<Vec<u8>> = [answer]
+                    c.answer(all)?
+                    crypto.cleanse(mut all[0])
+                }
+                .LoggedIn => { let _ = c.open_session()? }
+                .Opened { ch } => c.start_exec(ch, "command")?,
+                .Reply { ch, .. } => { c.rekey()?; let _ = c.keepalive()? }
+                .Alive => { let _ = c.send_data(0, false, "0123456789")? }
+                .Data { .. } => { back += c.data().len() }
+                _ => {}
+            }
+        }
+        if carry(mut c, mut s) { busy = true }
+        while s.next()? is .Some(e) {
+            match e {
+                .SignHost { alg, hash } => s.host_signature(host.sign(alg, hash)?)?,
+                // Refused, although it is right: the dialog has to be used as well.
+                .Password { .. } => { right = right && std.bytes.eq(s.data(), password); s.refuse_login()? }
+                .Dialog { .. } => s.ask("", "", [ssh2.Prompt { text: b"Password: ", echo: false }])?,
+                .Answers { .. } => { right = right && std.bytes.eq(s.answer_at(0), password); s.accept_login()? }
+                .OpenSession { ch } => s.accept_channel(ch)?,
+                .Exec { .. } => s.reply(true)?,
+                .Data { ch, .. } => { let d = s.data().to_vec(); let _ = s.send_data(ch, false, d)? }
+                _ => {}
+            }
+        }
+    }
+    look()
+    right && back == 10
+}

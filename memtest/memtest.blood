@@ -13,6 +13,7 @@ pub extern service Probe {
     fn copies() -> u64 = "probe_copies"
     fn last_piece() -> u32 = "probe_last_piece"
     fn last_place() -> u32 = "probe_last_place"
+    fn spy(on: i32) = "probe_spy"
     fn unscrubbed_chacha(key: [u8]) = "probe_unscrubbed_chacha"
 }
 
@@ -152,6 +153,19 @@ priv fn use_kex(g: crypto.Group, seed: u64) -> u64 needs { crypto.Sys, Probe } f
     seen
 }
 
+/// A whole SSH-2 connection: the password on both sides, the shared secrets and the keys.
+@inline(never)
+priv fn use_ssh2(choice: ssh2pair.Choice, seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let password: [u8; 40] = [0u8; 40]
+    Probe.fresh(seed, mut password)
+    Probe.spy(1)
+    let seen: u64 = 0
+    let fine = ssh2pair.converse(choice, password, || { seen = Probe.copies() }) ?? false
+    Probe.spy(0)
+    crypto.cleanse(mut password)
+    if fine { seen } else { fail crypto.Error.Backend }
+}
+
 /// A secret that is only dropped.
 @inline(never)
 priv fn forget(seed: u64) needs { Probe } {
@@ -228,8 +242,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
         for len in [8u64, 64, 200, 4000] { case(mut t, "chacha20-poly1305@openssh.com, $len bytes", || try use_sshchacha(len, 20 + len)) }
         case(mut t, "AES-CTR, HMAC and SHA-2", || try use_ctr_and_macs(30))
         case(mut t, "HKDF and bcrypt_pbkdf", || try use_kdf(31))
-        for g in [crypto.Group.X25519, crypto.Group.X25519MlKem768, crypto.Group.P256, crypto.Group.P384, crypto.Group.P521] {
+        for g in [crypto.Group.X25519, crypto.Group.X25519MlKem768, crypto.Group.P256, crypto.Group.P384, crypto.Group.P521, crypto.Group.Modp14, crypto.Group.Modp16] {
             if g.is_supported() { case(mut t, "key exchange $g", || try use_kex(g, 40)) }
+        }
+        for x in ssh2.Algorithms.standard().ciphers {
+            case(mut t, "SSH-2 with ${x.name()}", || try use_ssh2(ssh2pair.Choice { kex: .Curve25519, cipher: x, mac: .Sha256 }, 50))
+        }
+        for k in ssh2.Algorithms.standard().kex {
+            case(mut t, "SSH-2 with ${k.name()}", || try use_ssh2(ssh2pair.Choice { kex: k, cipher: .Aes256Ctr, mac: .Sha512Etm }, 51))
         }
         match std.sys.Env.var("MEMTEST_DIR") {
             .Some(dir) => files(mut t, dir)?,
