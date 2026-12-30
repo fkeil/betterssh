@@ -1,0 +1,35 @@
+/// Bytes on their way from one place to another.
+namespace bssh
+
+struct Queue { b: std.bytes.Bytes, at: u64 }
+
+priv fn new_queue() -> Queue { Queue { b: std.bytes.Bytes.new(), at: 0 } }
+fn Queue.len(q: Queue) -> u64 { q.b.len() - q.at }
+fn Queue.bytes(q: Queue) -> [u8] from { q } { q.b.view_range(q.at, q.b.len()) }
+fn Queue.push(mut q: Queue, bytes: [u8]) { q.b.push_bytes(bytes) }
+/// The first `n` bytes are dealt with.
+fn Queue.drop(mut q: Queue, n: u64) {
+    q.at += n
+    if q.at == q.b.len() { q.b.clear(); q.at = 0 } else if q.at >= 65536 && q.at >= q.len() { q.b.consume(q.at); q.at = 0 }
+}
+
+/// Writes what the descriptor takes and returns how much that was, or `.None` if nobody reads there any more.
+fn Queue.write_to(mut q: Queue, fd: i32) -> Option<u64> needs { bssh.os.Os } {
+    let done: u64 = 0
+    while q.len() > 0 {
+        let n = bssh.os.Os.write(fd, q.bytes())
+        if n == bssh.os.AGAIN { break }
+        if n < 0 { return .None }
+        q.drop(n.to_u64())
+        done += n.to_u64()
+    }
+    .Some(done)
+}
+/// Reads once. 0: the end. `.None`: nothing there yet.
+fn Queue.read_from(mut q: Queue, fd: i32, most: u64) -> Option<i64> needs { bssh.os.Os } {
+    let had = q.b.len()
+    q.b.resize(had + most, 0)
+    let n = bssh.os.Os.read(fd, mut q.b.slice_mut(had, had + most))
+    q.b.truncate(had + std.num.max(n, 0).to_u64())
+    if n == bssh.os.AGAIN { .None } else { .Some(n) }
+}

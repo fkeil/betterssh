@@ -26,8 +26,6 @@ pub struct Shown {
     pub others: Vec<str>
     /// `FILE:LINE` of a line that contradicts, and the file.
     pub against: Option<(str, str)>
-    /// Where new keys go.
-    pub file: Option<str>
 }
 
 /// The type as people know it: `ED25519`.

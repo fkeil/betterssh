@@ -27,7 +27,7 @@ pub fn arrange(files: Vec<Option<Vec<u8>>>, agent: Vec<Vec<u8>>, only_named: boo
 }
 
 /// The signature algorithm for a key of this type, out of what the user allows and the server takes.
-pub fn signature_for(key_type: [u8], allowed: Vec<keys.UserAlg>, server_takes: fn(keys.UserAlg) -> Option<bool>) -> Option<keys.UserAlg> {
+pub fn signature_for(key_type: [u8], allowed: Vec<keys.UserAlg>, server_takes: keys.UserAlg -> Option<bool>) -> Option<keys.UserAlg> {
     let any: Option<keys.UserAlg> = .None
     for a in allowed {
         let of_key = match a { .Plain(p) => keys.kind_name(p.kind()), _ => a.name() }

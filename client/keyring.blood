@@ -1,0 +1,179 @@
+/// The user's keys: those in the agent and those in files. A private key is read when it has to sign, and gone after that.
+namespace bssh
+
+struct KeyFile {
+    path: str
+    /// The configuration names it.
+    asked: bool
+    /// The public key, if it can be known without a passphrase.
+    public: Option<Vec<u8>>
+}
+struct Keyring {
+    /// -1 without an agent.
+    agent: i32
+    held: Vec<bssh.plan.AgentKey>
+    files: Vec<KeyFile>
+    offers: Vec<bssh.plan.Offer>
+}
+
+priv fn new_keyring(mut w: Way, s: bssh.plan.Settings) -> Keyring
+    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Unix, std.sys.Net, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+{
+    let r = Keyring { agent: -1, held: [], files: [], offers: [] }
+    if s.agent is .Some(path) { r.open_agent(mut w, path)? }
+    for i in s.identities {
+        if bssh.plan.Place.exists(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: i.asked, public: public_of(i.path) }) }
+        else if i.asked { info("no such identity: ${i.path}: No such file or directory") }
+    }
+    r.offers = bssh.plan.arrange([f.public.clone() for f in r.files], [k.blob.clone() for k in r.held], s.identities_only)
+    r
+}
+fn Keyring.close(mut r: Keyring) needs { bssh.os.Os } { bssh.os.Os.close(r.agent); r.agent = -1 }
+
+/// The public key in the file, which may be a private key in any form or a public key, or else in the file beside it.
+priv fn public_of(path: str) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys } {
+    let buf = Vec.filled<u8>(keys.MAX_KEY_FILE, 0)
+    defer crypto.cleanse(mut buf)
+    let n = std.num.max(bssh.os.Os.read_file(path, 0, mut buf), 0).to_u64()
+    if public_line(buf.view_range(0, n)) is .Some(blob) { return .Some(blob) }
+    if (try keys.peek_public(buf.view_range(0, n))) is .Ok(.Some(k)) { return .Some(k.blob().to_vec()) }
+    let n = std.num.max(bssh.os.Os.read_file("$path.pub", 0, mut buf), 0).to_u64()
+    public_line(buf.view_range(0, n))
+}
+/// `type base64 comment`
+priv fn public_line(text: [u8]) -> Option<Vec<u8>> {
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let line = std.text.from_utf8_slice(text[0..end]) catch { std.Malformed { .. } => { return .None } }
+    let words = std.text.split(std.text.trim(line), " ")
+    if words.len() < 2 || !keys.is_key_type(words[0]) { return .None }
+    match try keys.UserKey.from_text(words[0], words[1]) { .Ok(k) => .Some(k.blob().to_vec()), .Err(_) => .None }
+}
+
+fn Keyring.open_agent(mut r: Keyring, mut w: Way, path: str) needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Unix, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+    let fd = std.sys.Unix.connect(path) catch { e => { debug("no agent at $path: ${e.kind.message()}"); return } }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => debug("agent: ${e.kind.message()}") }
+    r.agent = std.os.into_raw(move fd)
+    // It lets the agent keep a key to the servers it is meant for. An older agent does not know the message.
+    if w.hops[w.last()].engine.agent_binding() is .Some(m) { let _ = r.talk(mut w, bssh.plan.framed(m))? }
+    let reply = r.talk(mut w, bssh.plan.ask_for_keys())? ?? []
+    match bssh.plan.read_keys(reply) {
+        .Some(all) => { r.held = all; debug("the agent has ${r.held.len()} keys") }
+        .None => info("the agent at $path does not tell its keys"),
+    }
+}
+/// The agent may ask a person, so this can take long. `.None`, and no more agent, if it does not answer.
+fn Keyring.talk(mut r: Keyring, mut w: Way, message: [u8]) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+    if r.agent < 0 { return .None }
+    let out = new_queue()
+    let reply = new_queue()
+    out.push(message)
+    while true {
+        if out.write_to(r.agent) is .None { break }
+        w.idle()?
+        let events: Vec<i32> = [if out.len() > 0 { bssh.os.WRITE } else { bssh.os.READ }]
+        w.wait([r.agent], mut events, .None)?
+        if events[0] != bssh.os.READ { continue }
+        if reply.read_from(r.agent, 65536) is .Some(n) { if n <= 0 { break } }
+        let at: u64 = 0
+        let size = (keys.read_u32(reply.bytes(), mut at) ?? 0).to_u64()
+        if size > bssh.plan.MAX_AGENT { break }
+        if at > 0 && reply.len() == size + 4 { return .Some(reply.bytes()[4..].to_vec()) }
+        if at > 0 && reply.len() > size + 4 { break }
+    }
+    info("the agent does not answer")
+    r.close()
+    .None
+}
+
+enum NotLoaded { NeedPassphrase, WrongPassphrase, Because(str) }
+priv fn load(path: str, passphrase: Option<[u8]>) -> keys.PrivateKey needs { crypto.Sys, keys.Files } fails { NotLoaded } {
+    try { keys.PrivateKey.load(path, passphrase)? } catch {
+        keys.Error.NeedPassphrase => fail NotLoaded.NeedPassphrase,
+        keys.Error.WrongPassphrase => fail NotLoaded.WrongPassphrase,
+        keys.Error.TooExpensive => fail NotLoaded.Because("the passphrase check would take too long"),
+        keys.Error.Unsupported => fail NotLoaded.Because("bssh does not support this kind of key; it works through ssh-agent"),
+        keys.Error.Backend => fail NotLoaded.Because("internal error"),
+        keys.Error.Malformed | keys.Error.BadSignature => fail NotLoaded.Because("it has no private key that bssh can read"),
+        keys.FileError.NotFound => fail NotLoaded.Because("No such file or directory"),
+        keys.FileError.BadOwner | keys.FileError.BadMode => fail NotLoaded.Because("bad permissions. Private key files must belong to you and must not be accessible by others. This key is ignored"),
+        keys.FileError.Unsupported => fail NotLoaded.Because("bssh cannot check the permissions of files on this system yet"),
+        keys.FileError.Io | keys.FileError.NotRegular | keys.FileError.TooLarge => fail NotLoaded.Because("it cannot be read"),
+    }
+}
+/// Asks for the passphrase if it needs one. `.None`: go on without this key.
+priv fn open_key(mut w: Way, s: bssh.plan.Settings, f: KeyFile) -> Option<keys.PrivateKey>
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Clock, Say } fails { bssh.plan.Wrong }
+{
+    match try load(f.path, .None) {
+        .Ok(k) => { return .Some(move k) }
+        .Err(.Because(why)) => { tell(f, why); return .None }
+        .Err(_) => {}
+    }
+    if s.batch { debug("${f.path} needs a passphrase"); return .None }
+    let prompt = "Enter passphrase for key '${f.path}': "
+    for _ in 0..s.prompts {
+        let .Some(typed) = ask(mut w, prompt, true)? else { return .None }
+        if typed.len == 0 { typed.close(); debug("no passphrase given, trying the next key"); return .None }
+        let got = try load(f.path, .Some(typed.bytes()))
+        typed.close()
+        match got {
+            .Ok(k) => { return .Some(move k) }
+            .Err(.Because(why)) => { tell(f, why); return .None }
+            .Err(_) => {}
+        }
+        prompt = "Bad passphrase, try again for ${f.path}: "
+    }
+    .None
+}
+/// A key nobody asked for is no reason for a message.
+priv fn tell(f: KeyFile, why: str) needs { Say } { if f.asked { info("Load key \"${f.path}\": $why") } else { debug("${f.path}: $why") } }
+
+/// Offers one key and returns the server's answer, or `.None` if the key is of no use.
+fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan.Offer) -> Option<Event>
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Clock, Say } fails { bssh.plan.Wrong }
+{
+    let i = w.last()
+    let shown: Option<Vec<u8>> = match o.agent { .Some(a) => .Some(r.held[a].blob.clone()), .None => r.files[o.file ?? 0].public.clone() }
+    let source = match o.file { .Some(f) => r.files[f].path.clone(), .None => bssh.plan.harmless_line(r.held[o.agent ?? 0].comment, 200) }
+    if shown is .Some(blob) {
+        let .Some(alg) = usable(w, s, blob, source) else { return .None }
+        debug("offering $source")
+        w.hops[i].engine.query_key(alg, blob)?
+        let e = w.reply()?
+        if !(e is .KeyWelcome) { return .Some(move e) }
+        if o.agent is .Some(_) {
+            let message = w.hops[i].engine.key_message(alg, blob)?
+            let reply = r.talk(mut w, bssh.plan.ask_to_sign(blob, alg, message))? ?? []
+            let .Some(signature) = bssh.plan.read_signature(reply, alg) else { info("the agent refuses to sign with $source"); return .None }
+            w.hops[i].engine.login_key(alg, blob, signature)?
+            return .Some(w.reply()?)
+        }
+    }
+    let f: view KeyFile = r.files[o.file ?? 0]
+    let .Some(key) = open_key(mut w, s, f)? else { return .None }
+    let blob = key.public().blob().to_vec()
+    let sent = sign_and_send(mut w, s, key, shown, blob, source) catch { e => { key.close(); fail e } }
+    key.close()
+    if sent { .Some(w.reply()?) } else { .None }
+}
+priv fn sign_and_send(mut w: Way, s: bssh.plan.Settings, key: keys.PrivateKey, shown: Option<Vec<u8>>, blob: Vec<u8>, source: str) -> bool
+    needs { crypto.Sys, Say } fails { bssh.plan.Wrong }
+{
+    let i = w.last()
+    if shown is .Some(b) { if !std.bytes.eq(b, blob) { info("Load key \"$source\": its public half is another key"); return false } }
+    let .Some(alg) = usable(w, s, blob, source) else { return false }
+    let .Plain(plain) = alg else { return false }
+    let message = w.hops[i].engine.key_message(alg, blob)?
+    let signature = key.sign(plain, message) catch { e => fail wrong("$source cannot sign: $e") }
+    w.hops[i].engine.login_key(alg, blob, signature)?
+    true
+}
+/// How the key would sign, or `.None` if it is too short or of a kind that one of the sides does not want.
+priv fn usable(w: Way, s: bssh.plan.Settings, blob: [u8], source: str) -> Option<keys.UserAlg> needs { Say } {
+    let at: u64 = 0
+    let kind = keys.read_string(blob, mut at) ?? ""
+    if std.bytes.eq(kind, "ssh-rsa") && bssh.plan.bits(blob) < s.min_rsa { info("$source: an RSA key of ${bssh.plan.bits(blob)} bits is too short"); return .None }
+    let alg = bssh.plan.signature_for(kind, s.algorithms.user_keys, { a => w.hops[w.last()].engine.takes(a) })
+    if alg is .None { debug("$source: no signature algorithm for ${bssh.plan.harmless_line(kind, 64)}") }
+    alg
+}

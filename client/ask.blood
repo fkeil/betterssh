@@ -1,0 +1,59 @@
+/// Questions to the person at the terminal, whatever stdin and stdout are. While they think, the connections go on.
+namespace bssh
+
+/// What somebody typed. It is wiped when it is closed, and is never copied by growing.
+linear struct Secret { typed: Vec<u8>, len: u64 }
+fn Secret.bytes(s: Secret) -> [u8] from { s } { s.typed.view_range(0, s.len) }
+fn Secret.text(s: Secret) -> str { std.text.from_utf8_lossy(s.bytes()) }
+fn Secret.close(move s: Secret) needs { crypto.Sys } {
+    let Secret { typed, .. } = move s
+    crypto.cleanse(mut typed)
+}
+
+priv const LONGEST: u64 = 1024
+
+/// `.None`: there is no terminal, or the answer was the end of input. `hidden`: what is typed is not shown.
+priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+    let tty = bssh.os.Os.open_terminal()
+    if tty < 0 { return .None }
+    defer bssh.os.Os.close(tty)
+    if hidden && bssh.os.Os.quiet(tty) != 0 { return .None }
+    defer bssh.os.Os.restore()
+    put(tty, prompt)
+    let s = Secret { typed: Vec.filled<u8>(LONGEST, 0), len: 0 }
+    // The Enter key was not shown either.
+    let end = if hidden { "\n" } else { "" }
+    let done = read_line(mut w, tty, mut s) catch { e => { s.close(); put(tty, end); fail e } }
+    put(tty, end)
+    if done { return .Some(move s) }
+    s.close()
+    .None
+}
+/// False at the end of input. What is longer than the buffer is cut off.
+priv fn read_line(mut w: Way, tty: i32, mut s: Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+    let more = std.bytes.Bytes.new()
+    while true {
+        w.idle()?
+        let events: Vec<i32> = [bssh.os.READ]
+        w.wait([tty], mut events, .None)?
+        if events[0] == 0 { continue }
+        let full = s.len == s.typed.len()
+        if full { more.resize(256, 0) }
+        let at = s.len
+        let n = if full { bssh.os.Os.read(tty, mut more.slice_mut(0, 256)) } else { bssh.os.Os.read(tty, mut s.typed.slice_mut(at, LONGEST)) }
+        if n == bssh.os.AGAIN { continue }
+        if n <= 0 { return false }
+        let last = if full { more.view_of()[n.to_u64() - 1] } else { s.typed[at + n.to_u64() - 1] }
+        if !full { s.len += n.to_u64() }
+        if last == '\n' { if !full { s.len -= 1 }; crypto.cleanse(mut more.slice_mut(0, more.len())); return true }
+    }
+    false
+}
+/// Whether there is a terminal to ask at.
+priv fn can_ask(s: bssh.plan.Settings) -> bool needs { bssh.os.Os } {
+    if s.batch { return false }
+    let tty = bssh.os.Os.open_terminal()
+    bssh.os.Os.close(tty)
+    tty >= 0
+}
+priv fn show_banner(text: str) needs { Say } { if text.len() > 0 { info(std.text.trim_end(text)) } }

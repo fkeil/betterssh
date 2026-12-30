@@ -1,9 +1,9 @@
 /// Better SSH's client.
 namespace bssh
 
-priv const VERSION: str = "bssh 0.1.0"
+priv const NUMBER: str = "0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns } {
     provide { crypto.Sys, keys.Files, bssh.os.Os } {
         let _ = crypto.harden()
         bssh.os.Os.start()
@@ -13,12 +13,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     }
 }
 
-priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { bssh.plan.Wrong } {
+priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
     let me = here()
     match move bssh.plan.read_arguments(name, args, me)? {
-        .Version => { std.sys.Stdio.eprintln(VERSION); 0 }
+        .Version => { std.sys.Stdio.eprintln("bssh $NUMBER"); 0 }
         .Help => { std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.USAGE)); 0 }
         .Usage(why) => {
             if why.len() > 0 { std.sys.Stdio.eprintln(why) }
@@ -34,7 +34,7 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
             255
         }
         .Connect(c) => {
-            let o = c.options
+            let o = c.options.clone()
             o.read_files(c.file, c.host, me)?
             let s = o.settle(c.host, me)?
             let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
@@ -42,10 +42,48 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
                 for w in c.warnings { info(w) }
                 for w in s.warnings { info("bssh: $w") }
                 for r in s.remarks { debug(r) }
-                if c.print { put(1, s.dump(o)); 0 } else { 0 }
+                if c.print { put(1, s.dump(o)); 0 } else { connect_to(c, move s, me)? }
             }
         }
     }
+}
+
+/// At most so many servers on the way (docs/cli.md section 6).
+priv const MAX_JUMPS: u64 = 8
+
+/// The servers on the way and the last one, each with its own settings.
+priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh.plan.Local) -> Vec<bssh.plan.Settings> needs { bssh.plan.Place, Say } fails { bssh.plan.Wrong } {
+    let back: Vec<bssh.plan.Settings> = [move target]
+    let o = c.options.clone()
+    while back[back.len() - 1].jumps.len() > 0 {
+        if back.len() > MAX_JUMPS { fail wrong("bssh: more than $MAX_JUMPS jump hosts") }
+        let jumps = back[back.len() - 1].jumps.clone()
+        let host = jumps[jumps.len() - 1].host.clone()
+        o = bssh.plan.jump_options(jumps, o)
+        o.read_files(c.file, host, me)?
+        let s = o.settle(host, me)?
+        for x in back { if x.host == s.host && x.port == s.port { fail wrong("bssh: ${s.host} port ${s.port} is twice on the way to ${c.host}") } }
+        for x in s.warnings { debug("$host: $x") }
+        back.push(move s)
+    }
+    back.reverse()
+    back
+}
+priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let program = bssh.plan.program(s, c.command)?
+    let terminal = false
+    if program is .Some(p) {
+        let (gets, misses) = bssh.plan.wants_terminal(s, p, bssh.os.Os.is_terminal(0) != 0)
+        terminal = gets
+        if misses { info("Pseudo-terminal will not be allocated because stdin is not a terminal.") }
+    }
+    let route = route_to(c, s.clone(), me)?
+    let w = new_way()
+    defer w.close()
+    reach(mut w, route, me.home)?
+    run_session(mut w, s, program, terminal)?
 }
 /// The file of `-E`, which messages are added to.
 priv fn open_log(path: str) -> i32 needs { std.sys.Fs } fails { bssh.plan.Wrong } {

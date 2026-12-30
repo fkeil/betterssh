@@ -1,0 +1,155 @@
+/// The connections to the server: one, or with jump hosts one inside the other. Everything that waits, waits here, so
+/// that the outer connections go on while something happens in the innermost one.
+namespace bssh
+
+linear struct Hop {
+    engine: Engine
+    /// The server's name, for messages.
+    name: str
+    /// What arrived for the engine.
+    inbox: Queue
+    /// The channel in the connection before this one that carries it. The first one is on the socket.
+    ch: u32
+    /// The other end of it sends no more.
+    ended: bool
+}
+linear struct Way {
+    /// -1 while there is no connection.
+    socket: i32
+    hops: Vec<Hop>
+}
+
+priv fn new_way() -> Way { Way { socket: -1, hops: Vec.new_linear<Hop>() } }
+fn Way.last(w: Way) -> u64 { w.hops.len_linear() - 1 }
+
+/// The next thing the last server did. `.None`: nothing more until [[Way.wait]] says so.
+fn Way.next(mut w: Way) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    while true {
+        let n = w.hops.len_linear()
+        for i in 0..n {
+            // One read at a time, or one fast server keeps the program from everything else.
+            if i == 0 && w.hops[0].inbox.len() == 0 && !w.hops[0].ended {
+                if w.hops[0].inbox.read_from(w.socket, 65536) is .Some(r) { if r <= 0 { w.hops[0].ended = true } }
+            }
+            w.feed(i)?
+            while true {
+                let name = w.hops[i].name.clone()
+                let .Some(e) = w.hops[i].engine.next(name)? else {
+                    if w.hops[i].inbox.len() == 0 || w.feed(i)? == 0 { break }
+                    continue
+                }
+                if i + 1 == n { return .Some(move e) }
+                w.relay(i, e)
+            }
+            if w.hops[i].ended && w.hops[i].inbox.len() == 0 && w.hops[i].engine.output().len() == 0 { fail wrong("Connection closed by ${w.hops[i].name}") }
+        }
+        if !w.flush()? { return .None }
+    }
+    .None
+}
+/// Hands the engine what arrived for it.
+fn Way.feed(mut w: Way, i: u64) -> u64 needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    let n = w.hops[i].engine.feed(w.hops[i].inbox.bytes())
+    if n == 0 { return 0 }
+    w.hops[i].inbox.drop(n)
+    if i > 0 {
+        let ch = w.hops[i].ch
+        w.hops[i - 1].engine.consumed(ch, n)?
+    }
+    n
+}
+/// What a jump host does after its login matters only for the connection inside.
+fn Way.relay(mut w: Way, i: u64, e: Event) {
+    let ch = w.hops[i + 1].ch
+    match e {
+        .Data { ch: c, .. } if c == ch => {
+            let inbox = std.mem.replace(mut w.hops[i + 1].inbox, new_queue())
+            inbox.push(w.hops[i].engine.data())
+            w.hops[i + 1].inbox = move inbox
+        }
+        .Eof(c) | .Closed(c) if c == ch => { w.hops[i + 1].ended = true }
+        _ => {}
+    }
+}
+/// Sends what the engines have to say, and says whether anything moved.
+fn Way.flush(mut w: Way) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let moved = false
+    let i = w.hops.len_linear()
+    while i > 1 {
+        i -= 1
+        let ch = w.hops[i].ch
+        let n = std.num.min(w.hops[i - 1].engine.room(ch), w.hops[i].engine.output().len())
+        if n == 0 { continue }
+        let bytes = w.hops[i].engine.output()[0..n].to_vec()
+        let taken = w.hops[i - 1].engine.send(ch, bytes)?
+        w.hops[i].engine.sent(taken)
+        moved = true
+    }
+    while w.hops.len_linear() > 0 && w.hops[0].engine.output().len() > 0 {
+        let n = bssh.os.Os.write(w.socket, w.hops[0].engine.output())
+        if n == bssh.os.AGAIN { break }
+        if n < 0 {
+            // What the server said last is still to be read, and says more than this.
+            w.hops[0].engine.sent(w.hops[0].engine.output().len())
+            break
+        }
+        w.hops[0].engine.sent(n.to_u64())
+        moved = true
+    }
+    moved
+}
+
+/// Waits until something can happen: on the way, at one of `fds`, or because `ms` are over. `events` is as in `Os.poll`.
+fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs { bssh.os.Os, crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
+    // Whatever went out may have made room for something else.
+    if w.flush()? { for i in 0..events.len() { events[i] = 0 }; return }
+    let n = w.hops.len_linear()
+    let end: Option<u64> = match ms { .Some(m) => .Some(now() + m), .None => .None }
+    for i in 0..n { if w.hops[i].engine.deadline() is .Some(d) { end = .Some(std.num.min(end ?? d, d)) } }
+    let all = fds.to_vec()
+    let ready = events.clone()
+    all.push(w.socket)
+    ready.push(if n == 0 { 0 } else {
+        (if w.hops[0].inbox.len() == 0 && !w.hops[0].ended { bssh.os.READ } else { 0 }) | (if w.hops[0].engine.output().len() > 0 { bssh.os.WRITE } else { 0 })
+    })
+    let time = now()
+    // One more millisecond, or a wait of less than one goes round and round.
+    bssh.os.Os.poll(all, mut ready, match end { .Some(e) => (std.num.min(e - std.num.min(e, time), 1000000) + 1).to_i32(), .None => -1 })
+    for i in 0..events.len() { events[i] = ready[i] }
+    for i in 0..n {
+        let name = w.hops[i].name.clone()
+        w.hops[i].engine.tick(name)?
+    }
+}
+/// Waits for the next event, at most until `end` if there is one.
+fn Way.event(mut w: Way, end: Option<u64>) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
+    let none: Vec<i32> = []
+    while true {
+        if w.next()? is .Some(e) { return move e }
+        let time = now()
+        if end is .Some(t) { if time >= t { fail wrong("Connection to ${w.hops[w.last()].name} timed out") } }
+        w.wait([], mut none, match end { .Some(t) => .Some(t - time), .None => .None })?
+    }
+    fail wrong("unreachable")
+}
+
+/// Ends the last connection and leaves the others.
+fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } {
+    if w.hops.len_linear() == 0 { return }
+    let i = w.last()
+    w.hops[i].engine.goodbye()
+    // Whoever hung up first does not hear it.
+    w.flush() catch { bssh.plan.Wrong { .. } => false }
+    let hop = w.hops.pop_linear() catch { std.NotFound { .. } => { return } }
+    let Hop { engine, ch, .. } = move hop
+    engine.close()
+    if i > 0 { w.hops[i - 1].engine.close_channel(ch) catch { bssh.plan.Wrong { text } => debug(text) } } else {
+        bssh.os.Os.close(w.socket)
+        w.socket = -1
+    }
+}
+fn Way.close(move w: Way) needs { bssh.os.Os, crypto.Sys, Say } {
+    while w.hops.len_linear() > 0 { w.hang_up() }
+    let Way { hops, .. } = move w
+    hops.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
+}

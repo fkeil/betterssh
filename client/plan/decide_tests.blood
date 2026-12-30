@@ -8,7 +8,7 @@ priv fn test_key(base64: str) -> keys.PublicKey fails { keys.Error } { keys.Publ
 priv fn shown(status: hostfiles.HostStatus, authority: bool) -> Shown fails { keys.Error } {
     Shown {
         name: "[h]:2222", address: .Some("10.0.0.1"), key: test_key(KEY)?, fingerprint: "SHA256:abc", status, authority, others: [],
-        against: .Some(("/k:7", "/k")), file: .Some("/k"),
+        against: .Some(("/k:7", "/k")),
     }
 }
 priv fn verdict(status: hostfiles.HostStatus, authority: bool, strict: Strict, asks: bool) -> str fails { keys.Error } {

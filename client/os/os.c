@@ -30,6 +30,7 @@ void bssh_os_restore(void) {}
 void bssh_os_suspend(void) {}
 int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
 int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) { (void)fd; (void)b; (void)n; return FAILED; }
+void bssh_os_shut(int32_t fd) { (void)fd; }
 void bssh_os_close(int32_t fd) { (void)fd; }
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) { (void)fds; (void)n; (void)events; (void)ne; (void)ms; }
 void bssh_os_keep_alive(int32_t fd) { (void)fd; }
@@ -343,6 +344,7 @@ int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) {
     }
     return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : FAILED;
 }
+void bssh_os_shut(int32_t fd) { shutdown(fd, SHUT_WR); }
 void bssh_os_close(int32_t fd) { if (fd >= 0) close(fd); }
 
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) {
