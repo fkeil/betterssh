@@ -34,6 +34,7 @@ priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, hos
     let reading = false
     let ch: u32 = 0
     let signal = value(a, "signal", "")
+    let alive = value(a, "alive", "") == "yes"
     while true {
         c.tick(Os.ms())?
         let fresh = true
@@ -72,6 +73,7 @@ priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, hos
                         c.disconnect(11, "done")
                         return code
                     }
+                    .Alive => say("the server is alive"),
                     _ => {}
                 }
             }
@@ -92,7 +94,8 @@ priv fn run_client(mut c: ssh2.Conn, fd: i32, a: Args, key: keys.PrivateKey, hos
         }
         flush(mut c, fd)?
         let events: Vec<i32> = [if c.output().len() > 0 { 2 } else { 1 }, if reading && c.room(ch) > 0 { 1 } else { 0 }, if left(out) > 0 { 2 } else { 0 }]
-        Os.poll([fd, 0, 1], mut events, wait_ms(c, if signal.len() > 0 { 1000 } else { 10000 }))
+        Os.poll([fd, 0, 1], mut events, wait_ms(c, if signal.len() > 0 { 1000 } else if alive { 500 } else { 10000 }))
+        if alive && open && events[0] == 0 && events[1] == 0 { c.keepalive()? }
         if signal.len() > 0 && open && events[0] == 0 { c.signal(ch, signal)?; signal = "" }
     }
     code

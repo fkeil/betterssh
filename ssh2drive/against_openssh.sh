@@ -107,6 +107,7 @@ client_sessions() {
     ours "client sends a signal" $'drive: killed by USR1\n=254' signal=USR1 run='exec sleep 20'
     ours "client pty" $'17 91\n/dev/pts\n=0' pty=yes run='stty size; dirname $(tty)'
     ours "client env and stderr" $'C\nerr\n=0' run='echo $LANG; sleep 0.1; echo err >&2'
+    ours "client asks whether sshd is there" $'drive: the server is alive\ndone\n=0' alive=yes run='sleep 0.8; echo done'
     wanted "client direct-tcpip" && report "client direct-tcpip" "$(timeout 20 "$drive" client name="$me" port="$(cat "$dir/sshd.port")" hostkey="$dir/host-ed25519.pub" key="$dir/user-ed25519" tcp="$(cat "$dir/sshd.port")" </dev/null 2>&1 | head -c 15)" "SSH-2.0-OpenSSH"
     wanted "client sftp" && report "client sftp" "$({ printf '\0\0\0\5\1\0\0\0\3'; sleep 1; } | timeout 20 "$drive" client name="$me" port="$(cat "$dir/sshd.port")" hostkey="$dir/host-ed25519.pub" key="$dir/user-ed25519" subsystem=sftp | head -c 9 | od -An -tx1 | cut -c13-27)" " 02 00 00 00 03"
 }
@@ -135,6 +136,8 @@ server_sessions() {
     theirs "server env" $'=0' sessions -o SendEnv=LANG 127.0.0.1 'true'
     theirs "server big stderr" $'100000\n=0' sessions 127.0.0.1 'head -c 100000 /dev/zero | tr "\0" x >&2; true' >"$dir/stderr"
     theirs "server alive" $'done\n=0' sessions -o ServerAliveInterval=1 -o ServerAliveCountMax=1 127.0.0.1 'sleep 3.5; echo done'
+    theirs "server asks whether ssh is there" $'done\n=0' alive 127.0.0.1 'sleep 0.8; echo done'
+    wanted "server asks" && report "server heard an answer" "$(grep -c 'the client is alive' "$dir/alive.log")" 1
     theirs "server unknown key" "me@127.0.0.1: Permission denied (publickey)."$'\n=255' sessions -o IdentityFile="$dir/none" -o PubkeyAuthentication=no me@127.0.0.1 true
     if wanted "server forwarding"; then
         port=$(cat "$dir/sessions.port"); there=$(cat "$dir/sshd.port")
@@ -186,7 +189,7 @@ sftp_batch() {
 
 sshd_on sshd ""
 sshd_on often "RekeyLimit 16M"
-drive_on plain; drive_on ciphers; drive_on sessions; drive_on sftp
+drive_on alive alive=yes; drive_on plain; drive_on ciphers; drive_on sessions; drive_on sftp
 drive_on password password="right answer"
 drive_on code password="right answer" code=123456
 drive_on second password=x code=123456 second=yes

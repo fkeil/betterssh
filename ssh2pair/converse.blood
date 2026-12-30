@@ -13,7 +13,7 @@ priv fn carry(mut from: ssh2.Conn, mut to: ssh2.Conn) -> bool needs { crypto.Sys
 }
 
 /// Logs in with `password`, first by the method of that name and then again in a dialog, takes new keys, moves some data, calls
-/// `look` while all secrets are in use, and closes both sides. True if everything arrived.
+/// `look` after every event and once more while all secrets are in use, and closes both sides. True if everything arrived.
 pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { crypto.Sys } fails { ssh2.Error, keys.Error } {
     let host = keys.PrivateKey.parse(HOST_KEY, .None)?
     defer host.close()
@@ -47,6 +47,7 @@ pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { 
                 .Data { .. } => { back += c.data().len() }
                 _ => {}
             }
+            look()
         }
         if carry(mut c, mut s) { busy = true }
         while s.next()? is .Some(e) {
@@ -61,6 +62,7 @@ pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { 
                 .Data { ch, .. } => { let d = s.data().to_vec(); let _ = s.send_data(ch, false, d)? }
                 _ => {}
             }
+            look()
         }
     }
     look()

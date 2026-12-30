@@ -14,6 +14,8 @@ pub extern service Probe {
     fn last_piece() -> u32 = "probe_last_piece"
     fn last_place() -> u32 = "probe_last_place"
     fn spy(on: i32) = "probe_spy"
+    fn between() = "probe_between"
+    fn dropped() -> u64 = "probe_dropped"
     fn unscrubbed_chacha(key: [u8]) = "probe_unscrubbed_chacha"
 }
 
@@ -27,8 +29,10 @@ priv fn judge(mut t: Tally, name: str, piece: str, during: u64) needs { std.sys.
     let left = Probe.copies()
     t.cases += 1
     if left > 0 { std.sys.Stdio.eprintln("FAIL $name: $left copies left, the last one of $piece in the ${place()}") }
+    let dropped = Probe.dropped()
+    if dropped > 0 { std.sys.Stdio.eprintln("FAIL $name: $dropped copies left behind between two steps") }
     if during == 0 { std.sys.Stdio.eprintln("FAIL $name: the secret was never seen in use") }
-    if left > 0 || during == 0 { t.bad += 1 }
+    if left > 0 || dropped > 0 || during == 0 { t.bad += 1 }
 }
 
 @inline(never)
@@ -160,7 +164,7 @@ priv fn use_ssh2(choice: ssh2pair.Choice, seed: u64) -> u64 needs { crypto.Sys, 
     Probe.fresh(seed, mut password)
     Probe.spy(1)
     let seen: u64 = 0
-    let fine = ssh2pair.converse(choice, password, || { seen = Probe.copies() }) ?? false
+    let fine = ssh2pair.converse(choice, password, || { Probe.between(); seen = std.num.max(seen, Probe.copies()) }) ?? false
     Probe.spy(0)
     crypto.cleanse(mut password)
     if fine { seen } else { fail crypto.Error.Backend }

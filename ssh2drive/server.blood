@@ -1,5 +1,6 @@
 /// A server with fixed answers: the user keys in `user=FILE`, the password in `password=`, or a dialog with that password
 /// and then `code=`. Commands run as this user in `/bin/sh`; the subsystem `sftp` runs `sftp=PROGRAM`.
+/// `alive=yes` asks a silent client twice a second whether it is there.
 namespace ssh2drive
 
 /// A channel with a process or a connection behind it.
@@ -102,6 +103,7 @@ priv fn on_event(mut c: ssh2.Conn, mut tasks: Vec<Task>, mut l: Login, hosts: Ve
         .Data { ch, .. } => { let i = task_of(tasks, ch)?; tasks[i].input.b.push_bytes(c.data()) }
         .Eof { ch } => { let i = task_of(tasks, ch)?; tasks[i].input_over = true }
         .Closed { ch } => { let i = task_of(tasks, ch)?; end_task(tasks[i]); let _ = tasks.remove(i) catch { _ => fail Wrong.Lost } }
+        .Alive => say("the client is alive"),
         _ => decide(mut c, mut l, e)?
     }
 }
@@ -164,6 +166,7 @@ priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, users: Vec<Vec<u8>>
     let input = new_queue()
     let scratch = Vec.filled<u8>(65536, 0)
     let sftp = value(a, "sftp", "")
+    let alive = value(a, "alive", "") == "yes"
     defer { let _ = say_goodbye(mut c, fd) }
     while true {
         c.tick(Os.ms())?
@@ -186,7 +189,8 @@ priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, users: Vec<Vec<u8>>
             for w in 1u64..3 { if t.fds[w] >= 0 && c.room(t.ch) > 0 { fds.push(t.fds[w]); events.push(1) } }
             if t.pid > 0 && t.fds[1] < 0 { ending = true }
         }
-        Os.poll(fds, mut events, wait_ms(c, if ending { 2 } else { 10000 }))
+        Os.poll(fds, mut events, wait_ms(c, if ending { 2 } else if alive { 500 } else { 10000 }))
+        if alive && tasks.len() > 0 && events.all({ x => x == 0 }) { c.keepalive()? }
     }
 }
 

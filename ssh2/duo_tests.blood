@@ -207,3 +207,21 @@ test "a login with a password and a command, from start to end" {
         assert d.c_error is .None && d.s_error is .None
     }
 }
+
+test "a password is wiped from the input buffer before the next packet is read" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let password = "a password that is long enough to find"
+        d.c.login_password(password)?
+        // Not with `talk`, which asks for one more event.
+        while carry(mut d.c, mut d.s, 100000) {}
+        assert d.s.next()? is .Some(.Password { .. })
+        let place = d.s.shown
+        assert std.bytes.eq(d.s.rx.buf.view_range(place.from, place.to), password)
+        d.s.refuse_login()?
+        assert d.s.next()? is .None
+        assert d.s.rx.buf.view_range(place.from, place.to).all({ b => b == 0 })
+    }
+}
