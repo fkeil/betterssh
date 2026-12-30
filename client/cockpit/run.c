@@ -83,16 +83,80 @@ int32_t bssh_cockpit_run(const uint8_t *packed, size_t n) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 256 + WTERMSIG(status) : -1;
 }
 #else
-#include <stddef.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <stdint.h>
-__declspec(dllimport) int __stdcall SetEnvironmentVariableA(const char *name, const char *value);
-void bssh_cockpit_plain_signals(void) {}
+#include <stdlib.h>
+
+/* Ctrl-C at a question of the client is for the client, but Windows tells every program at the console. This one has to be there
+   afterwards: so it does not listen while a client runs, nor in the moment after, when the news may still be on its way. Ctrl-Break and
+   a closed window end both. While the list is shown Ctrl-C is a key like others, and no news. */
+static volatile LONG client_runs;
+static volatile ULONGLONG client_ended;
+static BOOL WINAPI not_for_the_list(DWORD what) { return what == CTRL_C_EVENT && (client_runs || GetTickCount64() - client_ended < 2000); }
+void bssh_cockpit_plain_signals(void) { SetConsoleCtrlHandler(not_for_the_list, TRUE); }
+
 void bssh_cockpit_note_file(const uint8_t *path, size_t n) {
     if (n > 0 && path[n - 1] == 0) SetEnvironmentVariableA("BSSH_LIST_NOTE", (const char *)path);
 }
+
+/* One argument in quotes, so that the start of a C program takes the line apart again as it was: a quote gets a backslash, and the
+   backslashes before a quote are doubled. Room for twice the length and three more. */
+static size_t quoted(WCHAR *to, const WCHAR *a) {
+    size_t n = 0, slashes = 0;
+    to[n++] = L'"';
+    for (; *a; a++) {
+        if (*a == L'"') for (size_t i = 0; i <= slashes; i++) to[n++] = L'\\';
+        slashes = *a == L'\\' ? slashes + 1 : 0;
+        to[n++] = *a;
+    }
+    for (size_t i = 0; i < slashes; i++) to[n++] = L'\\';
+    to[n++] = L'"';
+    return n;
+}
+
+/* As above. The program is this one, wherever it was found when it was started: as `.\bssh`, by PATH, or with its whole path. The exit
+   status; 258 if Ctrl-C ended it, 256 if something else did before its time; -1 if it did not start. */
 int32_t bssh_cockpit_run(const uint8_t *packed, size_t n) {
-    (void)packed;
-    (void)n;
-    return -1;
+    static WCHAR program[32768];
+    STARTUPINFOW how = {.cb = sizeof how};
+    PROCESS_INFORMATION child;
+    DWORD code = 0, keys_were = 0, screen_was = 0;
+    if (n == 0 || n > 32000 || packed[n - 1] != 0) return -1;
+    DWORD length = GetModuleFileNameW(NULL, program, 32768);
+    if (length == 0 || length >= 32768) return -1;
+    WCHAR *words = malloc((n + 1) * sizeof *words), *line = malloc((2 * (n + length) + 4 * n + 8) * sizeof *line);
+    int have = words ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)packed, (int)n, words, (int)n) : 0;
+    if (!line || have <= 0) { free(words); free(line); return -1; }
+    /* The first word is the program as Blood names it; Windows knows it better. */
+    size_t at = quoted(line, program);
+    for (int i = 0, first = 1; i < have; i += lstrlenW(words + i) + 1, first = 0) {
+        if (first) continue;
+        line[at++] = L' ';
+        at += quoted(line + at, words + i);
+    }
+    line[at] = 0;
+    free(words);
+    HANDLE keys = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE screen = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    BOOL keys_known = GetConsoleMode(keys, &keys_were), screen_known = GetConsoleMode(screen, &screen_was);
+    InterlockedExchange(&client_runs, 1);
+    BOOL started = at < 32767 && CreateProcessW(program, line, NULL, NULL, TRUE, 0, NULL, NULL, &how, &child);
+    free(line);
+    if (started) {
+        WaitForSingleObject(child.hProcess, INFINITE);
+        if (!GetExitCodeProcess(child.hProcess, &code)) code = 256;
+        CloseHandle(child.hProcess);
+        CloseHandle(child.hThread);
+    }
+    client_ended = GetTickCount64();
+    InterlockedExchange(&client_runs, 0);
+    /* A client that was killed could not put the console back. */
+    if (keys_known) SetConsoleMode(keys, keys_were);
+    if (screen_known) SetConsoleMode(screen, screen_was);
+    CloseHandle(keys);
+    CloseHandle(screen);
+    if (!started) return -1;
+    return code < 256 ? (int32_t)code : code == STATUS_CONTROL_C_EXIT ? 258 : 256;
 }
 #endif

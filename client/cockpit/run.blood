@@ -18,25 +18,15 @@ pub fn fits() -> bool needs { bssh.os.Os, std.sys.Env } {
 /// What a client that died may have left switched on: the mouse, pasting in brackets, the other screen, a hidden cursor, colours.
 priv const PUT_BACK: str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?25h\x1b[0m\r\n"
 
-/// Runs this program again with `arguments` and waits. The exit status, 256 and more if a signal ended it, or -1.
+/// Runs this program again with `arguments` and waits. The exit status, 256 and more if it was ended before its time (on Linux and macOS
+/// with the number of the signal, on Windows 258 for Ctrl-C and 256 for everything else), or -1.
 priv fn start(arguments: Vec<str>) -> i32 needs { std.sys.Process, bssh.os.Os, Child } {
     let .Ok(me) = try std.sys.Process.self_path() else { return -1 }
-    let status = if std.os.windows() {
-        let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(me))]
-        for a in arguments { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
-        let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
-        match try std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), how) {
-            .Ok(.Code { code }) => code.to_i32(),
-            .Ok(.Signal { number }) => 256 + number.to_i32(),
-            _ => -1,
-        }
-    } else {
-        let packed = std.bytes.Bytes.new()
-        packed.push_str(me)
-        packed.push_byte(0)
-        for a in arguments { packed.push_str(a); packed.push_byte(0) }
-        Child.run(packed)
-    }
+    let packed = std.bytes.Bytes.new()
+    packed.push_str(me)
+    packed.push_byte(0)
+    for a in arguments { packed.push_str(a); packed.push_byte(0) }
+    let status = Child.run(packed)
     if status >= 256 { let _ = bssh.os.Os.write(1, PUT_BACK) }
     status
 }
@@ -45,6 +35,8 @@ priv fn start(arguments: Vec<str>) -> i32 needs { std.sys.Process, bssh.os.Os, C
 pub fn outcome(name: str, status: i32) -> Note {
     if status == 0 { return Note { text: "$name: the session ended.", tone: .Good } }
     if status < 0 { return Note { text: "$name: bssh could not be started again.", tone: .Bad } }
+    // Windows has no signals.
+    if std.os.windows() && status >= 256 { return Note { text: "$name: bssh was ended ${if status == 258 { "by Ctrl-C" } else { "from outside" }}.", tone: .Bad } }
     if status >= 256 { return Note { text: "$name: bssh was ended by signal ${status - 256}.", tone: .Bad } }
     if status == 255 { return Note { text: "$name: bssh ended with an error (255). Its message is above the list: quit to read it again.", tone: .Bad } }
     Note { text: "$name: the session ended with status $status.", tone: .Plain }
