@@ -1,0 +1,60 @@
+/// Every algorithm works between two sides of this engine.
+namespace ssh2
+
+/// Runs one connection with a login and data both ways, new keys in between, and reports what went wrong.
+priv fn try_out(move o: Setup, chunk: u64) needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let d = new_duo(move o)?
+    defer close_duo(move d)
+    d.chunk = chunk
+    login(mut d)?
+    let ch = session(mut d)?
+    let _ = heard(mut d)
+    d.s_data.clear()
+    let big = Vec.from_fn(100000) { i => (i * 7 % 251).to_u8() }
+    for round in 0u64..3 {
+        // The second round starts new keys on the client's side, the third on the server's.
+        if round == 1 { d.c.rekey()? }
+        if round == 2 { d.s.rekey()? }
+        d.c_data.clear()
+        d.s_data.clear()
+        let up: u64 = 0
+        let down: u64 = 0
+        while up < big.len() || down < big.len() {
+            up += d.c.send_data(ch, false, big.view_of()[up..])?
+            down += d.s.send_data(ch, round == 1, big.view_of()[down..])?
+            talk(mut d)?
+            assert d.c_error is .None && d.s_error is .None
+        }
+        assert d.c_data == big && d.s_data == big
+    }
+    assert d.c.kex.hash != d.c.kex.session && d.c.kex.hash == d.s.kex.hash && d.c.kex.session == d.s.kex.session
+}
+
+test "every key exchange and every host key" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for k in Algorithms.standard().kex {
+            let o = standard()
+            o.client.kex = [k]
+            try_out(move o, 1000000)?
+        }
+        for a in Algorithms.standard().host_keys {
+            let o = standard()
+            o.server.host_keys = [a]
+            try_out(move o, 1000000)?
+        }
+    }
+}
+
+test "every cipher and mac, in pieces of any size" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for x in Algorithms.standard().ciphers {
+            for m in Algorithms.standard().macs {
+                if !uses_mac(x) && m != .Sha256 { continue }
+                let o = standard()
+                o.client.ciphers = [x]
+                o.server.macs = [m]
+                try_out(move o, 1009)?
+            }
+        }
+    }
+}

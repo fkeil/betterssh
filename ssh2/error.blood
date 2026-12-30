@@ -1,0 +1,33 @@
+namespace ssh2
+
+/// Why a connection ended. After any of these it is only good for [[Conn.output]] and [[Conn.close]].
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The peer's version line is missing, malformed or not SSH-2.
+    Version,
+    /// Protocol.md 3.3: the server speaks the native protocol and this client was told to use it then.
+    Native,
+    /// No algorithm in common.
+    NoCommon(Need),
+    /// Without strict key exchange, the negotiated cipher and MAC are open to CVE-2023-48795.
+    Terrapin,
+    /// The host key does not fit the algorithm, or its signature is wrong, or it changed during the connection.
+    HostKey,
+    /// The packet is damaged or forged.
+    Corrupt,
+    /// A message that is malformed, or not allowed at this point.
+    Protocol,
+    /// Too many attempts to log in.
+    TooMany,
+    /// A deadline passed.
+    Timeout,
+    /// The peer said goodbye, with one of the reasons of RFC 4253 section 11.1. See [[Conn.farewell]].
+    Disconnected { reason: u32 },
+    /// libcrypto failed.
+    Backend,
+    /// This call is not possible now. Nothing was sent and the connection goes on.
+    Misuse,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Need { Kex, HostKey, Cipher, Mac, Compression }

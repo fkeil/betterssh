@@ -1,0 +1,8 @@
+/// SSH-2, client and server side (docs/protocol.md section 13), without sockets, threads, clock or processes:
+/// bytes, decisions and the time go in; bytes, events and a deadline come out.
+Package {
+    name: "ssh2"
+    caps: []
+    test_caps: [.Fs, .Clock, .Random]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+}

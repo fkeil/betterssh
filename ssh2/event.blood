@@ -1,0 +1,90 @@
+/// What the engine tells its caller.
+namespace ssh2
+
+pub enum Event {
+    /// Client: the server proved that it has this key. Call [[Conn.accept_host_key]] if it is the right one for the
+    /// host, else [[Conn.disconnect]]. Asked once per connection.
+    HostKey { alg: keys.SigAlg, key: keys.PublicKey },
+    /// Server: sign `hash` (it is the message, not a digest to sign as such) with the host key of this kind and call
+    /// [[Conn.host_signature]].
+    SignHost { alg: keys.SigAlg, hash: Vec<u8> },
+
+    /// Client: the server is ready for a login. The next step is one of the `login_*` calls.
+    LoginReady,
+    /// Client: a text to show before the login, in [[Conn.data]]. Nobody checked it.
+    Banner,
+    /// Client: the server would take the key of [[Conn.query_key]].
+    KeyWelcome,
+    /// Client: the questions of a dialog. Call [[Conn.answer]], also if there are none.
+    Questions { name: Vec<u8>, instruction: Vec<u8>, prompts: Vec<Prompt> },
+    /// Client: not logged in. `partial` means that this step was right and another one must follow.
+    LoginFailed { partial: bool, methods: Methods },
+    /// Client: the password was right but is too old. This program does not change it.
+    PasswordExpired,
+    LoggedIn,
+
+    /// Server: may `user` log in with this key? Answer with [[Conn.accept_login]], [[Conn.partial_login]] or
+    /// [[Conn.refuse_login]]. Without `proof` the client only asks whether it is worth signing.
+    Key { user: str, alg: UserAlg, blob: Vec<u8>, proof: Option<Proof> },
+    /// Server: is the password in [[Conn.data]] the one of `user`? Answered like [[Event.Key]].
+    Password { user: str },
+    /// Server: the client wants a dialog. Answer with [[Conn.ask]] or like [[Event.Key]].
+    Dialog { user: str },
+    /// Server: the client's `count` answers, each in [[Conn.answer_at]]. Answered like [[Event.Dialog]].
+    Answers { count: u64 },
+
+    /// Server: the client wants a channel. Call [[Conn.accept_channel]] or [[Conn.refuse_channel]], now or later.
+    OpenSession { ch: u32 },
+    OpenTcp { ch: u32, host: str, port: u16, from: str, from_port: u16 },
+    /// Client: the server's answer to [[Conn.open_session]] or [[Conn.open_tcp]]. A refused channel is gone.
+    Opened { ch: u32 },
+    OpenRefused { ch: u32, reason: u32, text: Vec<u8> },
+
+    /// Server: requests to a session. Call [[Conn.reply]] before the next [[Conn.next]], or they are refused.
+    Pty { ch: u32, term: str, size: Size, modes: Vec<u8> },
+    Env { ch: u32, name: str, value: Vec<u8> },
+    Shell { ch: u32 },
+    Exec { ch: u32, command: Vec<u8> },
+    Subsystem { ch: u32, name: str },
+    /// Server: these two need no answer. The signal's name has no `SIG` in front.
+    Resize { ch: u32, size: Size },
+    Signal { ch: u32, name: str },
+
+    /// Client: the server's answer to a request, in the order they were made.
+    Reply { ch: u32, to: Request, ok: bool },
+    Exited { ch: u32, code: u32 },
+    Killed { ch: u32, signal: str, core: bool, text: Vec<u8> },
+
+    /// Bytes in [[Conn.data]]. Call [[Conn.consumed]] once they are dealt with.
+    Data { ch: u32, stderr: bool },
+    /// The peer sends no more data on the channel.
+    Eof { ch: u32 },
+    /// The channel is gone, and its number may be used again.
+    Closed { ch: u32 },
+    /// The peer answered [[Conn.keepalive]].
+    Alive,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Methods { pub publickey: bool = false, pub password: bool = false, pub interactive: bool = false }
+
+pub struct Prompt { pub text: Vec<u8>, pub echo: bool }
+
+/// A signature that came with a key. What it covers, with the session id in front, is there so that another process can
+/// check it again.
+pub struct Proof {
+    /// It is right. The engine never logs in anyone without this.
+    pub valid: bool
+    /// Security keys: the user touched it, and gave its PIN. Both true for other keys.
+    pub touched: bool
+    pub verified: bool
+    pub counter: u32
+    pub message: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub cols: u32, pub rows: u32, pub width: u32 = 0, pub height: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Request { Pty, Shell, Exec, Subsystem }

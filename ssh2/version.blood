@@ -1,0 +1,59 @@
+/// The version lines (RFC 4253 section 4.2; protocol.md section 3.3).
+namespace ssh2
+
+/// With CR and LF.
+priv const MAX_LINE: u64 = 255
+
+/// Printable ASCII, short enough, and SSH-2. The software name may not be empty.
+priv fn is_version(line: [u8]) -> bool {
+    if line.len() > MAX_LINE - 2 { return false }
+    for b in line { if b < ' ' || b > '~' { return false } }
+    let rest: [u8] = if std.bytes.starts_with(line, "SSH-2.0-") { line[8..] }
+        else if std.bytes.starts_with(line, "SSH-1.99-") { line[9..] }
+        else { return false }
+    rest.len() > 0 && rest[0] != ' '
+}
+/// Whether the comments hold `native=` with version 1 in its list.
+priv fn offers_native(line: [u8]) -> bool {
+    let at = std.bytes.find_byte(line, 0, line.len(), ' ')
+    while at < line.len() {
+        let end = std.bytes.find_byte(line, at + 1, line.len(), ' ')
+        let word = line[at + 1..end]
+        if std.bytes.starts_with(word, "native=") && has_name(word[7..], "1") { return true }
+        at = end
+    }
+    false
+}
+
+priv fn send_line(mut c: Conn) {
+    c.tx.buf.push_bytes(c.line)
+    c.tx.buf.push_str("\r\n")
+}
+
+/// Reads the peer's version line and answers with the own KEXINIT. False if more input is needed.
+priv fn read_version(mut c: Conn) -> bool needs { crypto.Sys } fails { Error } {
+    while true {
+        let from = c.rx.at
+        let have = c.rx.buf.view_range(from, c.rx.buf.len())
+        let lf = std.bytes.find_byte(have, 0, have.len(), '\n')
+        if lf >= MAX_LINE { fail Error.Version }
+        if lf == have.len() { return false }
+        // OpenSSH, too, takes a line that ends without CR.
+        let line = have[0..if lf > 0 && have[lf - 1] == '\r' { lf - 1 } else { lf }]
+        if std.bytes.starts_with(line, "SSH-") {
+            if !is_version(line) || (c.server && line[4] != '2') { fail Error.Version }
+            if c.refuse_native && offers_native(line) { fail Error.Native }
+            c.peer_line = line.to_vec()
+            c.rx.at = from + lf + 1
+            break
+        }
+        // Only a server may say something first.
+        c.early_lines += 1
+        c.early_bytes += lf + 1
+        if c.server || c.early_lines > 32 || c.early_bytes > 4096 { fail Error.Version }
+        c.rx.at = from + lf + 1
+    }
+    if !c.server { send_line(mut c) }
+    begin_exchange(mut c)?
+    true
+}

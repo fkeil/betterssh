@@ -1,0 +1,90 @@
+/// User keys and their signatures, the two FIDO types included (OpenSSH PROTOCOL.u2f).
+namespace ssh2
+
+priv enum UserKey {
+    Plain { alg: keys.SigAlg, key: keys.PublicKey },
+    /// `point` is the Ed25519 key or the uncompressed P-256 point.
+    Fido { ecdsa: bool, point: Vec<u8>, application: Vec<u8> },
+}
+
+/// `.None` unless the blob is a well-formed key of the algorithm's type.
+priv fn parse_user_key(alg: UserAlg, blob: [u8]) -> Option<UserKey> {
+    if alg is .Plain(a) {
+        let read: Option<keys.PublicKey> = try keys.PublicKey.from_blob(blob)
+        let .Some(key) = read else { return .None }
+        if key.kind() != a.kind() { return .None }
+        return .Some(UserKey.Plain { alg: a, key })
+    }
+    parse_fido(alg, blob) ?? .None
+}
+priv fn parse_fido(alg: UserAlg, blob: [u8]) -> Option<UserKey> fails { Error } {
+    let ecdsa = alg == .SkEcdsa
+    let at: u64 = 0
+    if !std.bytes.eq(take_string(blob, mut at)?, alg.name()) { return .None }
+    if ecdsa && !std.bytes.eq(take_string(blob, mut at)?, "nistp256") { return .None }
+    let point = take_string(blob, mut at)?
+    let application = take_string(blob, mut at)?
+    finish(blob, at)?
+    if ecdsa && (point.len() != 65 || point[0] != 4) { return .None }
+    if !ecdsa && point.len() != 32 { return .None }
+    // Security keys sign for web sites, too. Only this prefix is for SSH.
+    if application.len() > 1024 || !std.bytes.starts_with(application, "ssh:") { return .None }
+    .Some(UserKey.Fido { ecdsa, point: point.to_vec(), application: application.to_vec() })
+}
+
+priv fn check_signature(k: UserKey, move message: Vec<u8>, signature: [u8]) -> Proof needs { crypto.Sys } fails { Error } {
+    let proof = Proof { valid: false, touched: true, verified: true, counter: 0, message: move message, signature: signature.to_vec() }
+    match k {
+        .Plain { alg, key } => {
+            match try key.verify(alg, proof.message, signature) {
+                .Ok(_) => { proof.valid = true }
+                .Err(e) => { if e == .Backend { fail Error.Backend } }
+            }
+        }
+        .Fido { ecdsa, point, application } => {
+            let .Some(s) = fido_signature(ecdsa, signature) else { return proof }
+            proof.touched = s.flags & 1 != 0
+            proof.verified = s.flags & 4 != 0
+            proof.counter = s.counter
+            let signed = Vec.filled<u8>(69, 0)
+            crypto.digest(.Sha256, application, mut signed.slice_mut(0, 32)) catch { _ => fail Error.Backend }
+            signed[32] = s.flags
+            put32(mut signed, 33, s.counter)
+            crypto.digest(.Sha256, proof.message, mut signed.slice_mut(37, 69)) catch { _ => fail Error.Backend }
+            proof.valid = try {
+                if ecdsa { crypto.ecdsa_verify(.EcdsaP256, point, signed, s.rs)? } else { crypto.ed25519_verify(point, signed, s.rs)? }
+                true
+            } catch { crypto.Error.Refused => false, _ => fail Error.Backend }
+        }
+    }
+    proof
+}
+
+/// `rs` is what libcrypto takes: 64 bytes for both types.
+priv struct FidoSignature { rs: [u8; 64], flags: u8, counter: u32 }
+
+priv fn fido_signature(ecdsa: bool, b: [u8]) -> Option<FidoSignature> { parse_signature(ecdsa, b) ?? .None }
+priv fn parse_signature(ecdsa: bool, b: [u8]) -> Option<FidoSignature> fails { Error } {
+    let at: u64 = 0
+    let alg: UserAlg = if ecdsa { .SkEcdsa } else { .SkEd25519 }
+    if !std.bytes.eq(take_string(b, mut at)?, alg.name()) { return .None }
+    let body = take_string(b, mut at)?
+    let .Some(flags) = keys.read_bytes(b, mut at, 1) else { return .None }
+    let counter = take_u32(b, mut at)?
+    finish(b, at)?
+    // Bits 0x40 and 0x80 announce data that is not here, so the signature covers something else.
+    if flags[0] & 0xc0 != 0 { return .None }
+    let rs: [u8; 64] = [0u8; 64]
+    if ecdsa {
+        let inner: u64 = 0
+        let r = take_mpint(body, mut inner, 32)?
+        let s = take_mpint(body, mut inner, 32)?
+        finish(body, inner)?
+        for i in 0..r.len() { rs[32 - r.len() + i] = r[i] }
+        for i in 0..s.len() { rs[64 - s.len() + i] = s[i] }
+    } else {
+        if body.len() != 64 { return .None }
+        for i in 0u64..64 { rs[i] = body[i] }
+    }
+    .Some(FidoSignature { rs, flags: flags[0], counter })
+}

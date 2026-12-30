@@ -1,0 +1,161 @@
+/// The algorithms of protocol.md section 13 and their names. What is not here does not exist: no SHA-1, no CBC,
+/// no compression, no RSA below 2048 bits.
+namespace ssh2
+
+@derive(Copy, Eq, Show)
+pub enum Kex { MlKem768X25519, Curve25519, Curve25519Libssh, NistP256, NistP384, NistP521, Group16, Group14 }
+
+pub fn Kex.name(k: Kex) -> str {
+    match k {
+        .MlKem768X25519 => "mlkem768x25519-sha256",
+        .Curve25519 => "curve25519-sha256",
+        .Curve25519Libssh => "curve25519-sha256@libssh.org",
+        .NistP256 => "ecdh-sha2-nistp256",
+        .NistP384 => "ecdh-sha2-nistp384",
+        .NistP521 => "ecdh-sha2-nistp521",
+        .Group16 => "diffie-hellman-group16-sha512",
+        .Group14 => "diffie-hellman-group14-sha256",
+    }
+}
+pub fn Kex.from_name(name: [u8]) -> Option<Kex> {
+    let all: [Kex; 8] = [.MlKem768X25519, .Curve25519, .Curve25519Libssh, .NistP256, .NistP384, .NistP521, .Group16, .Group14]
+    for k in all { if std.bytes.eq(name, k.name()) { return .Some(k) } }
+    .None
+}
+priv fn kex_group(k: Kex) -> crypto.Group {
+    match k {
+        .MlKem768X25519 => .X25519MlKem768,
+        .Curve25519 | .Curve25519Libssh => .X25519,
+        .NistP256 => .P256,
+        .NistP384 => .P384,
+        .NistP521 => .P521,
+        .Group16 => .Modp16,
+        .Group14 => .Modp14,
+    }
+}
+priv fn kex_hash(k: Kex) -> crypto.Hash {
+    match k {
+        .MlKem768X25519 | .Curve25519 | .Curve25519Libssh | .NistP256 | .Group14 => .Sha256,
+        .NistP384 => .Sha384,
+        .NistP521 | .Group16 => .Sha512,
+    }
+}
+/// Finite field shares travel as `mpint`, all others as strings.
+priv fn is_modp(k: Kex) -> bool { k == .Group14 || k == .Group16 }
+
+@derive(Copy, Eq, Show)
+pub enum Cipher { ChaCha20Poly1305, Aes256Gcm, Aes128Gcm, Aes256Ctr, Aes192Ctr, Aes128Ctr }
+
+pub fn Cipher.name(c: Cipher) -> str {
+    match c {
+        .ChaCha20Poly1305 => "chacha20-poly1305@openssh.com",
+        .Aes256Gcm => "aes256-gcm@openssh.com",
+        .Aes128Gcm => "aes128-gcm@openssh.com",
+        .Aes256Ctr => "aes256-ctr",
+        .Aes192Ctr => "aes192-ctr",
+        .Aes128Ctr => "aes128-ctr",
+    }
+}
+pub fn Cipher.from_name(name: [u8]) -> Option<Cipher> {
+    let all: [Cipher; 6] = [.ChaCha20Poly1305, .Aes256Gcm, .Aes128Gcm, .Aes256Ctr, .Aes192Ctr, .Aes128Ctr]
+    for c in all { if std.bytes.eq(name, c.name()) { return .Some(c) } }
+    .None
+}
+priv fn key_len(c: Cipher) -> u64 {
+    match c { .ChaCha20Poly1305 => 64, .Aes256Gcm | .Aes256Ctr => 32, .Aes192Ctr => 24, .Aes128Gcm | .Aes128Ctr => 16 }
+}
+/// The others bring their own authentication.
+priv fn uses_mac(c: Cipher) -> bool { c == .Aes256Ctr || c == .Aes192Ctr || c == .Aes128Ctr }
+
+@derive(Copy, Eq, Show)
+pub enum Mac { Sha256Etm, Sha512Etm, Sha256, Sha512 }
+
+pub fn Mac.name(m: Mac) -> str {
+    match m {
+        .Sha256Etm => "hmac-sha2-256-etm@openssh.com",
+        .Sha512Etm => "hmac-sha2-512-etm@openssh.com",
+        .Sha256 => "hmac-sha2-256",
+        .Sha512 => "hmac-sha2-512",
+    }
+}
+pub fn Mac.from_name(name: [u8]) -> Option<Mac> {
+    let all: [Mac; 4] = [.Sha256Etm, .Sha512Etm, .Sha256, .Sha512]
+    for m in all { if std.bytes.eq(name, m.name()) { return .Some(m) } }
+    .None
+}
+/// Key and tag have the hash's length.
+priv fn mac_hash(m: Mac) -> crypto.Hash { if m == .Sha256 || m == .Sha256Etm { .Sha256 } else { .Sha512 } }
+priv fn is_etm(m: Mac) -> bool { m == .Sha256Etm || m == .Sha512Etm }
+
+/// Signature algorithms of user keys: those of [[keys.SigAlg]] and the two FIDO ones.
+@derive(Copy, Eq, Show)
+pub enum UserAlg { Plain(keys.SigAlg), SkEd25519, SkEcdsa }
+
+pub fn UserAlg.name(a: UserAlg) -> str {
+    match a {
+        .Plain(p) => p.name(),
+        .SkEd25519 => "sk-ssh-ed25519@openssh.com",
+        .SkEcdsa => "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+}
+pub fn UserAlg.from_name(name: [u8]) -> Option<UserAlg> {
+    if keys.SigAlg.from_name(name) is .Some(a) { return .Some(.Plain(a)) }
+    for a in [UserAlg.SkEd25519, UserAlg.SkEcdsa] { if std.bytes.eq(name, a.name()) { return .Some(a) } }
+    .None
+}
+
+/// What this side offers, most wanted first. Take [[Algorithms.standard]] and shorten or reorder it; a list with
+/// nothing usable left makes the connection fail before it starts.
+pub struct Algorithms {
+    pub kex: Vec<Kex>
+    /// A server offers those of its keys that are listed.
+    pub host_keys: Vec<keys.SigAlg>
+    pub ciphers: Vec<Cipher>
+    /// For AES-CTR only.
+    pub macs: Vec<Mac>
+    /// What a server accepts for user keys.
+    pub user_keys: Vec<UserAlg>
+}
+
+/// Everything, in the order of protocol.md section 13.
+pub fn Algorithms.standard() -> Algorithms {
+    Algorithms {
+        kex: [Kex.MlKem768X25519, .Curve25519, .Curve25519Libssh, .NistP256, .NistP384, .NistP521, .Group16, .Group14],
+        host_keys: [keys.SigAlg.Ed25519, .EcdsaP256, .EcdsaP384, .EcdsaP521, .RsaSha512, .RsaSha256],
+        ciphers: [Cipher.ChaCha20Poly1305, .Aes256Gcm, .Aes128Gcm, .Aes256Ctr, .Aes192Ctr, .Aes128Ctr],
+        macs: [Mac.Sha256Etm, .Sha512Etm, .Sha256, .Sha512],
+        user_keys: [
+            UserAlg.Plain(.Ed25519), .Plain(.EcdsaP256), .Plain(.EcdsaP384), .Plain(.EcdsaP521), .SkEd25519, .SkEcdsa,
+            .Plain(.RsaSha512), .Plain(.RsaSha256),
+        ],
+    }
+}
+
+/// RFC 4251 section 5: names separated by commas, each of 1 to 64 printable characters without spaces. An empty
+/// list is valid.
+priv fn is_name_list(s: [u8]) -> bool {
+    let len: u64 = 0
+    for c in s {
+        if c == ',' {
+            if len == 0 { return false }
+            len = 0
+        } else {
+            len += 1
+            if c <= ' ' || c >= 0x7f || len > 64 { return false }
+        }
+    }
+    s.len() == 0 || len > 0
+}
+/// The name at `at`, which moves past it and its comma. `.None` at the end.
+priv fn next_name(list: [u8], mut at: u64) -> Option<[u8]> from { list } {
+    if at >= list.len() { return .None }
+    let start = at
+    let end = std.bytes.find_byte(list, at, list.len(), ',')
+    at = end + 1
+    .Some(list[start..end])
+}
+priv fn has_name(list: [u8], name: [u8]) -> bool {
+    let at: u64 = 0
+    while next_name(list, mut at) is .Some(n) { if std.bytes.eq(n, name) { return true } }
+    false
+}

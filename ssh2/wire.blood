@@ -1,0 +1,50 @@
+/// Reading message fields. Whatever does not fit ends the connection.
+namespace ssh2
+
+priv fn take_string(p: [u8], mut at: u64) -> [u8] from { p } fails { Error } {
+    let .Some(s) = keys.read_string(p, mut at) else { fail Error.Protocol }
+    s
+}
+priv fn take_u32(p: [u8], mut at: u64) -> u32 fails { Error } {
+    let .Some(n) = keys.read_u32(p, mut at) else { fail Error.Protocol }
+    n
+}
+/// RFC 4251 section 5: every value but zero is true.
+priv fn take_bool(p: [u8], mut at: u64) -> bool fails { Error } {
+    let .Some(b) = keys.read_bytes(p, mut at, 1) else { fail Error.Protocol }
+    b[0] != 0
+}
+/// UTF-8 of at most `max` bytes without control characters.
+priv fn take_text(p: [u8], mut at: u64, max: u64) -> str fails { Error } {
+    let s = take_string(p, mut at)?
+    if s.len() > max { fail Error.Protocol }
+    for b in s { if b < ' ' || b == 0x7f { fail Error.Protocol } }
+    std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail Error.Protocol }
+}
+/// A positive number of at most `max` bytes in its only proper encoding.
+priv fn take_mpint(p: [u8], mut at: u64, max: u64) -> [u8] from { p } fails { Error } {
+    let s = take_string(p, mut at)?
+    if s.len() == 0 || s[0] >= 0x80 || (s[0] == 0 && (s.len() == 1 || s[1] < 0x80)) { fail Error.Protocol }
+    let m = if s[0] == 0 { s[1..] } else { s }
+    if m.len() > max { fail Error.Protocol }
+    m
+}
+priv fn finish(p: [u8], at: u64) fails { Error } { if at != p.len() { fail Error.Protocol } }
+
+/// A message that starts with its number and has room for `n` more bytes, so that it need not grow.
+priv fn message(number: u8, n: u64) -> Vec<u8> {
+    let m = Vec.with_capacity<u8>(n + 1)
+    m.push(number)
+    m
+}
+priv fn push_bool(mut m: Vec<u8>, b: bool) { m.push(if b { 1 } else { 0 }) }
+
+/// Makes room for `n` more bytes without leaving a copy of the content behind.
+priv fn reserve_wiped(mut b: std.bytes.Bytes, n: u64) needs { crypto.Sys } {
+    if b.cap() - b.len() >= n { return }
+    let bigger = std.bytes.Bytes.new()
+    bigger.reserve(std.num.max(2 * b.cap(), b.len() + n))
+    bigger.push_bytes(b.view_of())
+    crypto.cleanse(mut b.slice_mut(0, b.len()))
+    b = move bigger
+}

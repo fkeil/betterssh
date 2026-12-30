@@ -1,0 +1,474 @@
+/// Key exchange (RFC 4253 sections 7 to 9, RFC 5656, 8731, 8268, the ML-KEM hybrid draft), strict key exchange
+/// and the extension message (RFC 8308).
+namespace ssh2
+
+/// What an exchange waits for.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    Idle,
+    /// The peer's KEXINIT; the own one is out.
+    Init,
+    /// Server: the client's share.
+    Share,
+    /// Client: the server's share, key and signature.
+    Reply,
+    /// The caller: is this host key right (client), or its signature (server).
+    Caller,
+    /// The peer's NEWKEYS; the own one is out.
+    NewKeys,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Picked { kex: Kex, host: keys.SigAlg, to_server: Suite, to_client: Suite }
+
+priv linear struct Exchange {
+    step: Step = .Idle
+    /// The first exchange is not through yet.
+    first: bool = true
+    /// The own KEXINIT is out and the own NEWKEYS is not: nothing else may be sent.
+    busy: bool = false
+    strict: bool = false
+    /// The client understands EXT_INFO.
+    wants_ext: bool = false
+    /// The peer guessed wrong; its next exchange message is void.
+    skip: bool = false
+    /// Exchanges before the login.
+    rounds: u32 = 0
+    started: u64
+    /// The time of the present keys.
+    since: u64 = 0
+    own_init: Vec<u8> = []
+    peer_init: Vec<u8> = []
+    picked: Option<Picked> = .None
+    private: Option<crypto.Ephemeral> = .None
+    /// The own share.
+    share: Vec<u8> = []
+    hash: Vec<u8> = []
+    session: Vec<u8> = []
+    /// Server: the keys it has.
+    host_keys: Vec<keys.PublicKey> = []
+    /// The key the server used in the first exchange. It must stay the same.
+    host: Option<keys.PublicKey> = .None
+    /// Client: the server's signature over the session id.
+    signature: Vec<u8> = []
+    next_in: Option<Guard> = .None
+    next_out: Option<Guard> = .None
+}
+priv fn close_exchange(move x: Exchange) needs { crypto.Sys } {
+    let Exchange { private, next_in, next_out, .. } = move x
+    if move private is .Some(p) { p.close() }
+    if move next_in is .Some(g) { close_guard(move g) }
+    if move next_out is .Some(g) { close_guard(move g) }
+}
+
+/// Before the login a peer may start this many exchanges, the first included.
+priv const EARLY_ROUNDS: u32 = 4
+
+/// Asks for new keys now. The limits do so by themselves.
+pub fn Conn.rekey(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(_) || !c.login.done || c.kex.step != .Idle { fail Error.Misuse }
+    begin_exchange(mut c) catch { e => fail stopped(mut c, e) }
+}
+/// OpenSSH clients cannot take a new exchange before they have logged in, so none starts here until then.
+priv fn rekey_if_due(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    if !c.login.done || c.kex.step != .Idle { return }
+    let bytes = std.num.max(c.rx.count.bytes, c.tx.count.bytes)
+    let packets = std.num.max(c.rx.count.packets, c.tx.count.packets)
+    if bytes >= c.limits.rekey_bytes || packets >= REKEY_PACKETS || c.now - c.kex.since >= c.limits.rekey_ms { begin_exchange(mut c)? }
+}
+
+priv fn add_name(mut list: Vec<u8>, name: str) {
+    if list.len() > 0 { list.push(',') }
+    list.push_str(name)
+}
+/// Sends the own KEXINIT.
+priv fn begin_exchange(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    if !c.login.done {
+        c.kex.rounds += 1
+        if c.kex.rounds > EARLY_ROUNDS { fail Error.Protocol }
+    }
+    let kex: Vec<u8> = []
+    for k in c.algs.kex { add_name(mut kex, k.name()) }
+    if c.kex.first {
+        add_name(mut kex, if c.server { "ext-info-s" } else { "ext-info-c" })
+        add_name(mut kex, if c.server { "kex-strict-s-v00@openssh.com" } else { "kex-strict-c-v00@openssh.com" })
+    }
+    let hosts: Vec<u8> = []
+    for a in c.algs.host_keys { add_name(mut hosts, a.name()) }
+    let ciphers: Vec<u8> = []
+    for x in c.algs.ciphers { add_name(mut ciphers, x.name()) }
+    let macs: Vec<u8> = []
+    for m in c.algs.macs { add_name(mut macs, m.name()) }
+    let cookie: [u8; 16] = [0u8; 16]
+    crypto.random(mut cookie) catch { _ => fail Error.Backend }
+    let m = message(KEXINIT, 1200)
+    m.push_bytes(cookie)
+    let none: Vec<u8> = std.bytes.of_str("none")
+    for list in [kex.view_of(), hosts, ciphers, ciphers, macs, macs, none, none, "", ""] { keys.push_string(mut m, list) }
+    push_bool(mut m, false)
+    m.push_u32_be(0)
+    push_packet(mut c.tx, m, "", 0)?
+    c.kex.own_init = move m
+    c.kex.busy = true
+    c.kex.started = c.now
+    c.kex.step = .Init
+}
+
+/// Where the ten name lists of a KEXINIT are.
+priv struct Offer { lists: [Span; 10], guessed: bool }
+
+priv fn read_init(p: [u8]) -> Offer fails { Error } {
+    let at: u64 = 17
+    let lists: [Span; 10] = [Span { from: 0, to: 0 }; 10]
+    for i in 0u64..10 {
+        let list = take_string(p, mut at)?
+        if !is_name_list(list) { fail Error.Protocol }
+        lists[i] = Span { from: at - list.len(), to: at }
+    }
+    let guessed = take_bool(p, mut at)?
+    // Reserved; it only has to be there.
+    let _ = take_u32(p, mut at)?
+    finish(p, at)?
+    Offer { lists, guessed }
+}
+
+/// The client's first name that the server has, too (RFC 4253 section 7.1). As one side is this program, that is
+/// always a name it knows, and markers like `ext-info-c` are never the same on both sides.
+priv fn first_common(client: [u8], server: [u8]) -> Option<[u8]> from { client } {
+    let at: u64 = 0
+    while next_name(client, mut at) is .Some(n) { if has_name(server, n) { return .Some(n) } }
+    .None
+}
+priv fn same_first(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    std.bytes.eq(next_name(a, mut i) ?? "", next_name(b, mut j) ?? "")
+}
+priv fn pick_suite(cipher_name: Option<[u8]>, mac_name: Option<[u8]>) -> Suite fails { Error } {
+    let .Some(cipher) = Cipher.from_name(cipher_name ?? "") else { fail Error.NoCommon(.Cipher) }
+    // The others have no use for a MAC, so none has to be in common.
+    if !uses_mac(cipher) { return Suite { cipher, mac: .Sha256 } }
+    let .Some(mac) = Mac.from_name(mac_name ?? "") else { fail Error.NoCommon(.Mac) }
+    Suite { cipher, mac }
+}
+
+/// The peer's KEXINIT: answers with the own one if that is not out, then agrees on the algorithms.
+priv fn on_init(mut c: Conn, p: [u8]) needs { crypto.Sys } fails { Error } {
+    if c.kex.step == .Idle { begin_exchange(mut c)? }
+    if c.kex.step != .Init { fail Error.Protocol }
+    let theirs = read_init(p)?
+    let own = std.mem.take(mut c.kex.own_init)
+    let ours = read_init(own)?
+    let mine: [u8] = if c.server { p } else { own }
+    let other: [u8] = if c.server { own } else { p }
+    let a = if c.server { theirs.lists } else { ours.lists }
+    let b = if c.server { ours.lists } else { theirs.lists }
+    if c.kex.first {
+        let marks = p[theirs.lists[0].from..theirs.lists[0].to]
+        c.kex.strict = has_name(marks, if c.server { "kex-strict-c-v00@openssh.com" } else { "kex-strict-s-v00@openssh.com" })
+        c.kex.wants_ext = has_name(marks, "ext-info-c")
+        // Strict key exchange, rule 1: nothing came before this message.
+        if c.kex.strict && c.rx.count.seq != 1 { fail Error.Protocol }
+    }
+    let common = [first_common(mine[a[i].from..a[i].to], other[b[i].from..b[i].to]) for i in 0u64..8]
+    let .Some(kex) = Kex.from_name(common[0] ?? "") else { fail Error.NoCommon(.Kex) }
+    let .Some(host) = keys.SigAlg.from_name(common[1] ?? "") else { fail Error.NoCommon(.HostKey) }
+    let to_server = pick_suite(common[2], common[4])?
+    let to_client = pick_suite(common[3], common[5])?
+    if common[6] is .None || common[7] is .None { fail Error.NoCommon(.Compression) }
+    if !c.kex.strict && (is_terrapin(to_server) || is_terrapin(to_client)) { fail Error.Terrapin }
+    // RFC 4253 section 7: a guess is right only if both sides like the same method and the same host key best.
+    c.kex.skip = theirs.guessed && !(same_first(mine[a[0].from..a[0].to], other[b[0].from..b[0].to]) && same_first(mine[a[1].from..a[1].to], other[b[1].from..b[1].to]))
+    c.kex.peer_init = p.to_vec()
+    c.kex.own_init = move own
+    c.kex.picked = .Some(Picked { kex, host, to_server, to_client })
+    c.kex.started = c.now
+    if c.server { c.kex.step = .Share } else { send_share(mut c, kex)? }
+}
+/// The table of protocol.md section 13 for peers without strict key exchange (CVE-2023-48795).
+priv fn is_terrapin(s: Suite) -> bool { s.cipher == .ChaCha20Poly1305 || (uses_mac(s.cipher) && is_etm(s.mac)) }
+
+/// A share as it travels.
+priv fn push_share(mut m: Vec<u8>, kex: Kex, share: [u8]) { if is_modp(kex) { keys.push_mpint(mut m, share) } else { keys.push_string(mut m, share) } }
+/// A share at the width libcrypto wants.
+priv fn take_share(p: [u8], mut at: u64, kex: Kex, len: u64) -> Vec<u8> fails { Error } {
+    if !is_modp(kex) {
+        let s = take_string(p, mut at)?
+        if s.len() != len { fail Error.Protocol }
+        return s.to_vec()
+    }
+    let m = take_mpint(p, mut at, len)?
+    let wide = Vec.filled<u8>(len - m.len(), 0)
+    wide.push_bytes(m)
+    wide
+}
+
+priv fn send_share(mut c: Conn, kex: Kex) needs { crypto.Sys } fails { Error } {
+    let group = kex_group(kex)
+    let private = crypto.Ephemeral.generate(group) catch { _ => fail Error.Backend }
+    let old = std.mem.replace(mut c.kex.private, .Some(move private))
+    if move old is .Some(o) { o.close() }
+    let share = Vec.filled<u8>(group.client_share_len(), 0)
+    let .Some(own) = c.kex.private else { fail Error.Backend }
+    own.public(mut share) catch { _ => fail Error.Backend }
+    let m = message(KEX_FIRST, share.len() + 5)
+    push_share(mut m, kex, share)
+    push_packet(mut c.tx, m, "", 0)?
+    c.kex.share = move share
+    c.kex.step = .Reply
+}
+
+/// Everything between the KEXINITs and the peer's NEWKEYS.
+priv fn exchange(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let t = p[0]
+    let .Some(picked) = c.kex.picked else { fail Error.Protocol }
+    if c.kex.skip && t >= KEX_FIRST && t < 50 && (c.kex.step == .Share || c.kex.step == .Reply) {
+        c.kex.skip = false
+        return .None
+    }
+    match c.kex.step {
+        .Share if t == KEX_FIRST => .Some(on_share(mut c, p, picked)?),
+        .Reply if t == KEX_REPLY => on_reply(mut c, p, picked)?,
+        .NewKeys if t == NEWKEYS => { finish(p, 1)?; keys_in(mut c)?; .None }
+        _ => fail Error.Protocol
+    }
+}
+
+/// Server: the client's share. The caller signs what comes out.
+priv fn on_share(mut c: Conn, p: [u8], picked: Picked) -> Event needs { crypto.Sys } fails { Error } {
+    let group = kex_group(picked.kex)
+    let at: u64 = 1
+    let theirs = take_share(p, mut at, picked.kex, group.client_share_len())?
+    finish(p, at)?
+    let share = Vec.filled<u8>(group.server_share_len(), 0)
+    let secret = Vec.filled<u8>(group.secret_len(), 0)
+    defer crypto.cleanse(mut secret)
+    crypto.respond(group, theirs, mut share, mut secret) catch { crypto.Error.Refused => fail Error.Protocol, _ => fail Error.Backend }
+    if c.kex.host is .None {
+        let .Some(i) = c.kex.host_keys.find_index { k => k.kind() == picked.host.kind() } else { fail Error.Backend }
+        c.kex.host = .Some(c.kex.host_keys[i].clone())
+    }
+    let .Some(host) = c.kex.host else { fail Error.Backend }
+    // A later exchange may agree on another algorithm, but the key that was accepted has to stay.
+    if host.kind() != picked.host.kind() { fail Error.NoCommon(.HostKey) }
+    let k = shared(picked.kex, secret)?
+    defer crypto.cleanse(mut k)
+    let hash = exchange_hash(c, picked.kex, host.blob(), theirs, share, k)?
+    make_keys(mut c, picked, move hash, k)?
+    c.kex.share = move share
+    c.kex.step = .Caller
+    Event.SignHost { alg: picked.host, hash: c.kex.hash.clone() }
+}
+/// Server: the signature blob over the hash of [[Event.SignHost]].
+pub fn Conn.host_signature(mut c: Conn, signature: [u8]) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(_) || !c.server || c.kex.step != .Caller { fail Error.Misuse }
+    send_reply(mut c, signature) catch { e => fail stopped(mut c, e) }
+}
+priv fn send_reply(mut c: Conn, signature: [u8]) needs { crypto.Sys } fails { Error } {
+    let .Some(picked) = c.kex.picked else { fail Error.Backend }
+    let .Some(host) = c.kex.host else { fail Error.Backend }
+    let m = message(KEX_REPLY, host.blob().len() + c.kex.share.len() + signature.len() + 16)
+    keys.push_string(mut m, host.blob())
+    push_share(mut m, picked.kex, c.kex.share)
+    keys.push_string(mut m, signature)
+    push_packet(mut c.tx, m, "", 0)?
+    keys_out(mut c)?
+}
+
+/// Client: the server's share, key and signature.
+priv fn on_reply(mut c: Conn, p: [u8], picked: Picked) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let group = kex_group(picked.kex)
+    let at: u64 = 1
+    let blob = take_string(p, mut at)?
+    let theirs = take_share(p, mut at, picked.kex, group.server_share_len())?
+    let signature = take_string(p, mut at)?
+    finish(p, at)?
+    let host = keys.PublicKey.from_blob(blob) catch { _ => fail Error.HostKey }
+    if host.kind() != picked.host.kind() { fail Error.HostKey }
+    let known = c.kex.host is .Some(_)
+    if c.kex.host is .Some(before) { if before != host { fail Error.HostKey } }
+    let secret = Vec.filled<u8>(group.secret_len(), 0)
+    defer crypto.cleanse(mut secret)
+    let private = std.mem.replace(mut c.kex.private, .None)
+    let .Some(own) = move private else { fail Error.Backend }
+    let agreed = try own.agree(theirs, mut secret)
+    own.close()
+    match agreed { .Ok(_) => {}, .Err(e) => fail if e == .Refused { Error.Protocol } else { Error.Backend } }
+    let k = shared(picked.kex, secret)?
+    defer crypto.cleanse(mut k)
+    let hash = exchange_hash(c, picked.kex, blob, c.kex.share, theirs, k)?
+    host.verify(picked.host, hash, signature) catch { keys.Error.Backend => fail Error.Backend, _ => fail Error.HostKey }
+    make_keys(mut c, picked, move hash, k)?
+    c.kex.step = .Caller
+    if known { keys_out(mut c)?; return .None }
+    c.kex.host = .Some(host.clone())
+    c.kex.signature = signature.to_vec()
+    .Some(Event.HostKey { alg: picked.host, key: move host })
+}
+/// Client: the key of [[Event.HostKey]] is the right one for this host. Nothing secret is sent before. Later exchanges
+/// must use the same key and do not ask again.
+pub fn Conn.accept_host_key(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(_) || c.server || c.kex.step != .Caller { fail Error.Misuse }
+    keys_out(mut c) catch { e => fail stopped(mut c, e) }
+}
+
+/// The shared secret as hash and key derivation take it, with its length: a string for the hybrid, else a number.
+priv fn shared(kex: Kex, secret: [u8]) -> Vec<u8> needs { crypto.Sys } fails { Error } {
+    let k = Vec.with_capacity<u8>(secret.len() + 5)
+    if kex == .MlKem768X25519 {
+        let sum: [u8; 32] = [0u8; 32]
+        crypto.digest(.Sha256, secret, mut sum) catch { _ => fail Error.Backend }
+        keys.push_string(mut k, sum)
+        crypto.cleanse(mut sum)
+    } else { keys.push_mpint(mut k, secret) }
+    k
+}
+
+priv fn exchange_hash(c: Conn, kex: Kex, host: [u8], client_share: [u8], server_share: [u8], k: [u8]) -> Vec<u8> needs { crypto.Sys } fails { Error } {
+    // All of it is public but `k`, which goes into the hash on its own.
+    let m = Vec.with_capacity<u8>(4096)
+    keys.push_string(mut m, if c.server { c.peer_line } else { c.line })
+    keys.push_string(mut m, if c.server { c.line } else { c.peer_line })
+    keys.push_string(mut m, if c.server { c.kex.peer_init } else { c.kex.own_init })
+    keys.push_string(mut m, if c.server { c.kex.own_init } else { c.kex.peer_init })
+    keys.push_string(mut m, host)
+    push_share(mut m, kex, client_share)
+    push_share(mut m, kex, server_share)
+    let out = Vec.filled<u8>(kex_hash(kex).len(), 0)
+    hash_of(kex_hash(kex), m, k, "", mut out)?
+    out
+}
+priv fn hash_of(h: crypto.Hash, a: [u8], b: [u8], d: [u8], mut out: [u8]) needs { crypto.Sys } fails { Error } {
+    try {
+        let x = crypto.Hasher.new(h)?
+        defer x.close()
+        x.update(a)?
+        x.update(b)?
+        x.update(d)?
+        x.peek(mut out)?
+    } catch { _ => fail Error.Backend }
+}
+
+/// RFC 4253 section 7.2. `out` holds at most two hashes.
+priv fn derive(h: crypto.Hash, k: [u8], hash: [u8], letter: u8, session: [u8], mut out: [u8]) needs { crypto.Sys } fails { Error } {
+    let blocks: [u8; 128] = [0u8; 128]
+    defer crypto.cleanse(mut blocks)
+    let n = h.len()
+    let tail = Vec.with_capacity<u8>(session.len() + 1)
+    tail.push(letter)
+    tail.push_bytes(session)
+    hash_of(h, k, hash, tail, mut blocks[0..n])?
+    if out.len() > n {
+        let one: [u8; 64] = [0u8; 64]
+        defer crypto.cleanse(mut one)
+        for i in 0u64..n { one[i] = blocks[i] }
+        hash_of(h, k, hash, one[0..n], mut blocks[n..2 * n])?
+    }
+    for i in 0u64..out.len() { out[i] = blocks[i] }
+}
+/// The keys of both directions; they wait for the NEWKEYS of each.
+priv fn make_keys(mut c: Conn, picked: Picked, move hash: Vec<u8>, k: [u8]) needs { crypto.Sys } fails { Error } {
+    if c.kex.first { c.kex.session = hash.clone() }
+    let to_server = guard_for(picked.kex, picked.to_server, hash, c.kex.session, k, "ACE", !c.server)?
+    let to_client = guard_for(picked.kex, picked.to_client, hash, c.kex.session, k, "BDF", c.server) catch { e => { close_guard(move to_server); fail e } }
+    c.kex.hash = move hash
+    if c.server { set_next(mut c.kex.next_in, move to_server); set_next(mut c.kex.next_out, move to_client) }
+    else { set_next(mut c.kex.next_out, move to_server); set_next(mut c.kex.next_in, move to_client) }
+}
+priv fn set_next(mut place: Option<Guard>, move g: Guard) needs { crypto.Sys } {
+    let old = std.mem.replace(mut place, .Some(move g))
+    if move old is .Some(o) { close_guard(move o) }
+}
+/// `letters` stand for the IV, the key and the MAC key of the direction.
+priv fn guard_for(kex: Kex, suite: Suite, hash: [u8], session: [u8], k: [u8], letters: [u8], seal: bool) -> Guard needs { crypto.Sys } fails { Error } {
+    let iv: [u8; 64] = [0u8; 64]
+    let key: [u8; 64] = [0u8; 64]
+    let mac: [u8; 64] = [0u8; 64]
+    defer { crypto.cleanse(mut iv); crypto.cleanse(mut key); crypto.cleanse(mut mac) }
+    let h = kex_hash(kex)
+    let key_n = key_len(suite.cipher)
+    let mac_n = mac_hash(suite.mac).len()
+    derive(h, k, hash, letters[0], session, mut iv[0..16])?
+    derive(h, k, hash, letters[1], session, mut key[0..key_n])?
+    derive(h, k, hash, letters[2], session, mut mac[0..mac_n])?
+    new_guard(suite, Material { iv: iv[0..16], key: key[0..key_n], mac: mac[0..mac_n] }, seal)?
+}
+
+/// Sends NEWKEYS, uses the new keys from there on and lets go what had to wait.
+priv fn keys_out(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    let next = std.mem.replace(mut c.kex.next_out, .None)
+    let .Some(g) = move next else { fail Error.Backend }
+    push_packet(mut c.tx, [NEWKEYS], "", 0) catch { e => { close_guard(move g); fail e } }
+    let old = std.mem.replace(mut c.tx.guard, move g)
+    close_guard(move old)
+    count_keys(mut c.tx.count, c.kex.strict)
+    c.kex.busy = false
+    c.kex.started = c.now
+    c.kex.step = .NewKeys
+    if c.server && c.kex.first && c.kex.wants_ext { push_packet(mut c.tx, server_extensions(c), "", 0)? }
+    release_held(mut c)?
+}
+/// The peer's NEWKEYS: what follows uses the new keys.
+priv fn keys_in(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    let next = std.mem.replace(mut c.kex.next_in, .None)
+    let .Some(g) = move next else { fail Error.Backend }
+    let old = std.mem.replace(mut c.rx.guard, move g)
+    close_guard(move old)
+    count_keys(mut c.rx.count, c.kex.strict)
+    c.kex.since = c.now
+    c.kex.step = .Idle
+    if !c.kex.first { return }
+    c.kex.first = false
+    if !c.server { ask_service(mut c)? }
+}
+
+/// What the server can do beyond the RFCs. Without the second one OpenSSH clients never bind a login to the host key.
+priv fn server_extensions(c: Conn) -> Vec<u8> {
+    let algs: Vec<u8> = []
+    for a in c.algs.user_keys { add_name(mut algs, a.name()) }
+    let m = message(EXT_INFO, algs.len() + 80)
+    m.push_u32_be(2)
+    keys.push_string(mut m, "server-sig-algs")
+    keys.push_string(mut m, algs)
+    keys.push_string(mut m, "publickey-hostbound@openssh.com")
+    keys.push_string(mut m, "0")
+    m
+}
+/// The extensions of the peer. Those of a client say nothing this server needs, but they have to be well-formed.
+priv fn on_extensions(mut c: Conn, p: [u8]) fails { Error } {
+    c.login.extensions += 1
+    if c.login.extensions > (if c.server { 1 } else { 2 }) { fail Error.Protocol }
+    let at: u64 = 1
+    let n = take_u32(p, mut at)?
+    if n > 1024 { fail Error.Protocol }
+    for i in 0u32..n {
+        let name = take_string(p, mut at)?
+        let value = take_string(p, mut at)?
+        if c.server { continue }
+        if std.bytes.eq(name, "server-sig-algs") {
+            if !is_name_list(value) { fail Error.Protocol }
+            c.login.server_algs = .Some(value.to_vec())
+        }
+        if c.login.extensions == 1 && std.bytes.eq(name, "publickey-hostbound@openssh.com") { c.login.host_bound = std.bytes.eq(value, "0") }
+    }
+    finish(p, at)?
+}
+
+/// The hash of the first exchange, which names this connection.
+pub fn Conn.session_id(c: Conn) -> [u8] from { c } { c.kex.session }
+/// The server's key, once the first exchange has shown it.
+pub fn Conn.host_key(c: Conn) -> Option<keys.PublicKey> { c.kex.host.clone() }
+/// Client: the message, without its length, that binds an agent connection to this session
+/// (`session-bind@openssh.com`, OpenSSH's PROTOCOL.agent). Send it to the agent before it signs. `.None` before the
+/// first exchange.
+pub fn Conn.session_bind(c: Conn) -> Option<Vec<u8>> {
+    if c.server || c.kex.first { return .None }
+    let .Some(host) = c.kex.host else { return .None }
+    let m = message(27, host.blob().len() + c.kex.signature.len() + 128)
+    keys.push_string(mut m, "session-bind@openssh.com")
+    keys.push_string(mut m, host.blob())
+    keys.push_string(mut m, c.kex.session)
+    keys.push_string(mut m, c.kex.signature)
+    push_bool(mut m, false)
+    .Some(m)
+}

@@ -1,0 +1,225 @@
+/// The server's half of the login (RFC 4252, 4256; OpenSSH PROTOCOL section 3.1 and PROTOCOL.u2f). It checks form and
+/// signatures; who may log in is the caller's decision.
+namespace ssh2
+
+/// Login requests of any kind on one connection.
+priv const MAX_REQUESTS: u32 = 64
+
+priv fn server_login(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let at: u64 = 1
+    match p[0] {
+        EXT_INFO => { on_extensions(mut c, p)?; .None }
+        SERVICE_REQUEST if c.login.phase == .Service => {
+            if !std.bytes.eq(take_string(p, mut at)?, "ssh-userauth") { fail Error.Protocol }
+            finish(p, at)?
+            let m = message(SERVICE_ACCEPT, 16)
+            keys.push_string(mut m, "ssh-userauth")
+            send(mut c, m, "", 0)?
+            c.login.phase = .Request
+            .None
+        }
+        USERAUTH_REQUEST if c.login.phase == .Request || c.login.phase == .Answers => on_request(mut c, p)?,
+        INFO_RESPONSE if c.login.phase == .Answers => .Some(on_answers(mut c, p)?),
+        _ => fail Error.Protocol
+    }
+}
+
+priv fn on_request(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let at: u64 = 1
+    let user = take_text(p, mut at, 255)?
+    let service = take_string(p, mut at)?
+    let method = take_string(p, mut at)?
+    // RFC 4252 section 5 lets a server drop everything when the name changes. Here it may simply not.
+    if !std.bytes.eq(service, "ssh-connection") || (c.login.named && user != c.login.user) { fail Error.Protocol }
+    c.login.user = user.clone()
+    c.login.named = true
+    c.login.requests += 1
+    if c.login.requests > MAX_REQUESTS { fail Error.TooMany }
+    // RFC 4256 section 3.1: a new request drops the dialog. That was a try, too.
+    if c.login.phase == .Answers { count_failure(mut c)? }
+    c.login.phase = .Request
+    if std.bytes.eq(method, "none") {
+        finish(p, at)?
+        if !c.login.asked_none { c.login.asked_none = true; push_failure(mut c, false)? } else { deny(mut c)? }
+        return .None
+    }
+    let bound = std.bytes.eq(method, "publickey-hostbound-v00@openssh.com")
+    if c.login.methods.publickey && (bound || std.bytes.eq(method, "publickey")) { return on_key(mut c, p, at, bound, move user)? }
+    if c.login.methods.password && std.bytes.eq(method, "password") { return on_password(mut c, p, at, move user)? }
+    if c.login.methods.interactive && std.bytes.eq(method, "keyboard-interactive") {
+        // Language and wishes for a kind of dialog, both without effect.
+        let _ = take_string(p, mut at)?
+        let _ = take_string(p, mut at)?
+        finish(p, at)?
+        count_password(mut c)?
+        decide(mut c, .Dialog)
+        return .Some(Event.Dialog { user })
+    }
+    deny(mut c)?
+    .None
+}
+priv fn decide(mut c: Conn, trial: Trial) {
+    c.login.phase = .Deciding
+    c.login.trial = trial
+}
+priv fn count_password(mut c: Conn) fails { Error } {
+    c.login.passwords += 1
+    if c.login.passwords > c.limits.passwords { fail Error.TooMany }
+}
+priv fn count_failure(mut c: Conn) fails { Error } {
+    c.login.failures += 1
+    if c.login.failures >= c.limits.attempts { fail Error.TooMany }
+}
+priv fn deny(mut c: Conn) needs { crypto.Sys } fails { Error } {
+    count_failure(mut c)?
+    push_failure(mut c, false)?
+}
+priv fn push_failure(mut c: Conn, partial: bool) needs { crypto.Sys } fails { Error } {
+    let list: Vec<u8> = []
+    if c.login.methods.publickey { add_name(mut list, "publickey") }
+    if c.login.methods.password { add_name(mut list, "password") }
+    if c.login.methods.interactive { add_name(mut list, "keyboard-interactive") }
+    let m = message(USERAUTH_FAILURE, 64)
+    keys.push_string(mut m, list)
+    push_bool(mut m, partial)
+    send(mut c, m, "", 0)?
+    c.login.phase = .Request
+}
+
+priv fn on_password(mut c: Conn, p: [u8], start: u64, move user: str) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let at = start
+    let change = take_bool(p, mut at)?
+    let password = take_string(p, mut at)?
+    let end = at
+    if change { let _ = take_string(p, mut at)? }
+    finish(p, at)?
+    count_password(mut c)?
+    // Section 13: no changes here, and no empty passwords.
+    if change || password.len() == 0 { deny(mut c)?; return .None }
+    show(mut c, end, password.len())
+    decide(mut c, .Password)
+    .Some(Event.Password { user })
+}
+
+priv fn on_key(mut c: Conn, p: [u8], start: u64, bound: bool, move user: str) -> Option<Event> needs { crypto.Sys } fails { Error } {
+    let at = start
+    let signed = take_bool(p, mut at)?
+    let name = take_string(p, mut at)?
+    let blob = take_string(p, mut at)?
+    if bound {
+        let host = take_string(p, mut at)?
+        let .Some(own) = c.kex.host else { fail Error.Backend }
+        // The client believes it talks to another server: somebody sits in between.
+        if !std.bytes.eq(host, own.blob()) { fail Error.HostKey }
+    }
+    let covered = at
+    let signature: [u8] = if signed { take_string(p, mut at)? } else { "" }
+    finish(p, at)?
+    let alg = UserAlg.from_name(name)
+    let .Some(alg) = alg else { deny(mut c)?; return .None }
+    let .Some(key) = parse_user_key(alg, blob) else { deny(mut c)?; return .None }
+    if !c.algs.user_keys.contains(alg) { deny(mut c)?; return .None }
+    if !signed {
+        c.login.alg = name.to_vec()
+        c.login.blob = blob.to_vec()
+        decide(mut c, .Query)
+        return .Some(Event.Key { user, alg, blob: blob.to_vec(), proof: .None })
+    }
+    let m = Vec.with_capacity<u8>(covered + 68)
+    keys.push_string(mut m, c.kex.session)
+    m.push_bytes(p[0..covered])
+    let proof = check_signature(key, move m, signature)?
+    decide(mut c, .Key { valid: proof.valid, touched: proof.touched })
+    .Some(Event.Key { user, alg, blob: blob.to_vec(), proof: .Some(move proof) })
+}
+
+priv fn on_answers(mut c: Conn, p: [u8]) -> Event fails { Error } {
+    let at: u64 = 1
+    let n = take_u32(p, mut at)?
+    if c.login.questions != .Some(n) { fail Error.Protocol }
+    c.login.answers.clear()
+    for i in 0u32..n {
+        let a = take_string(p, mut at)?
+        c.login.answers.push(Span { from: c.base + at - a.len(), to: c.base + at })
+    }
+    finish(p, at)?
+    c.login.questions = .None
+    decide(mut c, .Dialog)
+    Event.Answers { count: n.to_u64() }
+}
+/// One of the answers of [[Event.Answers]], gone at the next [[Conn.next]].
+pub fn Conn.answer_at(c: Conn, i: u64) -> [u8] from { c } {
+    let s = if c.login.phase == .Deciding && i < c.login.answers.len() { c.login.answers[i] } else { Span { from: 0, to: 0 } }
+    c.rx.buf.view_range(s.from, s.to)
+}
+
+priv fn is_deciding(c: Conn) -> bool { c.over is .None && c.login.phase == .Deciding }
+/// Whether the proof on the table can log anyone in.
+priv fn is_proven(c: Conn, untouched: bool) -> bool {
+    match c.login.trial { .Query => false, .Key { valid, touched } => valid && (touched || untouched), .Password | .Dialog => true }
+}
+
+/// Yes. A key that the client only asked about is called welcome; everything else completes the login. A key with a wrong
+/// signature, or a security key nobody touched, is refused all the same.
+pub fn Conn.accept_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .Yes, false)? }
+/// Like [[Conn.accept_login]], for a key whose line has `no-touch-required`.
+pub fn Conn.accept_untouched(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .Yes, true)? }
+/// This step was right, but one of `next` must follow.
+pub fn Conn.partial_login(mut c: Conn, next: Methods) needs { crypto.Sys } fails { Error } { decided(mut c, .More(next), false)? }
+pub fn Conn.refuse_login(mut c: Conn) needs { crypto.Sys } fails { Error } { decided(mut c, .No, false)? }
+
+@derive(Copy)
+priv enum Verdict { Yes, More(Methods), No }
+
+priv fn decided(mut c: Conn, v: Verdict, untouched: bool) needs { crypto.Sys } fails { Error } {
+    if !is_deciding(c) { fail Error.Misuse }
+    settle(mut c, v, untouched) catch { e => fail stopped(mut c, e) }
+    // A password is not needed any longer.
+    forget(mut c.rx)
+}
+priv fn settle(mut c: Conn, v: Verdict, untouched: bool) needs { crypto.Sys } fails { Error } {
+    c.login.answers.clear()
+    if c.login.trial == .Query {
+        if v is .No { return deny(mut c)? }
+        let m = message(USERAUTH_60, c.login.alg.len() + c.login.blob.len() + 8)
+        keys.push_string(mut m, c.login.alg)
+        keys.push_string(mut m, c.login.blob)
+        send(mut c, m, "", 0)?
+        c.login.phase = .Request
+        return
+    }
+    if !is_proven(c, untouched) { return deny(mut c)? }
+    match v {
+        .No => deny(mut c)?,
+        .More(next) => { c.login.methods = next; push_failure(mut c, true)? }
+        .Yes => {
+            send(mut c, [USERAUTH_SUCCESS], "", 0)?
+            c.login.phase = .Request
+            c.login.done = true
+        }
+    }
+}
+
+/// Puts questions into a dialog. Their answers come as [[Event.Answers]].
+pub fn Conn.ask(mut c: Conn, name: str, instruction: str, prompts: Vec<Prompt>) needs { crypto.Sys } fails { Error } {
+    if !is_deciding(c) || c.login.trial != .Dialog || prompts.len() > MAX_QUESTIONS.to_u64() { fail Error.Misuse }
+    let m = message(USERAUTH_60, 256)
+    keys.push_string(mut m, name)
+    keys.push_string(mut m, instruction)
+    keys.push_string(mut m, "")
+    m.push_u32_be(prompts.len().to_u32())
+    for q in prompts { keys.push_string(mut m, q.text); push_bool(mut m, q.echo) }
+    send(mut c, m, "", 0) catch { e => fail stopped(mut c, e) }
+    forget(mut c.rx)
+    c.login.answers.clear()
+    c.login.questions = .Some(prompts.len().to_u32())
+    c.login.phase = .Answers
+}
+/// A text the client shows before the login.
+pub fn Conn.banner(mut c: Conn, text: str) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(_) || !c.server || c.login.done || c.login.phase == .Service { fail Error.Misuse }
+    let m = message(USERAUTH_BANNER, text.len() + 8)
+    keys.push_string(mut m, text)
+    keys.push_string(mut m, "")
+    send(mut c, m, "", 0) catch { e => fail stopped(mut c, e) }
+}

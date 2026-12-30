@@ -1,0 +1,209 @@
+/// A client and a server that talk to each other in memory. The tests of this package are built on it.
+namespace ssh2
+
+/// The PKCS#8 form of RFC 8032 section 7.1, test 1.
+priv const ED25519: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+
+/// Ed25519, RSA with 2048 bits, P-256, P-384, P-521.
+priv fn test_keys() -> Vec<keys.PrivateKey> needs { crypto.Sys, std.sys.Fs } fails { keys.Error, std.sys.IoError, std.Malformed } {
+    let all = Vec.new_linear<keys.PrivateKey>()
+    errdefer std.Vec.drain_with(move all) { move k => k.close() }
+    all.push_linear(keys.PrivateKey.parse(ED25519, .None)?)
+    let file = std.sys.Fs.read_text("ssh2/testdata/rfc9500.pem")?
+    let text = std.bytes.of_str(file)
+    let at: u64 = 0
+    for i in 0u64..4 {
+        let end = std.bytes.find(text, at, text.len(), "-----END")
+        let stop = std.bytes.find_byte(text, end, text.len(), '\n') + 1
+        all.push_linear(keys.PrivateKey.parse(text.view_of()[at..stop], .None)?)
+        at = stop
+    }
+    all
+}
+
+priv linear struct Duo {
+    c: Conn
+    s: Conn
+    host_keys: Vec<keys.PrivateKey>
+    /// Events so far, `c` or `s` in front.
+    log: Vec<str>
+    /// Data and secrets that came with them.
+    c_data: Vec<u8>
+    s_data: Vec<u8>
+    c_error: Option<Error>
+    s_error: Option<Error>
+    /// The most bytes handed over at once.
+    chunk: u64
+    /// Events of the last [[talk]], for a closer look.
+    events: Vec<Event>
+    /// Off: channel data stays unconsumed.
+    eats: bool
+}
+
+priv struct Setup {
+    client: Algorithms
+    server: Algorithms
+    methods: Methods = Methods { publickey: true, password: true, interactive: true }
+    limits: Limits = Limits {}
+    client_line: str = "SSH-2.0-client"
+    server_line: str = "SSH-2.0-server native=1"
+    refuse_native: bool = false
+}
+priv fn standard() -> Setup { Setup { client: Algorithms.standard(), server: Algorithms.standard() } }
+
+priv fn new_duo(move o: Setup) -> Duo needs { crypto.Sys, std.sys.Fs } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let Setup { client, server, methods, limits, client_line, server_line, refuse_native } = move o
+    let host_keys = test_keys()?
+    errdefer std.Vec.drain_with(move host_keys) { move k => k.close() }
+    let public: Vec<keys.PublicKey> = []
+    for i in 0..host_keys.len_linear() { public.push(host_keys[i].public().to_owned()) }
+    let c = Conn.client(ClientOptions { version: client_line, user: "ann", algorithms: client, refuse_native, limits }, 1000)?
+    errdefer c.close()
+    let s = Conn.server(ServerOptions { version: server_line, host_keys: public, algorithms: server, methods, limits }, 1000)?
+    Duo { c: move c, s: move s, host_keys: move host_keys, log: [], c_data: [], s_data: [], c_error: .None, s_error: .None, chunk: 1000000, events: [], eats: true }
+}
+priv fn close_duo(move d: Duo) needs { crypto.Sys } {
+    let Duo { c, s, host_keys, .. } = move d
+    c.close()
+    s.close()
+    std.Vec.drain_with(move host_keys) { move k => k.close() }
+}
+
+priv fn event_name(e: Event) -> str {
+    match e {
+        .HostKey { alg, .. } => "HostKey ${alg.name()}",
+        .SignHost { .. } => "SignHost",
+        .LoginReady => "LoginReady",
+        .Banner => "Banner",
+        .KeyWelcome => "KeyWelcome",
+        .Questions { prompts, .. } => "Questions ${prompts.len()}",
+        .LoginFailed { partial, methods } => "LoginFailed $partial ${methods.publickey} ${methods.password} ${methods.interactive}",
+        .PasswordExpired => "PasswordExpired",
+        .LoggedIn => "LoggedIn",
+        .Key { user, alg, proof, .. } => "Key $user ${alg.name()} ${if proof is .Some(p) { if p.valid { "valid" } else { "wrong" } } else { "query" }}",
+        .Password { user } => "Password $user",
+        .Dialog { user } => "Dialog $user",
+        .Answers { count } => "Answers $count",
+        .OpenSession { ch } => "OpenSession $ch",
+        .OpenTcp { ch, host, port, from, from_port } => "OpenTcp $ch $host:$port $from:$from_port",
+        .Opened { ch } => "Opened $ch",
+        .OpenRefused { ch, reason, .. } => "OpenRefused $ch $reason",
+        .Pty { ch, term, size, modes } => "Pty $ch $term ${size.cols}x${size.rows} ${modes.len()}",
+        .Env { ch, name, value } => "Env $ch $name=${std.text.from_utf8_lossy(value)}",
+        .Shell { ch } => "Shell $ch",
+        .Exec { ch, command } => "Exec $ch ${std.text.from_utf8_lossy(command)}",
+        .Subsystem { ch, name } => "Subsystem $ch $name",
+        .Resize { ch, size } => "Resize $ch ${size.cols}x${size.rows}",
+        .Signal { ch, name } => "Signal $ch $name",
+        .Reply { ch, to, ok } => "Reply $ch $to $ok",
+        .Exited { ch, code } => "Exited $ch $code",
+        .Killed { ch, signal, core, .. } => "Killed $ch $signal $core",
+        .Data { ch, stderr } => "Data $ch $stderr",
+        .Eof { ch } => "Eof $ch",
+        .Closed { ch } => "Closed $ch",
+        .Alive => "Alive",
+    }
+}
+
+/// Moves what one side has to say to the other. False if there was nothing.
+priv fn carry(mut from: Conn, mut to: Conn, chunk: u64) -> bool needs { crypto.Sys } {
+    let out = from.output()
+    if out.len() == 0 { return false }
+    let n = to.feed(out[0..std.num.min(out.len(), chunk)])
+    from.sent(n)
+    n > 0
+}
+
+/// Lets both sides talk until neither has anything to say. Host keys are signed and accepted; everything else the
+/// test decides.
+priv fn talk(mut d: Duo) needs { crypto.Sys } fails { Error, keys.Error } {
+    d.events.clear()
+    let busy = true
+    while busy {
+        busy = false
+        if carry(mut d.c, mut d.s, d.chunk) { busy = true }
+        // The next call of `next` would refuse a request that is not answered yet.
+        while d.s_error is .None && d.s.due is .None {
+            let got = d.s.next() catch { e => { d.s_error = .Some(e); .None } }
+            let .Some(e) = move got else { break }
+            busy = true
+            d.s_data.push_bytes(d.s.data())
+            if e is .Data { ch, .. } { if d.eats { d.s.consumed(ch, d.s.data().len())? } }
+            if e is .SignHost { alg, hash } {
+                let i = d.host_keys.find_index { k => k.public().kind() == alg.kind() } ?? 0
+                d.s.host_signature(d.host_keys[i].sign(alg, hash)?)?
+            } else { d.log.push("s ${event_name(e)}"); d.events.push(move e) }
+        }
+        if carry(mut d.s, mut d.c, d.chunk) { busy = true }
+        while d.c_error is .None {
+            let got = d.c.next() catch { e => { d.c_error = .Some(e); .None } }
+            let .Some(e) = move got else { break }
+            busy = true
+            d.c_data.push_bytes(d.c.data())
+            if e is .Data { ch, .. } { if d.eats { d.c.consumed(ch, d.c.data().len())? } }
+            d.log.push("c ${event_name(e)}")
+            if e is .HostKey { .. } { d.c.accept_host_key()? }
+            d.events.push(move e)
+        }
+    }
+}
+/// The events since the last call, one per line.
+priv fn heard(mut d: Duo) -> str {
+    let all = std.text.join(d.log, "; ")
+    d.log.clear()
+    all
+}
+
+priv fn expect(mut d: Duo, want: str) needs { std.test.Asserts } {
+    let got = heard(mut d)
+    if got != want { let _ = dbg(got.clone()); assert got == want }
+}
+
+priv fn login(mut d: Duo) needs { crypto.Sys } fails { Error, keys.Error } {
+    talk(mut d)?
+    d.c.login_password("right")?
+    talk(mut d)?
+    d.s.accept_login()?
+    talk(mut d)?
+}
+/// A session the server has accepted, with a command running.
+priv fn session(mut d: Duo) -> u32 needs { crypto.Sys } fails { Error, keys.Error } {
+    let ch = d.c.open_session()?
+    talk(mut d)?
+    d.s.accept_channel(ch)?
+    talk(mut d)?
+    d.c.start_exec(ch, "run")?
+    talk(mut d)?
+    d.s.reply(true)?
+    talk(mut d)?
+    ch
+}
+
+test "a login with a password and a command, from start to end" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        expect(mut d, "c HostKey ssh-ed25519; c LoginReady")
+        d.c.login_password("right")?
+        talk(mut d)?
+        expect(mut d, "s Password ann")
+        assert std.bytes.eq(d.s_data, "right")
+        d.s.accept_login()?
+        talk(mut d)?
+        expect(mut d, "c LoggedIn")
+        assert session(mut d)? == 0
+        expect(mut d, "s OpenSession 0; c Opened 0; s Exec 0 run; c Reply 0 Request.Exec true")
+        d.s_data.clear()
+        assert d.c.send_data(0, false, "in")? == 2 && d.s.send_data(0, false, "out")? == 3 && d.s.send_data(0, true, "err")? == 3
+        d.c.send_eof(0)?
+        talk(mut d)?
+        d.s.send_eof(0)?
+        d.s.send_exit(0, 7)?
+        d.s.close_channel(0)?
+        talk(mut d)?
+        assert std.bytes.eq(d.s_data, "in") && std.bytes.eq(d.c_data, "outerr")
+        expect(mut d, "s Data 0 false; s Eof 0; c Data 0 false; c Data 0 true; c Eof 0; c Exited 0 7; c Closed 0; s Closed 0")
+        assert d.c_error is .None && d.s_error is .None
+    }
+}
