@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """The server as root, with accounts and PAM of its own: in small virtual machines, because that needs root and must not touch this
 one. `machine.py PROGRAM [PART...]` packs programs of this machine and whole.py into a file system in memory and boots it with a
-kernel; BSSH_TEST_KERNEL says which. It needs qemu, busybox and what whole.py runs. Three machines side by side take a minute and a half."""
+kernel; BSSH_TEST_KERNEL says which. It needs qemu, busybox and what whole.py runs. Five machines side by side take a minute, or two on a busy computer without KVM."""
 import concurrent.futures, glob, os, re, shutil, subprocess, sys, sysconfig, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ["bash", "python3", "ssh", "scp", "sftp", "ssh-keygen", "git", "rsync", "openssl", "diff"]
 MODULES = ["unix", "permit", "deny", "env", "limits", "exec", "motd", "nologin", "faildelay", "group"]
-SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets sshd", "names daily", "native"]
+SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets", "sshd registering", "names daily", "native"]
 KERNELS = [os.environ.get("BSSH_TEST_KERNEL", ""), "/boot/vmlinuz", *glob.glob(os.path.expanduser("~/go/pkg/mod/github.com/u-root/u-root@*/pkg/boot/bzimage/testdata/bzImage-debian-signed-*"))]
 
 INIT = """#!/bin/busybox sh
@@ -111,12 +111,13 @@ def boot(kernel, image, parts):
     command = ["qemu-system-x86_64", "-M", "q35", "-accel", "kvm", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "4", "-m", "2048", "-nographic", "-vga", "none", "-no-reboot",
                "-nic", "none", "-kernel", kernel, "-initrd", image, "-append", "console=ttyS0 panic=-1 quiet parts=" + parts.replace(" ", ",")]
     try:
-        out = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100).stdout
+        out = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=170).stdout
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"") + b"\ntoo slow\n"
     text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1bc|\r", "", out.decode(errors="replace"))
-    good = "THE END 0" in text
-    lines = [l for l in text.splitlines() if not good or l.startswith(("ok ", "FAIL"))]
+    good = "THE END 0" in text and " 0 failed" in text
+    # The kernel may have written something in front of it.
+    lines = [l for l in text.splitlines() if not good or re.search("ok   |FAIL", l)]
     print("\n".join(lines).replace("as root", "as root (%s)" % parts), flush=True)
     return good
 

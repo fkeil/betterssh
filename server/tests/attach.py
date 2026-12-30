@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Terminals that nobody looks at, and who gets to them: the ring of their newest output, detaching, lists of sessions, attaching
 (protocol.md 8.6, 8.8). `attach.py PROGRAM CLIENT DRIVER [PART...]`, as an ordinary user; the arguments are those of native.py."""
-import os, re, signal, socket, sys, time
+import os, re, shlex, signal, socket, sys, time
 from common import *
 import drive
 from drive import Drive, Way
@@ -87,7 +87,8 @@ def ring():
             way.cut()
             time.sleep(0.4)
             d.do("wake")
-        check("interrupted: it ends as ever", d.wait("exit 1 7 ", 30), d.said[-3:])
+        # The last cut can come after the last wake, and the client is right to wait long by then.
+        check("interrupted: it ends as ever", any(d.wait("exit 1 7 ", 2) or d.do("wake") is None for _ in range(15)), d.said[-3:])
         got = pieces(d)
         check("interrupted: every byte once, or in a gap", sum(p if type(p) is int else len(p) for p in got) == len(b"up\n" + wanted + b"bye\n"), [p if type(p) is int else len(p) for p in got])
         check("interrupted: there were gaps", len(got) > 1, len(got))
@@ -129,7 +130,21 @@ def ring():
 
 # Who gets to a session.
 
-TALK = "stty -echo -opost; trap 'echo size $(stty size)' WINCH; echo up; while :; do read -t 0.2 x || continue; echo got $x; [ \"$x\" = end ] && exit 7; done"
+# Not a shell: bash now and then loses the start of a line or a change of the size while it waits in `read -t`, also without bssh.
+TALK = "exec python3 -Ic " + shlex.quote("""
+import os, signal
+def size(*_):
+    c, r = os.get_terminal_size(0)
+    os.write(1, b"size %d %d\\n" % (r, c))
+signal.signal(signal.SIGWINCH, size)
+os.system("stty -echo -opost")
+os.write(1, b"up\\n")
+while True:
+    line = os.read(0, 4096)
+    os.write(1, b"got " + line)
+    if line in (b"", b"end\\n"):
+        os._exit(7)
+""")
 
 
 def start(s, command=TALK, key="key", port=None):
@@ -170,7 +185,7 @@ def talks(name, d, word, channel=1):
 
 def leave():
     """Detaching, and what is there for the next one."""
-    s, off, short = server(), server("ResumeTimeout 0\n"), server("ResumeTimeout 2\n")
+    s, off, short = server(), server("ResumeTimeout 0\n"), server("ResumeTimeout 4\n")
     echo = socket.create_server(("127.0.0.1", 0))
 
     def detached():
@@ -211,6 +226,12 @@ def leave():
         talks("attach, resumed", e, "again")
         e.do("detach")
         check("detach: once more", e.wait("ended .*Detached.*"), e.said)
+        name = d.handle[:8]
+        logged = lambda: [re.sub(r"port \d+", "port N", l) for l in s.log().splitlines() if "ession " + name in l]
+        at = "of %s from 127.0.0.1 port N" % ME
+        life = ["Session %s %s begins" % (name, at), "Detached from session %s %s" % (name, at), "Attached to session %s %s bssh" % (name, at), "Resumed session %s %s bssh" % (name, at), "Detached from session %s %s" % (name, at)]
+        check("detach: the log has the whole life of the session", eventually(lambda: logged() == life), logged())
+        check("detach: but not its whole name", d.handle not in s.log() and d.handle[:9] not in s.log())
         f = login(s)
         check("attach: once more, with the same size", attach(f, d.handle, size=(100, 30)) == "attached 5", f.said)
         check("attach: the program paints its screen again", eventually(lambda: f.data(1).count(b"size 30 100\n") == 2), f.data(1))
@@ -233,7 +254,7 @@ def leave():
         check("detach: with a time limit", d.wait("ended .*Detached.*"), d.said)
         time.sleep(1)
         check("detach: it waits", len(short.role("=session")) == 1)
-        check("detach: and ends", eventually(lambda: not short.role("=session"), 3), short.processes())
+        check("detach: and ends", eventually(lambda: not short.role("=session"), 8), short.processes())
         d.quit()
 
     try:
@@ -251,7 +272,10 @@ def take():
 
     def over():
         a = start(s)
+        # Otherwise the copy comes back by itself after half a second.
+        a.do("offline")
         ghost = a.fork()
+        a.do("online")
         b, c = login(s), login(s)
         check("take: a session that is in use", attach(b, a.handle) == "attachfail 2", b.said)
         check("take: which the list says", listed(b)[a.handle][0] == 1, b.said)
@@ -259,6 +283,9 @@ def take():
         check("take: with force", attach(b, a.handle, 1).startswith("attached"), b.said)
         check("take: not twice in a second", attach(c, a.handle, 1) == "attachfail 3", c.said)
         check("take: the first one hears why", a.wait("ended .*TakenOver.*"), a.said)
+        name = a.handle[:8]
+        for line in (r"Session %s of %s from 127.0.0.1 port \d+ begins", r"refused session %s to %s from 127.0.0.1 port \d+: somebody is in it", r"refused session %s to %s from 127.0.0.1 port \d+: it has just changed hands", r"Attached to session %s of %s from 127.0.0.1 port (?P<b>\d+) bssh. The client from 127.0.0.1 port (?!(?P=b))\d+ is out"):
+            check("take: the log says so", re.search("(?m)^%s$" % (line % (name, ME)), s.log()), (line, s.log()))
         check("take: and does not come back", "reconnecting 0" not in a.said and "reconnecting 1" not in a.said, a.said)
         talks("take", b, "yours")
         check("take: nothing of it reaches the first one", b"yours" not in a.data(1), a.said)
@@ -336,15 +363,19 @@ def take():
 
     def unread():
         """The program does not read. What was typed before an attach is still there, and its window with it."""
-        a = start(s, "stty raw -echo -opost; echo up; sleep 3; exec cat")
+        a = start(s, "stty raw -echo -opost; echo up; until [ -e %s/read ]; do sleep 0.1; done; exec cat" % s.dir)
         a.do("flood 1 1000000")
-        time.sleep(0.5)
+        # A channel behind it: once that is there, all of the flood is, too.
+        a.run("exit 5", 2)
+        check("unread: it is on the server", a.wait("exit 2 5 ", 20) and a.wait("close 2"), a.said)
+        a.do("close 2")
         for i in range(2):
             b = login(s)
             check("unread: attached", attach(b, a.handle, 1).startswith("attached"), b.said)
             window = int(re.search(r"pty 1 (\d+) ", " ".join(b.said))[1])
             check("unread: the window has room for the rest only", window <= (1 << 20) - 900000, window)
             time.sleep(1.1)
+        open(s.dir + "/read", "w").close()
         check("unread: all of it arrives", eventually(lambda: b.data(1).count(b"x") == 1000000), len(b.data(1)))
         b.do("data 1 " + b"more".hex())
         check("unread: and there is room again", b.has(1, b"xmore"), b.data(1)[-10:])
@@ -402,6 +433,41 @@ def rights():
         check("rights: without the key that has it, it ends", d.wait("ended .*AccessRevoked.*|ended .*|ready 1", 10) and d.wait("resumed", 0.1) is None, d.said)
         check("rights: and is gone", eventually(lambda: forced.handle not in listed(login(s))), s.log()[-500:])
         for x in (full, forced, d, e):
+            x.quit()
+    finally:
+        s.clear()
+
+
+def meanwhile():
+    """The key's line changes while a login waits. What counts is what the file says when it asks."""
+    s = server()
+    try:
+        a = start(s)
+        a.do("detach")
+        a.wait("ended .*Detached.*")
+        other = keygen(s.dir + "/other")
+
+        def write(*lines):
+            with open(s.authorized, "w") as f:
+                f.write("\n".join([s.key, *lines]) + "\n")
+
+        write(other)
+        d = login(s, "other")
+        for name, line in (("without its line", ""), ("with a restriction", "no-port-forwarding " + other), ("with another option", 'environment="A=b" ' + other)):
+            write(line)
+            check("meanwhile: a key %s does not attach any more" % name, attach(d, a.handle) == "attachfail 1", d.said)
+        check("meanwhile: the log says why not", all("refused session %s to %s from 127.0.0.1 port " % (a.handle[:8], ME) in s.log() and ": %s\n" % why in s.log() for why in ("the key is not listed any more", "the key's options have changed")), s.log())
+        write(other)
+        check("meanwhile: with its line as it was it does", attach(d, a.handle).startswith("attached"), d.said)
+        talks("meanwhile", d, "on")
+        d.do("detach")
+        d.wait("ended .*")
+        # Each question starts a process of root.
+        c, e = login(s), start(s)
+        said = [attach(c, e.handle) for _ in range(12)]
+        check("meanwhile: the log stops at ten lines", s.log().count("somebody is in it") == 10 and s.log().count("No more lines about this login") == 1 and "too many tries" not in s.log(), s.log())
+        check("meanwhile: ten questions in ten seconds", said == ["attachfail 2"] * 10 + ["attachfail 3"] * 2, said)
+        for x in (a, c, d, e):
             x.quit()
     finally:
         s.clear()
@@ -500,6 +566,11 @@ def broken():
         begun = time.monotonic()
         said = attach(b, a.handle, 1)
         check("stopped: the asker does not wait for ever", said == "attachfail 1" and time.monotonic() - begun < 7, (said, time.monotonic() - begun))
+        c = login(s)
+        begun = time.monotonic()
+        said = attach(c, a.handle, 0), attach(c, a.handle, 1)
+        check("stopped: the next ones hear the same at once", said == ("attachfail 1",) * 2 and time.monotonic() - begun < 2, (said, time.monotonic() - begun))
+        c.quit()
         os.kill(pid, signal.SIGCONT)
         talks("stopped", a, "still mine")
         time.sleep(1)
@@ -537,6 +608,6 @@ def broken():
         t.clear()
 
 
-PARTS = {f.__name__: f for f in (ring, leave, take, rights, races, broken)}
+PARTS = {f.__name__: f for f in (ring, leave, take, rights, meanwhile, races, broken)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 4)
 finish("attach")

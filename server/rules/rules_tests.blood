@@ -11,15 +11,16 @@ priv fn every_message() -> Vec<Msg> {
         .Ask { name: "n", instruction: "i\n", questions: [Question { text: b"Password: ", echo: false }, Question { text: b"Code: ", echo: true }] },
         .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker { id: 5 },
         .Client { id: 9, address: "192.0.2.1", port: 4711 }, .Ended { id: 9, how: .Failed }, .Request { address: "192.0.2.1", what: b"what" },
-        .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true, restricted: true }, .Denied { why: "wrong key", known: true },
-        .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77, grant: b"grant" }, .Ready { stamp: b"stamp" },
+        .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true, restricted: true, new: true }, .Denied { why: "wrong key", known: true },
+        .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77, grant: b"grant", new: true }, .Ready { stamp: b"stamp" },
         .Refused { text: "t\n", why: "w", reason: 3 },
         .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0", grant: b"grant" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
         .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] }, .Random { bytes: b"random" },
         .FirstSsh2 { alg: "ssh-ed25519", inputs: b"inputs" }, .FirstNative { alg: "ssh-ed25519", banner: b"banner", client: b"hello", server: b"server" },
-        .Step { parcel: b"parcel" }, .Left, .Alone, .NoRoom, .GiveWay, .Again { user: "ann", alg: "ssh-ed25519", blob: b"blob", stamp: b"stamp" },
+        .Step { parcel: b"parcel" }, .Left, .Alone { left: true }, .NoRoom, .GiveWay, .Again { user: "ann", alg: "ssh-ed25519", blob: b"blob", stamp: b"stamp" },
         .List { serial: 3 }, .Sessions { serial: 3, entries: b"entries" }, .About { handle: b"handle", terminals: 2, cols: 80, rows: 0xffff },
         .Attach { handle: b"handle", force: true }, .Visit { granted: b"granted", force: false }, .Welcome { reason: 2 }, .NoVisit,
+        .KeyOrder { what: .Remove, user: "ann", address: "192.0.2.1", blob: b"blob", comment: "me@here" }, .KeyResult { status: 4, text: "/home" }, .KeyNews { blob: b"blob", added: true },
     ]
 }
 
@@ -34,9 +35,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 41
-    for i in 0u64..41 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([42u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 44
+    for i in 0u64..44 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([45u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 
@@ -350,6 +351,18 @@ test "eight sessions for a restricted key" {
     assert room_for(all, "ann", "restricted", true) == .After(4)
 }
 
+test "restricted keys have half of an account's sessions, however many keys there are" {
+    let all: Vec<Held> = []
+    for i in 0u32..16 { let key = "restricted ${i / 8}"; assert room_for(all, "ann", key, true) == .Yes; all.push(held(i + 1, "ann", key, 0)); all[i.to_u64()].restricted = true }
+    assert room_for(all, "ann", "restricted 2", true) == .No && room_for(all, "ann", "a", false) == .Yes && room_for(all, "ben", "restricted 2", true) == .Yes
+    // The key's own may go for it, and nobody else's.
+    all[9].alone = .Some(5)
+    assert room_for(all, "ann", "restricted 2", true) == .No && room_for(all, "ann", "restricted 1", true) == .After(10)
+    // The others have the rest.
+    for i in 16u32..32 { assert room_for(all, "ann", "a", false) == .Yes; all.push(held(i + 1, "ann", "a", 0)) }
+    assert room_for(all, "ann", "a", false) == .After(10)
+}
+
 test "nine sessions without a connection are one too many" {
     let all: Vec<Held> = [held(100, "ann", "restricted", 1), held(101, "ann", "a", 0), held(102, "ben", "a", 1)]
     for i in 0u32..7 { all.push(held(i + 1, "ann", "b", 10 + i.to_u64())); assert too_many_alone(all, i + 1) is .None }
@@ -386,4 +399,17 @@ test "how long a session waits for its client" {
     assert Settings.parse("")?.resume_ms == 86400000 && Settings.parse("ResumeTimeout 0")?.resume_ms == 0 && Settings.parse("ResumeTimeout 7d")?.resume_ms == 604800000
     assert (try Settings.parse("ResumeTimeout 8d")) is .Err(_) && (try Settings.parse("LoginGraceTime 0")) is .Err(_) && (try Settings.parse("LoginGraceTime 2d")) is .Err(_)
     assert Settings.parse("")?.native && !Settings.parse("NativeProtocol no")?.native
+}
+
+test "logins without a session: a restricted key has a small share, and the others always find a place" {
+    let all: Vec<Held> = []
+    // Its own oldest goes, and nobody else's.
+    for i in 0u32..4 { assert place_for(all, "ann", "restricted", true) == .Yes; all.push(held(i + 1, "ann", "restricted", 10 + i.to_u64())) }
+    assert place_for(all, "ann", "restricted", true) == .After(1)
+    for i in 4u32..8 { assert place_for(all, "ann", "restricted 2", true) == .Yes; all.push(held(i + 1, "ann", "restricted 2", 10 + i.to_u64())) }
+    assert place_for(all, "ann", "restricted 3", true) == .No && place_for(all, "ann", "restricted 2", true) == .After(5) && place_for(all, "ben", "restricted 3", true) == .Yes
+    for i in 8u32..16 { assert place_for(all, "ann", "a", false) == .Yes; all.push(held(i + 1, "ann", "a", 10 + i.to_u64())) }
+    // The key's own first, or else the oldest of the account. A password has no key.
+    assert place_for(all, "ann", "a", false) == .After(9) && place_for(all, "ann", "b", false) == .After(1) && place_for(all, "ann", "", false) == .After(1)
+    assert place_for(all, "ann", "restricted 3", true) == .No && place_for(all, "ben", "a", false) == .Yes
 }

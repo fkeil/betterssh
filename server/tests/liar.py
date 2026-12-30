@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A net process that lies. This script takes the place of the listener and of net processes, and tells the real helper, signer and
 session whatever it likes. `liar.py PROGRAM`, as an ordinary user."""
-import base64, fcntl, hashlib, os, random, resource, signal, socket, struct, subprocess, sys, time
+import base64, fcntl, hashlib, os, random, re, resource, signal, socket, struct, subprocess, sys, time
 from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
@@ -320,6 +320,34 @@ def first_signatures(r):
     for x in (a, b, old, fixed):
         x.net.close()
         x.signer.close()
+
+
+def rsa_signer(r):
+    """RSA has a number in bssh's own protocol only with SHA-512. Without one nothing is signed there, nor for the answer to a resume,
+    which has no number and no signature."""
+    r.x.host_rsa = keygen(r.x.dir + "/host-rsa", "-t", "rsa", "-b", "2048", "-m", "PEM")
+    conf = re.sub(r"(?m)^HostKey .*$", "HostKey %s/host-rsa" % r.x.dir, open(r.x.dir + "/conf").read())
+    blob, usual = base64.b64decode(r.x.host_rsa.split()[1]), r.shared
+    r.shared = r.memory(s(conf) + s(message(HOSTKEYS, lists([blob]))))
+    teller, told = pair()
+    its, process = r.start("=sign", teller.fileno())
+    r.shared = usual
+    check("the signer knows its RSA key", hear(its) == message(HOSTKEYS, lists([blob])))
+    for alg in ("rsa-sha2-512", "rsa-sha2-256"):
+        for number in (0, 1, 3, 255):
+            for index in (b"\xff", b"\0"):
+                mine, other = pair()
+                tell(its, message(ASKER, u(5)), [other.fileno()])
+                other.close()
+                m = r.native(hear(mine)[5:], host=blob, alg=number)[0]
+                check("a message to change", m.endswith(b"\xff\0\0"))
+                tell(mine, m[:-3].replace(s("ssh-ed25519"), s(alg)) + index + b"\0\0")
+                good = alg == "rsa-sha2-512" and number == 3 and index == b"\xff"
+                check("%s as number %d, offer %d" % (alg, number, index[0]), ((hear(mine) or b"\0")[0] == SIGNATURE) == good)
+                mine.close()
+    for x in (its, teller, told):
+        x.close()
+    process.wait(5)
 
 
 def signer(r):
@@ -680,7 +708,7 @@ def deaf(exe):
 
 def main():
     r = Roles(sys.argv[1])
-    for f in (first_signatures, signer, helper, noise, sessions, resumes, reserve, native_sessions):
+    for f in (first_signatures, rsa_signer, signer, helper, noise, sessions, resumes, reserve, native_sessions):
         f(r)
     check("no descriptor and no process is left behind", eventually(lambda: r.descriptors() == r.rest and not children(r.helper_process.pid)), (r.rest, r.descriptors()))
     lines = open(r.x.dir + "/log", errors="replace").read()

@@ -63,7 +63,9 @@ takes it away again. By hand, as root:
    ```
 
 The server writes its log to stderr, which systemd keeps in the journal. The lines are worded like those of `sshd`, so filters
-like fail2ban's need little change. Changed settings count after a restart; there is no reload yet.
+like fail2ban's need little change. A session of bssh's own protocol appears there with the first 8 hex digits of its name, which
+are not enough to attach to it: when it begins, when its client comes back, when somebody detaches from it or attaches to it (and
+which client that put out), and when somebody was refused, and why. Changed settings count after a restart; there is no reload yet.
 
 To update the program, `install` it again and restart the service. A restart leaves every session alone that has a connection at
 that moment, with SSH-2 and with bssh's own protocol. **Sessions without a connection end, with their programs**: those of a
@@ -123,6 +125,7 @@ One program, which starts itself again for each role (auth.md A4.1). `ps` shows 
 | `=login`, one per login | root | PAM. Stays as the parent of the session and closes PAM's at its end. |
 | `=session`, one per login | the account | The connection from then on: programs, terminals, forwarding. |
 | `=reserve` | `bssh`, confined | Holds what the limits refuse for 3 s, at most 16 connections and 4 of one address. Only a client that comes back to its session gets from here to the helper (protocol.md 11.3). |
+| `=keys`, one per change | the account | Adds a key that a client registers to the account's key file, takes it out again, or marks it as used after the first login with it (auth.md A6.4). |
 | `=late`, one per client from there | `bssh`, confined | Its net process. There is nothing to sign and no login. |
 | `=find`, one per name | the account | Looks up the host name of a forwarded connection, because that may wait for the network. After 20 s the session gives up on it. |
 
@@ -138,7 +141,9 @@ Without root all of them run as the one account, and are confined just the same.
   comes back, the session checks its proof, the helper asks again whether the account and the key's line still let it in, and
   only then the connection changes hands. The options of the line count as they were at the login; if they have changed since,
   the client has to log in anew.
-- A user has at most 32 such sessions, 8 of them without a connection. One more ends the one that has waited longest.
+- A user has at most 32 such sessions, 8 of them without a connection and 16 begun with keys that may not do everything. One more ends the one that has waited longest.
+- Besides these, 16 logins may wait for their first channel, 8 of them with keys that may not do everything and 4 with any one of
+  those. One more ends the oldest of the same key, so such a key cannot keep the others out (protocol.md 11.3).
 - A session without a connection keeps what its programs say until 4 MB are full. Then those without a terminal wait, as they
   would for a slow client. Those with one never do: the newest 256 KB of each terminal are kept, and the client hears how much is
   lost. With at most 8 terminals this takes at most 6 MB for each session and 192 MB for each user.
@@ -152,6 +157,12 @@ Without root all of them run as the one account, and are confined just the same.
   groups, the restrictions and PAM's session of the login that began it. PAM's session of the new login is closed at once.
 - A session tells the helper how many terminals it has and of what size. A lie about that shows up in the lists of its own account
   and nowhere else.
+- A client that has logged in with a password, or a key that may do everything, can register a key over that connection (auth.md
+  A6). It has to sign for it. The line goes to the end of the first file of `AuthorizedKeysFile`, by a process of the account.
+  A file or directory that is a link, or to which others may write, is left alone, and the client hears which it is. The comment
+  of the line begins with `bssh-new:` until somebody logs in with the key, and with `bssh-key:` from then on. Only then
+  the account is closed to passwords under `until-key`. The log has both moments. A key that is written into the file in any
+  other way, by `ssh-copy-id` for example, closes it at once.
 - A session has the account's groups and, with PAM, those that a module adds, but never those of whoever started the server.
 - Descriptors that a process does not need are closed. Passwords are wiped as soon as they have been checked.
 - As root, the processes with keys in them lock their memory, so that nothing reaches the swap space, if the system allows it.
@@ -162,7 +173,8 @@ Without root all of them run as the one account, and are confined just the same.
 ## 5. What is different from sshd
 
 - Passwords stop working for an account that has a key in its `authorized_keys`, and never work for root, unless the settings
-  say otherwise. The log says so; the client only sees a no.
+  say otherwise. The log says so; the client only sees a no. Until then a shell that was opened with a password begins with a
+  few lines about how to add a key.
 - A no to a password takes 2 to 2.5 seconds, and is the same for every name. Too many wrong passwords from one address, or for
   one name, and the next ones are not even checked for a while.
 - An account whose password has expired cannot log in with a key either, because SSH-2 has no dialog for that. It can with
@@ -181,7 +193,7 @@ Without root all of them run as the one account, and are confined just the same.
 - `ResumeOverflow block` (protocol.md 8.6): a program with a terminal always goes on, and loses output that nobody fetches.
 - Sessions that outlive a restart of the server.
 - How often somebody else has failed to log in, in the greeting of bssh's own protocol.
-- Second factors and registration of a key over the connection (auth.md A6 to A9).
+- Second factors (auth.md A7 to A11).
 - `Match`, `AllowUsers`, `AllowGroups`, `DenyUsers`, `Include`; PAM can restrict accounts (`pam_access`, `pam_succeed_if`).
 - Remote forwarding (`-R`), forwarding of Unix sockets, the agent and X11.
 - Host names in `from=`, certificates, GSSAPI, host-based login, compression.
@@ -194,11 +206,12 @@ Without root all of them run as the one account, and are confined just the same.
 
 | | |
 | --- | --- |
-| `./test.sh` | Includes the next five, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
+| `./test.sh` | Includes the next six, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
 | `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. `--client out/bssh` takes our client as the `ssh` of all of them, with `--ssh2` without bssh's own protocol. |
 | `server/tests/native.py out/bssh-server out/bssh out/nativedrive` | Sessions that outlive their connection: cuts at every step, a frozen connection, two clients with one session, crowds, limits, and processes that get killed. |
 | `server/tests/attach.py out/bssh-server out/bssh out/nativedrive` | Terminals that nobody looks at, detaching, lists, attaching, who may have what, and two who want the same at the same time. |
+| `server/tests/register.py out/bssh-server out/bssh out/nativedrive` | Registering a key: who may, wrong proofs, files that are not as they should be, many at the same time, and `ssh-copy-id`. |
 | `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session, and a reserve process that does. |
 | `server/tests/attack.py out/bssh-server` | Clients that cut, damage, stall, flood and guess, and processes that get killed. Without a part's name it also runs `strangers` and `stuck`, which wait for time limits. |
 | `server/tests/pam/run.sh` | PAM's questions, with wrong answers. |
-| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords and output left in memory, and `daily.py` again. In four virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |
+| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords and output left in memory, and `daily.py` again. In five virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |

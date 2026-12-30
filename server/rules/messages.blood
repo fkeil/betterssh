@@ -57,13 +57,14 @@ pub enum Msg {
     /// `blob` is empty for a login with a password, and `stamp` that of [[Msg.Ready]].
     Again { user: str, alg: str, blob: Vec<u8>, stamp: Vec<u8> },
     /// The key's line, whose options count. Empty if a password was the question. `restricted`: as protocol.md 8.8.5 means it.
-    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool, restricted: bool },
+    /// `new`: the key was registered over a connection, and this is the first login with it (auth.md A6.4).
+    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool, restricted: bool, new: bool },
     /// `why` is for the log. `known`: there is such an account, so its name may be written there.
     Denied { why: str, known: bool },
 
     /// Helper to login process. A key has been checked, a password has not; `until` is how many milliseconds are left. `grant`
-    /// is that of [[Msg.Yes]].
-    Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32, grant: Vec<u8> },
+    /// is that of [[Msg.Yes]], `new` that of [[Msg.Allowed]].
+    Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32, grant: Vec<u8>, new: bool },
     /// Everything is ready for the session. `stamp` changes with the account's password; empty if none was used.
     Ready { stamp: Vec<u8> },
     /// `text` and `reason` as in [[Msg.No]], `why` for the log.
@@ -80,8 +81,8 @@ pub enum Msg {
 
     /// One parcel of the steps that `native/handover.blood` describes, between whoever is named there.
     Step { parcel: Vec<u8> },
-    /// Session to helper: its connection is gone.
-    Alone,
+    /// Session to helper: its connection is gone. `left`: because its client has said so.
+    Alone { left: bool },
     /// Helper to session: this account has too many of them, so the first channel is refused.
     NoRoom,
     /// Helper to session: another one takes its place. It ends, unless it has a connection by now.
@@ -93,14 +94,26 @@ pub enum Msg {
     /// the client may have another connection by then.
     List { serial: u32 },
     Sessions { serial: u32, entries: Vec<u8> },
-    /// Session to helper, whenever it changes: its handle, how many terminals it has, and the size of the first one.
+    /// Session to helper, before it is listed and then whenever it changes: its handle, how many terminals it has, and the size of
+    /// the first one.
     About { handle: Vec<u8>, terminals: u8, cols: u16, rows: u16 },
     Attach { handle: Vec<u8>, force: bool },
     Visit { granted: Vec<u8>, force: bool },
     /// `reason`: that of a SessionAttachFail, or 0 for a yes.
     Welcome { reason: u8 },
     NoVisit,
+
+    // Keys that are registered over a connection (auth.md A6).
+
+    /// To the process that changes an account's key file, and its answer: a status of auth.md A6.1, and for some of them a path.
+    KeyOrder { what: KeyWork, user: str, address: str, blob: Vec<u8>, comment: str },
+    KeyResult { status: u8, text: str },
+    /// Session to helper, for the log.
+    KeyNews { blob: Vec<u8>, added: bool },
 }
+/// `Prove`: somebody has logged in with it.
+@derive(Copy, Eq, Show)
+pub enum KeyWork { Add, Remove, Prove }
 
 /// How a connection's time without a login ended.
 @derive(Copy, Eq, Show)
@@ -146,15 +159,16 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Client { id, address, port } => { b.push(13); b.push_u32_be(id); keys.push_string(mut b, address); b.push_u32_be(port) }
         .Ended { id, how } => { b.push(14); b.push_u32_be(id); b.push(match how { .LoggedIn => 0, .Failed => 1, .NoTry => 2, .TooLate => 3 }) }
         .Request { address, what } => { b.push(15); keys.push_string(mut b, address); keys.push_string(mut b, what) }
-        .Allowed { line, waive_touch, need_verified, restricted } => {
+        .Allowed { line, waive_touch, need_verified, restricted, new } => {
             b.push(16)
             keys.push_string(mut b, line)
             push_bool(mut b, waive_touch)
             push_bool(mut b, need_verified)
             push_bool(mut b, restricted)
+            push_bool(mut b, new)
         }
         .Denied { why, known } => { b.push(17); keys.push_string(mut b, why); push_bool(mut b, known) }
-        .Login { user, address, line, blob, password, dialog, until, grant } => {
+        .Login { user, address, line, blob, password, dialog, until, grant, new } => {
             b.push(18)
             keys.push_string(mut b, user)
             keys.push_string(mut b, address)
@@ -164,6 +178,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
             push_bool(mut b, dialog)
             b.push_u32_be(until)
             keys.push_string(mut b, grant)
+            push_bool(mut b, new)
         }
         .Ready { stamp } => { b.push(19); keys.push_string(mut b, stamp) }
         .Refused { text, why, reason } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why); b.push(reason) }
@@ -190,7 +205,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         }
         .Step { parcel } => { b.push(29); keys.push_string(mut b, parcel) }
         .Left => b.push(30),
-        .Alone => b.push(31),
+        .Alone { left } => { b.push(31); push_bool(mut b, left) }
         .NoRoom => b.push(32),
         .GiveWay => b.push(33),
         .Again { user, alg, blob, stamp } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp) }
@@ -201,6 +216,16 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Visit { granted, force } => { b.push(39); keys.push_string(mut b, granted); push_bool(mut b, force) }
         .Welcome { reason } => { b.push(40); b.push(reason) }
         .NoVisit => b.push(41),
+        .KeyOrder { what, user, address, blob, comment } => {
+            b.push(42)
+            b.push(match what { .Add => 0, .Remove => 1, .Prove => 2 })
+            keys.push_string(mut b, user)
+            keys.push_string(mut b, address)
+            keys.push_string(mut b, blob)
+            keys.push_string(mut b, comment)
+        }
+        .KeyResult { status, text } => { b.push(43); b.push(status); keys.push_string(mut b, text) }
+        .KeyNews { blob, added } => { b.push(44); keys.push_string(mut b, blob); push_bool(mut b, added) }
     }
     b
 }
@@ -270,12 +295,12 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         13 => .Client { id: number_at(b, mut at)?, address: text_at(b, mut at, false)?, port: number_at(b, mut at)? },
         14 => .Ended { id: number_at(b, mut at)?, how: match byte_at(b, mut at)? { 0 => How.LoggedIn, 1 => .Failed, 2 => .NoTry, 3 => .TooLate, _ => fail Bad.Message } },
         15 => .Request { address: text_at(b, mut at, false)?, what: bytes_at(b, mut at)? },
-        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, restricted: bool_at(b, mut at)? },
+        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, restricted: bool_at(b, mut at)?, new: bool_at(b, mut at)? },
         17 => .Denied { why: text_at(b, mut at, false)?, known: bool_at(b, mut at)? },
         18 => .Login {
             user: user_at(b, mut at)?, address: text_at(b, mut at, false)?, line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?,
             password: bytes_at(b, mut at)?,
-            dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?, grant: bytes_at(b, mut at)?,
+            dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?, grant: bytes_at(b, mut at)?, new: bool_at(b, mut at)?,
         },
         19 => .Ready { stamp: bytes_at(b, mut at)? },
         20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)?, reason: byte_at(b, mut at)? },
@@ -298,7 +323,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         28 => .FirstNative { alg: text_at(b, mut at, false)?, banner: bytes_at(b, mut at)?, client: bytes_at(b, mut at)?, server: bytes_at(b, mut at)? },
         29 => .Step { parcel: bytes_at(b, mut at)? },
         30 => .Left,
-        31 => .Alone,
+        31 => .Alone { left: bool_at(b, mut at)? },
         32 => .NoRoom,
         33 => .GiveWay,
         34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)? },
@@ -309,6 +334,12 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         39 => .Visit { granted: bytes_at(b, mut at)?, force: bool_at(b, mut at)? },
         40 => .Welcome { reason: byte_at(b, mut at)? },
         41 => .NoVisit,
+        42 => .KeyOrder {
+            what: match byte_at(b, mut at)? { 0 => KeyWork.Add, 1 => .Remove, 2 => .Prove, _ => fail Bad.Message },
+            user: user_at(b, mut at)?, address: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, comment: text_at(b, mut at, false)?,
+        },
+        43 => .KeyResult { status: byte_at(b, mut at)?, text: text_at(b, mut at, false)? },
+        44 => .KeyNews { blob: bytes_at(b, mut at)?, added: bool_at(b, mut at)? },
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

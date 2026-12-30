@@ -307,7 +307,9 @@ test "only the ask that was just checked and found good can be accepted, and onl
             assert w.sessions[0].resumption.check(ask)? == .Good { index: 0 }
             if k == 3 { break }
             assert (try w.sessions[0].resumption.accept(other, mut out)) is .Err(.Refused)
-            // That was the one chance.
+            // Nor does its decline touch the one that was good.
+            let _ = w.sessions[0].resumption.decline(other, false)
+            assert w.sessions[0].resumption.accept(ask, mut out)?.aborted is .Some(_) == (k > 0)
             assert (try w.sessions[0].resumption.accept(ask, mut out)) is .Err(.Refused)
         }
         let .Some(last) = native.ResumeAsk.new(banner, hellos[3], 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
@@ -334,7 +336,7 @@ test "only the ask that was just checked and found good can be accepted, and onl
             match how {
                 // The handshake of `last` makes way.
                 0 => assert w.sessions[0].resumption.accept(ask, mut out)?.aborted is .Some(_),
-                _ => { let _ = w.sessions[0].resumption.decline(how == 2) }
+                _ => { let _ = w.sessions[0].resumption.decline(ask, how == 2) }
             }
             assert (try w.sessions[0].resumption.accept(ask, mut out)) is .Err(.Refused)
         }

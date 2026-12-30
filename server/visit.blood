@@ -51,12 +51,13 @@ fn Stay.see_off(mut h: Stay, now: u64) needs { server.os.Os } {
 fn Session.detach(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs { server.os.Os, crypto.Sys } {
     x.keep_terminals(mut c)
     if c.all.len() == 0 || h.helper < 0 || !h.listed || h.resume_ms == 0 { return c.s.end(now, .Normal) }
+    h.left = h.alone is .None
     let _ = c.s.detach(now)
     h.drop_coming()
 }
 /// Ends whatever only the client could use that has begun it.
-fn Session.keep_terminals(mut x: Session, mut c: Channels) needs { server.os.Os } {
-    for i in 0u64..x.tasks.len() { if !x.tasks[i].keeps && !x.tasks[i].closed { x.tasks[i].stop(); x.tasks[i].over = true } }
+fn Session.keep_terminals(mut x: Session, mut c: Channels) needs { server.os.Os, crypto.Sys } {
+    for i in 0u64..x.tasks.len() { if !x.tasks[i].keeps && !x.tasks[i].closed { x.tasks[i].stop(); x.tasks[i].forget(); x.tasks[i].over = true } }
     x.tasks.retain { t => !t.over || t.keeps }
     c.all.retain { ch => x.find(ch.id) is .Some(_) }
     for _ in 0u64..c.owed.len() { if c.owed.pop_front() is .Some(o) { if x.find(o.0) is .Some(_) { c.owed.push_back(o) } } }
@@ -169,6 +170,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
     if !std.bytes.eq(handle, c.s.handle()) || x.about().terminals == 0 || server.os.place(wire, false) is .None { return false }
     let came = native.session.open_attach(content, g.granted, server.os.Os.ms())
     let .Some(a) = move came else { return false }
+    let desk = desk_of(g.granted, a.session_id)
 
     // The helper has to know the id before the client can come back with it. If it does not take it, nobody comes back with it, but
     // the session can be attached to again.
@@ -184,7 +186,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
         let t = x.tasks[i]
         if native.push_pty(mut raw, native.PtyEntry { channel: ch.id, window: t.window(), term: if t.term.len() <= 255 { t.term } else { "" }, history: t.ring.held().to_u32() }) { n += 1 }
     }
-    let old = c.s.attach(move a, server.os.Os.ms(), .AttachOk { next_channel: c.last.saturating_add(1), ptys: native.List { n, raw } })
+    let old = c.s.attach(move a, server.os.Os.ms(), .AttachOk { next_channel: c.last + 1, ptys: native.List { n, raw } })
     let .Some(link) = move old else { return false }
     h.leave(link.output())
     link.close()
@@ -197,6 +199,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
         x.tasks[i].show_all(cols.to_u32(), rows.to_u32(), xpixel.to_u32(), ypixel.to_u32())
     }
     x.move_to(mut h, wire)
+    h.desk = desk
     true
 }
 /// What a new client may send: what the last one sent and the program has not taken yet has its place in the window.

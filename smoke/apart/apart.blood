@@ -100,7 +100,7 @@ priv fn answer(mut s: native.session.ServerSession, ask: native.ResumeAsk, p: Pi
     let said = smoke.net.receive(p.help.a, .Decision)
     defer said.close()
     let decision = native.Decision.unpack(said.content() ?? "")?
-    if decision != .GoOn { let _ = s.resumption.decline(decision == .TooOld); return .None }
+    if decision != .GoOn { let _ = s.resumption.decline(ask, decision == .TooOld); return .None }
 
     let share = Vec.filled<u8>(ask.group().server_share_len(), 0)
     let got = s.resumption.accept(ask, mut share)?

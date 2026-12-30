@@ -1,6 +1,7 @@
 /* The server's side of PAM's questions, with a net process that answers wrongly. `questions MODULE.so DIRECTORY`; no root needed. */
 #include "../../os/c/os.h"
 #include <stdio.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -18,6 +19,8 @@ int64_t bssh_os_send(int32_t, const uint8_t *, size_t, const int32_t *, size_t);
 enum { ASK = 8, ANSWERS = 4 };
 static const char *module, *dir;
 static int failed, count;
+/* How often the last login asked, if its first question was wanted. */
+static int rounds_asked;
 
 static uint64_t now(void) {
     struct timespec t;
@@ -71,7 +74,16 @@ static int login(const char *what, const char *answers, size_t n, int times, int
     if (closed) close(fds[0]);
     int st;
     waitpid(pid, &st, 0);
-    if (asked) { ssize_t r = read(fds[0], asked, *an); *an = r > 0 ? (size_t)r : 0; }
+    if (asked) {
+        /* It has left answers unread, and the first read would only say so. */
+        int e;
+        socklen_t en = sizeof e;
+        getsockopt(fds[0], SOL_SOCKET, SO_ERROR, &e, &en);
+        ssize_t r = read(fds[0], asked, *an);
+        *an = r > 0 ? (size_t)r : 0;
+        static char more[1000];
+        for (rounds_asked = 0; r > 0; r = read(fds[0], more, sizeof more)) rounds_asked++;
+    }
     if (!closed) close(fds[0]);
     return WIFEXITED(st) ? WEXITSTATUS(st) : 100 + WTERMSIG(st);
 }
@@ -110,7 +122,9 @@ int main(int argc, char **argv) {
     check("nobody there", SAY("more", "", 0, 1) == 1);
     uint64_t began = now();
     check("no answer", SAY("more", "", 0, 0) == 1 && now() - began >= 250 && now() - began < 2000);
-    check("questions without end", SAY("always", "\4\0\0\0\1\0\0\0\1x", 20, 0) == 1);
+    n = sizeof asked;
+    check("questions without end", login("always", "\4\0\0\0\1\0\0\0\1x", 10, 20, 0, asked, &n) == 1);
+    check("which end after eight (auth.md A3.4)", rounds_asked == 8);
     check("an unknown kind of question", SAY("odd", "", 0, 0) == 1);
     check("too many messages at once", SAY("many", "", 0, 0) == 1);
     printf("%s PAM's questions: %d checks, %d failed\n", failed ? "FAIL" : "ok  ", count, failed);

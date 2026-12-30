@@ -43,6 +43,21 @@ priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg
     let .Some(alg) = keys.UserAlg.from_name(o.alg) else { return no("an unknown algorithm") }
     let .Ok(key) = try keys.UserKey.from_blob(o.blob) else { return no("a damaged key") }
     if !key.fits(alg) { return no("the algorithm does not fit the key") }
+    let (g, path) = match find_grant(s, a, key, from) { .Ok(x) => x.clone(), .Err(m) => return m.clone() }
+    let line = g.options.clone()
+    if line.len() > 0 { line.push(' ') }
+    line.push_bytes(key.to_text())
+    if line.len() > server.rules.MAX_LINE { return no("the key's line in $path is too long") }
+    if o.signature.len() > 0 || o.message.len() > 0 {
+        if !server.rules.is_login_request(o.message, o.user, o.alg, o.blob, s.host_keys) { return no("a signature over something else") }
+        let proof: Option<keys.Presence> = try key.verify(alg, o.message, o.signature)
+        let .Some(p) = proof else { return no("a wrong signature") }
+        if !g.accepts(p) { return no("the key's line asks for a touch or a PIN") }
+    }
+    .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted(), new: g.is_new() }
+}
+/// The line that lets this key in from there, and its file. The account's files are read by the account.
+priv fn find_grant(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr) -> Result<(hostfiles.Grant, str), server.rules.Msg> needs { server.os.Os, keys.Files, std.sys.Clock } {
     let from_there = hostfiles.Login { address: from, host: .None, now: server_time(), allow_environment: s.settings.key_environment }
     // One file that cannot be used does not stop the next, but it must be in the log: nobody else will tell the user.
     let why = ""
@@ -59,20 +74,10 @@ priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg
             .Err(.WrongAddress) => { why = "$path does not let the key in from this address"; continue }
             .Err(.Expired) => { why = "the key in $path has expired"; continue }
         }
-        if a.uid == 0 && s.settings.root_login == .ForcedCommands && g.command is .None { return no("PermitRootLogin forced-commands-only") }
-        let line = g.options.clone()
-        if line.len() > 0 { line.push(' ') }
-        line.push_bytes(key.to_text())
-        if line.len() > server.rules.MAX_LINE { return no("the key's line in $path is too long") }
-        if o.signature.len() > 0 || o.message.len() > 0 {
-            if !server.rules.is_login_request(o.message, o.user, o.alg, o.blob, s.host_keys) { return no("a signature over something else") }
-            let proof: Option<keys.Presence> = try key.verify(alg, o.message, o.signature)
-            let .Some(p) = proof else { return no("a wrong signature") }
-            if !g.accepts(p) { return no("the key's line asks for a touch or a PIN") }
-        }
-        return .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted() }
+        if a.uid == 0 && s.settings.root_login == .ForcedCommands && g.command is .None { return .Err(no("PermitRootLogin forced-commands-only")) }
+        return .Ok((g, path.clone()))
     }
-    no(why)
+    .Err(no(why))
 }
 priv fn server_time() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
 
@@ -100,7 +105,7 @@ priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { se
             }
         }
     }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false }
 }
 
 /// Whether a session may go on on another connection (protocol.md 8.3 item 4). For a password this does not ask whether the
@@ -122,5 +127,5 @@ priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, sta
     // The system may not say; then this part is left out.
     let now = stamp_of(o.user)
     if stamp.len() > 0 && now.len() > 0 && !std.bytes.eq(stamp, now) { return no("the password has changed") }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false }
 }

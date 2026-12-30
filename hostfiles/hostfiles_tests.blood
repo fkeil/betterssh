@@ -363,3 +363,27 @@ test "which files close the door for passwords" {
         assert has_closing_key(Vec.filled<u8>(MAX_AUTHORIZED_KEYS + 1, '\n')) is .None
     }
 }
+
+test "the lines of a key that is new, and where they say so" {
+    provide { std.sys.Host } {
+        let key = user(HOST_KEY)?
+        let new = "$HOST_KEY bssh-new:me@here"
+        let proven = "$HOST_KEY bssh-key:me@here"
+        let others = "# $new\n$HOST_KEY\n$proven\n$OTHER_KEY bssh-new:x\n$HOST_KEY a bssh-new:x\nnonsense $new\ncert-authority $new\n"
+        for (before, line, behind) in [
+            ("", "$new", ""), ("", "$new", "\n"), ("$others", "$new", "\n"), ("$others", "$new", "\r\n$others"), ("$others", "from=\"192.0.2.1\",restrict $new", "\n\n"),
+        ] {
+            let text = "$before$line$behind"
+            let all = new_lines(text, key)
+            assert all.len() == 1
+            let l = all[0]
+            let b = std.bytes.of_str(text)
+            assert std.bytes.eq(b[l.start..l.end], line) && std.bytes.starts_with(b[l.tag..], "bssh-new:me@here") && l.start == before.len()
+            assert l.next == std.num.min(l.end + 1 + if std.text.starts_with(behind, "\r") { 1u64 } else { 0 }, text.len())
+            assert has_closing_key(line) == .Some(false) && has_closing_key(line.replace(NEW_KEY, PROVEN_KEY)) == .Some(!std.text.contains(line, "restrict"))
+        }
+        assert new_lines(others, key).len() == 0 && new_lines("$new\n  $new\n", key).len() == 2 && new_lines("", key).len() == 0
+        let grant = authorize(new, key, Login { address: std.sys.IpAddr.parse("192.0.2.1")?, host: .None, now: NOW, allow_environment: false })?
+        assert grant.is_new() && grant.is_unrestricted()
+    }
+}

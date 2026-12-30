@@ -1,0 +1,106 @@
+/// The helper's own bookkeeping: numbers, places, and what is gone for good.
+namespace server
+
+test "numbers go round, are never 0, and none is used twice at a time" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        assert number_after(0, 1, UPPER - 1) == 1 && number_after(5, 1, UPPER - 1) == 6 && number_after(UPPER - 1, 1, UPPER - 1) == 1
+        assert number_after(0, UPPER, 0xffff_ffff) == UPPER && number_after(UPPER, UPPER, 0xffff_ffff) == UPPER + 1 && number_after(0xffff_ffff, UPPER, 0xffff_ffff) == UPPER
+        let h = empty_helper()?
+        let (a, b) = (h.begin(), h.connect(1))
+        assert h.lives[0].held.id == 1
+        h.last = 0xffff_fffe
+        for id in [0xffff_ffffu32, 2, 3] {
+            h.links[0].steady = -1
+            h.begin_life(0, [], 5)
+            assert h.lives[h.lives.len() - 1].held.id == id
+            // As if it had a session.
+            h.lives[h.lives.len() - 1].steady = 1000
+        }
+        server.os.close_all([a, b])
+    }
+}
+
+test "the helper never watches more than a poll takes" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        for startups in [1u32, 100, 4000] {
+            assert lives_for(1_000_000, startups) >= 1 && 3 + 2 * (lives_for(1_000_000, startups) + startups.to_u64() + PLACES) <= 8192
+        }
+        // Whatever the listener thinks.
+        let h = empty_helper()?
+        let .Some((mine, listener)) = server.os.pair() else { assert false; return }
+        h.listener = mine
+        let far = h.connect(1)
+        while h.links.len() < WATCHED - 1 { h.links.push(Link { id: 9, address: "", port: 1, source: "", client: -1, net: -1, signer: -1, until: 0 }) }
+        for (id, room) in [(20u32, true), (21, false)] {
+            let .Some((client, other)) = server.os.pair() else { assert false; return }
+            assert tell_with(listener, .Client { id, address: "10.0.0.1", port: 1 }, [other, other, other])
+            server.os.Os.close(other)
+            assert h.welcome() is .New && h.links.len() == WATCHED
+            assert (h.over.len() == 0) == room
+            // The one without room is closed.
+            let b: [u8; 1] = [0u8]
+            assert (server.os.Os.read(client, mut b) == server.os.GONE) == !room
+            server.os.Os.close(client)
+        }
+        server.os.close_all([mine, listener, far])
+    }
+}
+
+test "a connection that went with its session is not touched again in the same round" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+        let (one, two) = (h.connect(1), h.connect(2))
+        assert h.asks(0, one, ask_for(1)) && h.asks(1, two, ask_for(1))
+        // Without a net process of its own such a one ends with the session.
+        h.links[1].late = true
+        let old = h.links[1].net
+        h.bury(0)
+        assert h.links[1].id == 0 && h.links[0].id == 1
+        // The next descriptor has the number of the one that is closed.
+        let .Some((mine, its)) = server.os.pair() else { assert false; return }
+        assert mine == old || its == old
+        let (there, back) = if mine == old { (mine, its) } else { (its, mine) }
+        assert tell(back, .Left)
+        assert h.step(1, Woken { other: true, child: true }) && next_message(there).0 is .Left
+        h.drop(1)
+        h.bury(0)
+        // Still open, and the listener hears nothing.
+        assert tell(back, .Left) && h.over.len() == 0
+        server.os.close_all([a, one, two, there, back])
+    }
+}
+
+test "the number of a process that has ended is forgotten" {
+    provide { server.os.Os } {
+        let h = empty_helper()?
+        let fds = [h.begin(), h.begin(), h.connect(1), h.connect(2)]
+        for i in 0u64..2 { h.links[i].pid = 100 + i.to_i32(); h.lives[i].pid = 200 + i.to_i32() }
+        h.lates = [(300, 0u64), (301, 0u64)]
+        for pid in [100i32, 201, 301] { h.ended(pid) }
+        assert h.links[0].pid == 0 && h.links[1].pid == 101 && h.lives[0].pid == 200 && h.lives[1].pid == 0 && h.lates.len() == 1 && h.lates[0].0 == 300
+        server.os.close_all(fds)
+    }
+}
+
+test "a session gets ten connections in ten seconds, and the next client may try again" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+        let fds: Vec<i32> = [a]
+        for i in 0u64..12 {
+            let net = h.connect(i.to_u32() + 1)
+            fds.push(net)
+            // As if that time had passed.
+            if i == 11 { h.lives[0].moves[0] = 0 }
+            assert h.asks(i, net, ask_for(1))
+            if i == 10 { assert next_parcel(net) == [6u8, 1, 0] && next_parcel(a) == [0u8] && h.links[i].id != 0; continue }
+            assert next_parcel(a).len() > 100 && h.say(0, a, step(native.Verdict.Good { index: 0 }.pack())) && next_parcel(a) == [5u8, 0]
+        }
+        assert h.over.len() == 11
+        h.bury(0)
+        server.os.close_all(fds)
+    }
+}

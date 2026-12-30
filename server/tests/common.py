@@ -149,7 +149,7 @@ class Server:
             try:
                 words = open("/proc/%s/cmdline" % p, "rb").read().split(b"\0")
                 if self.owns(p):
-                    found[int(p)] = words[1].decode() if words[1].startswith(b"=") else "listener"
+                    found[int(p)] = words[1].decode() if words[1:] and words[1].startswith(b"=") else "listener"
             except OSError:
                 pass
         return found
@@ -212,12 +212,16 @@ class Server:
 
 
 def all_at_once(functions, workers=8):
+    """What each of them returns, None after a failure."""
+    said = []
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         for f, r in [(f, pool.submit(f)) for f in functions]:
             try:
-                r.result()
+                said.append(r.result())
             except Exception as e:
+                said.append(None)
                 check("%s raised %s: %s" % (getattr(f, "__name__", f), type(e).__name__, e), False)
+    return said
 
 
 def finish(name):

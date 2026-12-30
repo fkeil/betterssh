@@ -5,34 +5,50 @@ namespace server
 
 /// How long a client waits for an answer to its resume; after that it has given up (protocol.md 11.2).
 priv const TURN: u64 = 20000
+/// How many connections one session may get in how long (protocol.md 11.3). They no longer count as connections without a login, and
+/// the session, which is the account's, says itself which ones are good.
+priv const MOVES: u64 = 10
+priv const MOVES_IN: u64 = 10000
+
+/// What the process that checks a login again is asked for. An attach waits for it, too, see `server/attach.blood`.
+priv enum Job { Resume, Attach { handle: Vec<u8>, force: bool } }
 
 struct Life {
     held: server.rules.Held
     /// The channel to the session process. -1: it is over.
     steady: i32
-    /// Its current resume_id, once it exists.
+    /// The session exists. Its current resume_id: none if nobody can come back to it, except by attaching.
     listed: bool = false
-    current: [u8; 16] = [0u8; 16]
+    current: Option<[u8; 16]> = .None
     /// The login that has it now: that of its creation or of the last attach. `held` and `line` are about the first of these, which
     /// alone counts for what the session may do and for the limits (protocol.md 8.8.5).
     pass: Pass
     line: [u8; 32]
-    /// Since when it exists, and what it has said about itself, for lists (protocol.md 8.8.3): its handle, how many terminals, and the
+    /// Since when it exists, or before that the login, and what it has said about itself, for lists (protocol.md 8.8.3): its handle, how many terminals, and the
     /// size of the first one.
     since: u64 = 0
     handle: Vec<u8> = []
     terminals: u8 = 0
     cols: u16 = 0
     rows: u16 = 0
-    /// Somebody wants to attach to it. `asks`: it waits for the answer of another session itself.
+    /// Where its client is, or was last.
+    address: str = ""
+    port: u32 = 0
+    /// How often its client has changed the account's keys, as far as the log has it.
+    news: u32 = 0
+    /// Somebody wants to attach to it. `asks`: it waits for the answer of another session itself. `refused`: how often that was a no.
     visit: Option<Visit> = .None
     asks: bool = false
+    refused: u32 = 0
     /// The connection that has asked for it, while the session has not said yet whether the question is a good one.
     asking: Option<u32> = .None
     /// Where the connection is that may take over now.
     coming: Option<(str, u32)> = .None
-    /// The id it will have, and the process that makes the last checks for that.
+    /// When it last got connections, or asked for another session.
+    moves: Vec<u64> = []
+    /// The id it will have after a resume, and the process that checks for that or for something else whether its login still counts.
     next: [u8; 16] = [0u8; 16]
+    job: Job = .Resume
     pid: i32 = 0
     child: i32 = -1
     child_until: u64 = 0
@@ -40,10 +56,14 @@ struct Life {
     ending: bool = false
 }
 
-/// How many sessions leave room for `startups` connections without a login. A poll takes 8192.
+/// A poll takes 8192 descriptors: two for each connection and each session, and three more.
+priv const WATCHED: u64 = 4094
+/// How many sessions leave room for `startups` connections without a login, and for those from the reserve process.
 priv fn lives_for(files: u64, startups: u32) -> u64 {
-    std.num.clamp(files.saturating_sub((OTHERS + EACH * startups).to_u64()) / 2, 1, 4080 - startups.to_u64())
+    std.num.clamp(files.saturating_sub((OTHERS + EACH * startups).to_u64()) / 2, 1, WATCHED - PLACES - startups.to_u64())
 }
+/// Whether this process can watch one more connection.
+fn Helper.can_watch(h: Helper) -> bool { h.links.len() + h.lives.len() < WATCHED }
 
 fn hash_of(b: [u8]) -> [u8; 32] needs { crypto.Sys } {
     let sum: [u8; 32] = [0u8; 32]
@@ -52,29 +72,40 @@ fn hash_of(b: [u8]) -> [u8; 32] needs { crypto.Sys } {
     if (try crypto.random(mut sum)) is .Err(_) { return [0u8; 32] }
     sum
 }
-/// Whether one more connection may wait for its first channel.
-fn Helper.has_place(h: Helper, user: str) -> bool {
-    h.lives.len() < h.most && h.lives.count({ v => !v.listed && v.held.user == user }) < server.rules.UNDECIDED_PER_USER
+/// Whether the login on this connection may wait for its first channel. Another one that waits may have to go for it.
+fn Helper.find_place(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.lives.len() >= h.most { return false }
+    let waiting = [server.rules.Held { alone: .Some(v.since), ..v.held.clone() } for v in h.lives if !v.listed && !v.ending && v.steady >= 0]
+    let key: Vec<u8> = if h.links[i].method == "publickey" { h.links[i].blob.clone() } else { [] }
+    match server.rules.place_for(waiting, h.links[i].user, key, h.links[i].restricted) {
+        .Yes => true,
+        .After(old) => { h.give_way(old); true }
+        .No => false,
+    }
 }
 /// A login of the native protocol is through.
-fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8]) {
-    h.last += 1
+fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
+    // A session can live longer than it takes to use up all numbers.
+    loop { h.last = number_after(h.last, 1, 0xffff_ffff); if h.life_of(h.last) is .None { break } }
     let granted = h.grant(i)
     let l = h.links[i]
     let key: Vec<u8> = if l.method == "publickey" { l.blob.clone() } else { [] }
     let held = server.rules.Held { id: h.last, user: l.user.clone(), key: key.clone(), restricted: l.restricted, alone: .None }
     let pass = Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted, address: l.address.clone(), port: l.port }
-    h.lives.push(Life { held, steady: l.steady, line: l.line, pass })
+    h.lives.push(Life { held, steady: l.steady, line: l.line, pass, since: now, address: l.address.clone(), port: l.port })
     h.links[i].steady = -1
 }
 /// The session is over, or can no longer be believed. In that case it goes on on the connection it has, as without a helper.
 fn Helper.bury(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.lives[k].steady < 0 { return }
     h.end_waiting(k)
     if h.lives[k].visit is .Some(v) { server.os.Os.close(v.door) }
     h.lives[k].visit = .None
     if h.lives[k].pid > 0 { server.os.Os.kill(h.lives[k].pid, KILL) }
     server.os.close_all([h.lives[k].steady, h.lives[k].child])
     h.lives[k].steady = -1
+    h.lives[k].child = -1
+    h.lives[k].pid = 0
     h.lives[k].listed = false
     let id = h.lives[k].held.id
     // Its askers hear that there is no such session.
@@ -103,9 +134,9 @@ fn Helper.welcome_back(mut h: Helper) needs { server.os.Os, crypto.Sys, std.sys.
         .Msg(.Step { parcel }) => {
             let from = server.os.place(fd[0], false)
             let .Some(p) = from else { return server.os.Os.close(fd[0]) }
-            if h.links.count({ l => l.late }) >= PLACES { return server.os.Os.close(fd[0]) }
+            if h.links.count({ l => l.late }) >= PLACES || !h.can_watch() { return server.os.Os.close(fd[0]) }
             let now = server.os.Os.ms()
-            h.last_late -= 1
+            h.last_late = number_after(h.last_late, UPPER, 0xffff_ffff)
             h.links.push(Link { id: h.last_late, address: p.address.text(), port: p.port.to_u32(), source: server.rules.source_of(p.address), client: fd[0], net: -1, signer: -1, until: now + TURN, late: true })
             let i = h.links.len() - 1
             if !h.on_ask(i, parcel, now) { h.drop(i) }
@@ -140,16 +171,29 @@ fn Helper.look_up(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os,
     let found: Option<u64> = .None
     for n in 0u8..ask.count() {
         let id = ask.id(n) ?? ""
-        if found is .None { found = h.lives.find_index { v => v.listed && !v.ending && std.bytes.eq(v.current, id) } }
+        if found is .None { found = h.lives.find_index { v => v.listed && !v.ending && v.is_known_as(id) } }
     }
     let .Some(k) = found else { return h.decline(i) }
     if h.s.settings.resume_ms == 0 { return h.decline(i) }
+    if !h.lives[k].may_move(now) { return h.not_now(i) }
     h.links[i].life = h.lives[k].held.id
     if h.lives[k].asking is .Some(_) || h.lives[k].child >= 0 { h.links[i].step = .Turn; return true }
     if !tell(h.lives[k].steady, .Step { parcel: h.links[i].ask.clone() }) { return h.decline(i) }
     h.lives[k].asking = .Some(h.links[i].id)
     h.links[i].step = .Asked
     true
+}
+fn Life.at(v: Life) -> str { "${v.address} port ${v.port}" }
+fn Life.may_move(mut v: Life, now: u64) -> bool {
+    v.moves.retain { t => now < t + MOVES_IN }
+    v.moves.len() < MOVES
+}
+/// The client may try again later. The net process says so and ends by itself.
+fn Helper.not_now(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    h.links[i].step = .Request
+    h.links[i].life = 0
+    if h.links[i].late { return false }
+    tell_parcel(h.links[i].net, native.ResumeAnswer.Busy.pack())
 }
 /// No session: a login may follow on this connection.
 fn Helper.decline(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys } {
@@ -192,16 +236,14 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
         }
         .Repeated => {
             h.lives[k].asking = .None
-            // The net process says so to the client and ends by itself.
-            h.links[i].step = .Request
-            h.links[i].life = 0
-            if h.links[i].late || !tell_parcel(h.links[i].net, native.ResumeAnswer.Busy.pack()) { h.drop(i) }
+            if !h.not_now(i) { h.drop(i) }
         }
         .Good { .. } => {
             let .Some(asked) = opened(.Ask, h.links[i].ask) else { return false }
             defer asked.close()
             let .Some(ask) = native.ResumeAsk.unpack(asked.content() ?? "") else { return false }
-            if !verdict.is_about(ask, h.lives[k].current) { return false }
+            let .Some(current) = h.lives[k].current else { return false }
+            if !verdict.is_about(ask, current) { return false }
             if h.lives[k].pass.key.len() == 0 { return h.go_on(i, k, now) }
             // Whether the key's line is still the same, seen from the new address.
             let what: server.rules.Msg = .Key { user: h.lives[k].held.user.clone(), alg: h.lives[k].pass.alg.clone(), blob: h.lives[k].pass.key.clone(), message: [], signature: [] }
@@ -250,6 +292,7 @@ fn Helper.go_on(mut h: Helper, i: u64, k: u64, now: u64) -> bool needs { server.
     h.lives[k].asking = .None
     if !tell_with(h.lives[k].steady, m, [l.client, l.net]) { return false }
     h.lives[k].coming = .Some((h.links[i].address.clone(), h.links[i].port))
+    h.lives[k].moves.push(now)
     if !l.late { h.over.push(Over { id: h.links[i].id, how: .LoggedIn }) }
     h.links[i].let_go()
     h.next_turn(k, now)
@@ -266,15 +309,20 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
     if h.lives[k].child >= 0 {
         // The session waits for this, so it has nothing to say.
         if by.child {
-            match move hear(h.lives[k].child, mut none) { .Msg(m) => return h.recheck(k, .Some(m), now), .Nothing => {}, .Gone => return h.recheck(k, .None, now) }
+            match move hear(h.lives[k].child, mut none) { .Msg(m) => return h.checked(k, .Some(m), now), .Nothing => {}, .Gone => return h.checked(k, .None, now) }
         }
-        if now >= h.lives[k].child_until { server.os.Os.kill(h.lives[k].pid, KILL); return h.recheck(k, .None, now) }
+        if now >= h.lives[k].child_until { server.os.Os.kill(h.lives[k].pid, KILL); return h.checked(k, .None, now) }
     }
     if now >= h.lives[k].thinks_until() { h.end_waiting(k) }
     if !by.other { return true }
     match move hear(h.lives[k].steady, mut none) {
         .Nothing => true,
-        .Msg(.Alone) if h.lives[k].listed => { h.lives[k].held.alone = .Some(now); h.make_room(k); true }
+        .Msg(.Alone { left }) if h.lives[k].listed => {
+            if left && h.lives[k].held.alone is .None { log("Detached from session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.lives[k].at()}") }
+            h.lives[k].held.alone = .Some(now)
+            h.make_room(k)
+            true
+        }
         .Msg(.Step { parcel }) if parcel.len() > 1 && parcel[1] == NEW_ID_PARCEL => h.on_new_id(k, parcel, now),
         .Msg(.Step { parcel }) => h.on_verdict(k, parcel, now),
         .Msg(.List { serial }) => h.on_list(k, serial, now),
@@ -282,14 +330,26 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
         .Msg(.Attach { handle, force }) => h.on_attach(k, handle, force, now),
         .Msg(.Welcome { reason }) => h.on_welcome(k, reason),
         .Msg(.NoVisit) => h.on_no_visit(k),
+        .Msg(.KeyNews { blob, added }) => { h.on_key_news(k, blob, added); true }
         _ => false,
     }
 }
 priv const NEW_ID_PARCEL: u8 = 10
 
+/// What the session says that its client has done. Nothing depends on it, and the log stays short.
+fn Helper.on_key_news(mut h: Helper, k: u64, blob: [u8], added: bool) needs { crypto.Sys, std.sys.Stdio } {
+    if h.lives[k].news >= MOST_NEWS { return }
+    h.lives[k].news += 1
+    let v = h.lives[k]
+    // Its fingerprint, without a look at what it is.
+    log("Key SHA256:${std.enc.base64_str(hash_of(blob), .StandardNoPad)} ${if added { "registered" } else { "taken back" }} for ${v.held.user} from ${v.at()}")
+}
+priv const MOST_NEWS: u32 = 20
+
 /// The sessions that count.
 fn Helper.held(h: Helper) -> Vec<server.rules.Held> { [v.held.clone() for v in h.lives if v.listed && !v.ending] }
-fn Helper.is_taken(h: Helper, id: [u8; 16]) -> bool { h.lives.any { v => v.listed && v.current == id } }
+fn Helper.is_taken(h: Helper, id: [u8; 16]) -> bool { h.lives.any { v => v.listed && v.is_known_as(id) } }
+fn Life.is_known_as(v: Life, id: [u8]) -> bool { if v.current is .Some(x) { std.bytes.eq(x, id) } else { false } }
 
 /// Session `k` has lost its connection.
 fn Helper.make_room(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
@@ -298,7 +358,7 @@ fn Helper.make_room(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std
 }
 fn Helper.give_way(mut h: Helper, id: u32) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(k) = h.life_of(id) else { return }
-    log("a session of ${h.lives[k].held.user} without a connection ends, to make room")
+    log(if h.lives[k].listed { "session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} without a connection ends, to make room" } else { "a login of ${h.lives[k].held.user} without a session ends, to make room" })
     h.lives[k].ending = true
     if !tell(h.lives[k].steady, .GiveWay) { h.bury(k) }
 }
@@ -317,44 +377,64 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
             .No => { log("${h.lives[k].held.user} has too many sessions"); return tell(h.lives[k].steady, .NoRoom) }
         }
         h.lives[k].listed = true
+        // If it was to make room, it has a session now, and that counts.
+        h.lives[k].ending = false
         h.lives[k].since = now
-        h.lives[k].current = id
+        h.lives[k].current = .Some(id)
+        log("Session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.lives[k].at()} begins")
         return tell_parcel(h.lives[k].steady, native.Recheck.Allowed.pack())
     }
     if h.lives[k].visit is .Some(v) { if v.answered { return h.move_in(k, id) } }
     // Only after a connection was let through to it, and once for each.
     let .Some(from) = h.lives[k].coming else { return false }
+    if !h.check_again(k, .Resume, from.0.clone(), now + CHECK_MS) { return false }
+    h.lives[k].next = id
+    true
+}
+/// Whether the login that has session `k` would still be let in, from this address.
+fn Helper.check_again(mut h: Helper, k: u64, move job: Job, address: str, until: u64) -> bool needs { server.os.Os, crypto.Sys } {
     let v = h.lives[k]
     let what: server.rules.Msg = .Again { user: v.held.user.clone(), alg: v.pass.alg.clone(), blob: v.pass.key.clone(), stamp: v.pass.stamp.clone() }
     let packed = what.pack()
     let .Some((mine, its)) = server.os.pair() else { return false }
-    let pid = server.os.Os.spawn("=check", [its, h.shared])
+    let asked = tell(mine, .Request { address: address.clone(), what: packed })
+    let pid = if asked { server.os.Os.spawn("=check", [its, h.shared]) } else { -1i32 }
     server.os.Os.close(its)
-    if pid < 0 || !tell(mine, .Request { address: from.0.clone(), what: packed }) { server.os.Os.close(mine); return false }
-    h.lives[k].next = id
+    if pid < 0 { server.os.Os.close(mine); return false }
+    h.lives[k].job = move job
     h.lives[k].pid = pid
     h.lives[k].child = mine
-    h.lives[k].child_until = now + CHECK_MS
+    h.lives[k].child_until = until
     true
 }
-/// The last checks are done (protocol.md 8.3 item 4). Only now the table changes, together with the answer.
-fn Helper.recheck(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+/// Its answer. `.None`: the check itself has failed, or took too long.
+fn Helper.checked(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     server.os.Os.close(h.lives[k].child)
     h.lives[k].child = -1
     h.lives[k].pid = 0
+    match std.mem.replace(mut h.lives[k].job, .Resume) {
+        .Resume => h.recheck(k, m, now),
+        .Attach { handle, force } => h.may_attach(k, m, handle, force, now),
+    }
+}
+/// The last checks of a resume are done (protocol.md 8.3 item 4). Only now the table changes, together with the answer.
+fn Helper.recheck(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let from = (h.lives[k].coming ?? ("", 0)).clone()
     h.lives[k].coming = .None
+    let name = short(h.lives[k].handle)
     let who = "${h.lives[k].held.user} from ${from.0} port ${from.1}"
     let said: native.Recheck = match m {
         .Some(.Allowed { .. }) => if h.is_taken(h.lives[k].next) { .IdTaken } else { .Allowed },
-        .Some(.Denied { why, .. }) => { log("The session of $who ends: $why"); .Revoked }
+        .Some(.Denied { why, .. }) => { log("Session $name of $who ends: $why"); .Revoked }
         // The check itself has failed, which says nothing about the account. This answer leaves the session where it is, and the
         // client tries again.
         _ => { log("resume of $who not checked"); .IdTaken }
     }
     if said == .Allowed {
-        log("Resumed the session of $who bssh")
-        h.lives[k].current = h.lives[k].next
+        log("Resumed session $name of $who bssh")
+        h.lives[k].address = from.0.clone()
+        h.lives[k].port = from.1
+        h.lives[k].current = .Some(h.lives[k].next)
         h.lives[k].held.alone = .None
         h.lives[k].ending = false
     }

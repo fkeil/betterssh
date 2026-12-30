@@ -8,11 +8,15 @@ priv const RESUMING: u64 = 20000
 /// Where the session is, and how it gets elsewhere.
 struct Stay {
     helper: i32
+    /// The settings, for the process that changes a key file.
+    settings: i32
     /// Its connection, -1 without one.
     wire: i32
     resume_ms: u64
     /// The helper has it in its table.
     listed: bool = false
+    /// Its client is leaving on purpose.
+    left: bool = false
     /// Since when it has no connection.
     alone: Option<u64> = .None
     /// The resume that the helper thinks about: the net process's question, which has no secret in it, and which offer was good.
@@ -41,6 +45,9 @@ struct Stay {
     /// Somebody else is about to get this session, and when that was last done to a client who was in it.
     guest: Option<Guest> = .None
     forced: Option<u64> = .None
+    /// For registering a key, see `server/keeper.blood`: whether that may be over this connection, and who is at it.
+    desk: Option<Desk> = .None
+    keeper: Option<Keeper> = .None
 }
 /// A connection that wants to take over, and the net process that has its handshake.
 @derive(Copy)
@@ -64,6 +71,7 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     c.s.tick(now)
     h.tell_about(c, x, now)
     h.go_on_with_lists(mut c, now)
+    h.hear_keeper(mut c, now)
     h.see_off(now)
     let .Some(_) = x.pump(mut c, mut h, now) else { return false }
     c.pay()
@@ -101,6 +109,7 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     let soon = end.saturating_sub(now)
     for i in 0u64..x.tasks.len() { soon = x.watch_task(i, c.room(x.tasks[i].ch), now, soon) }
     for l in h.leaving { x.watch(l.fd, if l.at < l.rest.len() { 3 } else { 1 }) }
+    if h.keeper is .Some(k) { x.watch(k.fd, 1); soon = std.num.min(soon, k.until.saturating_sub(now)) }
     if c.s.deadline() is .Some(t) { soon = std.num.min(soon, t.saturating_sub(now)) }
     if server.os.Os.poll(x.fds, mut x.ready, soon.to_i64()) < 0 { return false }
 
@@ -151,7 +160,8 @@ fn Session.pump(mut x: Session, mut c: Channels, mut h: Stay, now: u64) -> Optio
                 .Detached => {
                     h.leave(c.s.output())
                     x.set_alone(mut h, .Some(now))
-                    if h.listed && !tell(h.helper, .Alone) { return .None }
+                    if h.listed && !tell(h.helper, .Alone { left: h.left }) { return .None }
+                    h.left = false
                 }
                 .Ended { .. } => return .None,
             }
@@ -199,7 +209,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
         .Data { bytes, .. } => {
             let .Some(i) = x.find(id) else { return true }
             if x.tasks[i].fds[0] < 0 && x.tasks[i].started { let n = bytes.len(); c.say(id, .Took(n)); return true }
-            x.tasks[i].input.push_bytes(bytes)
+            x.tasks[i].push_input(bytes)
         }
         .Resize { cols, rows, xpixel, ypixel } => { if x.find(id) is .Some(i) { x.tasks[i].resize(cols.to_u32(), rows.to_u32(), xpixel.to_u32(), ypixel.to_u32()) } }
         .Signal { name } => { if x.find(id) is .Some(i) { x.tasks[i].signal(std.text.from_utf8_lossy(name)) } }
@@ -219,7 +229,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
 fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode: u8, command: Vec<u8>, terminal: Option<(str, ssh2.Size, Vec<u8>)>) needs { server.os.Os, crypto.Sys } {
     let id = t.ch
     // 4: resource shortage. 1: not allowed.
-    if x.tasks.len() >= TASKS || !h.list(mut c) { return c.say(id, .Refuse(4)) }
+    if x.is_full() || !h.list(mut c) { return c.say(id, .Refuse(4)) }
     let program = command.clone()
     if mode == 2 && command.len() == 0 { return c.say(id, .Refuse(1)) }
     if mode == 3 {
@@ -249,7 +259,7 @@ priv fn serve_native(mut t: Task, mut c: Channels, mut buffer: Vec<u8>, now: u64
         }
     }
 }
-/// Keys and second factors are not there yet.
+/// Second factors are not there yet.
 fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs { server.os.Os, crypto.Sys } {
     let .Some(m) = native.SessionMsg.decode(c.s.body()) else { return }
     let answer: native.SessionMsg = match m {
@@ -259,13 +269,17 @@ fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64
             return
         }
         .Attach { handle, force, .. } => {
+            if h.is_keeping() { return c.s.end(now, .ProtocolError) }
             h.asks = h.helper >= 0 && tell(h.helper, .Attach { handle: handle.to_vec(), force })
             if h.asks { return }
             .AttachFail { reason: NOT_FOUND }
         }
         .Detach => return x.detach(mut c, mut h, now),
-        .KeyRegister { .. } => .KeyRegisterReply { status: 3, text: "" },
-        .KeyRemove { .. } => .KeyRemoveReply { status: 3, text: "" },
+        .KeyRegister { .. } | .KeyRemove { .. } => {
+            if h.is_keeping() { return c.s.end(now, .ProtocolError) }
+            let .Some(status) = x.change_keys(mut h, m, now) else { return }
+            if m is .KeyRegister { .. } { .KeyRegisterReply { status, text: "" } } else { .KeyRemoveReply { status, text: "" } }
+        }
         .MfaStatus => .MfaStatusReply { policy: 0, totp: false, recovery_left: 0, fresh: false },
         .MfaEnrolStart { .. } => .MfaEnrolChallenge { status: 4, seed: [0u8; 20], digits: 6, period: 30, label: "", issuer: "" },
         .MfaEnrolConfirm { .. } | .MfaNewRecovery => .MfaCodes { status: 4, codes: native.List.empty() },
@@ -281,7 +295,9 @@ fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64
 fn Stay.list(mut h: Stay, mut c: Channels) -> bool needs { server.os.Os, crypto.Sys } {
     if h.listed || h.helper < 0 { return true }
     let .Some(id) = c.s.resumption.id() else { return true }
-    if !tell_parcel(h.helper, native.pack_id(id)) { return h.leave_helper() }
+    // First its name, which the client does not know yet.
+    let name: server.rules.Msg = .About { handle: c.s.handle().to_vec(), terminals: 0, cols: 0, rows: 0 }
+    if !tell(h.helper, name) || !tell_parcel(h.helper, native.pack_id(id)) { return h.leave_helper() }
     match h.wait_word() {
         .Some(.NoRoom) => false,
         .Some(.Step { parcel }) => {
@@ -341,6 +357,8 @@ fn Session.on_helper(mut x: Session, mut c: Channels, mut h: Stay) -> bool needs
 fn Session.on_message(mut x: Session, mut c: Channels, mut h: Stay, m: server.rules.Msg, fds: [i32; 2]) -> bool needs { server.os.Os, crypto.Sys } {
     if h.helper < 0 { server.os.close_all(fds); return true }
     match m {
+        // The login has waited for its first channel for longer than others that need its place.
+        .GiveWay if !h.listed => { c.s.end(server.os.Os.ms(), .Busy); true }
         .GiveWay => h.alone is .None,
         .Step { parcel } => {
             let good = if h.asked.len() == 0 { h.on_ask(mut c, parcel) } else { h.on_decision(mut c, parcel, fds) }
@@ -367,13 +385,13 @@ fn Stay.on_decision(mut h: Stay, mut c: Channels, parcel: [u8], fds: [i32]) -> b
     let .Some(box) = opened(.Decision, parcel) else { server.os.close_all(fds); return false }
     defer box.close()
     let .Some(d) = native.Decision.unpack(box.content() ?? "") else { server.os.close_all(fds); return false }
+    let .Some(ask) = native.ResumeAsk.unpack(content) else { server.os.close_all(fds); return false }
     if d != .GoOn {
         server.os.close_all(fds)
-        let _ = c.s.resumption.decline(d == .TooOld)
+        let _ = c.s.resumption.decline(ask, d == .TooOld)
         return true
     }
     if fds[1] < 0 { server.os.close_all(fds); return false }
-    let .Some(ask) = native.ResumeAsk.unpack(content) else { server.os.close_all(fds); return false }
     let share = Vec.filled<u8>(ask.group().server_share_len(), 0)
     let .Ok(got) = try c.s.resumption.accept(ask, mut share) else { server.os.Os.shut(fds[0], 1); server.os.close_all(fds); return true }
     // The older one has to make way.
@@ -424,6 +442,7 @@ fn Session.take_over(mut x: Session, mut c: Channels, mut h: Stay, k: Coming, pa
 /// The session has another connection now.
 fn Session.move_to(mut x: Session, mut h: Stay, wire: i32) needs { server.os.Os } {
     h.wire = wire
+    h.desk = .None
     x.set_alone(mut h, .None)
     h.forget_lists()
     if server.os.place(wire, false) is .Some(p) { x.u.client = p }
@@ -444,12 +463,13 @@ priv fn native_session(s: Shared, u: User, grant: [u8]) -> i32 needs { server.os
     let admitted = native.session.open_login(b.content() ?? "", granted, server.os.Os.ms())
     b.close()
     let .Some(a) = move admitted else { return 1 }
+    let desk = desk_of(granted, a.session_id)
     let c = Channels.new(native.session.ServerSession.new(move a, granted.replay_buffer.to_u64(), server.os.Os.ms()))
     let x = Session { s: s.settings.clone(), u: u.clone(), signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
-    let h = Stay { helper: FIRST + 3, wire: FIRST + 1, resume_ms: granted.resume_timeout.to_u64() * 1000 }
+    let h = Stay { helper: FIRST + 3, settings: FIRST + 4, desk, wire: FIRST + 1, resume_ms: granted.resume_timeout.to_u64() * 1000 }
     x.live(mut c, mut h)
     if h.door >= 0 { return if hand_on(move c, h.door, h.wire) { 0 } else { 1 } }
     c.close()
-    for t in x.tasks { t.stop() }
+    x.end()
     0
 }

@@ -77,7 +77,7 @@ test "a native session's data allocates nothing: to a program and back" {
         defer s.close()
         let x = a_session(far.fd)?
         let .Some((helper, its)) = server.os.pair() else { assert false; return }
-        let h = Stay { helper: its, wire: far.fd, resume_ms: 1000, listed: true }
+        let h = Stay { helper: its, settings: -1, wire: far.fd, resume_ms: 1000, listed: true }
         assert c.send(1, .OpenSession { window: 1 << 30, mode: 2, command: "exec cat", pty: .None, env: native.List.empty() })
         let data = Vec.filled<u8>(32768, 'x')
         let sent: u64 = 0
@@ -167,9 +167,9 @@ test "a session cannot say an id that is another's, nor change its own without a
         assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0] && h.lives[0].listed
         // Taken: the owner keeps it.
         assert h.say(1, b, new_id(1)) && next_parcel(b) == [11u8, 2] && !h.lives[1].listed
-        assert h.lives[0].current == [1u8; 16] && h.lives.count({ v => v.listed }) == 1
+        assert h.lives[0].current == .Some([1u8; 16]) && h.lives.count({ v => v.listed }) == 1
         // Another id than at the start, with nobody there who could have taken over.
-        assert !h.say(0, a, new_id(3)) && h.lives[0].current == [1u8; 16]
+        assert !h.say(0, a, new_id(3)) && h.lives[0].current == .Some([1u8; 16])
         h.bury(0)
         assert h.lives[0].steady == -1 && h.life_of(1) is .None && next_parcel(a) == []
         server.os.close_all([a, b])
@@ -194,7 +194,7 @@ test "a session that says what has no place now is over" {
         }
         let h = empty_helper()?
         let a = h.begin()
-        assert !h.say(0, a, .Alone)
+        assert !h.say(0, a, .Alone { left: false })
         h.bury(0)
         server.os.Os.close(a)
     }

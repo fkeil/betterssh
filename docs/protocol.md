@@ -734,7 +734,8 @@ Fixed overhead per frame: 6 header + 13 + 16 tag = 35 bytes.
 
 Only the client opens channels in v1 (there is no remote forwarding, agent forwarding or X11). The
 client picks the id. Ids start at 1, increase, and are never reused within a session. Both sides use
-the same id.
+the same id. The highest id is `0xFFFFFFFE`, so that there is always a `next_channel` (§8.8.4) above it;
+a CH_OPEN with `0xFFFFFFFF` is a protocol error.
 
 ### 6.2 Channel messages
 
@@ -1543,6 +1544,12 @@ react. After any of these answers the client may try again on the same connectio
 until then it does not know in which session it is. The answer can take 10 s. If the connection ends
 without one, §8.8.1 says what to do.
 
+A connection can wait in SELECT for days. So at every `SessionAttach` the server asks again whether the
+login behind it still counts, as at a resume (§8.3 items 4 and "Checks that decline"): the key is still in
+`authorized_keys`, on a line with the same options, and lets in from this address; the password has not been
+changed since; the account is open. If not, the answer is NOT_FOUND, too, and the connection stays in SELECT.
+At most 10 such checks in 10 s for one connection; then the answer is LIMIT.
+
 Otherwise it does all of the following as one step:
 
 1. **Previous client.** A connection that carries the session gets `Close(TAKEN_OVER)` and is dropped.
@@ -1888,7 +1895,7 @@ with two exceptions: not to a host with another key than the session's (§8.4), 
 | `0x0104` | NO_COMMON_ALGORITHM (suite, group or host key) | server | no session yet | reports; while resuming: as a lost connection |
 | `0x0105` | HANDSHAKE_FAILED (signature or Finished wrong). The server never sends it: it closes the connection (above). | client | no | retries with backoff |
 | `0x0106` | DEADLINE (a deadline before `ServerHello` or after `ClientFinished` passed, or an enrol-only connection ran out of time) | server | no session yet | retries with backoff |
-| `0x0107` | BUSY (connection limits, §11.3; a repeated or overtaken resume hello, §8.2). In clear, before `ServerHello` only. | server | no | retries with backoff |
+| `0x0107` | BUSY (connection limits, §11.3; a repeated or overtaken resume hello, §8.2). In clear, before `ServerHello`; or after a login, when the account has too many connections without a session (§11.3). | server | no | retries with backoff; after a login: reports, and MUST NOT log in again by itself |
 | `0x0201` | AUTH_LIMIT (too many attempts on this connection, key or password) | server | no session yet | reports; MUST NOT retry a password automatically |
 | `0x0202` | ACCESS_REVOKED | server | yes | ends |
 | `0x0301` | SUPERSEDED (this session was resumed on a newer connection) | server | no | see §8.8.7 |
@@ -1991,15 +1998,24 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | Authentication attempts per connection | 6, of which password attempts 3 |
 | Password attempts per source, per account name, in total | See auth.md §A5 |
 | Wrong one-time codes per account | See auth.md §A8.2 |
-| `KeyRegister` and `KeyRemove` requests | 4 per connection |
-| Channels per session | 64, of which pty channels 8 |
-| Sessions per user (attached and detached) | 32, of which at most 8 created by any one restricted key (§8.8.5). A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
+| `KeyRegister` and `KeyRemove` requests | 4 per connection, and 4 more after an attach; then NOT_ALLOWED. One at a time (auth.md §A6.1) |
+| Channels per session | 64, of which pty channels 8. A channel counts from its CH_OPEN until both sides have sent CH_CLOSE. |
+| Sessions per user (attached and detached) | 32, of which at most 16 created by restricted keys (§8.8.5) and at most 8 by any one of these. A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
 | Detached sessions | §8.6, with the rule who gives way |
 | Resume handshakes in progress per session | 1. A newer accepted one aborts the older (§8.3). |
+| Resumes per session whose binder was right | 10 in 10 s; until then further ones get `Close(BUSY)` in clear and the client tries again. Only whoever has `resume_psk` can bring this about. |
 | `SessionList` requests | 1 per second per connection |
 | Forced attaches | 1 per second per session |
 | Local attach (§8.8.8) | 4 connections per uid, 16 unverified in total, hello within 2 s, 6 attaches per minute per session, 8 s write stall |
-| Authenticated connection without a session (state SELECT) | Subject to `idle_timeout` like any other; at most 8 per user |
+| Authenticated connections without a session (state SELECT) | Subject to `idle_timeout` like any other; no other limit in time, because a client that only forwards ports has no channel for hours. 16 per user, of which at most 8 with restricted keys (§8.8.5) and at most 4 with any one of these. Who gives way: below. |
+
+**Who gives way before there is a session.** The rule is that of §8.6: when one more login would pass a limit
+of the last row, the oldest connection without a session **of the same credential** gives way. If it has
+none, a password or an unrestricted key takes the place of the oldest of the account, and a restricted key
+is refused. So a key that may only run one command can never keep the owner of the account out. Both the
+connection that gives way and a login that is refused get `Close(BUSY)` under the application keys. The
+server decides this only after the login has fully succeeded, so that nobody else learns of it or can cause
+it. A CH_OPEN that crosses the server's decision wins: the connection has a session then and stays.
 
 When a limit refuses a connection the server sends `Close(BUSY)` in clear if it already knows the
 client is native and has not yet sent `ServerHello`, otherwise it just closes (§9).
@@ -2079,6 +2095,7 @@ server closes the TCP connection without a frame (§9).
 | | connection closed, deadline, wrong `ClientFinished`, identity no longer current, or aborted by a newer handshake or a change of credentials: nothing changes | closed |
 | S4 AUTH | `AuthRequest` query → `AuthKeyOk` or `AuthFailure` | S4 |
 | | `AuthRequest` signed, valid, no second factor needed → `AuthSuccess` | S5 |
+| | a login that is good in any way, without a place for it (§11.3) → `Close(BUSY)` | closed |
 | | `AuthRequest` signed, valid, second factor needed → `AuthPrompt` | S4D |
 | | `AuthRequest` signed, valid, second factor required but not set up → `AuthPrompt` asking for an enrolment code; without a valid one `AuthFailure` reason 4 (auth.md §A7.3) | S4D |
 | | the same with a **restricted** key → `AuthFailure` reason 4 at once, no prompt (auth.md §A7.3) | S4 |
@@ -2099,6 +2116,7 @@ server closes the TCP connection without a frame (§9).
 | | `SessionAttach` permitted → attach (§8.8.4), `SessionAttachOk` | S6 |
 | | `SessionAttach` not permitted → `SessionAttachFail` | S5 |
 | | `KeyRegister`, `KeyRemove`, second-factor management → reply (auth.md §A6, §A10) | S5 |
+| | too many like this, and it is the one that gives way (§11.3) → `Close(BUSY)` | closed |
 | | any other Data, Ack, `SessionDetach` | PROTOCOL_ERROR |
 | S6 OPEN | Data, Ack | S6 |
 | | `SessionList` → `SessionListReply` | S6 |
@@ -2399,4 +2417,4 @@ These were given as fixed. They are safe as specified here, with these condition
 | Q31 | Is the resume reserve (16 places, 3 s, longest-waiting gives way, §11.3) the right shape and size? | Keep the mechanism, measure the numbers under a simulated flood before freezing. |
 | Q32 | A resume's key exchange and `Finished` checks run in the session process so that the net process never holds `resume_psk` or a `Finished` key (§8.2). Is the cost (four local messages, more code in the session process) acceptable? | Yes. The alternative, the secret in the root helper or in the parsing process, is worse. Prototype it early. |
 | Q33 | After a program ends in a detached session, the session stays until someone collects the exit status or it expires (§6.5). Should such a session end sooner when it has no pty channel? | No: the result of a long command must survive a laptop's sleep. Such sessions give way when a limit needs room (§8.6, §11.3). |
-| Q34 | `KeyRegister` and the `bssh-new:` tag write to an open descriptor (auth.md §A6.4). An editor that replaces the file by rename leaves that descriptor on the old file. And `KeyRemove` must take out a line that may not be the last, under "never rewrite, rename or truncate". | Neither is specified yet. After every write, compare device and inode of the path with the descriptor and redo once on the new file. Remove a pending line by truncating when it is the last line, otherwise by overwriting it in place with a comment line of the same length. Decide before the helper is written. |
+| Q34 | `KeyRegister` and the `bssh-new:` tag write to an open descriptor (auth.md §A6.4). An editor that replaces the file by rename leaves that descriptor on the old file. And `KeyRemove` must take out a line that may not be the last, under "never rewrite, rename or truncate". | Decided, see auth.md §A6.4. After a write the key is looked up through the path; if that leads to another file by now, the server starts again there, three times at most. A pending line goes by truncating when it is the last line, otherwise it is overwritten in place with a comment line of the same length. |

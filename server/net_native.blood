@@ -217,6 +217,7 @@ fn Native.obey(mut x: Native, mut c: native.ServerConn, m: server.rules.Msg) -> 
             let text = std.bytes.of_str(instruction)
             c.reply(now, .Prompt { text: text[0..std.num.min(text.len(), 1024)], n: questions.len().to_u8(), prompts })
         }
+        .NoRoom => { c.refuse(now, .Busy); true }
         .Step { parcel } => x.go_on(mut c, parcel, now),
         _ => false,
     }

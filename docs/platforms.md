@@ -4,7 +4,7 @@
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
 | Windows x64 | `windows-x64` | v1 | v1 | The client works, tested in the VM. No server yet |
-| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. The first test programs ran on a real laptop; the client itself has not yet |
+| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop; a login from there is still to be tried |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
 
 ## The client on Windows
@@ -60,7 +60,9 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
 - **First run, 2026-12-30**, on a real laptop, with `windows/try.cmd`: both test programs ended with 0. So these work on a
   real Arm computer: Blood's code, the C shims, the static OpenSSL 3.5.10 (records, hashes, key exchange, keys and host files), the
   ConPTY, and a thread that owns it and wakes the socket loop.
-- **Next:** unpack `bssh-windows-arm64.zip` there, start `check.cmd`, send back `bssh-check.txt`, then log in to a server.
+- **The client, 2026-12-30**, on the same laptop (Windows build 28000): every line of `check.cmd` is ok, built from `77c207d`. That includes the
+  locked memory, the clock that counts sleep, the check of key files, the console, and `bssh.exe` itself against a server in the check. No agent
+  ran there. **Next:** a login to a real server.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on

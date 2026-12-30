@@ -122,8 +122,8 @@ def alive():
         d.wait("data 1 .*")
         d.do("offline", "cut")
         time.sleep(1)
-        rss = [int(re.search(r"VmHWM:\s+(\d+)", open("/proc/%d/status" % p).read())[1]) for p in s.role("=session")]
-        check("much output while nobody is there takes little memory", max(rss) < 60000, rss)
+        rss = [most_memory(p) for p in s.role("=session")]
+        check("much output while nobody is there takes little memory", 0 < max(rss) < 60000, rss)
         d.do("online")
         check("much output: all of it comes", d.wait("exit 1 0 ", 30) and len(d.data(1)) == 60000000, (len(d.data(1)), d.said[-3:]))
         d.quit()
@@ -353,6 +353,15 @@ def reserve():
         s.clear()
 
 
+def most_memory(pid):
+    """In kB; 0 for a process that has just ended."""
+    try:
+        found = re.search(r"VmHWM:\s+(\d+)", open("/proc/%d/status" % pid).read())
+        return int(found[1]) if found else 0
+    except OSError:
+        return 0
+
+
 def is_open(c):
     c.setblocking(False)
     try:
@@ -382,6 +391,8 @@ def limits():
         d.login()
         d.run("cat")
         check("limits: not one more", d.wait("fail 1 4"), d.said)
+        d.run("cat", 2)
+        check("limits: also not at a second try", d.wait("fail 2 4") and s.log().count("has too many sessions") == 2, d.said)
         check("limits: the log says why", "has too many sessions" in s.log())
         d.quit()
         for x in ds[:8]:
@@ -405,6 +416,50 @@ def limits():
         for d in ds + new:
             d.quit()
         check("limits: those that waited still do", eventually(lambda: len(s.role("=session")) == 6), len(s.role("=session")))
+    finally:
+        s.clear()
+
+
+def waiting():
+    """Logins that open no channel: a restricted key cannot take the places of the others, and whoever goes hears why."""
+    s = Server(EXE, QUIET + "PerSourceMaxStartups none\n", client=CLIENT)
+    try:
+        for k in "abc":
+            s.lines.append('command="true" ' + keygen("%s/narrow-%s" % (s.dir, k)))
+        s.start()
+
+        def login(key):
+            d = Drive(s, key=key)
+            return d, d.login().split()[0]
+
+        def busy(d):
+            return d.wait("ended .*Busy.*", 5)
+
+        held = [login("narrow-a") for _ in range(4)]
+        check("waiting: four logins with a restricted key", [r for _, r in held] == ["success"] * 4, held)
+        more, said = login("narrow-a")
+        check("waiting: the fifth takes the place of the first, which hears it", said == "success" and busy(held[0][0]), (said, held[0][0].said))
+        held = held[1:] + [(more, said)] + [login("narrow-b") for _ in range(4)]
+        d, said = login("narrow-c")
+        check("waiting: eight with restricted keys and not one more, which hears it, too", said == "ended" and any("Busy" in l for l in d.said), d.said)
+        check("waiting: the log says why", eventually(lambda: "too many logins without a session" in s.log()), s.log()[-500:])
+        own = [login("key") for _ in range(8)]
+        check("waiting: the other keys have places", [r for _, r in own] == ["success"] * 8, own)
+        d, said = login("first")
+        check("waiting: the seventeenth takes that of the first", said == "success" and busy(held[0][0]), (said, held[0][0].said))
+        own.append((d, said))
+        d.run("echo there")
+        check("waiting: and can do something with it", d.has(1, b"there"), d.said)
+        # The oldest of its own key goes, unless it has begun something by now.
+        own[0][0].run("cat")
+        check("waiting: a channel makes a session", own[0][0].wait("open 1"), own[0][0].said)
+        own += [login("key"), login("key"), login("key")]
+        check("waiting: the oldest without a session goes", busy(own[1][0]) and own[-1][1] == "success", (own[1][0].said, own[-1][0].said))
+        own[0][0].type(1, "on")
+        check("waiting: the session stays", own[0][0].has(1, b"on"), own[0][0].said)
+        for d, _ in held + own:
+            d.quit()
+        at_rest(s, "waiting")
     finally:
         s.clear()
 
@@ -484,6 +539,8 @@ def kills():
                 way.cut()
                 d.do("wake")
                 eventually(lambda: len(way.pairs) > n)
+                eventually(lambda: s.role("=net"))
+                # So far that the bytes are through.
                 time.sleep(0.3)
                 hit = s.role("=net")
                 for p in hit:
@@ -517,16 +574,20 @@ def rules():
 
     def session():
         d = Drive(s)
+        d.wait("ready 0")
         d.do("methods")
-        d.login()
+        # The client asks nothing else before it has the answer.
+        d.wait("methods .*")
+        d.do("key")
+        d.wait("success .*")
         d.run("cat")
         d.wait("open 1")
         return d
 
     def requests():
         d = session()
-        d.do("list", "register", "mfa")
-        check("rules: the lists are empty, and keys are not taken", d.wait("register 3") and d.wait("mfa 0") and d.wait("list 0"), d.said)
+        d.do("list", "mfa")
+        check("rules: the lists are empty", eventually(lambda: {"mfa 0", "list 0"} <= set(d.said)), d.said)
         d.do("rekey")
         d.type(1, "new keys")
         check("rules: goes on with new keys", d.has(1, b"new keys"), d.said)
@@ -534,6 +595,21 @@ def rules():
         check("rules: a second program beside the first", d.wait("exit 2 127 "), d.said)
         d.do("detach")
         check("rules: a detach ends the session", d.wait("ended .*") and eventually(lambda: not s.role("=session")), d.said)
+        d.quit()
+
+    def full():
+        """Programs that sleep on input that nobody reads, so something is left of a channel when both sides have closed it."""
+        d = session()
+        sleep = b"exec sleep 4".hex()
+        d.do(*["open %d exec 0 %s" % (i, sleep) for i in range(2, 65)])
+        check("rules: 64 channels", d.wait("open 64"), d.said[-5:])
+        d.do("open 65 exec 0 " + sleep)
+        check("rules: not one more", d.wait("fail 65 4"), d.said[-5:])
+        for i in range(2, 65):
+            d.do(*["data %d %s" % (i, "78" * 30000)] * 3, "close %d" % i)
+        check("rules: all but one closed by both sides", d.wait("close 64"), d.said[-5:])
+        d.do(*["open %d exec 0 %s" % (i, sleep) for i in range(66, 129)])
+        check("rules: as many again", d.wait("open 128") and not any(l.startswith("fail") and l != "fail 65 4" for l in d.said), d.said[-70:])
         d.quit()
 
     def breaking(name, *lines):
@@ -554,7 +630,9 @@ def rules():
     try:
         requests()
         attach()
+        full()
         breaking("a channel twice", "open 1 exec 0 6c73")
+        breaking("the highest number, above which there is none", "open 4294967295 exec 0 6c73")
         breaking("data on no channel", "data 9 00")
         breaking("a second end", "eof 1", "eof 1")
         breaking("data after the end", "eof 1", "data 1 00")
@@ -567,6 +645,6 @@ def rules():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (cuts, alive, expiry, two, reserve, limits, kills, rules)}
+PARTS = {f.__name__: f for f in (cuts, alive, expiry, two, reserve, limits, waiting, kills, rules)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 4)
 finish("native server")

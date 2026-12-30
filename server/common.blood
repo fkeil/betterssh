@@ -12,6 +12,11 @@ priv const TERM: i32 = 15
 /// The first own descriptor of every process; the others follow in the order in which its parent lists them.
 priv const FIRST: i32 = 3
 
+/// The numbers of connections: 0 is none, the listener gives the lower half and the helper the upper one. After the last comes the
+/// first again, long after whoever had it is gone.
+priv const UPPER: u32 = 0x8000_0000
+priv fn number_after(n: u32, first: u32, last: u32) -> u32 { if n < first || n >= last { first } else { n + 1 } }
+
 /// The settings and the public host keys. Every process reads the same sealed copy, so they cannot disagree.
 priv struct Shared { settings: server.rules.Settings, host_keys: Vec<Vec<u8>> }
 

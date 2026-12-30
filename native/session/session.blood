@@ -332,7 +332,7 @@ pub fn ServerSession.reply(mut s: ServerSession, now: u64, m: native.SessionMsg)
     // SessionOpened comes first (section 8.8.1).
     if s.owes_first() { s.flush(now) }
     if s.owes_first() || !s.is_live() { return false }
-    match try s.link.put_session(now, m) {
+    match try s.put_session(now, m) {
         .Ok(sent) => {
             // An attach that failed, or an enrolment that is complete: it counts for an attach from now on, too.
             if sent && s.stage == .EnrolOnly && m is .MfaCodes { status: 0, .. } {
@@ -344,6 +344,12 @@ pub fn ServerSession.reply(mut s: ServerSession, now: u64, m: native.SessionMsg)
         }
         .Err(e) => { s.end(now, e.code()); false }
     }
+}
+
+/// Behind the pong for a ping that came in the same read (section 7.3).
+priv fn ServerSession.put_session(mut s: ServerSession, now: u64, m: native.SessionMsg) -> bool needs { crypto.Sys } fails { native.Fault } {
+    s.stream.put_owed(mut s.link, now, mut s.pulse)?
+    s.link.put_session(now, m)?
 }
 
 /// Queues a channel message, also while no client is connected. False if the replay buffer is full or a field

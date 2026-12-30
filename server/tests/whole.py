@@ -1,5 +1,5 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import os, pwd, re, signal, socket, subprocess, sys, threading, time
+import ctypes, fcntl, os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
 import daily, drive, liar
@@ -270,6 +270,31 @@ def finds(pid, secret):
     return found
 
 
+def held_at_the_end(pid, secrets, end):
+    """How often each is in the memory of a process when that ends by itself, after `end()`. The kernel stops it there, with all of
+    its memory, for whoever traces it."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    trace = lambda what, a=0, b=0: libc.ptrace(ctypes.c_long(what), ctypes.c_long(pid), ctypes.c_void_p(a), ctypes.c_void_p(b))
+    SEIZE, CONT, DETACH, TRACE_EXIT, EXIT = 0x4206, 7, 17, 0x40, signal.SIGTRAP | 6 << 8
+    if trace(SEIZE, 0, TRACE_EXIT) != 0:
+        return "not traced"
+    end()
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        found, status = os.waitpid(pid, 0x40000000 | os.WNOHANG)
+        if found == 0:
+            time.sleep(0.01)
+        elif not os.WIFSTOPPED(status):
+            return "ended unseen"
+        elif status >> 8 == EXIT:
+            got = [finds(pid, x) for x in secrets]
+            trace(DETACH)
+            return got
+        else:
+            trace(CONT, 0, os.WSTOPSIG(status) if status >> 16 == 0 else 0)
+    return "did not end"
+
+
 def secrets(s):
     """What was typed is in no process of the server once it has been checked, right or wrong."""
     for method in ("password", "keyboard-interactive"):
@@ -299,6 +324,17 @@ def dialogs():
     r = liar.Roles("/usr/sbin/bssh-server", QUIET + "PasswordLogin always\n", base="/srv")
     give_key("anna", r.x.key)
     liar.dialogs(r)
+    # A net process that says too much. What it says is not kept, whatever it is refused for.
+    # Long, because the allocator itself overwrites the beginning of what is freed.
+    secret = "nobody should keep any of this " + "x7Q" * 20
+    l = r.link()
+    l.ask(liar.message(liar.DIALOG, liar.s("anna")))
+    check("two answers to one question", l.ask(liar.message(liar.ANSWERS, liar.lists([secret.encode()] * 2))) == b"")
+    check("answers to nothing", r.link().ask(liar.message(liar.ANSWERS, liar.lists([secret.encode()]))) == b"")
+    l = r.link()
+    said = [l.ask(r.key(user="nobody-here"))[0] for _ in range(6)]
+    check("a password after the last try", said == [liar.NO] * 6 and l.ask(liar.message(liar.PASSWORD, liar.s("anna"), liar.s(secret))) == b"")
+    check("none of that is in the helper's memory", finds(r.helper_process.pid, b"SSH-2.0") > 0 and finds(r.helper_process.pid, b"x7Q" * 8) == 0, finds(r.helper_process.pid, b"x7Q" * 8))
     r.stop()
 
 
@@ -462,6 +498,9 @@ def native_protocol():
         goes_on(d, "native, with a password")
         seen = {(r, p): finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
         check("native: no password in memory", len(seen) >= 6 and not any(seen.values()), seen)
+        hashes = [l.split(":")[1].encode() for l in open("/etc/shadow") if l.split(":")[1].startswith("$")]
+        seen = {(r, p): sum(finds(p, h) for h in hashes) for p, r in s.processes().items()}
+        check("native: nor what the system keeps of anybody's", len(hashes) >= 3 and not any(seen.values()), seen)
         return d
 
     def unknown():
@@ -513,6 +552,25 @@ def native_protocol():
         d.do("online", "wake")
         check("native: a password that changed meanwhile: its session ends", d.wait("ended .*AccessRevoked.*") and "the password has changed" in s.log(), (d.said, s.log()[-1500:]))
         write("/etc/shadow", shadow, mode=0o640)
+        d.quit()
+
+    def password_changed_before():
+        """A login that waited, and asks for a session only now."""
+        a = begin("ben", password=OLD)
+        a.run("exec cat", 2, pty=1)
+        a.wait("open 2")
+        handle = next(l.split()[1] for l in a.said if l.startswith("opened"))
+        d = drive.Drive(s, user="ben")
+        d.wait("ready 0")
+        d.do("password " + text(OLD))
+        d.wait("success .*")
+        shadow = open("/etc/shadow").read()
+        other = run(["openssl", "passwd", "-6", NEW])[1].decode().strip()
+        for new, said in ((re.sub(r"(?m)^ben:[^:]*:", lambda _: "ben:%s:" % other, shadow), "attachfail 1"), (shadow, "attached .*")):
+            write("/etc/shadow", new, mode=0o640)
+            d.do("attach %s 1 80 24 100000" % handle)
+            check("native: attaching after the password has changed, and has changed back", re.fullmatch(said, d.wait("attached .*|attachfail .*") or ""), (d.said, s.log()[-1000:]))
+        a.quit()
         d.quit()
 
     def listed(d):
@@ -568,9 +626,40 @@ def native_protocol():
         d.quit()
         check("attach: nothing is left of the session", eventually(lambda: not s.role("=session"), 5), s.processes())
 
+    def ending():
+        """What a session's process knows of its terminals and of what was typed, when it ends in good order."""
+        shown, typed = b"shown-" * 5, "typed-" * 5
+        before = s.role("=session")
+        a = begin("anna", command="exec sleep 20")
+        pid = next(p for p in s.role("=session") if p not in before)
+        a.run("stty -echo; for i in 1 2 3 4 5; do printf shown-; done; echo; exec sleep 20", 2, pty=1)
+        a.has(2, shown)
+        # More than a pipe takes, and nobody reads it.
+        for i in range(20):
+            a.type(1, typed * 200)
+        a.type(2, typed)
+        check("ending: it is in the session's memory before", eventually(lambda: finds(pid, shown) and finds(pid, typed.encode())), a.said[-3:])
+        got = held_at_the_end(pid, [shown, typed.encode()], lambda: a.do("leave"))
+        check("ending: and not at its end", got == [0, 0], got)
+        a.quit()
+
+    def refused():
+        """A good login without a place: PAM's session, which was open already, is closed again."""
+        lines = [keygen("%s/narrow%d" % (s.dir, i)) for i in range(3)]
+        give_key("eve", "\n".join([s.key] + ['command="true" ' + l for l in lines]))
+        ds = [drive.Drive(s, user="eve", key="narrow%d" % (i // 4)) for i in range(9)]
+        said = [d.login().split()[0] for d in ds]
+        check("native: a login without a place", said == ["success"] * 8 + ["ended"] and "Busy" in ds[8].said[-1], (said, ds[8].said))
+        check("native: whose processes end", eventually(lambda: len(s.role("=login")) == len(s.role("=session")) == 8), s.processes())
+        for d in ds:
+            d.quit()
+
     account_closed()
     password_changed()
-    # Alone again: it looks at all processes too.
+    password_changed_before()
+    refused()
+    # Alone again: they look at all processes too.
+    ending()
     attaching()
     check("native: nothing is left", eventually(s.is_at_rest, 10), (s.at_rest, {(p, r): [os.readlink("/proc/%d/fd/%s" % (p, f)) for f in os.listdir("/proc/%d/fd" % p)] for p, r in s.processes().items()}))
     opened = lambda what: len(re.findall(what + "_session", open("/var/log/pam").read()))
@@ -603,6 +692,120 @@ def native_protocol():
     for c in crowd:
         c.close()
     check("native: nothing is left of the crowd", eventually(s.is_at_rest, 10), s.processes())
+    s.stop()
+
+
+def registering():
+    """The first key of an account that has only a password (auth.md A6): whose files that makes, and when the password goes."""
+    drive.PROGRAM = "/test/nativedrive"
+    s = Server("/usr/sbin/bssh-server", QUIET, "/srv", client="/test/bssh")
+    prepare(s, "root", "eve")
+    s.start(root_with_groups)
+    file = lambda user: ("/root" if user == "root" else "/home/" + user) + "/.ssh/authorized_keys"
+    owners = lambda user: [(st.st_uid, st.st_gid, oct(st.st_mode & 0o7777)) for st in (os.stat(os.path.dirname(file(user))), os.stat(file(user)))]
+
+    def new_key(name):
+        return " ".join(keygen("%s/%s" % (s.dir, name)).split()[:2])
+
+    def begin(user, password=OLD, flags=7):
+        d = drive.Drive(s, user=user)
+        d.wait("ready 0")
+        d.do("password " + password.encode().hex() if password else "key")
+        check("registering: %s, and what the login may do" % user, d.wait("success .*|failure .*") == "success %d 86400 64" % flags, (d.said, s.log()[-1000:]))
+        return d
+
+    def ask(d, what, name, comment=""):
+        d.do("%s %s/%s %s" % (what, s.dir, name, comment) if comment else "%s %s/%s" % (what, s.dir, name))
+        return d.wait(what + " .*|ended .*", 20)
+
+    def shell(user, *more):
+        return with_password(s, user, OLD, words=(), options=["-tt", *more])
+
+    def ben():
+        hint = b"ssh-copy-id -p %d ben@SERVER" % s.port
+        r = shell("ben")
+        check("registering: somebody with an ordinary ssh reads how to do it", hint in r[1] and b"Welcome to the machine" in r[1], r)
+        r = with_password(s, "ben", OLD)
+        check("registering: but no command has that in what it says", is_in(r, "ben") and hint not in r[1] + r[2], r)
+        r = s.ssh("-tt", "id", user="eve")
+        check("registering: nor a login with a key", is_in(r, "eve") and b"ssh-copy-id" not in r[1], r)
+        line = new_key("ben1")
+        d = begin("ben")
+        d.run("cat")
+        d.wait("open 1")
+        check("registering: a password registers a key", ask(d, "register", "ben1", "ben@laptop") == "register 0 " and open(file("ben")).read() == line + " bssh-new:ben@laptop\n", d.said)
+        check("registering: the file is the account's", owners("ben") == [(1002, 1002, "0o700"), (1002, 1002, "0o600")], owners("ben"))
+        check("registering: the password is still good", is_in(with_password(s, "ben", OLD), "ben"), s.log()[-1000:])
+        e = drive.Drive(s, user="ben", key="ben1")
+        check("registering: the key is", e.login() == "success 2 86400 64", e.said)
+        check("registering: which proves it", eventually(lambda: open(file("ben")).read() == line + " bssh-key:ben@laptop\n"), open(file("ben")).read())
+        check("registering: as the log says", eventually(lambda: "First login of ben with the new ssh-ed25519 SHA256:" in s.log()), s.log()[-1000:])
+        r = with_password(s, "ben", OLD)
+        check("registering: now the password is not", is_out(r) and "/home/ben/.ssh/authorized_keys has a key, so there are no passwords any more" in s.log(), (r, s.log()[-1000:]))
+        d.do("cut")
+        check("registering: but the session that it began goes on", d.wait("resumed"), (d.said, s.log()[-1000:]))
+        d.type(1, "back")
+        check("registering: and works", d.has(1, b"back"), d.said)
+        for x in (d, e):
+            x.quit()
+
+    def lena():
+        new_key("lena1")
+        d = begin("lena", LONG)
+        check("registering: a key that is taken back", ask(d, "register", "lena1", "x") == "register 0 " and ask(d, "remove", "lena1") == "remove 0 " and open(file("lena")).read() == "", d.said)
+        # Somebody else's directory, in which the account may write.
+        os.chown("/home/lena/.ssh", 1002, 1012)
+        os.chmod("/home/lena/.ssh", 0o770)
+        check("registering: the directory is somebody else's", ask(d, "register", "lena1", "x") == "register 4 /home/lena/.ssh", d.said)
+        d.quit()
+
+    def root():
+        line = new_key("root1")
+        d = begin("root", None, 2)
+        old = open(file("root")).read()
+        check("registering: root, who has a key", ask(d, "register", "root1", "x") == "register 0 " and open(file("root")).read() == old + line + " bssh-new:x\n", d.said)
+        d.quit()
+
+    def gina():
+        """A disk that is full, and one that nobody can write to."""
+        line, name = new_key("gina1"), file("gina")
+        ssh = os.path.dirname(name)
+        os.makedirs(ssh, exist_ok=True)
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "size=8k,mode=700,uid=1007,gid=1007", "tmpfs", ssh], check=True)
+        old = "#" * 4085 + "\n"
+        write(name, old, 1007, 0o600)
+        write(ssh + "/other", "x" * 4096, 1007)
+        d = begin("gina")
+        check("registering: a full disk", ask(d, "register", "gina1", "x") == "register 5 " + name and open(name).read() == old, (d.said, len(open(name).read())))
+        os.unlink(ssh + "/other")
+        check("registering: and one with room again", ask(d, "register", "gina1", "x") == "register 0 " and open(name).read() == old + line + " bssh-new:x\n", d.said)
+        subprocess.run(["mount", "-o", "remount,ro", ssh], check=True)
+        check("registering: one that nobody can write to", ask(d, "remove", "gina1") == "remove 5 " + name, d.said)
+        e = drive.Drive(s, user="gina", key="gina1")
+        check("registering: a key there works", e.login().startswith("success"), e.said)
+        check("registering: but cannot be marked, which is in the log", eventually(lambda: "of gina cannot be marked as used, so passwords stay possible: " + name in s.log()), s.log()[-1000:])
+        check("registering: so the password is still good", is_in(with_password(s, "gina", OLD), "gina"), s.log()[-1000:])
+        for x in (d, e):
+            x.quit()
+
+    all_at_once([ben, lena, root, gina])
+
+    # Alone, because it looks for the process: whoever changes the file is the account and nobody else.
+    give_key("lena", "")
+    os.chmod("/home/lena/.ssh", 0o700)
+    d = begin("lena", LONG)
+    with open(file("lena")) as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        d.do("register %s/lena1 x" % s.dir)
+        eventually(lambda: s.role("=keys"))
+        pid = s.role("=keys")[0]
+        # It becomes the account before it asks for the lock.
+        x = lambda: {l.split(":")[0]: l.split(":")[1].split() for l in open("/proc/%d/status" % pid).read().splitlines()}
+        check("registering: by a process of the account", eventually(lambda: set(x()["Uid"]) == {"1012"} and int(x()["CapEff"][0], 16) == 0, 2), x())
+        closed_to_the_account(s, "=keys")
+    check("registering: once it has the file", d.wait("register .*") == "register 0 ", d.said)
+    d.quit()
+    check("registering: nothing is left", eventually(s.is_at_rest, 10), s.processes())
     s.stop()
 
 
@@ -646,6 +849,8 @@ def main():
         slow_pam()
     if not parts or "native" in parts:
         native_protocol()
+    if not parts or "registering" in parts:
+        registering()
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")

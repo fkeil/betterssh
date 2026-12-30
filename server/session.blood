@@ -10,7 +10,6 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     // Raising the limit takes root, so it comes before everything else.
     if root { let _ = server.os.Os.lock_memory() }
     let .Some(s) = read_shared(FIRST + 4) else { return 1 }
-    server.os.Os.close(FIRST + 4)
     let .Some(.Become { user }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
     let .Some(a) = account(s, user) else { return 1 }
     // Before anything that the account or a stranger has written.
@@ -22,6 +21,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     let .Start { grant, .. } = m else { return 1 }
     let .Some(u) = who(s, a, m) else { return 1 }
     if grant.len() > 0 { return native_session(s, u, grant) }
+    server.os.Os.close(FIRST + 4)
 
     let .Some(parcel) = take_over(FIRST + 2) else { return 1 }
     server.os.Os.close(FIRST + 2)
@@ -34,7 +34,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     // What is left tells the client why.
     let _ = x.wire.push(mut c)
     c.close()
-    for t in x.tasks { t.stop() }
+    x.end()
     if broken { 1 } else { 0 }
 }
 priv fn who(s: Shared, account: server.os.Account, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
@@ -70,7 +70,19 @@ struct Session {
     ready: Vec<i32> = []
 }
 
+/// Nothing of what was typed or shown stays in this process, which may take a while to go.
+fn Session.end(mut x: Session) needs { server.os.Os, crypto.Sys } {
+    for i in 0u64..x.tasks.len() { x.tasks[i].stop(); x.tasks[i].forget() }
+    crypto.cleanse(mut x.scratch)
+    crypto.cleanse(mut x.wire.input)
+}
 fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch && !t.closed } }
+
+/// Whether there may be no other channel now.
+fn Session.is_full(x: Session) -> bool {
+    let gone = x.tasks.count { t => t.closed }
+    x.tasks.len() - gone >= TASKS || gone >= LEFTOVERS
+}
 
 /// Runs a shell for an empty `command`, otherwise that, unless the key's line has its own. False if it does not start.
 fn Session.start(mut x: Session, i: u64, command: [u8], subsystem: bool) -> bool needs { server.os.Os } {
@@ -130,7 +142,7 @@ fn Session.subsystem(x: Session, name: str) -> Option<str> { if name == "sftp" &
 /// Starts with a connection to another host, or says why not.
 fn Session.connect(mut x: Session, ch: u32, host: str, port: u16) -> Option<u32> needs { server.os.Os, crypto.Sys } {
     // 1: not allowed. 4: resource shortage.
-    if x.tasks.len() >= TASKS { return .Some(4) }
+    if x.is_full() { return .Some(4) }
     if !x.s.tcp_forwarding || !x.u.grant.may_open(host, port) { return .Some(1) }
     x.tasks.push(Task { dialing: true, port, ..Task.new(ch) })
     let i = x.tasks.len() - 1

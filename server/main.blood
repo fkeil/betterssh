@@ -18,6 +18,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             "=login" => login_main(),
             "=session" => session_main(),
             "=find" => find_main(),
+            "=keys" => keeper_main(),
             _ => start(args),
         }
         code.to_u8()

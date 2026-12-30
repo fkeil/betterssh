@@ -102,3 +102,72 @@ test "accounts" {
         assert Os.is_directory("/etc") == 1 && Os.is_directory("/etc/passwd") == 0 && Os.is_program("/bin/sh") == 1 && Os.is_program("/etc/passwd") == 0 && Os.is_program("/etc") == 0
     }
 }
+
+priv fn holds(f: KeyFile, what: [u8]) -> bool needs { Os } { if f.read(100) is .Some(b) { std.bytes.eq(b, what) } else { false } }
+/// What a shell says, without the last line end.
+priv fn sh(command: str) -> str needs { Os } {
+    let fds: [i32; 3] = [-1; 3]
+    let pid = Os.start("/bin/sh\0sh\0-c\0$command\0", "PATH=/usr/bin:/bin\0", "/", "", mut fds)
+    let said = read_all(fds[1])
+    close_all(fds)
+    if ended(pid) != 0 { return "failed" }
+    std.text.trim_end(said).clone()
+}
+
+test "a key file: made if it is missing, one line more, and nothing else changes" {
+    provide { Os } {
+        let home = sh("mktemp -d")
+        defer { let _ = sh("rm -r $home") }
+        let me = account_of(Os.uid()).get()?
+        me.home = home.clone()
+        let path = "$home/.ssh/authorized_keys"
+        assert (try open_keys(path, me, false)) is .Err(.Missing) && sh("ls -A $home") == ""
+        let f = open_keys(path, me, true)?
+        assert sh("stat -c %a $home/.ssh $path") == "700\n600"
+        assert f.add("one\n") == .Some((0, 4)) && f.add("two\n") == .Some((4, 8)) && f.is_there()
+        assert holds(f, "one\ntwo\n") && f.read(7) is .None
+        // Only what is still there goes, and only from the end.
+        assert !f.cut(4, 7) && f.cut(4, 8)
+        f.close()
+        // A last line without its end gets one. What is odd stays.
+        assert sh("printf '\\000\\377 odd\\r\\nno end' >$path") == ""
+        let f = open_keys(path, me, true)?
+        assert f.add("three\n") == .Some((14, 21))
+        f.close()
+        let f = open_keys(path, me, false)?
+        assert holds(f, b"\x00\xff odd\r\nno end\nthree\n")
+        assert f.change(15, "three", "THREE") && !f.change(15, "three", "again") && !f.change(15, "THREE", "four") && !f.change(18, "EE\n!", "1234")
+        assert holds(f, b"\x00\xff odd\r\nno end\nTHREE\n")
+        // Another file in its place.
+        assert sh("mv $path $path.old; touch $path") == "" && !f.is_there()
+        f.close()
+    }
+}
+
+test "a key file that somebody else could change, or that a link leads to, stays as it is" {
+    provide { Os } {
+        let home = sh("mktemp -d")
+        defer { let _ = sh("rm -r $home") }
+        let me = account_of(Os.uid()).get()?
+        me.home = home.clone()
+        let all = "ls -lAR $home; find $home -type f -exec cat {} +"
+        // Each is made, looked at, and taken away again. The part of the path that is wrong comes last.
+        for (make, undo, path, wrong) in [
+            ("ln -s ../real .ssh/keys", "rm .ssh/keys", ".ssh/keys", "/.ssh/keys"), ("ln -s ../not/there .ssh/keys", "rm .ssh/keys", ".ssh/keys", "/.ssh/keys"),
+            ("ln -s .ssh link", "rm link", "link/keys", "/link"), ("mkdir .ssh/keys", "rmdir .ssh/keys", ".ssh/keys", "/.ssh/keys"),
+            ("mkfifo .ssh/keys", "rm .ssh/keys", ".ssh/keys", "/.ssh/keys"), (":", ":", ".ssh/../real", "/.ssh/.."), (":", ":", "real/keys", "/real"),
+            ("echo key >.ssh/keys; chmod 620 .ssh/keys", "rm .ssh/keys", ".ssh/keys", "/.ssh/keys"), ("echo key >.ssh/keys; chmod 602 .ssh/keys", "rm .ssh/keys", ".ssh/keys", "/.ssh/keys"),
+            ("chmod 770 .ssh", "chmod 700 .ssh", ".ssh/keys", "/.ssh"), ("chmod 702 .", "chmod 700 .", ".ssh/keys", ""),
+        ] {
+            assert sh("cd $home; mkdir -p .ssh; chmod 700 .ssh; echo real >real; chmod 600 real; $make") == ""
+            let before = sh(all)
+            for how in [true, false] {
+                let got = try open_keys("$home/$path", me, how)
+                assert got is .Err(.Unsafe(what)) && what == "$home$wrong"
+            }
+            assert sh(all) == before && sh("cd $home; $undo") == ""
+        }
+        // Outside the home nothing is made.
+        assert (try open_keys("/not/there/keys", me, true)) is .Err(.Missing) && (try open_keys("/dev/null", me, false)) is .Err(_)
+    }
+}
