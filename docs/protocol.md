@@ -1863,7 +1863,8 @@ Rekey frame (PacketType `0x07`): `request u8` (1: please rekey your direction to
   and goes before the next frame (§7.3).
 - A sender MUST rekey before 2^24 frames or 1 GiB under one key, and SHOULD rekey after 1 hour. The
   frame limit follows the AES-GCM bound given in RFC 8446 §5.5 and is applied to both suites for
-  simplicity.
+  simplicity. Where no Rekey is allowed (during the handshake and before `AuthSuccess`) the same limits
+  end the connection: nothing is ever sent beyond them under one key.
 - A receiver that sees more than 2^25 frames under one key closes with PROTOCOL_ERROR.
 
 This is the TLS 1.3 `KeyUpdate` ratchet. It gives forward secrecy for past traffic but no new

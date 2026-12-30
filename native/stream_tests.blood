@@ -209,3 +209,17 @@ test "the waits between attempts: doubling to 30 s, a quarter up or down" {
     let (a, b) = (Backoff.new(1), Backoff.new(2))
     assert a.next() != b.next()
 }
+
+test "a sending key ends before its last frame or byte, also where no Rekey may be sent" {
+    provide { crypto.Sys } {
+        // Before the server let the client in. The bytes count with header and tag.
+        for (frames, bytes, good) in [(HARD_FRAMES - 1, 0u64, true), (HARD_FRAMES, 0, false), (0, HARD_BYTES - 32, true), (0, HARD_BYTES - 31, false)] {
+            let l = Link.new(.Client)
+            defer l.close()
+            l.write_with(0, Traffic.from_secret(.Aes256Gcm, NO_PSK, true)?)
+            l.frames_out = frames
+            l.bytes_out = bytes
+            assert (try l.put(0, .Auth, 0, "0123456789")) == (if good { .Ok(()) } else { .Err(Fault.Internal) })
+        }
+    }
+}

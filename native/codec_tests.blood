@@ -201,13 +201,12 @@ test "a sender changes its key by itself at the limits of section 10, and a rece
         }
         let p = pipe(.Open, .Client)?
         defer p.close()
-        p.a.frames_out = MAX_FRAMES_IN
         p.b.frames_in = MAX_FRAMES_IN
-        // Without the sender's own limit: seal by hand.
-        let mark = p.a.tx.len()
-        p.a.tx.push_bytes([0, 0, 0, 0, 0, 0, 1])
-        p.a.commit(mark, .Data, 0)?
-        p.b.give(p.a.output())
+        // The sender's own limit is lower: seal by hand.
+        let frame = Header { kind: .Data, flags: ENC, len: 17 }.encode().to_vec()
+        frame.resize_u8(HEADER_LEN + 17, 1)
+        if p.a.writer is .Some(t) { t.seal(MAX_FRAMES_IN, mut frame)? }
+        p.b.give(frame)
         assert p.b.take() == .Err(.Protocol)
     }
 }

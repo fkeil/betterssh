@@ -232,7 +232,8 @@ pub fn Link.commit(mut l: Link, mark: u64, kind: Kind, flags: u8) needs { crypto
     if l.writer is .Some(t) {
         l.tx.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         l.put_header(mark, kind, flags | ENC)
-        let sealed = try t.seal(l.frames_out, mut l.tx.slice_mut(mark, l.tx.len()))
+        let spent = l.frames_out >= HARD_FRAMES || l.bytes_out + (l.tx.len() - mark) > HARD_BYTES
+        let sealed: Result<(), crypto.Error> = if spent { .Err(.Refused) } else { try t.seal(l.frames_out, mut l.tx.slice_mut(mark, l.tx.len())) }
         if sealed is .Err(_) { l.shut = true; fail .Internal }
         l.frames_out += 1
         l.bytes_out += l.tx.len() - mark
