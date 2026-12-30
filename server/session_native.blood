@@ -369,13 +369,13 @@ fn Stay.on_decision(mut h: Stay, mut c: Channels, parcel: [u8], fds: [i32]) -> b
     let .Some(box) = opened(.Decision, parcel) else { server.os.close_all(fds); return false }
     defer box.close()
     let .Some(d) = native.Decision.unpack(box.content() ?? "") else { server.os.close_all(fds); return false }
+    let .Some(ask) = native.ResumeAsk.unpack(content) else { server.os.close_all(fds); return false }
     if d != .GoOn {
         server.os.close_all(fds)
-        let _ = c.s.resumption.decline(d == .TooOld)
+        let _ = c.s.resumption.decline(ask, d == .TooOld)
         return true
     }
     if fds[1] < 0 { server.os.close_all(fds); return false }
-    let .Some(ask) = native.ResumeAsk.unpack(content) else { server.os.close_all(fds); return false }
     let share = Vec.filled<u8>(ask.group().server_share_len(), 0)
     let .Ok(got) = try c.s.resumption.accept(ask, mut share) else { server.os.Os.shut(fds[0], 1); server.os.close_all(fds); return true }
     // The older one has to make way.

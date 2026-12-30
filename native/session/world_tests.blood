@@ -236,7 +236,7 @@ pub fn World.on_resume(mut w: World, i: u64) needs { crypto.Sys } fails { crypto
     let decided = carried(.Decision, decision.pack())
     defer decided.close()
     if native.Decision.unpack(decided.content() ?? "") != .Some(.GoOn) {
-        let gone = w.sessions[0].resumption.decline(decision == .TooOld)
+        let gone = w.sessions[0].resumption.decline(ask, decision == .TooOld)
         w.abort(gone)
         w.refuse_resume(i, .Declined, ask.group())
         return

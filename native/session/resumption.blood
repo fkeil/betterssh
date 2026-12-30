@@ -113,10 +113,12 @@ pub fn Resumption.check(mut r: Resumption, ask: native.ResumeAsk) -> native.Verd
     .Good { index }
 }
 
-/// Row "Checks that decline": the helper found a reason. For `MfaMaxAge` the credentials go; for changed key
-/// options nothing changes. Answers a handshake that this ended.
-pub fn Resumption.decline(mut r: Resumption, too_old: bool) -> Option<Ticket> needs { crypto.Sys } {
-    r.good = .None
+/// Row "Checks that decline": the helper found a reason, and `ask` will not be accepted. A newer one that is good stays
+/// so. For `MfaMaxAge` the credentials go; for changed key options nothing changes. Answers a handshake that this
+/// ended.
+pub fn Resumption.decline(mut r: Resumption, ask: native.ResumeAsk, too_old: bool) -> Option<Ticket> needs { crypto.Sys } {
+    let its: Option<[u8; 32]> = try ask.digest()
+    if its is .None || r.good == its { r.good = .None }
     if too_old { r.wipe() } else { .None }
 }
 
@@ -132,8 +134,9 @@ pub struct Accepted {
 /// close the connection without a frame, so that the client tries again: a decline would tell it that its
 /// session is lost.
 pub fn Resumption.accept(mut r: Resumption, ask: native.ResumeAsk, mut share: [u8]) -> Accepted needs { crypto.Sys } fails { crypto.Error } {
-    let good = std.mem.replace(mut r.good, .None)
-    if good != .Some(ask.digest()?) { fail crypto.Error.Refused }
+    // An older one that comes late takes nothing from the last good one.
+    if r.good != .Some(ask.digest()?) { fail crypto.Error.Refused }
+    r.good = .None
     let .Some(id) = r.id() else { fail crypto.Error.Refused }
     let shared = native.Secret.zeros(ask.group().secret_len())
     errdefer shared.close()
