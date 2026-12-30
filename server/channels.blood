@@ -24,7 +24,7 @@ struct Channel {
 }
 /// Something that has to be said, whether there is room for it now or not.
 @derive(Copy)
-priv enum Owed { Open, Refuse(u32), Window(u32), Ended(u32), Eof, Close }
+priv enum Owed { Open, Refuse(u32), Window(u32), Gap(u64), Ended(u32), Eof, Close }
 
 linear struct Channels { s: native.session.ServerSession, all: Vec<Channel> = [], last: u32 = 0, owed: std.VecDeque<(u32, Owed)> }
 
@@ -57,6 +57,7 @@ fn Channels.say(mut c: Channels, id: u32, w: Word) {
             c.all[i].used = 0
             .Window(used)
         }
+        .Gap(lost) => .Gap(lost),
         .Ended(how) => .Ended(how),
         .Eof => .Eof,
         .Close => { c.all[i].closed = true; .Close }
@@ -71,6 +72,7 @@ priv fn Channels.put(mut c: Channels, id: u32, what: Owed) -> bool {
         .Open => c.s.send(id, .OpenOk { window: WINDOW }),
         .Refuse(why) => c.s.send(id, .OpenFail { reason: why.to_u16(), text: "" }),
         .Window(add) => c.s.send(id, .Window { add }),
+        .Gap(lost) => c.s.send(id, .Gap { lost }),
         .Ended(how) if how < 256 => c.s.send(id, .Exit { signalled: false, status: how, signal: "", core: false, text: "" }),
         .Ended(how) => {
             let name = signal_name(how - 256)

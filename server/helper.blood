@@ -114,6 +114,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         for v in h.lives {
             for fd in [v.steady, v.child] { fds.push(fd); ready.push(1) }
             if v.child >= 0 { next = std.num.min(next, v.child_until) }
+            next = std.num.min(next, v.thinks_until())
         }
         for p in h.lates { next = std.num.min(next, p.1) }
         if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
@@ -126,7 +127,8 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         h.end_lates(server.os.Os.ms())
         let (old, lives) = (h.links.len(), h.lives.len())
         // Without the signer or the listener nobody can log in.
-        if ready[1] != 0 { if !h.learn() { return 0 } } else if ready[0] & 1 != 0 { if h.welcome() is .Gone { return 0 } }
+        let goes_on = if ready[1] != 0 { h.learn() } else { ready[0] & 1 == 0 || !(h.welcome() is .Gone) }
+        if !goes_on { h.say_goodbye(); return 0 }
         if ready[2] != 0 { h.welcome_back() }
         // Newest first, so that a link that goes does not move those still to come.
         for k in 0u64..old {
@@ -140,6 +142,11 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         h.links.retain { l => l.id != 0 }
         h.lives.retain { v => v.steady >= 0 }
     }
+}
+/// The server stops. Whoever has no connection now can never get back.
+fn Helper.say_goodbye(h: Helper) needs { std.sys.Stdio } {
+    let n = h.held().count { v => v.alone is .Some(_) }
+    if n > 0 { log("$n sessions without a connection end, because the server stops") }
 }
 priv fn random_key() -> Option<std.crypto.SipKey> needs { crypto.Sys } {
     let b: [u8; 16] = [0u8; 16]

@@ -74,8 +74,11 @@ priv fn hear(fd: i32, mut fds: [i32]) -> Heard needs { server.os.Os, crypto.Sys 
 /// The same, but waits for it.
 priv fn wait_for(fd: i32, until: u64) -> Option<server.rules.Msg> needs { server.os.Os, crypto.Sys } {
     let none: [i32; 0] = []
+    wait_for_with(fd, until, mut none)
+}
+priv fn wait_for_with(fd: i32, until: u64, mut fds: [i32]) -> Option<server.rules.Msg> needs { server.os.Os, crypto.Sys } {
     loop {
-        match move hear(fd, mut none) { .Msg(m) => return .Some(move m), .Gone => return .None, .Nothing => {} }
+        match move hear(fd, mut fds) { .Msg(m) => return .Some(move m), .Gone => return .None, .Nothing => {} }
         if !wait_until(fd, 1, until) { return .None }
     }
 }

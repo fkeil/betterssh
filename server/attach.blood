@@ -1,0 +1,139 @@
+/// The helper's part in lists of sessions and in attaching to one (protocol.md 8.8.3 to 8.8.5). It decides who may have what, from
+/// what it knows about both logins. What a session says about itself is only shown, and only to its own account.
+///
+/// An attach in the order of its steps, with A for the process of the new login and T for that of the session it asks for:
+///
+///     A -> helper  Attach      which session, by its handle
+///     helper -> T  Visit       after the rules of 8.8.5; with one end of a new channel, and A's AuthSuccess
+///     T -> helper  Welcome     yes, or why not: only T knows for sure whether somebody is in it
+///     helper -> A  Welcome     the same; a yes with the other end of the channel
+///     A -> T       the connection, over that channel, and with it `resume_psk`, which no other process sees. A ends.
+///     T -> helper  NewId       the id from now on. Or NoVisit: nobody came.
+///     helper -> T  Recheck
+namespace server
+
+/// How long a session may think about a visit before A hears that it cannot have it.
+priv const THINKING: u64 = 5000
+/// In a list (protocol.md 8.8.3).
+priv const MOST_LISTED: u64 = 32
+
+/// What let a connection in: a key and its line, hashed, or a password, and then `stamp` changes with it. `granted` is the AuthSuccess.
+struct Pass { key: Vec<u8>, alg: str, line: [u8; 32], restricted: bool, stamp: Vec<u8>, granted: Vec<u8>, address: str, port: u32 }
+
+/// Somebody who wants to attach to a session.
+struct Visit {
+    /// The session process of the login. 0: it does not wait any more.
+    from: u32
+    pass: Pass
+    /// Its end of the channel, until the session has said yes.
+    door: i32
+    answered: bool = false
+    until: u64
+}
+
+/// Whether the login behind session `a` may have session `b` (protocol.md 8.8.5).
+fn Helper.may_have(h: Helper, a: u64, b: u64) -> bool {
+    let login: view Pass = h.lives[a].pass
+    let t: view Life = h.lives[b]
+    if !t.listed || t.ending || t.steady < 0 || t.held.user != h.lives[a].held.user || t.handle.len() == 0 || t.terminals == 0 { return false }
+    !login.restricted || (std.bytes.eq(login.key, t.held.key) && login.line == t.line)
+}
+
+fn Helper.on_list(mut h: Helper, k: u64, serial: u32, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    // The newest first.
+    let all = [(now.saturating_sub(h.lives[i].since), i) for i in 0u64..h.lives.len() if h.may_have(k, i)]
+    all.sort()
+    all.truncate(MOST_LISTED)
+    let entries: Vec<u8> = []
+    for x in all {
+        let i = x.1
+        let v = h.lives[i]
+        native.push_entry(mut entries, native.SessionEntry {
+            handle: v.handle, state: if i == k { 2 } else if v.held.alone is .Some(_) { 0 } else { 1 }, age: seconds(v.since, now),
+            detached: seconds(v.held.alone ?? now, now), ptys: v.terminals, cols: v.cols, rows: v.rows,
+        })
+    }
+    tell(h.lives[k].steady, .Sessions { serial, entries })
+}
+priv fn seconds(from: u64, to: u64) -> u32 { std.num.min(to.saturating_sub(from) / 1000, 0xffff_ffff).to_u32() }
+
+/// What session `k` says about itself. Its name stays the same, and is nobody else's.
+fn Helper.on_about(mut h: Helper, k: u64, handle: [u8], terminals: u8, size: (u16, u16)) -> bool {
+    if !h.lives[k].listed || handle.len() != native.HANDLE_LEN { return false }
+    if h.lives[k].handle.len() == 0 {
+        if h.lives.any({ v => std.bytes.eq(v.handle, handle) }) { return false }
+        h.lives[k].handle = handle.to_vec()
+    }
+    h.lives[k].terminals = terminals
+    h.lives[k].cols = size.0
+    h.lives[k].rows = size.1
+    std.bytes.eq(h.lives[k].handle, handle)
+}
+
+/// The login behind `k`, which has no session of its own yet, asks for one. Every no that says which sessions there are is the same.
+fn Helper.on_attach(mut h: Helper, k: u64, handle: [u8], force: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    if h.lives[k].listed || h.lives[k].asks { return false }
+    let found: Option<u64> = .None
+    for i in 0u64..h.lives.len() { if std.bytes.eq(h.lives[i].handle, handle) && h.may_have(k, i) { found = .Some(i) } }
+    let .Some(t) = found else { return h.answer_attach(k, NOT_FOUND, -1) }
+    // One after the other: whoever is about to get in is in.
+    if h.lives[t].visit is .Some(_) { return h.answer_attach(k, if force { TOO_OFTEN } else { IN_USE }, -1) }
+    let .Some((its, door)) = server.os.pair() else { return h.answer_attach(k, NOT_FOUND, -1) }
+    let pass = h.lives[k].pass.clone()
+    let sent = tell_with(h.lives[t].steady, .Visit { granted: pass.granted.clone(), force }, [its])
+    server.os.Os.close(its)
+    if !sent { server.os.Os.close(door); return h.answer_attach(k, NOT_FOUND, -1) }
+    h.lives[t].visit = .Some(Visit { from: h.lives[k].held.id, pass, door, until: now + THINKING })
+    h.lives[k].asks = true
+    true
+}
+/// Of a SessionAttachFail (protocol.md 8.8.1). 0 is a yes.
+priv const NOT_FOUND: u8 = 1
+priv const IN_USE: u8 = 2
+priv const TOO_OFTEN: u8 = 3
+priv fn Helper.answer_attach(mut h: Helper, k: u64, reason: u8, door: i32) -> bool needs { server.os.Os, crypto.Sys } {
+    h.lives[k].asks = false
+    if reason == 0 { tell_with(h.lives[k].steady, .Welcome { reason }, [door]) } else { tell(h.lives[k].steady, .Welcome { reason }) }
+}
+
+/// The answer of the session `k` to a visit. False if there was none, or no such answer.
+fn Helper.on_welcome(mut h: Helper, k: u64, reason: u8) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let .Some(v) = h.lives[k].visit.clone() else { return false }
+    if v.answered || reason > TOO_OFTEN { return false }
+    // Without the other end the session finds out that nobody comes.
+    if h.life_of(v.from) is .Some(a) { if !h.answer_attach(a, reason, v.door) { h.bury(a) } }
+    server.os.Os.close(v.door)
+    h.lives[k].visit = if reason == 0 { .Some(Visit { door: -1, answered: true, ..v }) } else { .None }
+    true
+}
+fn Helper.on_no_visit(mut h: Helper, k: u64) -> bool {
+    if h.lives[k].visit is .Some(v) { if v.answered { h.lives[k].visit = .None; return true } }
+    false
+}
+/// Session `k` thinks for too long, or is over: whoever waits for it can go on.
+fn Helper.end_waiting(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let .Some(v) = h.lives[k].visit.clone() else { return }
+    if v.answered || v.from == 0 { return }
+    h.lives[k].visit = .Some(Visit { from: 0, ..v })
+    if h.life_of(v.from) is .Some(a) { if !h.answer_attach(a, NOT_FOUND, -1) { h.bury(a) } }
+}
+/// When that is.
+fn Life.thinks_until(v: Life) -> u64 {
+    if v.visit is .Some(x) { if !x.answered && x.from != 0 { return x.until } }
+    0xffff_ffff_ffff_ffff
+}
+
+/// The connection has arrived in session `k`, which has the id of that login now, and all that decides about it later comes from
+/// that login, too (protocol.md 8.8.4 item 2). What the session itself may do stays as it was.
+fn Helper.move_in(mut h: Helper, k: u64, id: [u8; 16]) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let .Some(v) = std.mem.replace(mut h.lives[k].visit, .None) else { return false }
+    // An id that somebody else has can only be made up. Nobody will find this session with it.
+    let taken = h.is_taken(id)
+    log("Attached to a session of ${h.lives[k].held.user} from ${v.pass.address} port ${v.pass.port} bssh")
+    h.lives[k].pass = v.pass
+    h.lives[k].current = if taken { [0u8; 16] } else { id }
+    h.lives[k].held.alone = .None
+    h.lives[k].ending = false
+    h.lives[k].coming = .None
+    tell_parcel(h.lives[k].steady, (if taken { native.Recheck.IdTaken } else { native.Recheck.Allowed }).pack())
+}

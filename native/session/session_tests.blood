@@ -1,7 +1,7 @@
 /// Section 12.1, S5E to S6, and 12.2: a session and a client's end made by hand.
 namespace native.session
 
-priv linear struct Hand { priv s: ServerSession, priv l: native.Link }
+linear struct Hand { priv s: ServerSession, priv l: native.Link }
 
 priv fn grant_with(flags: u8) -> native.AuthSuccess {
     native.AuthSuccess { max_channels: 10, resume_timeout: 3600, replay_buffer: 0, idle_timeout: 90, flags, failed_logins: 0 }
@@ -30,12 +30,12 @@ priv fn hand(flags: u8) -> Hand needs { crypto.Sys } fails { crypto.Error } {
     let (a, l) = login(.ChaCha20Poly1305, flags)?
     Hand { s: ServerSession.new(move a, native.MIN_REPLAY, 0), l: move l }
 }
-priv fn Hand.close(move h: Hand) needs { crypto.Sys } {
+fn Hand.close(move h: Hand) needs { crypto.Sys } {
     let Hand { s, l } = move h
     s.close()
     l.close()
 }
-priv fn Hand.send(mut h: Hand, now: u64, kind: native.Kind, flags: u8, body: [u8]) -> Option<SessionEvent> needs { crypto.Sys } fails { native.Fault } {
+fn Hand.send(mut h: Hand, now: u64, kind: native.Kind, flags: u8, body: [u8]) -> Option<SessionEvent> needs { crypto.Sys } fails { native.Fault } {
     h.l.put(now, kind, flags, body)?
     let room = h.s.room()
     let n = pour(mut room, h.l.output())
@@ -44,7 +44,7 @@ priv fn Hand.send(mut h: Hand, now: u64, kind: native.Kind, flags: u8, body: [u8
     h.s.next(now)
 }
 /// The next frame from the session: its kind and body.
-priv fn Hand.hear(mut h: Hand) -> Option<(native.Kind, Vec<u8>)> needs { crypto.Sys } fails { native.Fault } {
+fn Hand.hear(mut h: Hand) -> Option<(native.Kind, Vec<u8>)> needs { crypto.Sys } fails { native.Fault } {
     let room = h.l.room()
     let n = pour(mut room, h.s.output())
     h.l.filled(n)
@@ -53,7 +53,7 @@ priv fn Hand.hear(mut h: Hand) -> Option<(native.Kind, Vec<u8>)> needs { crypto.
     .Some((f.kind, h.l.body(f).to_vec()))
 }
 /// The code of the Close that comes last.
-priv fn Hand.last_word(mut h: Hand) -> Option<native.Code> needs { crypto.Sys } fails { native.Fault } {
+fn Hand.last_word(mut h: Hand) -> Option<native.Code> needs { crypto.Sys } fails { native.Fault } {
     let last: Option<native.Code> = .None
     loop {
         let .Some((kind, b)) = h.hear()? else { break }
@@ -272,7 +272,7 @@ priv fn ping_with(token: u64) -> Vec<u8> {
     move b
 }
 /// The client asks without end and reads nothing.
-priv fn Hand.flood(mut h: Hand, now: u64, rounds: u64) -> bool needs { crypto.Sys } fails { native.Fault } {
+fn Hand.flood(mut h: Hand, now: u64, rounds: u64) -> bool needs { crypto.Sys } fails { native.Fault } {
     for i in 0..rounds {
         if h.send(now, .KeepAlive, 0, ping_with(i))? is .Some(_) { return false }
         if i % 100 == 7 { h.l.rekey(now, true)? }
@@ -282,13 +282,13 @@ priv fn Hand.flood(mut h: Hand, now: u64, rounds: u64) -> bool needs { crypto.Sy
     true
 }
 /// The session has said so much that nobody read that hardly a frame fits any more.
-priv fn Hand.fill(mut h: Hand) needs { crypto.Sys } fails { native.Fault } {
+fn Hand.fill(mut h: Hand) needs { crypto.Sys } fails { native.Fault } {
     let b = Vec.filled<u8>(3000, 1)
     while h.s.link.put_session(0, .KeyRemove { pubkey: b })? {}
     while h.s.link.has_room(100) { h.s.link.put(0, .Session, 0, b.view_of()[0..50])? }
 }
 /// Everything the session has to say once the client reads again: kinds and bodies.
-priv fn Hand.drain(mut h: Hand, now: u64) -> Vec<(native.Kind, Vec<u8>)> needs { crypto.Sys } fails { native.Fault } {
+fn Hand.drain(mut h: Hand, now: u64) -> Vec<(native.Kind, Vec<u8>)> needs { crypto.Sys } fails { native.Fault } {
     let all: Vec<(native.Kind, Vec<u8>)> = Vec.new<(native.Kind, Vec<u8>)>()
     loop {
         let room = h.l.room()
