@@ -1,0 +1,97 @@
+/// `testserver HOSTKEY PORTFILE MODE`: one connection after the other. The password is always "right answer". Modes:
+/// `escapes`: every text has control characters; `never`: refuses every login; `ask`: questions without end;
+/// `noshell`: refuses to start anything; `nosession`: refuses the session; `cut`: ends the connection in the middle of the output;
+/// `bye`: says goodbye there; `reuse`: closes the session at once and floods what the client opens next; `quiet`: sends a banner and
+/// never answers the login.
+namespace bssh.testserver
+
+@derive(Copy)
+priv enum Bad { Usage, Gone }
+
+/// Clears the screen, sets the window's title, and turns the direction of writing.
+priv const NASTY: str = "\x1b[2J\x1b]0;title\x07\u{202e}x\u{9b}31m"
+
+priv fn serve(fd: i32, mode: str, host: keys.PrivateKey) needs { bssh.os.Os, crypto.Sys, std.sys.Clock } fails { ssh2.Error, Bad } {
+    let c = ssh2.Conn.server(ssh2.ServerOptions {
+        version: "SSH-2.0-testserver", host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(),
+        methods: ssh2.Methods { publickey: true, password: true, interactive: true }, limits: ssh2.Limits { attempts: 1000, passwords: 1000 },
+    }, std.sys.Clock.now() / 1000000)?
+    defer c.close()
+    let buf = Vec.filled<u8>(65536, 0)
+    let have: u64 = 0
+    let over = false
+    while !over {
+        while !over {
+            let .Some(e) = c.next()? else { break }
+            answer(mut c, mode, host, e, mut over)?
+        }
+        while c.output().len() > 0 {
+            let n = bssh.os.Os.write(fd, c.output())
+            if n < -1 { fail Bad.Gone }
+            if n > 0 { c.sent(n.to_u64()) } else { let e: Vec<i32> = [bssh.os.WRITE]; bssh.os.Os.poll([fd], mut e, 100) }
+        }
+        if over { return }
+        if have == 0 {
+            let e: Vec<i32> = [bssh.os.READ]
+            bssh.os.Os.poll([fd], mut e, 1000)
+            if e[0] == 0 { continue }
+            let n = bssh.os.Os.read(fd, mut buf)
+            if n <= 0 && n != bssh.os.AGAIN { return }
+            have = std.num.max(n, 0).to_u64()
+        }
+        let taken = c.feed(buf.view_range(0, have))
+        buf.copy_within(0, taken, have - taken)
+        have -= taken
+    }
+}
+
+priv fn answer(mut c: ssh2.Conn, mode: str, host: keys.PrivateKey, e: ssh2.Event, mut over: bool) needs { crypto.Sys } fails { ssh2.Error, Bad } {
+    let prompt = ssh2.Prompt { text: std.bytes.of_str("Code$NASTY: "), echo: true }
+    match e {
+        .SignHost { alg, hash } => { let s = host.sign(alg, hash) catch { _ => fail Bad.Usage }; c.host_signature(s)? }
+        .Key { .. } => {
+            if mode == "escapes" || mode == "quiet" { c.banner("Welcome$NASTY\nto this server\n")? }
+            if mode != "quiet" { c.refuse_login()? }
+        }
+        .Password { .. } => { if mode == "never" || !std.bytes.eq(c.data(), "right answer") { c.refuse_login()? } else { c.accept_login()? } }
+        .Dialog { .. } => { if mode == "ask" || mode == "escapes" { c.ask("Name$NASTY", "Instruction$NASTY", [prompt])? } else { c.refuse_login()? } }
+        .Answers { .. } => { if mode == "ask" { c.ask("", "", [])? } else { c.accept_login()? } }
+        .OpenSession { ch } => { if mode == "nosession" { c.refuse_channel(ch, 1)? } else { c.accept_channel(ch)? } }
+        .OpenTcp { ch, .. } => { c.accept_channel(ch)?; if mode == "reuse" { let _ = c.send_data(ch, false, Vec.filled<u8>(200000, 'x'))? } }
+        .Pty { .. } => c.reply(mode != "noshell")?,
+        .Env { .. } => c.reply(true)?,
+        .Exec { ch, .. } | .Shell { ch } | .Subsystem { ch, .. } => {
+            c.reply(mode != "noshell")?
+            if mode == "noshell" { return }
+            let _ = c.send_data(ch, false, "first\n")?
+            if mode == "cut" { over = true }
+            if mode == "bye" || mode == "escapes" { c.disconnect(11, "Go away$NASTY"); over = true }
+            if mode == "reuse" { let _ = c.send_data(ch, false, "last\n")?; c.send_exit(ch, 5)?; c.close_channel(ch)? }
+        }
+        _ => {}
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let (.Some(key), .Some(port), .Some(mode)) = (std.sys.Env.arg(0), std.sys.Env.arg(1), std.sys.Env.arg(2)) else { return 2 }
+    provide { bssh.os.Os, crypto.Sys, keys.Files } {
+        bssh.os.Os.start()
+        let host = keys.PrivateKey.load(key, .None) catch { _ => { std.sys.Stdio.eprintln("no host key"); return 2 } }
+        defer host.close()
+        try {
+            let l = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+            defer bssh.os.Os.close(std.os.into_raw(move l))
+            std.sys.write_text(port, "${std.sys.Net.local_port(l)?}\n")?
+            while true {
+                let fd = std.os.into_raw(std.sys.Net.accept(l)?)
+                try { serve(fd, mode, host)? } catch {
+                    Bad.Gone => std.sys.Stdio.eprintln("the client is gone"),
+                    Bad.Usage => std.sys.Stdio.eprintln("the host key does not work"),
+                    e => std.sys.Stdio.eprintln("$e"),
+                }
+                bssh.os.Os.close(fd)
+            }
+        } catch { _ => std.sys.Stdio.eprintln("cannot listen") }
+        1
+    }
+}

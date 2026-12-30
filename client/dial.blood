@@ -23,12 +23,12 @@ priv fn dial(s: bssh.plan.Settings) -> (i32, str) needs { bssh.os.Os, std.sys.Ne
                 }
                 .Err(e) => {
                     last = e.kind.message()
-                    if places.len() > 1 { info("connect to address ${to.ip()} port ${s.port}: $last") }
+                    if places.len() > 1 { debug("connect to address ${to.ip()} port ${s.port}: $last") }
                 }
             }
         }
     }
-    fail wrong("connect to host ${s.host} port ${s.port}: ${if last.len() > 0 { last } else { "no address of the family of BindAddress" }}")
+    fail wrong("bssh: connect to host ${s.host} port ${s.port}: ${if last.len() > 0 { last } else { "no address of the family of BindAddress" }}")
 }
 priv fn place_name(host: str, port: u16) -> str { if port == 22 { host.clone() } else { "[$host]:$port" } }
 
@@ -62,10 +62,10 @@ priv fn connect_it(fd: std.os.Fd, to: std.sys.SocketAddr, from: Option<std.sys.S
 
 /// The addresses of a name that this server or this computer has, in the resolver's order.
 priv fn addresses(host: str, port: u16, family: bssh.plan.Family) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { bssh.plan.Wrong } {
-    let names = std.sys.Dns.resolve(host) catch { e => fail wrong("Could not resolve hostname $host: ${why_not(e)}") }
-    let all = std.sys.SocketAddr.from_dns(names, port) catch { std.Malformed { .. } => fail wrong("Could not resolve hostname $host: strange address") }
+    let names = std.sys.Dns.resolve(host) catch { e => fail wrong("bssh: Could not resolve hostname $host: ${why_not(e)}") }
+    let all = std.sys.SocketAddr.from_dns(names, port) catch { std.Malformed { .. } => fail wrong("bssh: Could not resolve hostname $host: strange address") }
     let fit = [a for a in all if family == .Any || (a.family() == .V4) == (family == .V4)]
-    if fit.len() == 0 { fail wrong("Could not resolve hostname $host: it has no address of the family you asked for") }
+    if fit.len() == 0 { fail wrong("bssh: Could not resolve hostname $host: it has no address of the family you asked for") }
     fit
 }
 priv fn why_not(e: std.sys.DnsError) -> str {

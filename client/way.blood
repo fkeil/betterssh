@@ -99,10 +99,10 @@ fn Way.flush(mut w: Way) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.p
     moved
 }
 
-/// Waits until something can happen: on the way, at one of `fds`, or because `ms` are over. `events` is as in `Os.poll`.
+/// Waits until something can happen: on the way, at one of `fds`, or because `ms` are over; with 0 it only looks. `events` is as in `Os.poll`.
 fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs { bssh.os.Os, crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
     // Whatever went out may have made room for something else.
-    if w.flush()? { for i in 0..events.len() { events[i] = 0 }; return }
+    let at_once = w.flush()? || ms == .Some(0)
     let n = w.hops.len_linear()
     let end: Option<u64> = match ms { .Some(m) => .Some(now() + m), .None => .None }
     for i in 0..n { if w.hops[i].engine.deadline() is .Some(d) { end = .Some(std.num.min(end ?? d, d)) } }
@@ -114,7 +114,8 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
     })
     let time = now()
     // One more millisecond, or a wait of less than one goes round and round.
-    bssh.os.Os.poll(all, mut ready, match end { .Some(e) => (std.num.min(e - std.num.min(e, time), 1000000) + 1).to_i32(), .None => -1 })
+    let most = match end { .Some(e) => (std.num.min(e - std.num.min(e, time), 1000000) + 1).to_i32(), .None => -1 }
+    bssh.os.Os.poll(all, mut ready, if at_once { 0 } else { most })
     for i in 0..events.len() { events[i] = ready[i] }
     for i in 0..n {
         let name = w.hops[i].name.clone()
