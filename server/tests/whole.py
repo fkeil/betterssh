@@ -299,6 +299,16 @@ def dialogs():
     r = liar.Roles("/usr/sbin/bssh-server", QUIET + "PasswordLogin always\n", base="/srv")
     give_key("anna", r.x.key)
     liar.dialogs(r)
+    # A net process that says too much. What it says is not kept, whatever it is refused for.
+    secret = "nobody keeps this"
+    l = r.link()
+    l.ask(liar.message(liar.DIALOG, liar.s("anna")))
+    check("two answers to one question", l.ask(liar.message(liar.ANSWERS, liar.lists([secret.encode()] * 2))) == b"")
+    check("answers to nothing", r.link().ask(liar.message(liar.ANSWERS, liar.lists([secret.encode()]))) == b"")
+    l = r.link()
+    said = [l.ask(r.key(user="nobody-here"))[0] for _ in range(6)]
+    check("a password after the last try", said == [liar.NO] * 6 and l.ask(liar.message(liar.PASSWORD, liar.s("anna"), liar.s(secret))) == b"")
+    check("none of that is in the helper's memory", finds(r.helper_process.pid, b"SSH-2.0") > 0 and finds(r.helper_process.pid, secret.encode()[4:]) == 0, finds(r.helper_process.pid, secret.encode()[4:]))
     r.stop()
 
 
@@ -462,6 +472,9 @@ def native_protocol():
         goes_on(d, "native, with a password")
         seen = {(r, p): finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
         check("native: no password in memory", len(seen) >= 6 and not any(seen.values()), seen)
+        hashes = [l.split(":")[1].encode() for l in open("/etc/shadow") if l.split(":")[1].startswith("$")]
+        seen = {(r, p): sum(finds(p, h) for h in hashes) for p, r in s.processes().items()}
+        check("native: nor what the system keeps of anybody's", len(hashes) >= 3 and not any(seen.values()), seen)
         return d
 
     def unknown():

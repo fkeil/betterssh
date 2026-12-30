@@ -275,7 +275,7 @@ fn Helper.step(mut h: Helper, i: u64, by: Woken) -> bool needs { server.os.Os, c
     }
     if by.other {
         match move hear(h.links[i].net, mut none) {
-            .Msg(m) => return h.request(i, move m, now),
+            .Msg(m) => { let goes_on = h.request(i, m, now); wipe(move m); return goes_on }
             .Nothing => {}
             .Gone => return false,
         }
@@ -297,7 +297,7 @@ fn Link.dismiss(mut l: Link) needs { server.os.Os } {
 }
 
 /// From the net process, which may be in the hands of the client: only what fits the moment, and not too often.
-fn Helper.request(mut h: Helper, i: u64, move m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+fn Helper.request(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     // The engine ends such a connection itself.
     if h.links[i].failures >= h.s.settings.attempts { return false }
     let asked = h.links[i].step == .Answers && m is .Answers
@@ -309,7 +309,7 @@ fn Helper.request(mut h: Helper, i: u64, move m: server.rules.Msg, now: u64) -> 
     }
     h.links[i].began = now
     let native = h.links[i].is_native()
-    match move m {
+    match m {
         .Left if h.links[i].step == .Request => { h.links[i].left = true; false }
         .Step { parcel } if !asked => h.on_ask(i, parcel, now),
         .Key { user, alg, blob, message, signature } if !asked => {
@@ -325,25 +325,23 @@ fn Helper.request(mut h: Helper, i: u64, move m: server.rules.Msg, now: u64) -> 
                 log("a login request for another connection, from ${h.links[i].address} port ${h.links[i].port}")
                 return false
             }
-            let what = server.rules.Msg.Key { user, alg, blob, message, signature }.pack()
+            let what = m.pack()
             h.ask_checker(i, .Key, what, now)
         }
-        .Password { user, password } if !asked => h.try_password(i, user, move password, false, now),
+        .Password { user, password } if !asked => h.try_password(i, user, password, false, now),
         .Dialog { user } if !asked && !native => {
             if !h.count_password(i) { return false }
-            h.links[i].user = user
+            h.links[i].user = user.clone()
             h.links[i].step = .Answers
             // The same first question for every name (A5.3), before anybody looks whether there is such an account.
             tell(h.links[i].net, .Ask { name: "", instruction: "", questions: [server.rules.Question { text: b"Password: ", echo: false }] })
         }
         .Answers { all } if asked => {
             if all.len() != 1 { return false }
-            let list = move all
-            let password = std.mem.replace(mut list[0], [])
             let user = h.links[i].user.clone()
             h.links[i].passwords -= 1
             h.links[i].requests -= 1
-            h.try_password(i, user, move password, true, now)
+            h.try_password(i, user, all[0], true, now)
         }
         _ => false,
     }
@@ -355,14 +353,14 @@ fn Helper.count_password(mut h: Helper, i: u64) -> bool {
     h.links[i].passwords += 1
     h.s.settings.password_login != .Never && h.links[i].passwords <= 3 && h.links[i].requests <= h.most_requests(i)
 }
-fn Helper.try_password(mut h: Helper, i: u64, user: str, move password: Vec<u8>, dialog: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    if !h.count_password(i) { crypto.cleanse(mut password); return false }
+fn Helper.try_password(mut h: Helper, i: u64, user: str, password: [u8], dialog: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if !h.count_password(i) { return false }
     h.links[i].user = user.clone()
     h.links[i].method = if dialog { "keyboard-interactive/pam" } else { "password" }
     h.links[i].dialog = dialog
     h.links[i].known = false
     crypto.cleanse(mut h.links[i].password)
-    h.links[i].password = move password
+    h.links[i].password = password.to_vec()
     let busy = h.links.count { l => l.step == .Door || (l.step == .Login && l.method != "publickey") }
     let source = h.links[i].source.clone()
     if h.links[i].password.len() == 0 { h.refuse(i, "", "an empty password", now); return true }

@@ -149,13 +149,25 @@ int32_t bssh_os_is_closed(const uint8_t *name, size_t nn) {
     const char *password = p ? p->sp_pwdp : u ? u->pw_passwd : NULL;
     return password && password[0] == '!';
 }
-/* The password's hash, as the system keeps it, and the day of its last change. */
+/* The password's hash, as the system keeps it, and the day of its last change. Reading that file leaves pieces of it in the memory
+   of the C library, also about other accounts, and this process may live long. So a child does it, which ends at once. */
 int64_t bssh_os_password_record(const uint8_t *name, size_t nn, uint8_t *out, size_t on) {
     char s[256];
-    if (!text(s, sizeof s, name, nn)) return GONE;
-    const struct spwd *p = getspnam(s);
-    int n = p && p->sp_pwdp ? snprintf((char *)out, on, "%s %ld", p->sp_pwdp, p->sp_lstchg) : -1;
-    return n < 0 || (size_t)n >= on ? GONE : n;
+    int way[2];
+    if (!text(s, sizeof s, name, nn) || pipe2(way, O_CLOEXEC) != 0) return GONE;
+    pid_t pid = fork();
+    if (pid == 0) {
+        const struct spwd *p = getspnam(s);
+        if (p && p->sp_pwdp) dprintf(way[1], "%s %ld", p->sp_pwdp, p->sp_lstchg);
+        _exit(0);
+    }
+    close(way[1]);
+    size_t n = 0;
+    ssize_t r = 0;
+    while (pid > 0 && n < on && ((r = read(way[0], out + n, on - n)) > 0 || (r < 0 && errno == EINTR))) if (r > 0) n += (size_t)r;
+    close(way[0]);
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return pid < 0 || r < 0 || n == 0 || n == on ? GONE : (int64_t)n;
 }
 static int by_number(const void *a, const void *b) {
     gid_t x = *(const gid_t *)a, y = *(const gid_t *)b;
