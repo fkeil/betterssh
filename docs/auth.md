@@ -166,8 +166,9 @@ only after the client verified the server (protocol.md §4.6).
 | answers | n × opaque16 | Each 0 to 512 bytes |
 | padding | rest | Zero bytes up to 2112 |
 
-A frame of either fixed type with another length is a protocol error before decryption (protocol.md
-§11.1). So the clear length header shows *that* a password or an answer is sent, never how long it is.
+A message of either fixed type with another length is a protocol error (protocol.md §11.1). The type
+is inside the encrypted payload, so the receiver finds this after the tag verified; what hides the
+length is that the client always sends exactly these sizes. So the clear length header shows *that* a password or an answer is sent, never how long it is.
 The user name's length is hidden with it.
 
 The client MUST remove control characters from `text` and `label` before display and mark them as
@@ -216,10 +217,10 @@ protocol.md §13 and the push towards a key.
 | Process | Privileges | Does | Never does |
 | --- | --- | --- | --- |
 | Listener | root / LocalSystem, tiny | Accepts sockets, applies connection limits, starts a net process per connection | Parses protocol bytes |
-| **Net process** (one per connection, until login) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login |
-| **Signer** | Owns the host private keys | Signs a 40-byte `session_id` (protocol.md §4.7) | Anything else |
+| **Net process** (one per connection, until login; for a resume until `ClientFinished`) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login; holds `resume_psk` or a `Finished` key of a resume (protocol.md §8.2) |
+| **Signer** | Owns the host private keys | Signs exactly two kinds of input. Native: exactly 40 bytes that begin with `"bssh-v1"` and a zero byte (`session_id`, protocol.md §4.7). SSH-2: an exchange hash of exactly 32, 48 or 64 bytes. | Signs any other length, or 40 bytes without the prefix. Anything else. |
 | **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), key registration (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
-| Session process | The logged-in account | Channels, ptys, forwards (after login) | Touches helper state |
+| Session process | The logged-in account | Channels, ptys, forwards (after login). Holds the session's `resume_psk`; for a resume it checks the binder, runs the key schedule and verifies `ClientFinished` (protocol.md §8.2). | Touches helper state |
 
 Consequences:
 
@@ -315,6 +316,7 @@ failure for a checkable account arrives later than for the others. The floor is 
 has the same kind of leak.
 
 "Try later" (reason 1) depends only on the name as sent and the source, so it reveals nothing either.
+The one other use of reason 1 follows a valid key signature (a locked second factor, A8.2).
 
 ### A5.4 Logging
 
@@ -389,6 +391,8 @@ string is `"publickey"` and the last field (server host key) is absent.
   on this connection**. It is useless on any other connection and in SSH-2.
 - It differs from a login signature (method `publickey-hostbound-v00@openssh.com`), so neither can
   stand in for the other.
+- The algorithm name inside the signature blob must equal `sig_alg` and fit
+  the key type, as for a login (protocol.md §5.3). Otherwise the request fails unchecked.
 - A standard ssh-agent signs it, including for destination-constrained and FIDO keys: the agent
   accepts both method strings (checked in OpenSSH `ssh-agent.c`).
 
@@ -546,6 +550,13 @@ target does not matter for HMAC.
   therefore never lock a second factor. Someone with it gets about 5 tries at a 3-in-a-million chance
   per lock period, and each lock is logged.
 - Recovery codes and enrolment tickets fall under the same counter.
+- **While the second factor is locked,** the dialog looks exactly as it does otherwise: the code
+  prompt is shown, and every code counts as wrong. After a **password** the answer is `AuthFailure`
+  reason 0 after the usual delay, as for a wrong password. It is never reason 1 ("try later"): the
+  lock is only looked at after a correct password, so "try later" would confirm the password to
+  someone who is guessing. After a **key** the answer is reason 1, which tells the key's holder
+  nothing new (A9.1). The owner of a password account learns of the lock from the administrator or
+  the log, not from the login.
 
 ### A8.3 Enrolment with proof
 
@@ -785,7 +796,7 @@ the default should be a value such as 7 days is open (protocol.md Q23).
 | Guessing across many account names (spraying) | Each source is cut off after 10 failures; unknown names are limited like real ones. A weak password on some account is still found eventually: that is what `until-key`, `never` and a second factor are for. |
 | Probing which accounts exist, have a key, or are privileged | One method list, one failure answer, one delay (A3.2, A5.3). Residual timing leak with slow password back ends. A code prompt reveals that a name has a second-factor setting (A9.1). |
 | Locking a user out by failing on purpose | Not possible through bssh's own limits. Possible through PAM or domain lockout policies outside bssh (A5.2). |
-| Reading the password length from the wire | Fixed-size frames natively; padding to 256 bytes over SSH-2 by the bssh client. Other SSH-2 clients do as they do. |
+| Reading the password length from the wire | Fixed-size frames natively; padding to a multiple of 64 bytes over SSH-2 by the bssh client, as OpenSSH does (protocol.md §13). Other SSH-2 clients do as they do. |
 | Server impersonation on first contact | A user who accepts an unverified host key gives the password to whoever answered (A3.3). Stored passwords are only sent to a host key already known (`docs/vaults.md` §10.1). |
 | Compromised or malicious server | Learns every password typed into it. Keys and FIDO keys do not have this problem. |
 | Compromised net process (parsing bug before login) | Unprivileged and sandboxed. It can relay guesses to the helper, under the same limits. It sees the passwords of its own connection only. It cannot read seeds, host keys or `authorized_keys`. |

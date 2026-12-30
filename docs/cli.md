@@ -24,7 +24,9 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 - The server decides the rest: a bssh server gets the bssh protocol with resume, any other server ordinary SSH
   (protocol.md 3). The user types the same command for both.
 - A first connection to an unknown server shows the fingerprint and asks, like `ssh`; the answer is written to
-  `~/.ssh/known_hosts`, so `ssh` knows the server afterwards too.
+  `~/.ssh/known_hosts`, so `ssh` knows the server afterwards too. While you decide, no connection is held open: bssh
+  connects again after the answer and insists on the same key.
+- If the bssh protocol fails with a server that offers it, bssh reports the error. It does not fall back to ordinary SSH.
 - Vaults, hosts.toml and offers to save a login are additions. Without them everything above works. An offer comes
   only in an interactive session and can be turned off for good.
 - The other direction works as well: an ordinary `ssh user@server` connects to a bssh server.
@@ -73,7 +75,7 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 | `Match` with anything else | Stop, name the line: bssh cannot know whether it applies |
 | `ProxyJump` | Honoured, see section 6 |
 | `ProxyCommand` other than `none` | Stop: connecting directly would take another route than the user set up. For the old form `ssh -W %h:%p HOST` the message suggests `ProxyJump HOST`. |
-| `StrictHostKeyChecking no` or `off` | An unknown key is accepted as in OpenSSH. A **changed** key still stops, which is stricter. |
+| `StrictHostKeyChecking no` or `off` | An unknown key is accepted as in OpenSSH. A **changed** key still stops, and so does an unknown key of a host covered by a `@cert-authority` line (protocol.md 4.9); both are stricter. |
 | Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Not applied, one line with `-v`. bssh's own lists are at least as strict (protocol.md 13). |
 | Options for something bssh lacks (`ForwardAgent`, `ForwardX11`, `RemoteForward`, `DynamicForward`, `Tunnel`) | The connection is made without it, with one line on stderr |
 | Everything else OpenSSH knows (`GSSAPI*`, `Control*`, `ServerAlive*`, `Compression`, ...) | No effect on where or how safely the connection goes: ignored, one line with `-v` |
@@ -132,8 +134,14 @@ that the **jump host** refused, not the target.
 | ordinary | bssh | The outer connection and its channel are lost. The client logs in to the jump host again, which may ask the user, opens a new channel and resumes the inner session in it. |
 | ordinary | ordinary | The connection is lost, as with `ssh`. |
 
+After a longer outage a bssh target has let go of the inner connection by itself (after 8 s if it had output to
+send). bssh then resumes the inner session through a new channel. That is normal and needs no user.
+
+The question about an unknown host and the binding of saved passwords to a server key apply to each hop.
+
 If the outer session cannot be resumed (expired, server restarted), a bssh target is reached as in the third row.
-Ending the inner connection closes the outer ones. They never remain as detached sessions.
+Ending the inner connection closes the outer ones. If the client is killed or the computer switched off, an
+outer session can remain on the jump host until its time limit (protocol.md Q33); it holds no shell.
 
 ## 7. Tests
 
