@@ -1,0 +1,53 @@
+/// What is started on the server, with or without a terminal, and with which variables.
+namespace bssh.plan
+
+priv fn started(words: str, config: str) -> str fails { Wrong } {
+    let s = settled(words, config)?
+    let c = provide { Files(Map.new<str, str>()) } { connect(words)? }
+    let .Some(p) = program(s, c.command)? else { return "nothing" }
+    let what = match p {
+        .Shell => "shell",
+        .Command(b) => "command ${std.text.from_utf8_lossy(b)}",
+        .Subsystem(n) => "subsystem $n",
+    }
+    let with = [match wants_terminal(s, p, at) { (true, _) => "yes", (_, true) => "missing", _ => "no" } for at in [true, false]]
+    "$what, ${with[0]}, ${with[1]}"
+}
+priv fn refusal(words: str, config: str) -> str { match move (try started(words, config)) { .Ok(_) => "", .Err(e) => e.text } }
+
+test "what is started, with a terminal here and without one" {
+    let table = [
+        ("h", "", "shell, yes, missing"),
+        ("h ls -l", "", "command ls -l, no, no"),
+        ("-t h ls", "", "command ls, yes, missing"),
+        ("-tt h ls", "", "command ls, yes, yes"),
+        ("-T h", "", "shell, no, no"),
+        ("-n h", "", "shell, missing, missing"),
+        ("-N h", "", "nothing"),
+        ("-s h sftp", "", "subsystem sftp, no, no"),
+        ("h", "RemoteCommand uptime", "command uptime, no, no"),
+        ("h", "RemoteCommand none", "shell, yes, missing"),
+        ("h", "RequestTTY force", "shell, yes, yes"),
+        ("h", "SessionType none", "nothing"),
+    ]
+    for (words, config, want) in table {
+        let got = started(words, config)?
+        if got != want { fail wrong("$words / $config: $got") }
+    }
+    assert refusal("h ls", "RemoteCommand uptime").contains("remote command")
+    assert refusal("h", "SessionType subsystem").contains("subsystem")
+}
+
+priv fn sent(words: str, config: str) -> str fails { Wrong } {
+    let here: Vec<(str, Vec<u8>)> = [(n.clone(), std.bytes.of_str("v")) for n in ["LANG", "LC_ALL", "LC_TIME", "SECRET", "TERM"]]
+    std.text.join(["${v.0}=${std.text.from_utf8_lossy(v.1)}" for v in variables(settled(words, config)?, here)], " ")
+}
+
+test "variables: those of this computer by pattern, and the given ones" {
+    assert sent("h", "")? == ""
+    assert sent("h", "SendEnv LANG LC_*")? == "LANG=v LC_ALL=v LC_TIME=v"
+    assert sent("h", "SendEnv LC_? LANG\nSetEnv A=1=2 B=")? == "LANG=v A=1=2 B="
+    assert terminal_name(settled("h", "")?, .Some("xterm")) == "xterm"
+    assert terminal_name(settled("h", "")?, .None) == ""
+    assert terminal_name(settled("h", "SetEnv TERM=vt100")?, .Some("xterm")) == "vt100"
+}

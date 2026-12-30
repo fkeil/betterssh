@@ -16,6 +16,7 @@ bssh, drive, hostile = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "te
 SFTP = next((p for p in ("/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server", "/usr/libexec/openssh/sftp-server") if os.path.exists(p)), "")
 SECRETS = ["right answer", "secret words", "another secret", "123456789012"]
 started, cases = [], []
+signal.signal(signal.SIGINT, signal.default_int_handler)  # A script's background job ignores ^C, and so would all it starts.
 
 
 def case(f):
@@ -755,6 +756,10 @@ def servers_that_refuse():
     t = Terminal(home, "-oPreferredAuthentications=password", "-L", f"{port}:127.0.0.1:1", "-p", nasty["reuse"], "127.0.0.1", "x").expect("password: ").send("right answer\r").expect("last")
     equal("xxx" in t.end(5), False)
     t = Terminal(home, "-p", nasty["quiet"], "127.0.0.1", "x").expect("Welcome").send("\x03").end(-signal.SIGINT)
+    # Questions without end, all of them empty: the user can still leave.
+    t = Terminal(home, "-p", nasty["ask"], "127.0.0.1", "x").expect("Code").send("1\r")
+    time.sleep(0.5)
+    t.send("\x03").end(-signal.SIGINT)
 
 
 @case

@@ -1,0 +1,20 @@
+/// The queue keeps the order and the length while its front is given back in between.
+namespace bssh
+
+test "a queue gives back what was put in" {
+    let q = new_queue()
+    let put: u64 = 0
+    let got: u64 = 0
+    for round in 0..200 {
+        let piece = [((put + i) % 251).to_u8() for i in 0..(round * 37 % 3000)]
+        q.push(piece)
+        put += piece.len()
+        let n = std.num.min(q.len(), round * 53 % 2900)
+        for i in 0..n { assert q.bytes()[i] == ((got + i) % 251).to_u8() }
+        q.drop(n)
+        got += n
+        assert q.len() == put - got
+    }
+    q.drop(q.len())
+    assert q.len() == 0 && q.bytes().len() == 0
+}
