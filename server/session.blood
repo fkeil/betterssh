@@ -4,6 +4,8 @@ namespace server
 
 /// Terminals on one connection (protocol.md 11.3). The engine limits the channels.
 priv const TERMINALS: u64 = 8
+/// Channels, with those that the client has closed and that are still being written out.
+priv const TASKS: u64 = 64
 
 /// Who is logged in, and what is allowed.
 priv struct User { account: server.os.Account, grant: hostfiles.Grant, client: server.os.Place, here: server.os.Place, environment: Vec<str>, texts: str }
@@ -82,8 +84,10 @@ pub struct Task {
     input_over: bool = false
     said_eof: bool = false
     done: bool = false
-    /// The engine has forgotten the channel, and may use its number again.
-    refused: bool = false
+    /// The engine has forgotten the channel, and may use its number again. What the client sent before is still to be written.
+    closed: bool = false
+    /// Nothing is left to do.
+    over: bool = false
 
     // A program.
     pid: i32 = 0
@@ -123,7 +127,7 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
         if x.wire.pull(mut c) <= 0 { break }
     }
     for i in 0u64..x.tasks.len() { work(mut x.tasks[i], mut c, mut x.scratch, now)? }
-    x.tasks.retain { t => !t.refused }
+    x.tasks.retain { t => !t.over }
     if !x.wire.push(mut c) { return false }
 
     x.fds.clear()
@@ -134,9 +138,9 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
     for i in 0u64..x.tasks.len() {
         let t: view Task = x.tasks[i]
         let writes = t.dialing || t.at < t.input.len()
-        let room = !t.dialing && c.room(t.ch) > 0
+        let room = !t.dialing && !t.closed && c.room(t.ch) > 0
         let (a, b, d) = (t.fds[0], t.fds[1], t.fds[2])
-        if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done { soon = std.num.min(most, 50) }
+        if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done && !t.closed { soon = std.num.min(most, 50) }
         x.watch(a, if writes { 2 } else { 0 })
         x.watch(b, if room { 1 } else { 0 })
         x.watch(d, if room { 1 } else { 0 })
@@ -171,6 +175,8 @@ priv fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs {
             x.tasks[i].input.push_bytes(c.data())
         }
         .SignHost { alg, hash } => { if !tell(x.signer, .Sign { alg: alg.name(), hash }) { fail ssh2.Error.Backend } }
+        // 4: resource shortage (RFC 4254 section 5.1).
+        .OpenSession { ch } | .OpenTcp { ch, .. } if x.tasks.len() >= TASKS => c.refuse_channel(ch, 4)?,
         .OpenSession { ch } => { x.tasks.push(Task { ch }); c.accept_channel(ch)? }
         .OpenTcp { ch, host, port, .. } => {
             // 1: not allowed (RFC 4254 section 5.1).
@@ -213,14 +219,19 @@ priv fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs {
         }
         .Eof { ch } => { if x.find(ch) is .Some(i) { x.tasks[i].input_over = true } }
         .Closed { ch } => {
-            if x.find(ch) is .Some(i) { x.tasks[i].stop() }
-            x.tasks.retain { t => t.ch != ch }
+            let .Some(i) = x.find(ch) else { return }
+            // As OpenSSH: nothing is read any more, but what has arrived still goes to the program, which then sees its end.
+            // [[work]] does that.
+            x.tasks[i].closed = true
+            x.tasks[i].input_over = true
+            if !x.tasks[i].started { x.tasks[i].stop(); x.tasks[i].over = true }
+            for k in 1u64..3 { server.os.Os.close(x.tasks[i].fds[k]); x.tasks[i].fds[k] = -1 }
         }
         // Logins are over, and this side asks for nothing.
         _ => {}
     }
 }
-priv fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch } }
+priv fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch && !t.closed } }
 
 /// Runs a shell for an empty `command`, otherwise that, unless the key's line has its own.
 priv fn Session.start(mut x: Session, mut c: ssh2.Conn, ch: u32, command: [u8], subsystem: bool) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
@@ -307,7 +318,7 @@ priv fn dial(mut t: Task) needs { server.os.Os } {
 /// Exit status or signal, as soon as the program has ended; its output may still go on.
 priv fn report(mut c: ssh2.Conn, mut t: Task, how: i32) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     t.ended = .Some(server.os.Os.ms())
-    if t.done { return }
+    if t.done || t.closed { return }
     if how < 256 { return c.send_exit(t.ch, how.to_u32())? }
     let name = match how - 256 {
         1 => "HUP", 2 => "INT", 3 => "QUIT", 4 => "ILL", 6 => "ABRT", 8 => "FPE", 9 => "KILL", 10 => "USR1", 11 => "SEGV", 12 => "USR2",
@@ -318,7 +329,7 @@ priv fn report(mut c: ssh2.Conn, mut t: Task, how: i32) needs { server.os.Os, cr
 
 /// Moves data between a channel and what is behind it.
 priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
-    if t.done { return }
+    if t.over || (t.done && !t.closed) { return }
     if t.dialing { return finish_dial(mut t, mut c)? }
     if !t.started { return }
     // Towards the program.
@@ -333,6 +344,10 @@ priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) need
     }
     if t.fds[0] < 0 { taken += t.input.len() - t.at; t.at = t.input.len() }
     if t.at == t.input.len() { t.input.clear(); t.at = 0 }
+    if t.closed {
+        if t.input.len() == 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; t.over = true }
+        return
+    }
     if taken > 0 { c.consumed(t.ch, taken)? }
     // The end of the input is the end of a pipe or of one direction of a connection. A terminal knows no such thing.
     if t.input_over && t.input.len() == 0 && t.fds[0] >= 0 && t.terminal is .None {
@@ -369,7 +384,7 @@ priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) need
 priv fn finish_dial(mut t: Task, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     loop {
         // 2: the connection fails (RFC 4254 section 5.1).
-        if t.fds[0] < 0 { t.refused = true; return c.refuse_channel(t.ch, 2)? }
+        if t.fds[0] < 0 { t.over = true; return c.refuse_channel(t.ch, 2)? }
         let ready: [i32; 1] = [2]
         if server.os.Os.poll([t.fds[0]], mut ready, 0) < 0 || ready[0] == 0 { return }
         if server.os.Os.is_connected(t.fds[0]) == 1 { break }

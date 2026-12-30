@@ -132,6 +132,26 @@ class Daily:
         r = self.ssh("cat", input=BIG, options=FAST + ["-o", "RekeyLimit=2M"])
         check("much there and back, with new keys every 2 MiB", hashlib.sha256(r[1]).hexdigest() == want, r[2])
 
+    def new_keys(self):
+        """New keys every second, with data in both directions all the time."""
+        p = subprocess.Popen(self.client("-v", "cat", options=["-o", "RekeyLimit=default 1s"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.work + "/rekey", "wb"))
+        there, back = hashlib.sha256(), hashlib.sha256()
+        def feed():
+            end = time.monotonic() + 4.5
+            while time.monotonic() < end:
+                there.update(BIG)
+                p.stdin.write(BIG)
+            p.stdin.close()
+        t = threading.Thread(target=feed)
+        t.start()
+        while x := p.stdout.read(1 << 20):
+            back.update(x)
+        t.join()
+        status = p.wait()
+        said = open(self.work + "/rekey", errors="replace").read()
+        check("new keys every second lose nothing", status == 0 and there.digest() == back.digest(), (status, said[-1500:]))
+        check("there were new keys", self.s.client != "ssh" or said.count("rekeying in progress") + said.count("set_newkeys: rekeying") + said.count("SSH2_MSG_NEWKEYS received") >= 3, said[-3000:])
+
     def ciphers(self):
         for c in ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes128-ctr"]:
             for m in ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512"] if c.endswith("ctr") else ["-"]:
@@ -313,8 +333,9 @@ class Daily:
             eventually(lambda: os.path.exists(mark) and os.unlink(mark) is None)
 
     def all(self):
-        """Our own client does not share a connection yet."""
-        return [self.commands, self.much, self.ciphers, self.keys_of_every_kind, self.terminal, self.copies, self.git, self.forwarding, self.options, self.signals] + [self.sharing] * (self.s.client == "ssh")
+        """Our own client does not share a connection yet, and in this branch it cuts an upload short when the keys change (fixed in
+        a40ee6d)."""
+        return [self.commands, self.much, self.ciphers, self.keys_of_every_kind, self.terminal, self.copies, self.git, self.forwarding, self.options, self.signals] + [self.sharing, self.new_keys] * (self.s.client == "ssh")
 
 
 def main():

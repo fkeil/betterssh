@@ -27,6 +27,15 @@ priv fn log_in(mut c: ssh2.Conn, mut s: ssh2.Conn, host: keys.PrivateKey) needs 
     }
 }
 
+/// The signer's part, for a session whose keys change.
+priv fn sign(signer: i32, host: keys.PrivateKey) -> u64 needs { server.os.Os, crypto.Sys } fails { keys.Error } {
+    let none: [i32; 0] = []
+    let .Msg(.Sign { alg, hash }) = hear(signer, mut none) else { return 0 }
+    let .Some(a) = keys.SigAlg.from_name(alg) else { return 0 }
+    let _ = tell(signer, .Signature { bytes: host.sign(a, hash)? })
+    1
+}
+
 /// Sends `total` bytes through the channel as far as there is room, and counts what comes back.
 priv fn there_and_back(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire, ch: u32, data: [u8], total: u64) -> u64 needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     let sent: u64 = 0
@@ -40,50 +49,165 @@ priv fn there_and_back(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w
     }
     back
 }
+/// One round, and what the client hears in it.
+priv fn round(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) -> Vec<ssh2.Event> needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let seen: Vec<ssh2.Event> = []
+    assert w.push(mut c) && turn(mut x, mut s, 1)?
+    while w.pull(mut c) > 0 { while c.next()? is .Some(e) { seen.push(e) } }
+    seen
+}
 
-test "a session's data allocates nothing: to a program and back, with a terminal beside it" {
-    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } {
-        let host = keys.PrivateKey.parse(HOST_KEY, .None)?
-        defer host.close()
-        let (near, far) = wires()
-        let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: ssh2.Algorithms.standard() }, server.os.Os.ms())?
-        defer c.close()
-        let s = ssh2.Conn.server(ssh2.ServerOptions { version: VERSION, host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(), methods: ssh2.Methods { password: true } }, server.os.Os.ms())?
-        defer s.close()
-        log_in(mut c, mut s, host)?
-        let me = server.os.account_of(server.os.Os.uid()).get()?
-        let place = server.os.place(far.fd, true).get()?
-        let grant = hostfiles.Grant {
-            command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
+/// What is tried on a connection with a terminal on one channel and `cat` on another.
+@derive(Copy, Eq)
+priv enum Course { Quiet, NewKeys, Closing }
+
+priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys, std.sys.Clock } fails { ssh2.Error, keys.Error, server.rules.Mistake } {
+    let host = keys.PrivateKey.parse(HOST_KEY, .None)?
+    defer host.close()
+    let (near, far) = wires()
+    let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: ssh2.Algorithms.standard() }, server.os.Os.ms())?
+    defer c.close()
+    let limits = if course == .NewKeys { ssh2.Limits { rekey_ms: 30 } } else { ssh2.Limits {} }
+    let s = ssh2.Conn.server(ssh2.ServerOptions { version: VERSION, host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(), methods: ssh2.Methods { password: true }, limits }, server.os.Os.ms())?
+    defer s.close()
+    log_in(mut c, mut s, host)?
+    let .Some(me) = server.os.account_of(server.os.Os.uid()) else { assert false; return }
+    let .Some(place) = server.os.place(far.fd, true) else { assert false; return }
+    let .Some((signer, its)) = server.os.pair() else { assert false; return }
+    let grant = hostfiles.Grant {
+        command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
+    }
+    let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
+    let x = Session { s: server.rules.Settings.parse("")?, u, signer: its, wire: move far, tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
+
+    let quiet = c.open_session()?
+    let ch = c.open_session()?
+    let ready: u32 = 0
+    while ready < 3 {
+        let _ = sign(signer, host)?
+        for e in round(mut x, mut s, mut c, mut near)? {
+            match e {
+                .Opened { ch: at } if at == quiet => { c.request_pty(at, "xterm", ssh2.Size { cols: 80, rows: 24 }, [])?; c.start_exec(at, "exec sleep 60")? }
+                .Opened { ch: at } => c.start_exec(at, "exec cat")?,
+                .Reply { ok, .. } => { assert ok; ready += 1 }
+                _ => {}
+            }
         }
-        let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
-        let settings = server.rules.Settings.parse("")?
-        let x = Session { s: settings, u, signer: -1, wire: move far, tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
+    }
+    let data = Vec.filled<u8>(32768, 'x')
+    match course {
+        .Quiet => {
+            // The buffers get their size.
+            let _ = there_and_back(mut x, mut s, mut c, mut near, ch, data, 3000000)?
+            let before = std.perf.heap_allocs()
+            assert there_and_back(mut x, mut s, mut c, mut near, ch, data, 6000000)? == 6000000
+            assert before > 0
+            assert std.perf.heap_allocs() == before
+        }
+        .NewKeys => change_keys(mut x, mut s, mut c, mut near, ch, data, signer, host)?,
+        .Closing => close_early(mut x, mut s, mut c, mut near)?,
+    }
+    for t in x.tasks { t.stop() }
+    server.os.close_all([near.fd, x.wire.fd, signer, its])
+}
 
-        let quiet = c.open_session()?
-        let ch = c.open_session()?
-        let ready: u32 = 0
-        while ready < 3 {
-            assert near.push(mut c) && turn(mut x, mut s, 1)?
-            while near.pull(mut c) > 0 {
-                while c.next()? is .Some(e) {
-                    match e {
-                        .Opened { ch: at } if at == quiet => { c.request_pty(at, "xterm", ssh2.Size { cols: 80, rows: 24 }, [])?; c.start_exec(at, "exec sleep 60")? }
-                        .Opened { ch: at } => c.start_exec(at, "exec cat")?,
-                        .Reply { ok, .. } => { assert ok; ready += 1 }
-                        _ => {}
+/// The server changes the keys whenever it is time, whatever is under way. Nothing is lost, and nothing is taken for an end.
+priv fn change_keys(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire, ch: u32, data: [u8], signer: i32, host: keys.PrivateKey) needs { server.os.Os, crypto.Sys } fails { ssh2.Error, keys.Error } {
+    let changes: u64 = 0
+    let sent: u64 = 0
+    let back: u64 = 0
+    while changes < 8 || back < sent {
+        // A byte that says where in the stream it stands.
+        if changes < 8 && c.room(ch) > 0 {
+            let piece = data.to_vec()
+            for i in 0u64..piece.len() { piece[i] = ((sent + i) % 251).to_u8() }
+            sent += c.send_data(ch, false, piece)?
+        }
+        changes += sign(signer, host)?
+        assert w.push(mut c) && turn(mut x, mut s, 0)?
+        while w.pull(mut c) > 0 {
+            while c.next()? is .Some(e) {
+                match e {
+                    .Data { .. } => {
+                        for i in 0u64..c.data().len() { assert c.data()[i].to_u64() == (back + i) % 251 }
+                        back += c.data().len()
+                        c.consumed(ch, c.data().len())?
                     }
+                    .HostKey { .. } => c.accept_host_key()?,
+                    .Eof { .. } | .Closed { .. } | .Exited { .. } => { assert false }
+                    _ => {}
                 }
             }
         }
-        let data = Vec.filled<u8>(32768, 'x')
-        // The buffers get their size.
-        let _ = there_and_back(mut x, mut s, mut c, mut near, ch, data, 3000000)?
-        let before = std.perf.heap_allocs()
-        assert there_and_back(mut x, mut s, mut c, mut near, ch, data, 6000000)? == 6000000
-        assert before > 0
-        assert std.perf.heap_allocs() == before
-        for t in x.tasks { t.stop() }
-        server.os.close_all([near.fd, x.wire.fd])
     }
+    assert back == sent && sent > 0
+}
+
+/// Data, its end, and the end of the channel, all before anybody has read a byte: it still arrives, at a program and at the other
+/// end of a connection. The number of the channel is used again meanwhile.
+priv fn close_early(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let door = server.os.Os.listen("127.0.0.1", 0)
+    let .Some(at) = server.os.place(door, true) else { assert false; return }
+    let port = at.port
+    let total: u64 = 1500000
+    let data = Vec.filled<u8>(total, 'x')
+    let before = x.tasks.len()
+    // The program says over a second connection how much it got.
+    let to_program = c.open_session()?
+    let to_target = c.open_tcp("127.0.0.1", port, "127.0.0.1", 1)?
+    let ready: u32 = 0
+    while ready < 2 {
+        for e in round(mut x, mut s, mut c, mut w)? {
+            match e {
+                .Opened { ch } if ch == to_program => c.start_exec(ch, "exec bash -c 'sleep 0.5; exec 3<>/dev/tcp/127.0.0.1/$port; wc -c >&3'")?,
+                .Opened { .. } | .Reply { .. } => { ready += 1 }
+                _ => {}
+            }
+        }
+    }
+    for ch in [to_program, to_target] {
+        let sent: u64 = 0
+        while sent < total { sent += c.send_data(ch, false, data[sent..total])?; let _ = round(mut x, mut s, mut c, mut w)? }
+        c.send_eof(ch)?
+        c.close_channel(ch)?
+    }
+    let closed: u32 = 0
+    while closed < 2 { for e in round(mut x, mut s, mut c, mut w)? { if e is .Closed { .. } { closed += 1 } } }
+    // The program still sleeps, and a pipe takes little. Its number is free again.
+    assert x.tasks.any({ t => t.ch == to_program && t.closed && t.input.len() > 0 })
+    let again = c.open_session()?
+    assert again == to_program
+    let target = -1i32
+    let program = -1i32
+    let got: u64 = 0
+    let said = ""
+    let b = Vec.filled<u8>(4096, 0)
+    let over: u32 = 0
+    let until = server.os.Os.ms() + 20000
+    while over < 2 && server.os.Os.ms() < until {
+        for e in round(mut x, mut s, mut c, mut w)? { assert !(e is .Closed { .. }) }
+        if target == -1 { target = server.os.Os.accept(door) } else if program == -1 { program = server.os.Os.accept(door) }
+        if target >= 0 {
+            let n = server.os.Os.read(target, mut b)
+            if n > 0 { got += n.to_u64() } else if n != server.os.BLOCKED { server.os.Os.close(target); target = -2; over += 1 }
+        }
+        if program >= 0 {
+            let n = server.os.Os.read(program, mut b)
+            if n > 0 { said = "$said${std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])}" } else if n != server.os.BLOCKED { server.os.Os.close(program); program = -2; over += 1 }
+        }
+    }
+    assert got == total
+    assert said.trim() == "$total"
+    assert x.tasks.any({ t => t.ch == again && !t.closed }) && x.tasks.len() == before + 1
+    server.os.Os.close(door)
+}
+
+test "a session's data allocates nothing: to a program and back, with a terminal beside it" {
+    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } { try_session(.Quiet)? }
+}
+test "new keys at any time lose nothing and end nothing" {
+    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } { try_session(.NewKeys)? }
+}
+test "what a client sent before it closed the channel still arrives" {
+    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } { try_session(.Closing)? }
 }
