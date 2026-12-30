@@ -17,7 +17,7 @@ struct Life {
     /// alone counts for what the session may do and for the limits (protocol.md 8.8.5).
     pass: Pass
     line: [u8; 32]
-    /// Since when it exists, and what it has said about itself, for lists (protocol.md 8.8.3): its handle, how many terminals, and the
+    /// Since when it exists, or before that the login, and what it has said about itself, for lists (protocol.md 8.8.3): its handle, how many terminals, and the
     /// size of the first one.
     since: u64 = 0
     handle: Vec<u8> = []
@@ -52,19 +52,26 @@ fn hash_of(b: [u8]) -> [u8; 32] needs { crypto.Sys } {
     if (try crypto.random(mut sum)) is .Err(_) { return [0u8; 32] }
     sum
 }
-/// Whether one more connection may wait for its first channel.
-fn Helper.has_place(h: Helper, user: str) -> bool {
-    h.lives.len() < h.most && h.lives.count({ v => !v.listed && v.held.user == user }) < server.rules.UNDECIDED_PER_USER
+/// Whether the login on this connection may wait for its first channel. Another one that waits may have to go for it.
+fn Helper.find_place(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.lives.len() >= h.most { return false }
+    let waiting = [server.rules.Held { alone: .Some(v.since), ..v.held.clone() } for v in h.lives if !v.listed && !v.ending && v.steady >= 0]
+    let key: Vec<u8> = if h.links[i].method == "publickey" { h.links[i].blob.clone() } else { [] }
+    match server.rules.place_for(waiting, h.links[i].user, key, h.links[i].restricted) {
+        .Yes => true,
+        .After(old) => { h.give_way(old); true }
+        .No => false,
+    }
 }
 /// A login of the native protocol is through.
-fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8]) {
+fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
     h.last += 1
     let granted = h.grant(i)
     let l = h.links[i]
     let key: Vec<u8> = if l.method == "publickey" { l.blob.clone() } else { [] }
     let held = server.rules.Held { id: h.last, user: l.user.clone(), key: key.clone(), restricted: l.restricted, alone: .None }
     let pass = Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted, address: l.address.clone(), port: l.port }
-    h.lives.push(Life { held, steady: l.steady, line: l.line, pass })
+    h.lives.push(Life { held, steady: l.steady, line: l.line, pass, since: now })
     h.links[i].steady = -1
 }
 /// The session is over, or can no longer be believed. In that case it goes on on the connection it has, as without a helper.
@@ -298,7 +305,7 @@ fn Helper.make_room(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std
 }
 fn Helper.give_way(mut h: Helper, id: u32) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(k) = h.life_of(id) else { return }
-    log("a session of ${h.lives[k].held.user} without a connection ends, to make room")
+    log("a ${if h.lives[k].listed { "session" } else { "login" }} of ${h.lives[k].held.user} without a ${if h.lives[k].listed { "connection" } else { "session" }} ends, to make room")
     h.lives[k].ending = true
     if !tell(h.lives[k].steady, .GiveWay) { h.bury(k) }
 }
@@ -317,6 +324,8 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
             .No => { log("${h.lives[k].held.user} has too many sessions"); return tell(h.lives[k].steady, .NoRoom) }
         }
         h.lives[k].listed = true
+        // If it was to make room, it has a session now, and that counts.
+        h.lives[k].ending = false
         h.lives[k].since = now
         h.lives[k].current = id
         return tell_parcel(h.lives[k].steady, native.Recheck.Allowed.pack())

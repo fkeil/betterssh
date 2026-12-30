@@ -1873,7 +1873,7 @@ with backoff. Before `ServerHello` a Close is sent in clear; after `ClientFinish
 | `0x0104` | NO_COMMON_ALGORITHM (suite, group or host key) | server | no session yet | reports; while resuming: as a lost connection |
 | `0x0105` | HANDSHAKE_FAILED (signature or Finished wrong). The server never sends it: it closes the connection (above). | client | no | retries with backoff |
 | `0x0106` | DEADLINE (a deadline before `ServerHello` or after `ClientFinished` passed, or an enrol-only connection ran out of time) | server | no session yet | retries with backoff |
-| `0x0107` | BUSY (connection limits, §11.3; a repeated or overtaken resume hello, §8.2). In clear, before `ServerHello` only. | server | no | retries with backoff |
+| `0x0107` | BUSY (connection limits, §11.3; a repeated or overtaken resume hello, §8.2). In clear, before `ServerHello`; or after a login, when the account has too many connections without a session (§11.3). | server | no | retries with backoff; after a login: reports, and MUST NOT log in again by itself |
 | `0x0201` | AUTH_LIMIT (too many attempts on this connection, key or password) | server | no session yet | reports; MUST NOT retry a password automatically |
 | `0x0202` | ACCESS_REVOKED | server | yes | ends |
 | `0x0301` | SUPERSEDED (this session was resumed on a newer connection) | server | no | see §8.8.7 |
@@ -1983,7 +1983,15 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | `SessionList` requests | 1 per second per connection |
 | Forced attaches | 1 per second per session |
 | Local attach (§8.8.8) | 4 connections per uid, 16 unverified in total, hello within 2 s, 6 attaches per minute per session, 8 s write stall |
-| Authenticated connection without a session (state SELECT) | Subject to `idle_timeout` like any other; at most 8 per user |
+| Authenticated connections without a session (state SELECT) | Subject to `idle_timeout` like any other; no other limit in time, because a client that only forwards ports has no channel for hours. 16 per user, of which at most 8 with restricted keys (§8.8.5) and at most 4 with any one of these. Who gives way: below. |
+
+**Who gives way before there is a session.** The rule is that of §8.6: when one more login would pass a limit
+of the last row, the oldest connection without a session **of the same credential** gives way. If it has
+none, a password or an unrestricted key takes the place of the oldest of the account, and a restricted key
+is refused. So a key that may only run one command can never keep the owner of the account out. Both the
+connection that gives way and a login that is refused get `Close(BUSY)` under the application keys. The
+server decides this only after the login has fully succeeded, so that nobody else learns of it or can cause
+it. A CH_OPEN that crosses the server's decision wins: the connection has a session then and stays.
 
 When a limit refuses a connection the server sends `Close(BUSY)` in clear if it already knows the
 client is native and has not yet sent `ServerHello`, otherwise it just closes (§9).
@@ -2063,6 +2071,7 @@ server closes the TCP connection without a frame (§9).
 | | connection closed, deadline, wrong `ClientFinished`, identity no longer current, or aborted by a newer handshake or a change of credentials: nothing changes | closed |
 | S4 AUTH | `AuthRequest` query → `AuthKeyOk` or `AuthFailure` | S4 |
 | | `AuthRequest` signed, valid, no second factor needed → `AuthSuccess` | S5 |
+| | a login that is good in any way, without a place for it (§11.3) → `Close(BUSY)` | closed |
 | | `AuthRequest` signed, valid, second factor needed → `AuthPrompt` | S4D |
 | | `AuthRequest` signed, valid, second factor required but not set up → `AuthPrompt` asking for an enrolment code; without a valid one `AuthFailure` reason 4 (auth.md §A7.3) | S4D |
 | | the same with a **restricted** key → `AuthFailure` reason 4 at once, no prompt (auth.md §A7.3) | S4 |
@@ -2083,6 +2092,7 @@ server closes the TCP connection without a frame (§9).
 | | `SessionAttach` permitted → attach (§8.8.4), `SessionAttachOk` | S6 |
 | | `SessionAttach` not permitted → `SessionAttachFail` | S5 |
 | | `KeyRegister`, `KeyRemove`, second-factor management → reply (auth.md §A6, §A10) | S5 |
+| | too many like this, and it is the one that gives way (§11.3) → `Close(BUSY)` | closed |
 | | any other Data, Ack, `SessionDetach` | PROTOCOL_ERROR |
 | S6 OPEN | Data, Ack | S6 |
 | | `SessionList` → `SessionListReply` | S6 |

@@ -568,8 +568,20 @@ def native_protocol():
         d.quit()
         check("attach: nothing is left of the session", eventually(lambda: not s.role("=session"), 5), s.processes())
 
+    def refused():
+        """A good login without a place: PAM's session, which was open already, is closed again."""
+        lines = [keygen("%s/narrow%d" % (s.dir, i)) for i in range(3)]
+        give_key("eve", "\n".join([s.key] + ['command="true" ' + l for l in lines]))
+        ds = [drive.Drive(s, user="eve", key="narrow%d" % (i // 4)) for i in range(9)]
+        said = [d.login().split()[0] for d in ds]
+        check("native: a login without a place", said == ["success"] * 8 + ["ended"] and "Busy" in ds[8].said[-1], (said, ds[8].said))
+        check("native: whose processes end", eventually(lambda: len(s.role("=login")) == len(s.role("=session")) == 8), s.processes())
+        for d in ds:
+            d.quit()
+
     account_closed()
     password_changed()
+    refused()
     # Alone again: it looks at all processes too.
     attaching()
     check("native: nothing is left", eventually(s.is_at_rest, 10), (s.at_rest, {(p, r): [os.readlink("/proc/%d/fd/%s" % (p, f)) for f in os.listdir("/proc/%d/fd" % p)] for p, r in s.processes().items()}))

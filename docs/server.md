@@ -139,6 +139,8 @@ Without root all of them run as the one account, and are confined just the same.
   only then the connection changes hands. The options of the line count as they were at the login; if they have changed since,
   the client has to log in anew.
 - A user has at most 32 such sessions, 8 of them without a connection. One more ends the one that has waited longest.
+- Besides these, 16 logins may wait for their first channel, 8 of them with keys that may not do everything and 4 with any one of
+  those. One more ends the oldest of the same key, so such a key cannot keep the others out (protocol.md 11.3).
 - A session without a connection keeps what its programs say until 4 MB are full. Then those without a terminal wait, as they
   would for a slow client. Those with one never do: the newest 256 KB of each terminal are kept, and the client hears how much is
   lost. With at most 8 terminals this takes at most 6 MB for each session and 192 MB for each user.

@@ -57,6 +57,8 @@ struct Link {
     alg: str = ""
     /// The client has left properly before there was anything to judge.
     left: bool = false
+    /// The login was good, and there was no place for it.
+    full: bool = false
     /// The net process's question whether a session goes on here, and which session that is.
     ask: Vec<u8> = []
     life: u32 = 0
@@ -210,7 +212,7 @@ fn Helper.drop(mut h: Helper, i: u64) needs { server.os.Os, crypto.Sys, std.sys.
         return h.forget(i)
     }
     // As OpenSSH: whatever the helper was asked is a try, and what the net process refuses by itself is none.
-    let how: server.rules.How = if server.os.Os.ms() >= l.until { .TooLate } else if l.requests > 0 { .Failed } else if l.left { .LoggedIn } else { .NoTry }
+    let how: server.rules.How = if server.os.Os.ms() >= l.until { .TooLate } else if l.full { .LoggedIn } else if l.requests > 0 { .Failed } else if l.left { .LoggedIn } else { .NoTry }
     if how == .TooLate { log("Timeout before authentication for ${l.address} port ${l.port}") }
     // A login process that has begun with PAM's session does not end from that. It finds its channel closed, and closes PAM's session.
     if l.pid > 0 { server.os.Os.kill(l.pid, if l.step == .Login { TERM } else { KILL }) }
@@ -243,7 +245,7 @@ fn Helper.step(mut h: Helper, i: u64, by: Woken) -> bool needs { server.os.Os, c
     // First what the other process has said, even if the time is over or the net process gone by now: a login that is ready is.
     if h.links[i].child >= 0 && (by.child || by.other || late) {
         match move hear(h.links[i].child, mut none) {
-            .Msg(m) => { h.links[i].dismiss(); return h.verdict(i, m, now) }
+            .Msg(m) => { let pid = h.links[i].pid; h.links[i].dismiss(); return h.verdict(i, pid, m, now) }
             .Nothing => {}
             .Gone if h.links[i].step == .Lines => return false,
             .Gone => { h.links[i].dismiss(); h.refuse(i, "", "the process that checks it ended", now); return true }
@@ -378,8 +380,8 @@ fn Helper.start(mut h: Helper, i: u64, role: str, more: [i32], until: u64) -> bo
     true
 }
 
-/// From a checker or a login process.
-fn Helper.verdict(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+/// From the checker or login process `pid`.
+fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let step = h.links[i].step
     let native = h.links[i].is_native()
     match m {
@@ -393,7 +395,6 @@ fn Helper.verdict(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool 
             if step == .Key && !h.links[i].signed { return h.answer(i, .Yes { waive_touch, need_verified, grant: [] }, now, now) }
             let steady: i32 = -1
             if native {
-                if !h.has_place(h.links[i].user) { log("too many connections of ${h.links[i].user} without a session, or too many sessions"); return false }
                 let .Some((mine, its)) = server.os.pair() else { return false }
                 h.links[i].steady = mine
                 steady = its
@@ -413,7 +414,12 @@ fn Helper.verdict(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool 
             sent
         }
         .Denied { why, known } if step == .Key || step == .Door => { h.links[i].known = known; h.refuse(i, "", why, now); true }
-        .Ready { stamp } if step == .Login => { h.let_in(i, stamp, now); true }
+        // Not before this, so that nobody learns how full it is, or takes another's place, without having proven who he is.
+        .Ready { stamp } if step == .Login => {
+            if native && !h.find_place(i) { return h.no_place(i, pid) }
+            h.let_in(i, stamp, now)
+            true
+        }
         .Refused { text, why, reason } if step == .Login => { h.refuse_for(i, text, why, reason, now); true }
         _ => false,
     }
@@ -427,9 +433,21 @@ fn Helper.let_in(mut h: Helper, i: u64, stamp: [u8], now: u64) needs { server.os
     let source = l.source.clone()
     h.guesses.logged_in(user, source, now)
     let _ = tell(h.links[i].net, .Yes { waive_touch: h.links[i].waive_touch, need_verified: h.links[i].need_verified, grant: h.grant(i) })
-    if h.links[i].is_native() { h.begin_life(i, stamp) }
+    if h.links[i].is_native() { h.begin_life(i, stamp, now) }
     h.over.push(Over { id: h.links[i].id, how: .LoggedIn })
     h.links[i].let_go()
+}
+/// The login is good, but too many wait already. The net process says so, and the login process closes PAM's session.
+fn Helper.no_place(mut h: Helper, i: u64, pid: i32) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    log("refused ${h.links[i].user} from ${h.links[i].address} port ${h.links[i].port}: too many logins without a session")
+    server.os.Os.kill(pid, TERM)
+    server.os.Os.close(h.links[i].steady)
+    h.links[i].steady = -1
+    h.links[i].full = true
+    // It has nothing more to ask.
+    h.links[i].failures = h.s.settings.attempts
+    h.links[i].step = .Request
+    tell(h.links[i].net, .NoRoom)
 }
 fn Link.protocol(l: Link) -> str { if l.is_native() { "bssh" } else { "ssh2" } }
 /// The AuthSuccess of a login of the native protocol, which this process decides on: the net process sends it, and the session

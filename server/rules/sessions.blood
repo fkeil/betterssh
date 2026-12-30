@@ -7,8 +7,11 @@ pub const PER_USER: u64 = 32
 pub const PER_RESTRICTED_KEY: u64 = 8
 pub const ALONE_PER_USER: u64 = 8
 pub const ALONE: u64 = 256
-/// Logged in, but without a session yet.
-pub const UNDECIDED_PER_USER: u64 = 8
+/// Logged in, but without a session yet: in all, with keys that may not do everything, and with any one of these. So the others
+/// always find a place.
+pub const WAITING_PER_USER: u64 = 16
+pub const WAITING_RESTRICTED: u64 = 8
+pub const WAITING_PER_RESTRICTED_KEY: u64 = 4
 
 /// A session that exists. One that has been told to end does not count any more.
 pub struct Held {
@@ -30,6 +33,15 @@ pub fn room_for(all: Vec<Held>, user: str, key: [u8], restricted: bool) -> Room 
     let own = all.count { h => h.user == user && std.bytes.eq(h.key, key) }
     let full = all.count { h => h.user == user } >= PER_USER
     if !full && !(restricted && own >= PER_RESTRICTED_KEY) { return .Yes }
+    if gives_way(all, user, key, restricted, 0) is .Some(id) { .After(id) } else { .No }
+}
+/// Whether one more login of `user` with `key` may wait for its first channel. `all` are those that do, with the time of their login
+/// in `alone`. The rule is that of the sessions: the oldest of the same key goes first, and a restricted key ends nobody else's.
+pub fn place_for(all: Vec<Held>, user: str, key: [u8], restricted: bool) -> Room {
+    let mine = all.count { h => h.user == user }
+    let narrow = all.count { h => h.user == user && h.restricted }
+    let own = all.count { h => h.user == user && std.bytes.eq(h.key, key) }
+    if mine < WAITING_PER_USER && !(restricted && (own >= WAITING_PER_RESTRICTED_KEY || narrow >= WAITING_RESTRICTED)) { return .Yes }
     if gives_way(all, user, key, restricted, 0) is .Some(id) { .After(id) } else { .No }
 }
 /// Session `id` has just lost its connection. Which one has to end, if there are too many like that now?

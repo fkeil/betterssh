@@ -409,6 +409,50 @@ def limits():
         s.clear()
 
 
+def waiting():
+    """Logins that open no channel: a restricted key cannot take the places of the others, and whoever goes hears why."""
+    s = Server(EXE, QUIET + "PerSourceMaxStartups none\n", client=CLIENT)
+    try:
+        for k in "abc":
+            s.lines.append('command="true" ' + keygen("%s/narrow-%s" % (s.dir, k)))
+        s.start()
+
+        def login(key):
+            d = Drive(s, key=key)
+            return d, d.login().split()[0]
+
+        def busy(d):
+            return d.wait("ended .*Busy.*", 5)
+
+        held = [login("narrow-a") for _ in range(4)]
+        check("waiting: four logins with a restricted key", [r for _, r in held] == ["success"] * 4, held)
+        more, said = login("narrow-a")
+        check("waiting: the fifth takes the place of the first, which hears it", said == "success" and busy(held[0][0]), (said, held[0][0].said))
+        held = held[1:] + [(more, said)] + [login("narrow-b") for _ in range(4)]
+        d, said = login("narrow-c")
+        check("waiting: eight with restricted keys and not one more, which hears it, too", said == "ended" and any("Busy" in l for l in d.said), d.said)
+        check("waiting: the log says why", eventually(lambda: "too many logins without a session" in s.log()), s.log()[-500:])
+        own = [login("key") for _ in range(8)]
+        check("waiting: the other keys have places", [r for _, r in own] == ["success"] * 8, own)
+        d, said = login("first")
+        check("waiting: the seventeenth takes that of the first", said == "success" and busy(held[0][0]), (said, held[0][0].said))
+        own.append((d, said))
+        d.run("echo there")
+        check("waiting: and can do something with it", d.has(1, b"there"), d.said)
+        # The oldest of its own key goes, unless it has begun something by now.
+        own[0][0].run("cat")
+        check("waiting: a channel makes a session", own[0][0].wait("open 1"), own[0][0].said)
+        own += [login("key"), login("key"), login("key")]
+        check("waiting: the oldest without a session goes", busy(own[1][0]) and own[-1][1] == "success", (own[1][0].said, own[-1][0].said))
+        own[0][0].type(1, "on")
+        check("waiting: the session stays", own[0][0].has(1, b"on"), own[0][0].said)
+        for d, _ in held + own:
+            d.quit()
+        at_rest(s, "waiting")
+    finally:
+        s.clear()
+
+
 # Processes that die.
 
 def kills():
@@ -567,6 +611,6 @@ def rules():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (cuts, alive, expiry, two, reserve, limits, kills, rules)}
+PARTS = {f.__name__: f for f in (cuts, alive, expiry, two, reserve, limits, waiting, kills, rules)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 4)
 finish("native server")
