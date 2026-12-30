@@ -28,6 +28,8 @@ pub struct Host {
     pub rest: Vec<str> = []
     /// The address that ssh_config gives the name, for the search only: bssh works it out again when it connects.
     pub also: str = ""
+    /// Sessions that were left running there from the list, the last one first.
+    pub left: Vec<Left> = []
     /// When it was last chosen in the list, in seconds since 1970, or 0.
     pub used: u64 = 0
 }
@@ -170,7 +172,7 @@ priv fn scan_known(path: str, mut out: Vec<Seen>) needs { bssh.plan.Place } {
 }
 
 /// All hosts, those of hosts.toml first. `own` is what hosts.toml has; `used` says when a name was last chosen.
-pub fn gather(own: Vec<Host>, used: Map<str, u64>, me: bssh.plan.Local) -> Vec<Host> needs { bssh.plan.Place } {
+pub fn gather(own: Vec<Host>, used: Map<str, u64>, left: Vec<Left>, me: bssh.plan.Local) -> Vec<Host> needs { bssh.plan.Place } {
     let all: Vec<Host> = [h.clone() for h in own]
     let taken = Set.new<str>()
     for h in own { taken.insert(lower(h.name)); for a in h.aliases { taken.insert(lower(a)) } }
@@ -191,7 +193,10 @@ pub fn gather(own: Vec<Host>, used: Map<str, u64>, me: bssh.plan.Local) -> Vec<H
         if own.any({ h => lower(h.address) == name && (match h.port { .Some(p) => "$p", .None => "22" }) == port }) { continue }
         all.push(Host { name: s.name.clone(), source: .Known, port: s.port })
     }
-    for h in mut all { h.used = used.get_cloned(lower(h.name)) ?? 0 }
+    for h in mut all {
+        h.used = used.get_cloned(lower(h.name)) ?? 0
+        h.left = [l.clone() for l in left if lower(l.host) == lower(h.name)]
+    }
     // The last used ones on top; the others stay as the files have them.
     let order: Vec<u64> = [i for i in 0..all.len()]
     order.sort_by({ (a: u64, b: u64) -> Ordering => if all[a].used != all[b].used { all[b].used.cmp(all[a].used) } else { a.cmp(b) } })

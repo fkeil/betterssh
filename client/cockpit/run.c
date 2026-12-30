@@ -22,6 +22,11 @@ void bssh_cockpit_plain_signals(void) {
         if (sigaction(all[i], NULL, &now) == 0 && now.sa_handler != SIG_IGN) sigaction(all[i], &usual, NULL);
 }
 
+/* The file in which a client that the list starts says what the list cannot see (client/list.blood). `path` ends with a 0. */
+void bssh_cockpit_note_file(const uint8_t *path, size_t n) {
+    if (n > 0 && path[n - 1] == 0) setenv("BSSH_LIST_NOTE", (const char *)path, 1);
+}
+
 /* `packed`: the program and its arguments, each ended by a 0. The exit status; 256 and the signal that ended it; -1 if it did not start. */
 int32_t bssh_cockpit_run(const uint8_t *packed, size_t n) {
     struct sigaction ignore, was_int, was_quit, usual;
@@ -80,7 +85,11 @@ int32_t bssh_cockpit_run(const uint8_t *packed, size_t n) {
 #else
 #include <stddef.h>
 #include <stdint.h>
+__declspec(dllimport) int __stdcall SetEnvironmentVariableA(const char *name, const char *value);
 void bssh_cockpit_plain_signals(void) {}
+void bssh_cockpit_note_file(const uint8_t *path, size_t n) {
+    if (n > 0 && path[n - 1] == 0) SetEnvironmentVariableA("BSSH_LIST_NOTE", (const char *)path);
+}
 int32_t bssh_cockpit_run(const uint8_t *packed, size_t n) {
     (void)packed;
     (void)n;

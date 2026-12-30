@@ -77,7 +77,10 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         .None => {}
     }
     // Only a session with a terminal can be found again.
-    if terminal && w.hops[w.last()].engine.keeps() > 0 { w.hint = "\nTo see what goes on there: ${bssh.plan.again("sessions", trip.way)}" }
+    if terminal && w.hops[w.last()].engine.keeps() > 0 {
+        w.hint = "\nTo see what goes on there: ${bssh.plan.again("sessions", trip.way)}"
+        remind_of_leaving(x.me.escape)
+    }
     let done = try x.loop_until_over(mut w, mut f, s, trip)
     x.drain()
     bssh.os.Os.restore()
@@ -98,6 +101,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
                 .Kept => {
                     let name = bssh.plan.session_name(w.hops[i].engine.handle())
                     info(bssh.plan.detached_line(x.me.host, w.hops[i].engine.keeps(), "${x.me.back} $name"))
+                    tell_list("left ${w.hops[i].engine.keeps()} $name\n")
                     return 0
                 }
                 .Ended => info("The session on ${x.me.host} has ended: there was nothing left in it that could go on."),

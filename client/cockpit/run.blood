@@ -6,6 +6,7 @@ namespace bssh.cockpit
 pub extern service Child {
     fn run(packed: [u8]) -> i32 = "bssh_cockpit_run"
     fn plain_signals() = "bssh_cockpit_plain_signals"
+    fn note_file(path: [u8]) = "bssh_cockpit_note_file"
 }
 
 /// Whether the list can be shown: a terminal on both sides that can do more than print lines.
@@ -78,6 +79,11 @@ priv fn wait_for_enter() -> bool needs { std.sys.Stdio } {
     (std.sys.Stdio.read_in(mut line) ?? 0) > 0
 }
 
+/// What the client that has just ended said in the file for it.
+priv fn told(file: str) -> Told needs { Shelf } {
+    match Shelf.read(file) { .Bytes(text) => told_by(std.text.from_utf8_lossy(text.view_of())), _ => .Nothing }
+}
+
 /// The list, until the user quits. Returns the exit status of bssh.
 pub fn run(me: bssh.plan.Local) -> u8
     needs { bssh.plan.Place, bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio, Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
@@ -85,18 +91,53 @@ pub fn run(me: bssh.plan.Local) -> u8
     Child.plain_signals()
     provide { Shelf.Live, Reach.Live } {
         let s = State.new(me, paths(me.home))
+        let file = std.bytes.Bytes.new()
+        file.push_str(s.paths.note)
+        file.push_byte(0)
+        Child.note_file(file)
         s.load()
         while true {
             if show(mut s) != 0 { return 255 }
-            match move std.mem.replace(mut s.leave, .Stay) {
-                .Connect { arguments, name } => {
+            let leave = std.mem.replace(mut s.leave, .Stay)
+            if leave is .Stay | .Quit { return 0 }
+            // What the last client said is not about this one.
+            let _ = Shelf.write(s.paths.note, "")
+            match move leave {
+                .Connect { arguments, name, session } => {
                     let status = start(arguments)
                     // Without an answer nobody is there any more.
                     if status == 255 && !wait_for_enter() { return 255 }
+                    let note = match told(s.paths.note) {
+                        .Left { keeps, session: left } => {
+                            note_left(s.paths.left, name, left, keeps)
+                            Note { text: "$name: session $left goes on there without you, for up to ${long(keeps)}. Ctrl+S brings you back.", tone: .Good }
+                        }
+                        _ => {
+                            // A session that was entered again and has ended since is not waiting any more.
+                            if status == 0 && session.len() > 0 { forget_left(s.paths.left, name, session) }
+                            outcome(name, status)
+                        }
+                    }
                     s.load()
-                    s.note = outcome(name, status)
+                    s.note = note
                 }
-                _ => { return 0 }
+                .Sessions { arguments, name } => {
+                    std.sys.Stdio.eprintln("bssh: asking ${bssh.plan.harmless_line(name, 255)} for its sessions.")
+                    let status = start(arguments)
+                    match told(s.paths.note) {
+                        .Sessions(all) => {
+                            keep_left(s.paths.left, name, [w.name.clone() for w in all])
+                            s.load()
+                            s.show_sessions(name, all)
+                        }
+                        _ => {
+                            if status == 255 && !wait_for_enter() { return 255 }
+                            s.load()
+                            s.note = Note { text: "$name: bssh could not ask for the sessions.${if status == 255 { " Its message is above the list: quit to read it again." } else { "" }}", tone: .Bad }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         0

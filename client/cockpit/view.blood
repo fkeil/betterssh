@@ -42,17 +42,18 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>, now: u64) {
     let bottom = h >= 6
     let framed = h >= 10 && w >= 30
     let taken: u16 = (if top { 1 } else { 0 }) + (if bottom { 2 } else { 0 }) + (if framed { 3 } else { 0 })
-    let strip = w < MIDDLE && h >= 16
-    let rows: u16 = if h > taken + (if strip { 4 } else { 0 }) { h - taken - (if strip { 4 } else { 0 }) } else { 1 }
+    // Below the list where its pane has no room; one line more for a server that keeps sessions.
+    let strip: u16 = if w >= MIDDLE || h < 16 { 0 } else if s.detail.native || s.left_here() is .Some(_) { 5 } else { 4 }
+    let rows: u16 = if h > taken + strip { h - taken - strip } else { 1 }
     s.fit_rows(rows.to_u64())
     v.col(width: .Fill, height: .Fill) { mut v =>
         if top { header(s, mut v, w) }
         v.row(width: .Fill, height: .Fill, gap: 1) { mut v =>
             list(s, mut v, framed, now, if w >= WIDE { .fixed(std.num.max(w / 3, 34)) } else if w >= MIDDLE { .fixed(std.num.max(w * 2 / 5, 28)) } else { .Fill })
-            if w >= MIDDLE { detail(s, mut v, now, w < WIDE) }
+            if w >= MIDDLE { detail(s, mut v, now, w < WIDE, h >= 30) }
             if w >= WIDE { network(s, mut v) }
         }
-        if strip { summary(s, mut v) }
+        if strip > 0 { summary(s, mut v, strip, now) }
         if bottom {
             v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
                 v.text_untrusted(if s.note.text.len() > 0 { s.note.text.clone() } else { match s.flaw { .Some(f) => "hosts.toml is not used: ${flaw_text(f)}", .None => "" } },
@@ -61,8 +62,9 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>, now: u64) {
             v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { mut v =>
                 hint(mut v, "Enter", "Connect", .Connect)
                 if w >= 52 { hint(mut v, "^O", "user@host", .Type) }
-                if w >= 76 { hint(mut v, "^A", "Add", .Add); hint(mut v, "^E", "Edit", .Edit); hint(mut v, "^R", "Remove", .Remove) }
-                if w >= 90 { hint(mut v, "^T", "Test", .Probe) }
+                if w >= 64 { hint(mut v, "^S", "Sessions", .Sessions) }
+                if w >= 88 { hint(mut v, "^A", "Add", .Add); hint(mut v, "^E", "Edit", .Edit); hint(mut v, "^R", "Remove", .Remove) }
+                if w >= 100 { hint(mut v, "^T", "Test", .Probe) }
                 hint(mut v, "?", "Help", .Help)
                 hint(mut v, "Esc", "Quit", .Quit)
             }
@@ -74,6 +76,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>, now: u64) {
         .Form => form(s, mut v, w),
         .Type => type_host(s, mut v, w),
         .Remove => remove(s, mut v, w),
+        .Sessions => sessions(s, mut v, w),
     }
 }
 
@@ -114,7 +117,8 @@ priv fn list(s: State, mut v: tui.View<Msg>, framed: bool, now: u64, width: tui.
                     // The mark says which one is chosen, also where nothing can be shown inverted.
                     v.text(if chosen { ">" } else { " " }, bold: true, reverse: chosen)
                     v.text_untrusted(host.name, width: .Fill, bold: chosen, reverse: chosen)
-                    v.text_untrusted(if host.used > 0 { ago(host.used, now) } else if host.group.len() > 0 { host.group.clone() } else { host.source.label() }, dim: !chosen, reverse: chosen)
+                    // A session that waits there says more than when the host was last used.
+                    v.text_untrusted(if host.left.len() > 0 { "session left" } else if host.used > 0 { ago(host.used, now) } else if host.group.len() > 0 { host.group.clone() } else { host.source.label() }, dim: !chosen, reverse: chosen)
                 }
                 v.on_click(.Pick(row))
             }
@@ -148,7 +152,29 @@ priv fn pair(mut v: tui.View<Msg>, label: str, value: str, tone: Tone) {
     }
 }
 
-priv fn detail(s: State, mut v: tui.View<Msg>, now: u64, with_network: bool) {
+/// What the list remembers of a session that was left on the chosen host: no fact, the server knows better.
+priv fn left_line(l: Left, now: u64) -> str {
+    "You left session ${l.session} running here ${ago(l.at, now)}. The server keeps it for up to ${long(l.keeps)}."
+}
+
+/// How to leave a session so that it goes on, and how to come back: shown with every server that keeps sessions, because Ctrl+D ends one.
+priv fn reminder(mut v: tui.View<Msg>, key: str, tall: bool) {
+    v.text("Sessions on this server", bold: true)
+    if key.len() == 0 {
+        v.text("Ctrl+S lists the sessions it keeps for you.", wrap: true, width: .Fill)
+        return
+    }
+    if tall {
+        v.text("Leave one running: Enter, then $key, then d. These are two keys, typed one after the other; where $key waits for a letter, press Space after it.", wrap: true, width: .Fill)
+        v.text("Come back: Ctrl+S here, or `bssh attach`.", wrap: true, width: .Fill)
+        v.text("Ctrl+D logs out and ends the session. Enter, then $key and . ends a connection that is frozen.", wrap: true, width: .Fill)
+    } else {
+        v.text("Leave one running: Enter $key d. Back: Ctrl+S.", wrap: true, width: .Fill)
+        v.text("Ctrl+D logs out and ends it.", wrap: true, width: .Fill)
+    }
+}
+
+priv fn detail(s: State, mut v: tui.View<Msg>, now: u64, with_network: bool, tall: bool) {
     pane(mut v, "detail", true, .Fill) { mut v =>
         let d: view Detail = s.detail
         let .Some(h) = s.chosen() else {
@@ -168,6 +194,19 @@ priv fn detail(s: State, mut v: tui.View<Msg>, now: u64, with_network: bool) {
         pair(mut v, "Last used", if h.used > 0 { ago(h.used, now) } else { "never from this list" }, .Plain)
         if with_network && s.probed.name == h.name { for l in s.probed.lines { pair(mut v, "Test", l, if s.probed.good { .Good } else { .Bad }) } }
         v.spacer(.Fill, .fixed(1))
+        if h.left.len() > 0 {
+            v.text_untrusted(left_line(h.left[0], now), wrap: true, width: .Fill, bold: true)
+            v.row(gap: 1) { mut v =>
+                v.text(" Go back in ", reverse: true, bold: true)
+                v.text("Ctrl+S asks the server", dim: true)
+            }
+            v.on_click(.Sessions)
+            v.spacer(.Fill, .fixed(1))
+        }
+        if d.native && d.problem.len() == 0 {
+            reminder(mut v, d.escape, tall)
+            v.spacer(.Fill, .fixed(1))
+        }
         if d.problem.len() == 0 {
             v.row(gap: 1) { mut v =>
                 v.text(" Connect ", reverse: true, bold: true)
@@ -222,14 +261,16 @@ priv fn network(s: State, mut v: tui.View<Msg>) {
 }
 
 /// Two lines about the chosen host where there is no room for its pane.
-priv fn summary(s: State, mut v: tui.View<Msg>) {
-    v.col(width: .Fill, height: .fixed(4), border: .TopThin, padding: .x(1)) { mut v =>
+priv fn summary(s: State, mut v: tui.View<Msg>, high: u16, now: u64) {
+    v.col(width: .Fill, height: .fixed(high), border: .TopThin, padding: .x(1)) { mut v =>
         let d: view Detail = s.detail
         if s.chosen() is .None && typed_arguments(s.filter) is .None { v.text("No host chosen", dim: true); return }
         if d.problem.len() > 0 { v.text_untrusted("bssh would stop here: ${d.problem}", wrap: true, width: .Fill, height: .fixed(3)); return }
         v.text_untrusted("${d.user}@${d.address} port ${d.port}${if d.jumps.len() > 0 { " through ${d.jumps[0]}" } else { "" }}", width: .Fill)
         v.text_untrusted("Key: ${if d.keys.len() > 0 { d.keys[0].clone() } else { "no key file found" }}${if d.agent.len() > 0 { ", agent first" } else { "" }}", width: .Fill)
         v.text(if d.prints.len() > 0 { "Host key known${if d.native { ", bssh protocol" } else { "" }}" } else { "Host key not known yet: bssh asks" }, width: .Fill)
+        if s.left_here() is .Some(l) { v.text_untrusted("Session ${l.session} left ${ago(l.at, now)}: ^S goes back in", width: .Fill, bold: true) }
+            else if d.native && d.escape.len() > 0 { v.text("Keep a session: Enter ${d.escape} d. Back: ^S", width: .Fill) }
     }
 }
 
@@ -241,12 +282,13 @@ priv fn window(mut v: tui.View<Msg>, key: str, title: str, w: u16, body: (mut tu
     body(mut v)
 }
 
-/// The help: a key or a title, and what it does. An empty key continues the text above it; an empty text leaves a line free.
-priv const KEYS: [(str, str); 13] = [
+/// The help: a key and what it does. Without a key the text is a sentence of its own; without text the line is free.
+priv const KEYS: [(str, str); 22] = [
     ("letters", "filter the list by name, address, user, group or tag"),
     ("Up Down PgUp PgDn", "choose a host; the wheel scrolls"),
     ("Enter", "connect, like `bssh host`; a double click does the same"),
     ("Ctrl+O", "connect to a typed user@host"),
+    ("Ctrl+S", "ask the chosen server which sessions it keeps for you, to go back into one"),
     ("Ctrl+A", "add a host to bssh's hosts.toml"),
     ("Ctrl+E", "change the chosen host there"),
     ("Ctrl+R", "remove it from there"),
@@ -256,6 +298,14 @@ priv const KEYS: [(str, str); 13] = [
     ("Esc", "empty the search, then quit; Ctrl+Q quits at once"),
     ("Shift+drag", "select text with the terminal, to copy it"),
     ("", "~/.ssh/config and known_hosts are read, never changed."),
+    ("", ""),
+    ("", "In a session on a bssh server:"),
+    ("Enter ~ d", "leave it running. Two keys after Enter, one after the other: ~ and d. bssh says what will happen, and the same once more does it."),
+    ("", "Where ~ waits for a letter on your keyboard, press Space after it, then d."),
+    ("Ctrl+S here", "come back: lists the sessions of the chosen server. `bssh attach HOST` does the same from a shell."),
+    ("Ctrl+D", "logs out and ends the session: nothing is kept."),
+    ("Enter ~ .", "end a connection that is frozen"),
+    ("Enter ~ ?", "all keys of this kind"),
 ]
 
 /// `text` in lines of at most `width` columns, broken at blanks. The help is plain ASCII, so a byte is a column.
@@ -280,7 +330,7 @@ pub struct HelpLine {
 }
 
 priv fn help_width(w: u16) -> u16 { std.num.min(std.num.max(w, 4) - 2, 72) }
-priv fn help_keys(w: u16) -> u64 { if w >= 60 { 18 } else { 8 } }
+priv fn help_keys(w: u16) -> u64 { if w >= 60 { 18 } else { 11 } }
 
 /// The lines of the help in a terminal `w` wide.
 pub fn help_lines(w: u16) -> Vec<HelpLine> {
@@ -360,4 +410,40 @@ priv fn remove(s: State, mut v: tui.View<Msg>, w: u16) {
             hint(mut v, "Esc", "Keep", .Close)
         }
     }
+}
+
+/// What the server keeps, as `bssh sessions` said a moment ago.
+priv fn sessions(s: State, mut v: tui.View<Msg>, w: u16) {
+    window(mut v, "sessions", "Sessions", w) { mut v =>
+        v.row(width: .Fill, gap: 1) { mut v =>
+            v.text("on")
+            v.text_untrusted(s.waiting_host, bold: true, width: .Fill)
+        }
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+            v.text("  SESSION", dim: true, width: .fixed(10))
+            if w >= 60 { v.text("STARTED", dim: true, width: .fixed(16)) }
+            v.text("LAST USED", dim: true, width: .Fill)
+            if w >= 46 { v.text("SIZE", dim: true, width: .fixed(8)) }
+        }
+        for i in 0..s.waiting.len() {
+            let x: view Waiting = s.waiting[i]
+            let chosen = i == s.waiting_at
+            v.indexed(i) { mut v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                    v.text_untrusted("${if chosen { ">" } else { " " }} ${x.name}", bold: chosen, reverse: chosen, width: .fixed(10))
+                    if w >= 60 { v.text_untrusted(x.started, reverse: chosen, width: .fixed(16)) }
+                    // In words, not by a colour: another client is in it, or it is free.
+                    v.text_untrusted(if x.used { "in use now" } else { "free, left ${x.last}" }, reverse: chosen, width: .Fill)
+                    if w >= 46 { v.text_untrusted(x.size, reverse: chosen, width: .fixed(8)) }
+                }
+                v.on_click(.PickSession(i))
+            }
+        }
+        v.text(if s.waiting.get_view(s.waiting_at) is .Some(x) && x.used { "Another client is in this one. bssh asks before it takes it over; it ends there." } else { "What was on its screen comes back, and the programs in it have gone on." }, wrap: true, width: .Fill, dim: true)
+        v.row(gap: 2) { mut v =>
+            hint(mut v, "Enter", "Go in", .Connect)
+            hint(mut v, "Esc", "Close", .Close)
+        }
+    }
+    v.on_backdrop_click(.Close)
 }

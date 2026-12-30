@@ -320,8 +320,8 @@ def keys_help_and_the_mouse():
     w.resize(20, 60).see("native").key("?").see("Keys", "Down shows more.").shot("help").key(" ").gone("Keys")
     # Where the help is longer than the terminal, it scrolls, by key and by wheel.
     w.resize(12, 40).see("native").key("?").see("Keys", "letters", "Down shows more.").shot("help")
-    w.key(DOWN).gone("letters").key(PAGE_DOWN * 4).see("never changed.", "Up goes back.").wheel("Up goes", down=False).see("Down shows more.")
-    w.key(PAGE_UP * 4).see("letters").key("x").gone("Keys").whole()
+    w.key(DOWN).gone("letters").key(PAGE_DOWN * 9).see("all keys of this kind", "Up goes back.").wheel("Up goes", down=False).see("Down shows more.")
+    w.key(PAGE_UP * 9).see("letters").key("x").gone("Keys").whole()
     w.quit()
 
 
@@ -429,6 +429,51 @@ def a_test_of_a_host_only_when_asked():
     w.key("\x14").see("Reachable: yes", "ms").shot("test")
     has(w.screen.text(), f"sshd: 127.0.0.1 port {plain} took the connection in ")
     w.pick("\x15closed", "closed").see("Not tested.").click("^T").see("Reachable: no", "refused")
+    w.quit()
+
+
+# --- sessions that go on without a client ---
+
+
+@case
+def a_session_is_left_running_and_found_again():
+    port, _ = real_server()
+    home = home_with(f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\nHost old\n  HostName 127.0.0.1\n  Port {plain}\n  HostKeyAlias [127.0.0.1]:{plain}\n", [port, plain])
+    left = home / ".cache" / "bssh" / "left_sessions"
+    # A plain `bssh host` is as it was: no line from the list.
+    t = Terminal(home, "box", env={"TERM": "xterm-256color"}).expect("$ ")
+    t.send("exit\r")
+    equal("To leave this session running" in t.end(0), False, "the reminder without the list")
+    # From the list: one line before the shell says how to leave it running.
+    w = Window(home).in_list().pick("box").see("bssh, as the last time", "Sessions on this server", "Leave one running: Enter, then ~, then d.", "Ctrl+D logs out and ends the session.").shot("reminder")
+    w.key("\r").in_session().see("To leave this session running: Enter ~ d").prompt()
+    w.key("echo mar''ker\r").see("marker").prompt().key("\r~d").see("press ~d again").key("~d")
+    w.in_list().see("goes on there without you, for up to 24 hours. Ctrl+S brings you back.", "session left", "You left session", "Go back in").whole().shot("left")
+    name = re.search(r"box: session ([0-9a-f]+) goes on", w.screen.text())[1]
+    equal((re.sub(r"^\d+", "N", left.read_text()), stat.S_IMODE(left.stat().st_mode)), (f"N 86400 {name} box\n", 0o600))
+    w.quit()
+    # The next start of the list still says so, and Ctrl+S asks the server what is there.
+    other = Terminal(home, "box", env={"TERM": "xterm-256color"}).expect("$ ")
+    w = Window(home).in_list().see("session left", "You left session").key("\x13")
+    w.see("Sessions", "on box", "in use now", "free, left", "Enter Go in", "What was on its screen comes back").shot("sessions")
+    row = w.screen.find(f"> {name}")
+    equal(row is not None, True, "the free session is the chosen one")
+    # One that another client is in: bssh asks before it takes it over, as `bssh attach` does.
+    w.key(UP if w.screen.find("in use now")[0] < row[0] else DOWN).see("Another client is in this one.").key("\r").in_session().see("Take it over?").key("no\r")
+    w.see("press Enter for the host list.").key("\r").in_list().see("box: bssh ended with an error (255).")
+    other.send("exit\r").end(0)
+    # Into the one that was left: its screen comes back, and after its end nothing is remembered.
+    w.click("Go back in").see("on box", "Enter Go in").click("Go in").in_session().see("marker").prompt().key("exit\r")
+    w.in_list().see("box: the session ended.").gone("session left")
+    equal(left.read_text(), "")
+    w.key("\x13").see("box keeps no session of yours now.")
+    # A server of ordinary SSH keeps none, and says so itself.
+    w.key("\x15").pick("old").key("\x13").in_session().see("press Enter for the host list.").key("\r").in_list().see("old: bssh could not ask for the sessions.")
+    w.quit()
+    # What the list remembers is no fact: when the server has no such session any more, the entry goes.
+    left.write_text(f"{int(time.time()) - 600} 86400 abcdef box\n{int(time.time()) - 90000} 86400 123456 box\nnonsense\n")
+    w = Window(home).in_list().pick("box").see("You left session abcdef").key("\x13").see("box keeps no session of yours now.").gone("session left")
+    equal(left.read_text(), "")
     w.quit()
 
 

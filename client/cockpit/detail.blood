@@ -22,6 +22,8 @@ pub struct Detail {
     pub authority: bool = false
     /// What bssh leaves out for this host, a line each.
     pub warnings: Vec<str> = []
+    /// The key that starts a command of the client in a session, as it is shown: `~` unless the user chose another. Empty: none.
+    pub escape: str = ""
 }
 
 /// The options that these arguments stand for, as far as the list makes them itself (`Host.arguments`).
@@ -103,6 +105,7 @@ priv fn fill(s: bssh.plan.Settings, natives: str) -> Detail needs { bssh.plan.Pl
     let d = Detail { user: s.user.clone(), address: s.host.clone(), port: s.port, jumps: [stop_text(j) for j in s.jumps], warnings: s.warnings.clone() }
     for i in s.identities { if bssh.plan.Place.exists(i.path) && !d.keys.contains(i.shown) { d.keys.push(i.shown.clone()) } }
     if s.agent is .Some(a) { d.agent = a.clone() }
+    if s.escape is .Some(key) { d.escape = if key < ' ' { "^${std.text.from_utf8_lossy([key + 64])}" } else { std.text.from_utf8_lossy([key]) } }
     // The name in known_hosts, as the client looks it up.
     let (host, port) = match s.alias { .Some(a) => (a.clone(), 22u16), .None => (s.host.clone(), s.port) }
     for f in s.user_known { if bssh.plan.Place.read(f, false) is .Bytes(text) { prints_in(text, host, port, mut d) } }

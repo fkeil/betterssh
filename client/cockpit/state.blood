@@ -16,6 +16,10 @@ pub enum Msg {
     /// A click on this field of the form.
     Field(u64),
     Save,
+    /// Ask the chosen server which sessions it keeps.
+    Sessions,
+    /// A click on this row of the sessions.
+    PickSession(u64),
     /// Away with what is open on top of the list.
     Close,
 }
@@ -30,14 +34,18 @@ pub enum Mode {
     Type,
     /// The question whether the chosen host goes out of hosts.toml.
     Remove,
+    /// The sessions that a server keeps, to go into one.
+    Sessions,
 }
 
 /// Why the list is left.
 pub enum Leave {
     Stay,
     Quit,
-    /// What follows `bssh`, and the name to show.
-    Connect { arguments: Vec<str>, name: str },
+    /// What follows `bssh`, and the name to show. `session`: the one that is entered again, or empty for a new one.
+    Connect { arguments: Vec<str>, name: str, session: str },
+    /// `bssh sessions` for this host.
+    Sessions { arguments: Vec<str>, name: str },
 }
 
 /// How a line at the bottom is meant. It always says so in words as well.
@@ -94,6 +102,10 @@ pub struct State {
     pub wide: u16 = 80
     pub high: u16 = 24
     pub help_top: u64 = 0
+    /// What the server of `waiting_host` said it keeps, when the user asked, and the chosen row.
+    pub waiting: Vec<Waiting> = []
+    pub waiting_host: str = ""
+    pub waiting_at: u64 = 0
 }
 
 /// Two clicks within this time on the same row connect.
@@ -106,7 +118,7 @@ pub fn State.load(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let chosen = match s.chosen() { .Some(h) => h.name.clone(), .None => "" }
     s.flaw = .None
     s.book = load_book(s.paths.book) catch { e => { s.flaw = .Some(e); Book {} } }
-    s.hosts = gather(s.book.hosts, read_recent(s.paths.recent), s.me)
+    s.hosts = gather(s.book.hosts, read_recent(s.paths.recent), read_left(s.paths.left, Shelf.now()), s.me)
     s.refilter(chosen)
 }
 
@@ -138,6 +150,11 @@ priv fn State.scroll_to_choice(mut s: State) {
     if s.at >= s.top + rows { s.top = s.at + 1 - rows }
     let most = if s.shown.len() > rows { s.shown.len() - rows } else { 0 }
     if s.top > most { s.top = most }
+}
+/// The last session that was left on the chosen host, as far as the list remembers.
+pub fn State.left_here(s: State) -> Option<view Left> {
+    let .Some(h) = s.chosen() else { return .None }
+    h.left.get_view(0)
 }
 /// `draw` says how many rows the list has.
 pub fn State.fit_rows(mut s: State, rows: u64) {
@@ -173,7 +190,7 @@ priv fn say(mut s: State, text: str, tone: Tone) { s.note = Note { text: text.cl
 priv fn State.connect(mut s: State) -> tui.Action needs { Shelf } {
     if s.chosen() is .Some(h) {
         note_used(s.paths.recent, h.name)
-        s.leave = .Connect { arguments: h.arguments(), name: h.name.clone() }
+        s.leave = .Connect { arguments: h.arguments(), name: h.name.clone(), session: "" }
         return .Quit
     }
     s.connect_typed(s.filter.clone())
@@ -185,7 +202,37 @@ priv fn State.connect_typed(mut s: State, text: str) -> tui.Action needs { Shelf
     }
     note_used(s.paths.recent, typed_name(text))
     s.mode = .List
-    s.leave = .Connect { arguments, name: std.text.trim(text) }
+    s.leave = .Connect { arguments, name: std.text.trim(text), session: "" }
+    .Quit
+}
+
+/// Leaves the list to ask the chosen server for its sessions. That needs a login, so it happens only when the user asks.
+priv fn State.ask_sessions(mut s: State) -> tui.Action {
+    let .Some(h) = s.chosen() else { say(mut s, "No host is chosen.", .Bad); return .Redraw }
+    if s.detail.problem.len() > 0 { say(mut s, "Nothing to ask: ${s.detail.problem}", .Bad); return .Redraw }
+    let arguments: Vec<str> = ["sessions"]
+    arguments.append_cloned(h.arguments())
+    s.leave = .Sessions { arguments, name: h.name.clone() }
+    .Quit
+}
+/// What the server answered (`run.blood`).
+pub fn State.show_sessions(mut s: State, name: str, all: Vec<Waiting>) {
+    if all.len() == 0 { say(mut s, "$name keeps no session of yours now. Enter starts a new one.", .Plain); return }
+    s.waiting = all.clone()
+    s.waiting_host = name.clone()
+    // The one that is free and was used last is what most people come back for.
+    s.waiting_at = all.find_index({ w => !w.used }) ?? 0
+    s.mode = .Sessions
+}
+/// Leaves the list to go into the chosen session, as `bssh attach HOST SESSION` does: it asks before it takes one away from another client.
+priv fn State.go_in(mut s: State) -> tui.Action needs { Shelf } {
+    let (.Some(w), .Some(h)) = (s.waiting.get_view(s.waiting_at), s.hosts.find({ h => h.name == s.waiting_host })) else { s.mode = .List; return .Redraw }
+    let arguments: Vec<str> = ["attach"]
+    arguments.append_cloned(h.arguments())
+    arguments.push(w.name.clone())
+    note_used(s.paths.recent, h.name)
+    s.leave = .Connect { arguments, name: h.name.clone(), session: w.name.clone() }
+    s.mode = .List
     .Quit
 }
 
@@ -295,7 +342,10 @@ pub fn on_msg(mut s: State, msg: Msg) -> tui.Action needs { bssh.plan.Place, She
             s.settle()
             if twice { return s.connect() }
         }
-        .Connect => { return if s.mode == .Type { s.connect_typed(s.typed.clone()) } else { s.connect() } }
+        .Connect => { return if s.mode == .Type { s.connect_typed(s.typed.clone()) } else if s.mode == .Sessions { s.go_in() } else { s.connect() } }
+        .Sessions => { return s.ask_sessions() }
+        // The first click chooses, the second one on the same row goes in.
+        .PickSession(i) => { if i == s.waiting_at { return s.go_in() } else if i < s.waiting.len() { s.waiting_at = i } }
         .Add => s.open_form(false),
         .Edit => s.open_form(true),
         .Remove => { if s.mode == .Remove { s.remove() } else { s.ask_remove() } }
@@ -373,6 +423,13 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
                     if code == terminal.KEY_ENTER || code == 'y' || code == 'Y' { s.remove() } else { s.mode = .List }
                     .Redraw
                 }
+                .Sessions => {
+                    if code == terminal.KEY_ENTER { return s.go_in() }
+                    if code == terminal.KEY_ESCAPE { s.mode = .List }
+                        else if code == terminal.KEY_DOWN && s.waiting_at + 1 < s.waiting.len() { s.waiting_at += 1 }
+                        else if code == terminal.KEY_UP && s.waiting_at > 0 { s.waiting_at -= 1 }
+                    .Redraw
+                }
             }
         }
         .Mouse { kind, .. } => {
@@ -419,6 +476,7 @@ priv fn State.key_in_list(mut s: State, code: u32, mods: u8) -> tui.Action needs
         else if is_ctrl(code, mods, 'r') { return on_msg(mut s, .Remove) }
         else if is_ctrl(code, mods, 't') { return on_msg(mut s, .Probe) }
         else if is_ctrl(code, mods, 'o') { return on_msg(mut s, .Type) }
+        else if is_ctrl(code, mods, 's') { return on_msg(mut s, .Sessions) }
         else if is_ctrl(code, mods, 'l') { s.load(); say(mut s, "Read the files again.", .Plain) }
         // No host has a question mark in its name.
         else if code == '?' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.mode = .Help; s.help_top = 0 }

@@ -1,0 +1,236 @@
+/// The list without a terminal: files in memory, keys as events, the picture as text. The real program in a real terminal is
+/// `client/cockpit.py`.
+namespace bssh.cockpit
+
+/// The files of `ssh`, which nothing here writes.
+priv layer Files(all: Map<str, str>): bssh.plan.Place {
+    fn read(path: str, _checked: bool) -> bssh.plan.Text { match all.get_view(path) { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
+    fn find(_pattern: str) -> Vec<str> { [] }
+    fn env(_name: str) -> Option<str> { .None }
+    fn exists(path: str) -> bool { all.contains(path) }
+}
+/// bssh's own files, and a clock that stands still. The layer writes, so the files are behind a lock.
+priv layer Kept(own: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): Shelf {
+    fn read(path: str) -> bssh.plan.Text {
+        std.sync.Shared.with_mutex(own, { mut m => match m.get_view(path) { .Some(t) => bssh.plan.Text.Bytes(std.bytes.of_str(t)), .None => bssh.plan.Text.Missing } })
+    }
+    fn write(path: str, text: str) -> bool { std.sync.Shared.with_mutex(own, { mut m => { m.insert(path.clone(), text.clone()); true } }) }
+    fn now() -> u64 { NOW }
+}
+priv layer Nowhere: Reach {
+    fn reach(address: str, port: u16) -> Probed { Probed { lines: ["$address port $port was asked"], good: port == 22 } }
+}
+
+priv const NOW: u64 = 1800000000
+priv const KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+priv const CONFIG: str = "Host prod-api-01\n  HostName 203.0.113.9\n  User ubuntu\nHost k8s-primary edge-*\n  Port 2222\nHost backup-nas\n  ProxyJump office-gw\nHost office-gw\n  HostName gw.example.net\n"
+priv const BOOK_TEXT: str = "version = 1\n\n[host.web1]\naddress = \"web1.example.lan\"\nport = 2222\nuser = \"deploy\"\ngroup = \"prod\"\ntags = [\"eu\"]\n"
+
+priv fn me() -> bssh.plan.Local { bssh.plan.Local { user: "me", home: "/home/me", uid: "1000", computer: "here.example", system: "/etc/ssh" } }
+priv fn places() -> Paths { Paths { book: "/own/hosts.toml", recent: "/own/recent", natives: "/own/natives", left: "/own/left", note: "/own/note" } }
+priv fn ssh_files() -> Map<str, str> {
+    let all = Map.new<str, str>()
+    all.insert("/home/me/.ssh/config", CONFIG.clone())
+    all.insert("/home/me/.ssh/known_hosts", "gw.example.net $KEY\nlocal-pi,192.168.1.7 $KEY\n[git.example.org]:2200 $KEY\n|1|abc=|def= $KEY\n*.example.com $KEY\n@revoked gone.example $KEY\nbad\x1b]0;x\x07name $KEY\n")
+    all
+}
+priv fn own_files() -> Map<str, str> {
+    let own = Map.new<str, str>()
+    own.insert("/own/hosts.toml", BOOK_TEXT.clone())
+    own
+}
+priv fn key(mut s: State, code: u32, mods: u8) -> tui.Action needs { bssh.plan.Place, Shelf, Reach, crypto.Sys } {
+    on_event(mut s, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, [])
+}
+priv fn typed(mut s: State, text: str) needs { bssh.plan.Place, Shelf, Reach, crypto.Sys } { for c in text.chars() { let _ = key(mut s, c, 0) } }
+priv fn shown_names(s: State) -> Vec<str> { [s.hosts[i].name.clone() for i in s.shown] }
+priv fn chosen_name(s: State) -> str { match s.chosen() { .Some(h) => h.name.clone(), .None => "" } }
+
+test "the hosts of the three files, each once, and nothing that is no name" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(me(), places())
+        s.load()
+        // gw.example.net is what office-gw stands for; hashed names, patterns, revoked keys and a name with an escape are no hosts.
+        assert shown_names(s) == ["web1", "prod-api-01", "k8s-primary", "backup-nas", "office-gw", "local-pi", "git.example.org"]
+        assert s.hosts[0].arguments() == ["-oHostName=web1.example.lan", "-p2222", "-l", "deploy", "--", "web1"]
+        assert s.hosts[6].arguments() == ["-p2200", "--", "git.example.org"]
+        // What bssh would use comes from the client's own code.
+        assert s.detail.user == "deploy" && s.detail.address == "web1.example.lan" && s.detail.port == 2222 && s.detail.problem == ""
+        let _ = key(mut s, terminal.KEY_END, 0)
+        let _ = key(mut s, terminal.KEY_UP, 0)
+        let _ = key(mut s, terminal.KEY_UP, 0)
+        let _ = key(mut s, terminal.KEY_UP, 0)
+        assert chosen_name(s) == "backup-nas" && s.detail.jumps == ["office-gw"]
+    }
+}
+
+test "typing filters, Esc empties the search and then quits, Enter leaves for the host" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(me(), places())
+        s.load()
+        typed(mut s, "PROD")
+        assert shown_names(s) == ["web1", "prod-api-01"] && s.filter == "PROD"
+        typed(mut s, " 182")
+        assert shown_names(s) == ["prod-api-01"]
+        assert key(mut s, terminal.KEY_ESCAPE, 0) == .Redraw && s.filter == "" && chosen_name(s) == "prod-api-01"
+        assert key(mut s, terminal.KEY_ENTER, 0) == .Quit
+        match move std.mem.replace(mut s.leave, .Stay) {
+            .Connect { arguments, name, session } => { assert arguments == ["--", "prod-api-01"] && name == "prod-api-01" && session == "" }
+            _ => { assert false }
+        }
+        // It is remembered as the last one, and the list has it on top the next time.
+        s.load()
+        assert shown_names(s)[0] == "prod-api-01" && s.hosts[0].used == NOW
+        // What fits no host can still be one: typed, it goes to bssh as it is, but never as an option.
+        typed(mut s, "me@new.example")
+        assert shown_names(s).len() == 0 && key(mut s, terminal.KEY_ENTER, 0) == .Quit
+        match move std.mem.replace(mut s.leave, .Stay) { .Connect { arguments, .. } => { assert arguments == ["--", "me@new.example"] }, _ => { assert false } }
+        assert typed_arguments("-oProxyCommand=x") is .None && typed_arguments("a b") is .None && typed_arguments("") is .None
+        let _ = key(mut s, 'u', terminal.MOD_CTRL)
+        assert key(mut s, terminal.KEY_ESCAPE, 0) == .Quit
+    }
+}
+
+test "the form adds, changes and removes in hosts.toml, and leaves the rest of the file" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(me(), places())
+        s.load()
+        let _ = key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.mode == .Form
+        typed(mut s, "db 1")
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert s.form.error.starts_with("Name:") && s.mode == .Form
+        let _ = key(mut s, 'u', terminal.MOD_CTRL)
+        typed(mut s, "db1")
+        let _ = key(mut s, terminal.KEY_TAB, 0)
+        typed(mut s, "10.0.0.5")
+        let _ = key(mut s, terminal.KEY_TAB, 0)
+        let _ = key(mut s, terminal.KEY_TAB, 0)
+        typed(mut s, "2200")
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert s.mode == .List && chosen_name(s) == "db1" && s.note.text == "Added db1 to hosts.toml."
+        let text = match Shelf.read("/own/hosts.toml") { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "" }
+        assert text == "$BOOK_TEXT\n[host.db1]\naddress = \"10.0.0.5\"\nport = 2200\n"
+        // A host of ssh_config is not bssh's to change.
+        typed(mut s, "office")
+        let _ = key(mut s, 'r', terminal.MOD_CTRL)
+        assert s.mode == .List && s.note.text.contains("which bssh never changes")
+        let _ = key(mut s, 'u', terminal.MOD_CTRL)
+        typed(mut s, "db1")
+        let _ = key(mut s, 'r', terminal.MOD_CTRL)
+        assert s.mode == .Remove
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert (match Shelf.read("/own/hosts.toml") { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "" }) == BOOK_TEXT
+    }
+}
+
+test "a test of a host happens when the key asks for it" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(me(), places())
+        s.load()
+        assert s.probed.name == ""
+        let _ = key(mut s, 't', terminal.MOD_CTRL)
+        assert s.probed.name == "web1" && s.probed.lines == ["web1.example.lan port 2222 was asked"] && !s.probed.good
+        // Through a jump host only the first step can be reached from here.
+        typed(mut s, "backup")
+        let _ = key(mut s, 't', terminal.MOD_CTRL)
+        assert s.probed.lines == ["office-gw port 22 was asked"]
+    }
+}
+
+test "the picture at every size: fewer panes, never a lost choice" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(me(), places())
+        s.load()
+        let app: tui.TestApp<Msg> = tui.TestApp.new_mono<Msg>(120, 36)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("> web1") && app.contains("deploy@web1.example.lan") && app.contains("Network") && app.contains("no vault registered") && app.contains("^T Test")
+        app.resize(80, 24)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("> web1") && app.contains("deploy@web1.example.lan") && !app.contains("Network")
+        app.resize(60, 20)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("> web1") && app.contains("deploy@web1.example.lan port 2222") && !app.contains("Address")
+        app.resize(40, 12)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("> web1") && app.contains("Enter Connect") && !app.contains("deploy@")
+        app.resize(12, 3)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("> web1")
+        // The help is never longer than the terminal: it scrolls.
+        app.resize(40, 12)
+        let _ = key(mut s, '?', 0)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("Keys") && app.contains("letters") && app.contains("Down shows more.")
+        for _ in 0..100u64 { let _ = key(mut s, terminal.KEY_DOWN, 0) }
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert s.mode == .Help
+        assert s.help_top == help_most(40, 12)
+        assert app.contains("Up goes back.")
+        assert app.contains("Enter ~ ?")
+        // No line of it is wider than its window: 34 columns inside at 40, 68 from 74 on, less the column of the keys.
+        for l in help_lines(40) { assert l.text.len() <= (if l.whole { 34 } else { 22 }) }
+        for l in help_lines(200) { assert l.text.len() <= (if l.whole { 68 } else { 49 }) }
+    }
+}
+
+test "what a server keeps: the table of bssh sessions, read as the client writes it" {
+    let table = bssh.plan.session_table([
+        bssh.plan.Visit { handle: [0x9c, 0x41, 0xd7, 0x00], used: true, age: 720, left: 0, terminals: 1, cols: 120, rows: 40 },
+        bssh.plan.Visit { handle: [0x03, 0xbe, 0x5a, 0x00], used: false, age: 11100, left: 2880, terminals: 2, cols: 80, rows: 24 },
+    ])
+    let all = waiting_from(table)
+    assert all.len() == 2
+    assert all[0].name == "9c41d7" && all[0].used && all[0].started == "12 min ago" && all[0].size == "120x40"
+    assert all[1].name == "03be5a" && !all[1].used && all[1].started == "3 h 5 min ago" && all[1].last == "48 min ago" && all[1].size == "80x24 and 1 more"
+    assert waiting_from(bssh.plan.session_table([])).len() == 0
+    assert told_by("sessions\n$table") is .Sessions(x) && x.len() == 2
+    assert told_by("left 86400 9c41d7\n") is .Left { keeps: 86400, session: "9c41d7" }
+    assert told_by("") is .Nothing && told_by("left x 9c41d7\n") is .Nothing && told_by("left 5 not-a-name\n") is .Nothing
+}
+
+test "a session that was left is remembered until it cannot be there, or the server says it is not" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        note_left("/own/left", "web1", "9c41d7", 86400)
+        note_left("/own/left", "office-gw", "aaaaaa", 60)
+        note_left("/own/left", "web1", "03be5a", 86400)
+        let s = State.new(me(), places())
+        s.load()
+        assert [l.session.clone() for l in s.hosts[0].left] == ["03be5a", "9c41d7"] && s.left_here() is .Some(l) && l.session == "03be5a"
+        // The server names a session by more digits when two begin alike: still the same one.
+        keep_left("/own/left", "web1", ["9c41d7aa"])
+        assert [l.session.clone() for l in read_left("/own/left", NOW)] == ["aaaaaa", "9c41d7"]
+        // After the time that the server keeps it, nothing is said any more.
+        assert [l.session.clone() for l in read_left("/own/left", NOW + 61)] == ["9c41d7"]
+        forget_left("/own/left", "WEB1", "9c41d7")
+        assert read_left("/own/left", NOW).len() == 1
+        // Ctrl+S leaves the list to ask, with the same way to the host as Enter.
+        assert key(mut s, 's', terminal.MOD_CTRL) == .Quit
+        match move std.mem.replace(mut s.leave, .Stay) { .Sessions { arguments, name } => { assert arguments == ["sessions", "-oHostName=web1.example.lan", "-p2222", "-l", "deploy", "--", "web1"] && name == "web1" }, _ => { assert false } }
+        // The answer: the free one is chosen, Enter goes in.
+        s.show_sessions("web1", [Waiting { name: "9c41d7", started: "12 min ago", last: "in use now", size: "120x40", used: true }, Waiting { name: "03be5a", started: "3 h ago", last: "48 min ago", size: "80x24", used: false }])
+        assert s.mode == .Sessions && s.waiting_at == 1
+        let app: tui.TestApp<Msg> = tui.TestApp.new_mono<Msg>(100, 30)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("Sessions") && app.contains("> 03be5a") && app.contains("free, left 48 min ago") && app.contains("in use now")
+        let _ = key(mut s, terminal.KEY_UP, 0)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("Another client is in this one.")
+        assert key(mut s, terminal.KEY_ENTER, 0) == .Quit
+        match move std.mem.replace(mut s.leave, .Stay) { .Connect { arguments, session, .. } => { assert arguments == ["attach", "-oHostName=web1.example.lan", "-p2222", "-l", "deploy", "--", "web1", "9c41d7"] && session == "9c41d7" }, _ => { assert false } }
+        s.show_sessions("web1", [])
+        assert s.mode == .List && s.note.text.contains("keeps no session")
+    }
+}

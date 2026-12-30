@@ -1,0 +1,103 @@
+/// Sessions that a bssh server keeps while nobody is in them (docs/cli.md section 10), as the list knows them: what `bssh sessions` said when
+/// the user asked, and what the list remembers of a session that was left from here. The client says both in a file that the list names
+/// (`client/list.blood`).
+namespace bssh.cockpit
+
+/// One row of `bssh sessions`.
+pub struct Waiting {
+    pub name: str
+    pub started: str
+    pub last: str
+    pub size: str
+    /// A client is in it now.
+    pub used: bool
+}
+
+/// The rows of the table that `bssh sessions` prints. Its columns are two blanks or more apart, and the first line names them.
+pub fn waiting_from(table: str) -> Vec<Waiting> {
+    let out: Vec<Waiting> = []
+    let lines = std.text.split(table, "\n")
+    for i in 1..lines.len() {
+        let cells: Vec<str> = [std.text.trim(c) for c in std.text.split(lines[i], "  ") if std.text.trim(c).len() > 0]
+        if cells.len() != 4 || !bssh.plan.is_session_name(cells[0]) { continue }
+        out.push(Waiting { name: cells[0].clone(), started: cells[1].clone(), last: cells[2].clone(), size: cells[3].clone(), used: cells[2] == "in use now" })
+    }
+    out
+}
+
+/// What the client said about the session it was started for.
+pub enum Told {
+    Nothing,
+    /// It goes on without a client; the server keeps it for so many seconds.
+    Left { keeps: u64, session: str },
+    Sessions(Vec<Waiting>),
+}
+
+pub fn told_by(text: str) -> Told {
+    if text.starts_with("sessions\n") { return .Sessions(waiting_from(text[9..text.len()])) }
+    let f = std.text.split(std.text.trim(text), " ")
+    if f.len() == 3 && f[0] == "left" && bssh.plan.is_session_name(f[2]) {
+        let keeps = std.num.parse_u64(f[1]) ?? 0
+        if keeps > 0 { return .Left { keeps, session: f[2].clone() } }
+    }
+    .Nothing
+}
+
+/// A session that was left running from the list. This is what happened here, not what is on the server: it may have ended there since,
+/// and only the server's own list says what is left.
+pub struct Left {
+    pub host: str
+    pub session: str
+    /// When it was left, in seconds since 1970, and for how many seconds the server said it keeps it.
+    pub at: u64
+    pub keeps: u64
+}
+
+priv const MAX_LEFT: u64 = 200
+
+/// What the file has that can still be there at `now`. A line: the time, how long it is kept, the session and the host.
+pub fn read_left(path: str, now: u64) -> Vec<Left> needs { Shelf } {
+    let out: Vec<Left> = []
+    let .Bytes(text) = Shelf.read(path) else { return out }
+    let at: u64 = 0
+    while at < text.len() && out.len() < MAX_LEFT {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let f = bssh.plan.fields(text.view_of()[start..end])
+        if f.len() != 4 || !bssh.plan.is_session_name(f[2]) || !is_host_word(f[3]) { continue }
+        let (when, keeps) = (std.num.parse_u64(f[0]) ?? 0, std.num.parse_u64(f[1]) ?? 0)
+        // Not longer than a server can be told to keep one, whatever the file says.
+        if when > 0 && keeps <= 31 * 86400 && when + keeps > now { out.push(Left { host: f[3].clone(), session: f[2].clone(), at: when, keeps }) }
+    }
+    out
+}
+priv fn write_left(path: str, all: Vec<Left>) needs { Shelf } {
+    let _ = Shelf.write(path, std.text.join(["${l.at} ${l.keeps} ${l.session} ${l.host}\n" for l in all], ""))
+}
+/// Two names for one session: the server shows more digits when two begin alike.
+priv fn same_session(a: str, b: str) -> bool { a.starts_with(b) || b.starts_with(a) }
+
+/// A session on `host` was left just now.
+pub fn note_left(path: str, host: str, session: str, keeps: u64) needs { Shelf } {
+    if !is_host_word(host) { return }
+    let now = Shelf.now()
+    let all: Vec<Left> = [Left { host: host.clone(), session: session.clone(), at: now, keeps }]
+    for l in read_left(path, now) { if !(lower(l.host) == lower(host) && same_session(l.session, session)) && all.len() < MAX_LEFT { all.push(l.clone()) } }
+    write_left(path, all)
+}
+/// This session on `host` has ended.
+pub fn forget_left(path: str, host: str, session: str) needs { Shelf } {
+    let old = read_left(path, Shelf.now())
+    let all: Vec<Left> = [l.clone() for l in old if !(lower(l.host) == lower(host) && same_session(l.session, session))]
+    if all.len() != old.len() { write_left(path, all) }
+}
+/// The server said which sessions it has for `host`: what it did not name is gone.
+pub fn keep_left(path: str, host: str, there: Vec<str>) needs { Shelf } {
+    let old = read_left(path, Shelf.now())
+    let all: Vec<Left> = [l.clone() for l in old if lower(l.host) != lower(host) || there.any({ t => same_session(t, l.session) })]
+    if all.len() != old.len() { write_left(path, all) }
+}
+/// How long a server keeps a session, in words.
+pub fn long(seconds: u64) -> str {
+    if seconds >= 172800 { "${seconds / 86400} days" } else if seconds >= 7200 { "${seconds / 3600} hours" } else if seconds >= 120 { "${seconds / 60} minutes" } else { "$seconds seconds" }
+}

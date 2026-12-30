@@ -13,8 +13,9 @@ fn Way.list_sessions(mut w: Way) -> Vec<bssh.plan.Visit> needs { bssh.os.Os, cry
     while true { if w.event(.Some(end))? is .Sessions(all) { return move all } }
     fail wrong("unreachable")
 }
-priv fn show_sessions(mut w: Way, host: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+priv fn show_sessions(mut w: Way, host: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
     let all = w.list_sessions()?
+    tell_list("sessions\n${bssh.plan.session_table(all)}")
     if all.len() == 0 { info(none_there(w, host)) } else { put(1, bssh.plan.session_table(all)) }
 }
 priv fn none_there(w: Way, host: str) -> str {
