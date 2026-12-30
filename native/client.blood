@@ -722,7 +722,7 @@ priv fn Client.count_early(mut c: Client, before: u64) {
 
 /// Asks for new keys in both directions, or changes only ours.
 pub fn Client.rekey(mut c: Client, now: u64, both: bool) needs { crypto.Sys } {
-    if c.is_live() && c.detach != .Sent { if (try c.main.link.rekey(now, both)) is .Err(e) { c.fail_with(now, e.code()) } }
+    if !c.ended && c.is_live() && c.detach != .Sent { if (try c.main.link.rekey(now, both)) is .Err(e) { c.fail_with(now, e.code()) } }
 }
 
 /// Moves what is due into the output of `main`.

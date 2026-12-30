@@ -197,6 +197,25 @@ test "attach: the connection, its credentials and the request reach the other se
     }
 }
 
+test "attach: also from a login that had to enrol first, once it has" {
+    provide { crypto.Sys } {
+        let h = hand(native.LOGIN_ENROL_ONLY)?
+        let Hand { s, l } = move h
+        defer l.close()
+        errdefer s.close()
+        assert s.reply(0, .MfaCodes { status: 0, codes: native.List.empty() })
+        l.put(0, .Session, 0, attach_bytes())?
+        let room = s.room()
+        let n = std.slice.copy_bytes(mut room[0..l.output().len()], l.output())
+        s.filled(n)
+        assert s.next(5) == .Some(.Session)
+        let b = unboxed(.Attach, s.hand_over(5))
+        let a = open_attach(b, grant_with(0), 7)
+        assert a is .Some(_)
+        if move a is .Some(a) { a.close() }
+    }
+}
+
 test "attach: a session that was not asked for one hands nothing over" {
     provide { crypto.Sys } {
         let h = hand(0)?

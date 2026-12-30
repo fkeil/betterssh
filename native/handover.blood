@@ -22,6 +22,10 @@
 /// The source address, which section 8.2 lists for the ClientHello, is not in Ask: the helper has to take it from
 /// the socket or the listener, because `from=` depends on it and a net process could lie.
 ///
+/// NewId also comes from a session that has just been made, and after an attach. Whenever it comes, the helper never
+/// lets it replace an entry of its table: the id of another session is public, and its owner could not resume any more.
+/// It answers `IdTaken`, or ends a session that is new.
+///
 /// In this order a resume needs 3 to 12. A receiver always knows which kind comes next and takes no other, so a
 /// process cannot say what is not its part. Whoever gets something else, or a version it does not know, treats
 /// the sender as broken: no resume, no login. A session process can outlive an update of the server, so a
@@ -269,6 +273,12 @@ pub fn Verdict.pack(v: Verdict) -> Option<Secret> needs { crypto.Sys } {
 pub fn Verdict.unpack(b: [u8]) -> Option<Verdict> {
     if b.len() != 2 { return .None }
     match (b[0], b[1]) { (0, 0) => .Some(.Unknown), (1, 0) => .Some(.Repeated), (2, 0) | (2, 1) => .Some(.Good { index: b[1] }), _ => .None }
+}
+
+/// Whether this can be the answer of the session that the helper chose for its `id`. The session process belongs to an
+/// account and may lie, so the helper asks this before it does anything with a verdict.
+pub fn Verdict.is_about(v: Verdict, ask: ResumeAsk, id: [u8; 16]) -> bool {
+    match v { .Good { index } => if ask.id(index) is .Some(x) { std.bytes.eq(x, id) } else { false }, _ => true }
 }
 
 /// What the helper makes of a good verdict: section 8.3, "Checks that decline".

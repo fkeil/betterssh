@@ -237,7 +237,8 @@ priv fn Front.on_ask(mut f: Front, p: Pipes, from: i32) -> bool needs { smoke.ne
     if !known || !smoke.net.send(p.help.b, ask.pack()) { return false }
     let said = smoke.net.receive(p.help.b, .Verdict)
     defer said.close()
-    if !(native.Verdict.unpack(said.content() ?? "") is .Some(.Good { .. })) { return false }
+    let .Some(v) = native.Verdict.unpack(said.content() ?? "") else { return false }
+    if !(v is .Good { .. }) || !v.is_about(ask, f.table) { return false }
     f.asked = true
     f.resuming = f.n == 2
     f.declined = !f.resuming

@@ -225,6 +225,7 @@ pub fn World.on_resume(mut w: World, i: u64) needs { crypto.Sys } fails { crypto
 
     let said = carried(.Verdict, w.sessions[0].resumption.check(ask)?.pack())
     defer said.close()
+    if w.sessions[0].resumption.id() is .Some(id) { if native.Verdict.unpack(said.content() ?? "") is .Some(v) { assert v.is_about(ask, id) } }
     let index: Option<u8> = match native.Verdict.unpack(said.content() ?? "") {
         .Some(.Good { index }) => .Some(index),
         .Some(.Repeated) => { w.refuse_resume(i, .Busy, ask.group()); return }

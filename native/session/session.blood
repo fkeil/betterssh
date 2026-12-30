@@ -280,10 +280,17 @@ pub fn ServerSession.reply(mut s: ServerSession, now: u64, m: native.SessionMsg)
         _ => false,
     }
     if !fits || m.sender() != .Server { return false }
+    // SessionOpened comes first (section 8.8.1).
+    if s.owes_opened { s.flush(now) }
+    if s.owes_opened || !s.is_live() { return false }
     match try s.link.put_session(now, m) {
         .Ok(sent) => {
-            // An attach that failed, or an enrolment that is complete.
-            if sent && (s.stage == .Attaching || (s.stage == .EnrolOnly && m is .MfaCodes { status: 0, .. })) { s.stage = .Select }
+            // An attach that failed, or an enrolment that is complete: it counts for an attach from now on, too.
+            if sent && s.stage == .EnrolOnly && m is .MfaCodes { status: 0, .. } {
+                s.stage = .Select
+                s.grant.flags = s.grant.flags & (0xFF ^ native.LOGIN_ENROL_ONLY)
+            }
+            if sent && s.stage == .Attaching { s.stage = .Select }
             sent
         }
         .Err(e) => { s.end(now, e.code()); false }
@@ -307,9 +314,10 @@ priv fn ServerSession.flush(mut s: ServerSession, now: u64) needs { crypto.Sys }
     if done is .Err(e) { s.end(now, e.code()) }
 }
 priv fn ServerSession.flush_inner(mut s: ServerSession, now: u64) needs { crypto.Sys } fails { native.Fault } {
-    s.stream.put_owed(mut s.link, now, mut s.pulse)?
     if s.owes_opened { s.owes_opened = !s.link.put_session(now, .Opened { handle: s.handle })? }
-    if s.owes_opened || s.stage != .Open { return }
+    if s.owes_opened { return }
+    s.stream.put_owed(mut s.link, now, mut s.pulse)?
+    if s.stage != .Open { return }
     s.stream.put_ack(mut s.link, now)?
     while s.stream.send_one(mut s.link, now, mut s.pulse, native.MAX_FRAME)? {}
 }

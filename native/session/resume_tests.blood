@@ -311,9 +311,18 @@ test "only the ask that was just checked and found good can be accepted, and onl
             assert (try w.sessions[0].resumption.accept(ask, mut out)) is .Err(.Refused)
         }
         let .Some(last) = native.ResumeAsk.new(banner, hellos[3], 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
-        // A later check that is not good takes the word back.
+        // Later asks that are not good, which anybody can send, do not take the word back.
         assert w.sessions[0].resumption.check(first)? == .Repeated
-        assert (try w.sessions[0].resumption.accept(last, mut out)) is .Err(.Refused)
+        let forged = hellos[3].clone()
+        forged[forged.len() - 1] = forged[forged.len() - 1] ^ 1
+        let .Some(bad) = native.ResumeAsk.new(banner, forged, 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
+        assert w.sessions[0].resumption.check(bad)? == .Unknown
+        assert (try w.sessions[0].resumption.accept(last, mut out)) is .Ok(_)
+        // What the helper makes of an index: only that of the identity it looked for.
+        let .Some(id) = w.sessions[0].resumption.id() else { assert false; return }
+        let good = native.Verdict.Good { index: 0 }
+        assert good.is_about(last, id) && !good.is_about(last, [0u8; 16]) && !native.Verdict.Good { index: 1 }.is_about(last, id)
+        assert native.Verdict.Unknown.is_about(last, [0u8; 16])
         // A decline as well, and the end of the credentials.
         for how in 0..3u32 {
             let n = w.redial()?
@@ -323,7 +332,8 @@ test "only the ask that was just checked and found good can be accepted, and onl
             let .Some(ask) = native.ResumeAsk.new(banner, hello, 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
             assert w.sessions[0].resumption.check(ask)? == .Good { index: 0 }
             match how {
-                0 => assert w.sessions[0].resumption.accept(ask, mut out)?.aborted is .None,
+                // The handshake of `last` makes way.
+                0 => assert w.sessions[0].resumption.accept(ask, mut out)?.aborted is .Some(_),
                 _ => { let _ = w.sessions[0].resumption.decline(how == 2) }
             }
             assert (try w.sessions[0].resumption.accept(ask, mut out)) is .Err(.Refused)

@@ -1227,3 +1227,14 @@ test "client: the secrets of a handshake end with the client" {
         }
     }
 }
+
+test "client: after the end not another word, also not new keys" {
+    provide { crypto.Sys } {
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        d.c.leave(0, .Normal)
+        let words = d.c.output(1).len()
+        d.c.rekey(0, true)
+        assert words > 0 && d.c.output(1).len() == words
+    }
+}

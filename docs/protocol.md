@@ -1143,6 +1143,10 @@ Consequences:
   itself. The helper therefore refuses a new id that its table already has. The resume then fails like
   any dead handshake: the connection is closed without a frame, and the session keeps its old pair and
   its old connection. The client still holds the old pair (§8.5) and tries again.
+  The same holds for the first id of a new session and for the id after an attach: an entry of the table is never
+  replaced by another session's. A **new** session whose id is taken ends.
+- **A verdict names an identity.** The helper compares it with the one it looked the session up by, and closes the
+  connection if it is another: a session process that lies could otherwise have the checks of §8.3 made for the wrong one.
 - The net process never reads from the socket past the frame it needs, so everything after
   `ClientFinished` is left for the session process.
 - Between the helper's update of its id table and the switch of the stream nothing else is handled for

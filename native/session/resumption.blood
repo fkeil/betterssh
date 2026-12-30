@@ -46,7 +46,7 @@ pub linear struct Resumption {
     priv pair: Option<native.Pair>,
     /// The highest attempt accepted for `pair`.
     priv highest: u32,
-    /// The [[native.ResumeAsk.digest]] of the ask that `check` called good and nobody has accepted yet.
+    /// The [[native.ResumeAsk.digest]] of the ask that `check` called good last and nobody has accepted yet.
     priv good: Option<[u8; 32]>,
     /// One at most (section 8.3).
     priv pending: Option<Pending>,
@@ -94,9 +94,9 @@ pub fn Resumption.wipe(mut r: Resumption) -> Option<Ticket> needs { crypto.Sys }
     abort(mut r)
 }
 
-/// Row "ClientHello": the binder in constant time, then the attempt, which is recorded.
+/// Row "ClientHello": the binder in constant time, then the attempt, which is recorded. Anybody can send an ask that is
+/// not good, also while the helper still thinks about a good one, so that changes nothing.
 pub fn Resumption.check(mut r: Resumption, ask: native.ResumeAsk) -> native.Verdict needs { crypto.Sys } fails { crypto.Error } {
-    r.good = .None
     let found: Option<u8> = .None
     if r.pair is .Some(p) {
         for i in 0..ask.count() {
@@ -128,7 +128,7 @@ pub struct Accepted {
 }
 
 /// Row "Key exchange", after [[Resumption.check]] was good and nothing declined. Writes the server's key share.
-/// Fails for any other ask than the one checked last, a second time, and if the session moved on since. Then
+/// Fails for any other ask than the last good one, a second time, and if the session moved on since. Then
 /// close the connection without a frame, so that the client tries again: a decline would tell it that its
 /// session is lost.
 pub fn Resumption.accept(mut r: Resumption, ask: native.ResumeAsk, mut share: [u8]) -> Accepted needs { crypto.Sys } fails { crypto.Error } {

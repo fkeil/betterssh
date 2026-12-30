@@ -305,6 +305,25 @@ priv fn Hand.drain(mut h: Hand, now: u64) -> Vec<(native.Kind, Vec<u8>)> needs {
     }
 }
 
+test "server: nothing comes before SessionOpened" {
+    provide { crypto.Sys } {
+        let h = at(.Select)?
+        defer h.close()
+        // All in one read: the channel, a ping and a question.
+        h.l.put(0, .KeepAlive, 0, ping_with(3))?
+        h.l.put(0, .Data, 0, std.bytes.of_str(OPEN))?
+        h.l.put(0, .KeepAlive, 0, ping_with(4))?
+        assert h.send(0, .Session, 0, "\x01")? == .Some(.Created)
+        assert h.s.next(0) == .Some(.Channel) && h.s.next(0) == .Some(.Session)
+        let said = false
+        for m in session_messages() { if m is .ListReply { .. } { said = h.s.reply(0, m) } }
+        assert said
+        let all = h.drain(0)?
+        assert all.len() == 3 && all[0].0 == .Session && all[0].1[0] == 7
+        assert all[1].0 == .KeepAlive && all[2].0 == .Session && all[2].1[0] == 2
+    }
+}
+
 test "server: a client that reads nothing and asks without end: what is owed waits, and the newest answer goes out" {
     provide { crypto.Sys } {
         for state in [In.EnrolOnly, .Select, .Open] {
