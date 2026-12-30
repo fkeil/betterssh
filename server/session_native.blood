@@ -120,8 +120,8 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     if x.ready[3] != 0 { x.on_guest(mut c, mut h) }
     if x.ready[2] != 0 { if !x.on_net(mut c, mut h) { h.drop_coming() } }
     let good = x.ready[1] == 0 || x.on_helper(mut c, mut h)
-    for _ in 0u64..h.later.len() {
-        let .Ok((m, fds)) = try h.later.remove(0) else { break }
+    let later = std.mem.replace(mut h.later, [])
+    for (m, fds) in move later {
         if good { good = x.on_message(mut c, mut h, m, fds) } else { server.os.close_all(fds) }
         wipe(move m)
     }

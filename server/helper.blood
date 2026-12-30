@@ -301,6 +301,8 @@ fn Helper.step(mut h: Helper, i: u64, by: Woken) -> bool needs { server.os.Os, c
         return true
     }
     if by.other {
+        // This process does not listen at any other time, see [[helper_main]]. Whoever is heard all the same is not what it was.
+        if h.links[i].step != .Request && h.links[i].step != .Answers { return false }
         match move hear(h.links[i].net, mut none) {
             .Msg(m) => { let goes_on = h.request(i, m, now); wipe(move m); return goes_on }
             .Nothing => {}
@@ -437,6 +439,7 @@ fn Helper.ask_checker(mut h: Helper, i: u64, step: Step, move what: Vec<u8>, now
 }
 /// A process that works for this connection, with a channel to it and `more` descriptors.
 fn Helper.start(mut h: Helper, i: u64, role: str, more: [i32], until: u64) -> bool needs { server.os.Os } {
+    if h.links[i].child >= 0 { return false }
     let .Some((mine, its)) = server.os.pair() else { return false }
     let fds: Vec<i32> = [its]
     for fd in more { fds.push(fd) }

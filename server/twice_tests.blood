@@ -1,0 +1,114 @@
+/// Everything that a session or a net process can say to the helper, in every state, three times. Whatever comes of it, each
+/// descriptor and each process that the helper has begun is still its own to end.
+namespace server
+
+/// The numbers that the next two descriptors get. A lost one of those since then would have one of them.
+priv fn next_numbers() -> (i32, i32) needs { server.os.Os } {
+    let .Some(p) = server.os.pair() else { return (-1, -1) }
+    server.os.close_all([p.0, p.1])
+    p
+}
+fn Helper.end_all(mut h: Helper, fds: [i32]) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    for k in 0u64..h.lives.len() { h.bury(k) }
+    for i in 0u64..h.links.len() { h.drop(i) }
+    server.os.close_all(fds)
+}
+priv fn allowed() -> Option<server.rules.Msg> { .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }) }
+
+/// Somebody is at work for the connection. What a test starts ends at once, which nobody has noticed yet.
+fn Helper.works(mut h: Helper, i: u64, at: Step) needs { server.os.Os } {
+    assert h.start(i, "=check", [], server.os.Os.ms() + 60000)
+    h.links[i].step = at
+}
+
+@derive(Copy, Eq)
+priv enum State { New, Named, Listed, Asked, Lines, Coming, Checking, Visited, Answered, Attaching, Waiting, Factor }
+
+/// The first session in that state. The ends that belong to others.
+fn Helper.bring(mut h: Helper, to: State) -> Vec<i32> needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if to == .New || to == .Named || to == .Attaching || to == .Waiting || to == .Factor {
+        let a = h.begin()
+        if to == .New { return [a] }
+        if to == .Factor { assert h.say(0, a, factor(.Status, "")) && h.lives[0].child >= 0; return [a] }
+        assert h.say(0, a, about(1, 0))
+        if to == .Named { return [a] }
+        let b = h.settle(2)
+        assert h.say(0, a, .Attach { handle: name(2), force: true }) && h.lives[0].child >= 0
+        if to == .Waiting { assert h.finds(0, allowed()) && h.lives[1].visit is .Some(_) }
+        return [a, b]
+    }
+    let a = h.settle(1)
+    if to == .Listed { return [a] }
+    if to == .Visited || to == .Answered {
+        let b = h.begin()
+        assert h.wants(1, b, name(1), true) && h.lives[0].visit is .Some(_)
+        if to == .Answered { assert h.say(0, a, .Welcome { reason: 0 }) }
+        return [a, b]
+    }
+    let (one, two) = (h.connect(1), h.connect(2))
+    assert h.asks(0, one, ask_for(1)) && h.links[0].step == .Asked
+    if to == .Lines { h.works(0, .Lines) } else if to != .Asked { assert h.say(0, a, step(native.Verdict.Good { index: 0 }.pack())) }
+    assert h.asks(1, two, ask_for(1))
+    if to == .Checking { assert h.say(0, a, new_id(9)) && h.lives[0].child >= 0 }
+    [a, one, two]
+}
+
+test "a session that says anything again and again, at any time, costs the helper nothing" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let all: Vec<server.rules.Msg> = [
+            new_id(1), new_id(5), step(native.Verdict.Unknown.pack()), step(native.Verdict.Repeated.pack()), step(native.Verdict.Good { index: 0 }.pack()), step(native.Recheck.Allowed.pack()),
+            about(1, 0), about(1, 1), about(2, 1), server.rules.Msg.List { serial: 1 }, server.rules.Msg.Attach { handle: name(2), force: true }, server.rules.Msg.Attach { handle: name(1), force: false },
+            server.rules.Msg.Welcome { reason: 0 }, server.rules.Msg.Welcome { reason: 1 }, server.rules.Msg.NoVisit, factor(.Status, ""), factor(.Start, ""), factor(.Confirm, "123456"), factor(.Remove, "123456"),
+            server.rules.Msg.Alone { left: true }, server.rules.Msg.Alone { left: false }, server.rules.Msg.KeyNews { blob: b"key", added: true }, server.rules.Msg.GiveWay, server.rules.Msg.Left,
+        ]
+        for to in [State.New, .Named, .Listed, .Asked, .Lines, .Coming, .Checking, .Visited, .Answered, .Attaching, .Waiting, .Factor] {
+            for n in 0u64..all.len() {
+                let before = next_numbers()
+                let h = empty_helper()?
+                let fds = h.bring(to)
+                for _ in 0..3 {
+                    let (child, pid) = (h.lives[0].child, h.lives[0].pid)
+                    if !h.say(0, fds[0], all[n]) { h.bury(0); break }
+                    // What works for it goes on, or has ended with an answer. Nothing takes its place.
+                    assert child < 0 || h.lives[0].child < 0 || (h.lives[0].child == child && h.lives[0].pid == pid)
+                }
+                h.end_all(fds)
+                assert next_numbers() == before
+            }
+        }
+    }
+}
+
+test "a net process that says anything again and again, at any time, costs the helper nothing" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let all: Vec<server.rules.Msg> = [server.rules.Msg.Key { user: "ann", alg: "ssh-ed25519", blob: b"key", message: [], signature: [] }, server.rules.Msg.Password { user: "ann", password: b"x" }, server.rules.Msg.Dialog { user: "ann" }, server.rules.Msg.Answers { all: [b"x"] }, ask_for(1), ask_for(9), server.rules.Msg.Left, server.rules.Msg.GiveWay, server.rules.Msg.MoreTime]
+        for to in [Step.Request, .Answers, .Answering, .Key, .Door, .Policy, .Login, .Turn, .Asked, .Lines] {
+            for n in 0u64..all.len() {
+                let before = next_numbers()
+                let h = empty_helper()?
+                h.s.settings.password_login = .Always
+                let fds: Vec<i32> = [h.connect(1)]
+                match to {
+                    .Key | .Door | .Policy | .Login => h.works(0, to),
+                    .Answers => { assert h.asks(0, fds[0], .Dialog { user: "ann" }) }
+                    .Answering => h.refuse(0, "", "", server.os.Os.ms()),
+                    .Turn | .Asked | .Lines => {
+                        fds.push(h.settle(1))
+                        if to == .Turn { fds.push(h.connect(2)); assert h.asks(1, fds[2], ask_for(1)) }
+                        assert h.asks(0, fds[0], ask_for(1))
+                        if to == .Lines { h.works(0, .Lines) }
+                    }
+                    .Request => {}
+                }
+                assert h.links[0].step == to
+                for _ in 0..3 {
+                    let (child, pid) = (h.links[0].child, h.links[0].pid)
+                    if !h.asks(0, fds[0], all[n]) { h.drop(0); break }
+                    assert child < 0 || h.links[0].child < 0 || (h.links[0].child == child && h.links[0].pid == pid)
+                }
+                h.end_all(fds)
+                assert next_numbers() == before
+            }
+        }
+    }
+}

@@ -343,6 +343,13 @@ def dialogs():
     r.stop()
 
 
+def lies():
+    r = liar.Roles("/usr/sbin/bssh-server", QUIET, base="/srv")
+    give_key("anna", r.x.key)
+    liar.lying_session(r, "anna")
+    r.stop()
+
+
 def other_settings():
     dialogs()
     write("/tmp/conf", "HomeDirectory /tmp\n")
@@ -863,4 +870,6 @@ def main():
         codes.clock(sys.modules[__name__])
     if not parts or "other" in parts:
         other_settings()
+    if not parts or "lies" in parts:
+        lies()
     finish("the server as root")
