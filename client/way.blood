@@ -73,6 +73,7 @@ fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index
 /// The next thing the last server did. `.None`: nothing more until [[Way.wait]] says so. When a connection before the last one ends,
 /// what the last one got until then still comes first.
 fn Way.next(mut w: Way) -> Option<Event> needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    if w.expires_at() is .Some(t) { if now() >= t { fail w.hops[w.last()].engine.native[0].expired(w.hops[w.last()].name) } }
     while true {
         w.read_sockets()
         for i in 0..w.hops.len_linear() {
@@ -123,6 +124,13 @@ fn Way.lose(mut w: Way, i: u64, why: bssh.plan.Wrong) fails { bssh.plan.Wrong } 
     if i == w.last() { fail bssh.plan.Wrong { text: why.text.clone(), passing: why.passing } }
     w.hops[i].over = .Some(bssh.plan.Wrong { text: why.text.clone(), passing: why.passing })
     for k in 0..w.hops[i + 1].lines.len() { w.hops[i + 1].lines[k].ended = true; w.hops[i + 1].lines[k].ch = .None }
+}
+/// When the last server has given up its session, although a server before it, which does not answer, would wait longer. The engine cannot know: its
+/// timers stand still meanwhile.
+fn Way.expires_at(w: Way) -> Option<u64> needs { bssh.os.Os } {
+    if w.hops.len_linear() < 2 || !w.hops[w.last()].engine.survives() { return .None }
+    let since = w.silent_since()?
+    .Some(since + w.hops[w.last()].engine.keeps().to_u64() * 1000)
 }
 /// While a connection does not answer, nothing can be said about those inside it (protocol.md 7.3).
 fn Way.pause_inner(mut w: Way) needs { bssh.os.Os, crypto.Sys } {
@@ -412,7 +420,7 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
     // Whatever went out may have made room for something else.
     let at_once = w.flush()? || ms == .Some(0)
     let nothing = w.hops.len_linear() == 0
-    let end: Option<u64> = match ms { .Some(m) => .Some(now() + m), .None => .None }
+    let end = sooner(match ms { .Some(m) => .Some(now() + m), .None => .None }, w.expires_at())
     let all = fds.to_vec()
     let ready = events.clone()
     for i in 0..w.hops.len_linear() {

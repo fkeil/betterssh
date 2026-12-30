@@ -1012,6 +1012,25 @@ def jump_hosts_for_long():
 
 
 @case
+def jump_hosts_that_never_come_back():
+    """The time for coming back is that of the server at the end, however long the jump host would wait. An ordinary one cannot wait at all."""
+
+    def go(outer, inner):
+        p, a, b = through(outer, inner)
+        for net in (a, b):
+            net.cut(closed=True)
+        begun = time.time()
+        out, err, code = finish(p, 12)
+        return outer == plain, code, 2.5 < time.time() - begun < 9, err
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        got = list(pool.map(go, (server("resume=3600"), server("resume=3"), plain), [server("resume=3")] * 3))
+    for ordinary, code, in_time, err in got:
+        equal((code, in_time), (255, True), got)
+        has(err, "its server has ended it" if "Connection closed by" in err else "was lost for so long that the server has ended the session")
+
+
+@case
 def a_jump_host_again():
     """The login to an ordinary jump host in the middle of a session: the person sees why, can type, give up, and is asked if it must be."""
     a, b = Net(plain), Net(good)

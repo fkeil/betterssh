@@ -126,7 +126,8 @@ fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.pla
     let more = if said.len() > 0 { ": $said" } else { "" }
     match why {
         // The engine means anything that was sent.
-        .Lost { maybe_started: true } | .SessionGone | .Expired if c.asked => fail wrong(nobody_knows(name)),
+        .Expired => fail c.expired(name),
+        .Lost { maybe_started: true } | .SessionGone if c.asked => fail wrong(nobody_knows(name)),
         .Lost { maybe_started: true } => fail passing("Connection to $name was lost, and this server does not keep a session without one"),
         .Closed { code } => fail closed(code, name, more),
         .Hint { code } => fail passing("$name refused the connection: ${bssh.plan.reason_of(code)}. This answer could be anybody's, as it came before the connection was secure"),
@@ -139,9 +140,11 @@ fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.pla
         }
         .HostRefused => fail wrong("Host key verification failed."),
         .SessionGone => .SessionLost { maybe_started: false, untouched: false },
-        .Expired => fail wrong("Connection to $name was lost for so long that the server has ended the session"),
         .HostUnknown => .HostProven,
     }
+}
+fn Native.expired(c: Native, name: str) -> bssh.plan.Wrong {
+    wrong(if c.asked { nobody_knows(name) } else { "Connection to $name was lost for so long that the server has ended the session" })
 }
 fn nobody_knows(name: str) -> str { "Connection to $name was lost, and nobody can tell whether the command was started there. Look before you repeat it" }
 priv fn closed(code: native.Code, name: str, more: str) -> bssh.plan.Wrong {

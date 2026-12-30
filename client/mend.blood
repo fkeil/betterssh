@@ -138,7 +138,8 @@ priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
                 if now() >= until { fail wrong("${e.text}\nThe session was out of reach for so long that its server has ended it") }
             }
         }
-        w.mending.at = now() + w.mending.wait
+        // The last try is at the end of the time.
+        w.mending.at = std.num.min(now() + w.mending.wait, std.num.max(until, now()))
         w.mending.wait = std.num.min(2 * w.mending.wait, LONGEST_WAIT)
     }
 }
