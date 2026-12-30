@@ -1,0 +1,327 @@
+/// Decides who gets in, and keeps all counters and delays (auth.md A4.1, A5). It runs as root for as long as the server does, so
+/// it does nothing itself that could take long or that a stranger can influence much: checkers and login processes do. Its
+/// descriptors: the listener, the settings.
+namespace server
+
+priv const GUESSES_AT_ONCE: u64 = 8
+/// Any requests on one connection, also those that only ask whether a key would do.
+priv const REQUESTS: u32 = 64
+/// How long a checker may take; it reads files that may be on a network.
+priv const CHECK_MS: u64 = 10000
+
+/// What the helper waits for.
+@derive(Copy, Eq)
+priv enum Step { Request, Answers, Key, Door, Login, Answering }
+
+/// A connection without a login yet.
+priv struct Link {
+    id: u32
+    address: str
+    port: u32
+    source: str
+    /// The connection itself, the net process, and the net process's way to the signer. All three go on to the session.
+    client: i32
+    net: i32
+    signer: i32
+    until: u64
+    step: Step = .Request
+    /// The checker or login process at work, and the channel to it.
+    pid: i32 = 0
+    child: i32 = -1
+    child_until: u64 = 0
+    /// The present request.
+    user: str = ""
+    began: u64 = 0
+    method: str = ""
+    blob: Vec<u8> = []
+    signed: bool = false
+    dialog: bool = false
+    password: Vec<u8> = []
+    waive_touch: bool = false
+    need_verified: bool = false
+    /// Such an account exists, so its name may be in the log (A5.4).
+    known: bool = false
+    /// The answer to it, and when it may go out.
+    reply: server.rules.Msg = .Ready
+    reply_at: u64 = 0
+    requests: u32 = 0
+    failures: u32 = 0
+    passwords: u32 = 0
+}
+
+priv struct Helper { s: Shared, shared: i32, listener: i32, links: Vec<Link>, guesses: server.rules.Guesses }
+
+priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let .Some(s) = read_shared(FIRST + 1) else { return 1 }
+    server.os.Os.raise_files()
+    let _ = crypto.harden()
+    let .Some(key) = random_key() else { return 1 }
+    let h = Helper { s, shared: FIRST + 1, listener: FIRST, links: [], guesses: server.rules.Guesses.new(key) }
+    let fds: Vec<i32> = []
+    let ready: Vec<i32> = []
+    let tidied = server.os.Os.ms()
+    loop {
+        let now = server.os.Os.ms()
+        if now > tidied + 3600000 { h.guesses.tidy(now); tidied = now }
+        fds.clear()
+        ready.clear()
+        fds.push(h.listener)
+        ready.push(1)
+        let next = now + 3600000
+        for l in h.links {
+            fds.push(l.net)
+            // While somebody else talks to the net process, or has not decided yet, this process does not listen to it.
+            ready.push(if l.step == .Request || l.step == .Answers { 1 } else { 0 })
+            fds.push(l.child)
+            ready.push(1)
+            next = std.num.min(next, l.until)
+            if l.step == .Answering { next = std.num.min(next, l.reply_at) }
+            if l.child >= 0 { next = std.num.min(next, l.child_until) }
+        }
+        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
+        let how: i32 = 0
+        while server.os.Os.reap(-1, mut how) > 0 {}
+        // Newest first, so that a link that goes does not move those still to come.
+        for k in 0u64..h.links.len() {
+            let i = h.links.len() - 1 - k
+            if !h.step(i, ready[2 * i + 1] != 0, ready[2 * i + 2] != 0) { h.drop(i) }
+        }
+        h.links.retain { l => l.id != 0 }
+        if ready[0] != 0 { if !h.welcome() { return 0 } }
+    }
+}
+priv fn random_key() -> Option<std.crypto.SipKey> needs { crypto.Sys } {
+    let b: [u8; 16] = [0u8; 16]
+    if (try crypto.random(mut b)) is .Err(_) { return .None }
+    .Some(std.crypto.SipKey.from_bytes(b))
+}
+
+/// A new connection. False if the listener is gone: sessions go on without this process, logins do not.
+priv fn Helper.welcome(mut h: Helper) -> bool needs { server.os.Os, crypto.Sys } {
+    let fds: [i32; 3] = [-1; 3]
+    match move hear(h.listener, mut fds) {
+        .Msg(.Client { id, address, port }) => {
+            if fds[2] < 0 || id == 0 { return false }
+            let source = match try std.sys.IpAddr.parse(address) { .Ok(ip) => server.rules.source_of(ip), .Err(_) => return false }
+            h.links.push(Link { id, address, port, source, client: fds[0], net: fds[1], signer: fds[2], until: server.os.Os.ms() + h.s.settings.login_ms })
+            true
+        }
+        .Nothing => true,
+        _ => false,
+    }
+}
+
+/// The connection has not logged in and never will. Closing its socket here is enough, whatever the net process does.
+priv fn Helper.drop(mut h: Helper, i: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let l = h.links[i]
+    let how: server.rules.How = if server.os.Os.ms() >= l.until { .TooLate } else if l.failures > 0 { .Failed } else { .NoTry }
+    if how == .TooLate { log("Timeout before authentication for ${l.address} port ${l.port}") }
+    if l.pid > 0 { server.os.Os.kill(l.pid, KILL) }
+    server.os.Os.shut(l.client, 1)
+    let _ = tell(h.listener, .Ended { id: l.id, how })
+    h.links[i].let_go()
+}
+priv fn Link.let_go(mut l: Link) needs { server.os.Os, crypto.Sys } {
+    server.os.close_all([l.client, l.net, l.signer, l.child])
+    crypto.cleanse(mut l.password)
+    l.id = 0
+}
+
+/// Whatever is due on one connection. False if it has to go.
+priv fn Helper.step(mut h: Helper, i: u64, from_net: bool, from_child: bool) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let now = server.os.Os.ms()
+    let none: [i32; 0] = []
+    if now >= h.links[i].until { return false }
+    if h.links[i].step == .Answering && now >= h.links[i].reply_at {
+        if !tell(h.links[i].net, h.links[i].reply) { return false }
+        h.links[i].step = .Request
+        return true
+    }
+    if from_net {
+        match move hear(h.links[i].net, mut none) {
+            .Msg(m) => return h.request(i, move m, now),
+            .Nothing => {}
+            .Gone => return false,
+        }
+    }
+    if h.links[i].child < 0 { return true }
+    if from_child {
+        match move hear(h.links[i].child, mut none) {
+            .Msg(m) => { h.links[i].dismiss(); return h.verdict(i, m, now) }
+            .Nothing => {}
+            .Gone => { h.links[i].dismiss(); h.refuse(i, "", "the process that checks it ended", now) }
+        }
+    } else if now >= h.links[i].child_until {
+        server.os.Os.kill(h.links[i].pid, KILL)
+        h.links[i].dismiss()
+        h.refuse(i, "", "the check took too long", now)
+    }
+    true
+}
+/// The child has said what it had to say.
+priv fn Link.dismiss(mut l: Link) needs { server.os.Os } {
+    server.os.Os.close(l.child)
+    l.child = -1
+    l.pid = 0
+}
+
+/// From the net process, which may be in the hands of the client: only what fits the moment, and not too often.
+priv fn Helper.request(mut h: Helper, i: u64, move m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    // The engine ends such a connection itself.
+    if h.links[i].failures >= h.s.settings.attempts { return false }
+    let asked = h.links[i].step == .Answers
+    h.links[i].began = now
+    match move m {
+        .Key { user, alg, blob, message, signature } if !asked => {
+            h.links[i].requests += 1
+            if h.links[i].requests > REQUESTS { return false }
+            h.links[i].user = user.clone()
+            h.links[i].method = "publickey"
+            h.links[i].blob = blob.clone()
+            h.links[i].signed = signature.len() > 0 || message.len() > 0
+            let what = server.rules.Msg.Key { user, alg, blob, message, signature }.pack()
+            h.ask_checker(i, .Key, what, now)
+        }
+        .Password { user, password } if !asked => h.try_password(i, user, move password, false, now),
+        .Dialog { user } if !asked => {
+            if !h.count_password(i) { return false }
+            h.links[i].user = user
+            h.links[i].step = .Answers
+            // The same first question for every name (A5.3), before anybody looks whether there is such an account.
+            tell(h.links[i].net, .Ask { name: "", instruction: "", questions: [server.rules.Question { text: b"Password: ", echo: false }] })
+        }
+        .Answers { all } if asked => {
+            if all.len() != 1 { return false }
+            let list = move all
+            let password = std.mem.replace(mut list[0], [])
+            let user = h.links[i].user.clone()
+            h.links[i].passwords -= 1
+            h.links[i].requests -= 1
+            h.try_password(i, user, move password, true, now)
+        }
+        _ => false,
+    }
+}
+priv fn Helper.count_password(mut h: Helper, i: u64) -> bool {
+    h.links[i].requests += 1
+    h.links[i].passwords += 1
+    h.s.settings.password_login != .Never && h.links[i].passwords <= 3 && h.links[i].requests <= REQUESTS
+}
+priv fn Helper.try_password(mut h: Helper, i: u64, user: str, move password: Vec<u8>, dialog: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if !h.count_password(i) { crypto.cleanse(mut password); return false }
+    h.links[i].user = user.clone()
+    h.links[i].method = if dialog { "keyboard-interactive/pam" } else { "password" }
+    h.links[i].dialog = dialog
+    h.links[i].known = false
+    crypto.cleanse(mut h.links[i].password)
+    h.links[i].password = move password
+    let busy = h.links.count { l => l.step == .Door || (l.step == .Login && l.method != "publickey") }
+    let source = h.links[i].source.clone()
+    if h.links[i].password.len() == 0 { h.refuse(i, "", "an empty password", now); return true }
+    if busy >= GUESSES_AT_ONCE || !h.guesses.may_try(user, source, now) {
+        // Not checked, so not counted as a failure either: a flood would shut out everybody behind that address for longer.
+        h.links[i].failures += 1
+        log("${h.links[i].method} from ${h.links[i].address} port ${h.links[i].port} not checked: too many tries")
+        h.answer_no(i, "", now)
+        return true
+    }
+    h.ask_checker(i, .Door, server.rules.Msg.Password { user: user.clone(), password: [] }.pack(), now)
+}
+priv fn Helper.ask_checker(mut h: Helper, i: u64, step: Step, move what: Vec<u8>, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    if !h.start(i, "=check", [], now + CHECK_MS) { return false }
+    h.links[i].step = step
+    tell(h.links[i].child, .Request { address: h.links[i].address.clone(), what })
+}
+/// A process that works for this connection, with a channel to it and `more` descriptors.
+priv fn Helper.start(mut h: Helper, i: u64, role: str, more: [i32], until: u64) -> bool needs { server.os.Os } {
+    let .Some((mine, its)) = server.os.pair() else { return false }
+    let fds: Vec<i32> = [its]
+    for fd in more { fds.push(fd) }
+    fds.push(h.shared)
+    let pid = server.os.Os.spawn(role, fds)
+    server.os.Os.close(its)
+    if pid < 0 { server.os.Os.close(mine); return false }
+    h.links[i].pid = pid
+    h.links[i].child = mine
+    h.links[i].child_until = until
+    true
+}
+
+/// From a checker or a login process.
+priv fn Helper.verdict(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let step = h.links[i].step
+    match m {
+        .Allowed { line, waive_touch, need_verified } if step == .Key || step == .Door => {
+            h.links[i].known = true
+            h.links[i].waive_touch = waive_touch
+            h.links[i].need_verified = need_verified
+            if step == .Key && !h.links[i].signed { return h.answer(i, .Yes { waive_touch, need_verified }, now, now) }
+            let l = h.links[i]
+            if !h.start(i, "=login", [l.client, l.net, l.signer], h.links[i].until) { return false }
+            h.links[i].step = .Login
+            let order: server.rules.Msg = .Login {
+                user: h.links[i].user.clone(), address: h.links[i].address.clone(), line: line.clone(), blob: if step == .Key { h.links[i].blob.clone() } else { [] },
+                password: std.mem.replace(mut h.links[i].password, []), dialog: h.links[i].dialog && step == .Door, until: (h.links[i].until - now).to_u32(),
+            }
+            let sent = tell(h.links[i].child, order)
+            wipe(move order)
+            sent
+        }
+        .Denied { why, known } if step == .Key || step == .Door => { h.links[i].known = known; h.refuse(i, "", why, now); true }
+        .Ready if step == .Login => { h.let_in(i, now); true }
+        .Refused { text, why } if step == .Login => { h.refuse(i, text, why, now); true }
+        _ => false,
+    }
+}
+/// The login process has everything ready, and holds the connection. This process is through with it.
+priv fn Helper.let_in(mut h: Helper, i: u64, now: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let l = h.links[i]
+    let what = if l.blob.len() > 0 && l.method == "publickey" { ": ${describe(l.blob)}" } else { "" }
+    log("Accepted ${l.method} for ${l.user} from ${l.address} port ${l.port} ssh2$what")
+    let user = l.user.clone()
+    let source = l.source.clone()
+    h.guesses.logged_in(user, source, now)
+    let _ = tell(h.links[i].net, .Yes { waive_touch: h.links[i].waive_touch, need_verified: h.links[i].need_verified })
+    let _ = tell(h.listener, .Ended { id: h.links[i].id, how: .LoggedIn })
+    h.links[i].let_go()
+}
+priv fn describe(blob: [u8]) -> str needs { crypto.Sys } {
+    let .Ok(k) = try keys.UserKey.from_blob(blob) else { return "" }
+    let f: Option<str> = try k.fingerprint()
+    "${k.type_name()} ${f ?? ""}"
+}
+
+/// No. `text` is for the client, and only for one who has proven who he is; `why` is for the log.
+priv fn Helper.refuse(mut h: Helper, i: u64, text: str, why: str, now: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let l = h.links[i]
+    // A question about a key that is not listed is no news: clients try all they have.
+    if l.method != "publickey" || l.signed || why.len() > 0 {
+        let who = if l.known { l.user.clone() } else { "unknown user" }
+        log("Failed ${l.method} for $who from ${l.address} port ${l.port} ssh2${if why.len() > 0 && l.known { ": $why" } else { "" }}")
+    }
+    let source = l.source.clone()
+    if h.links[i].method != "publickey" { h.guesses.failed(source, now) }
+    h.links[i].failures += 1
+    h.answer_no(i, text, now)
+}
+/// A no to a password takes at least 2 s and a random part of another half (A5.1). One to a key comes at a multiple of 15 ms, so
+/// that the time says little about how far the check went.
+priv fn Helper.answer_no(mut h: Helper, i: u64, text: str, now: u64) needs { server.os.Os, crypto.Sys } {
+    let began = h.links[i].began
+    let at = if h.links[i].method == "publickey" { began + ((now - began) / 15 + 1) * 15 } else { began + 2000 + dice(500).to_u64() }
+    let _ = h.answer(i, .No { text: text.clone() }, std.num.max(at, now), now)
+}
+priv fn Helper.answer(mut h: Helper, i: u64, move m: server.rules.Msg, at: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    crypto.cleanse(mut h.links[i].password)
+    if at <= now { h.links[i].step = .Request; return tell(h.links[i].net, m) }
+    h.links[i].reply = move m
+    h.links[i].reply_at = at
+    h.links[i].step = .Answering
+    true
+}
+/// A random number below `n`, which is small.
+priv fn dice(n: u32) -> u32 needs { crypto.Sys } {
+    let b: [u8; 4] = [0u8; 4]
+    if (try crypto.random(mut b)) is .Err(_) { return 0 }
+    ((b[0].to_u32() << 16) | (b[1].to_u32() << 8) | b[2].to_u32()) % n
+}

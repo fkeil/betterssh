@@ -1,0 +1,36 @@
+namespace server
+
+priv const USAGE: str = "usage: bssh-server [-t] [-f FILE]\n  -f FILE  the settings, instead of /etc/bssh/server.conf\n  -t       only look whether the settings can be used"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    provide { server.os.Os, server.os.Pam, crypto.Sys, keys.Files } {
+        // Before anything else: it remembers the limits this process was started with.
+        server.os.Os.begin()
+        let args = std.os.args()
+        let role = if args.len() > 0 { args[0].clone() } else { "" }
+        let code = match role {
+            "=sign" => signer_main(),
+            "=net" => net_main(),
+            "=help" => helper_main(),
+            "=check" => checker_main(),
+            "=login" => login_main(),
+            "=session" => session_main(),
+            _ => start(args),
+        }
+        code.to_u8()
+    }
+}
+priv fn start(args: Vec<str>) -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
+    let path = "/etc/bssh/server.conf"
+    let only_test = false
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "-t" => { only_test = true }
+            "-f" if i + 1 < args.len() => { i += 1; path = args[i].clone() }
+            _ => { log(USAGE); return 2 }
+        }
+        i += 1
+    }
+    listener_main(path, only_test)
+}

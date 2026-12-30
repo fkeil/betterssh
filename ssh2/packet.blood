@@ -29,7 +29,13 @@ priv linear struct Guard {
     block: u64 = 8
     /// Bytes in front that the padding does not count, because the length is encrypted apart or not at all.
     apart: u64 = 0
+    /// What another process needs to go on with these keys; only a server that can move has it.
+    /// `blocks` counts AES-CTR's.
+    copy: Option<Copy> = .None
+    blocks: u64 = 0
 }
+/// `secret` is the key and then the MAC's key.
+priv struct Copy { suite: Suite, iv: [u8; 16], secret: Vec<u8> }
 
 /// The key material of one direction, cut to length.
 @derive(Copy)
@@ -59,7 +65,8 @@ priv fn new_guard(suite: Suite, m: Material, seal: bool) -> Guard needs { crypto
     } catch { _ => fail Error.Backend }
 }
 priv fn close_guard(move g: Guard) needs { crypto.Sys } {
-    let Guard { chacha, gcm, mac, ctr, .. } = move g
+    let Guard { chacha, gcm, mac, ctr, copy, .. } = move g
+    if move copy is .Some(x) { crypto.cleanse(mut x.secret) }
     if move chacha is .Some(k) { k.close() }
     if move gcm is .Some(k) { k.close() }
     if move mac is .Some(k) { k.close() }
@@ -78,7 +85,7 @@ priv fn open_packet(mut g: Guard, seq: u32, mut b: [u8], head: u64) needs { cryp
     }
     let .Some(mac) = g.mac else { return }
     let body = b.len() - g.tag
-    if !g.etm { g.ctr[0].apply(mut b[head..body])? }
+    if !g.etm { run_ctr(mut g, mut b[head..body])? }
     let sum: [u8; 64] = [0u8; 64]
     let number: [u8; 4] = [0u8; 4]
     put32(mut number, 0, seq)
@@ -90,7 +97,11 @@ priv fn open_packet(mut g: Guard, seq: u32, mut b: [u8], head: u64) needs { cryp
         crypto.cleanse(mut b)
         fail crypto.Error.Refused
     }
-    if g.etm { g.ctr[0].apply(mut b[4..body])? }
+    if g.etm { run_ctr(mut g, mut b[4..body])? }
+}
+priv fn run_ctr(mut g: Guard, mut b: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    g.ctr[0].apply(mut b)?
+    g.blocks += b.len() / 16
 }
 /// Encrypts `b`, which ends with room for the tag.
 priv fn seal_packet(mut g: Guard, seq: u32, mut b: [u8]) needs { crypto.Sys } fails { crypto.Error } {
@@ -106,9 +117,9 @@ priv fn seal_packet(mut g: Guard, seq: u32, mut b: [u8]) needs { crypto.Sys } fa
     let sum: [u8; 64] = [0u8; 64]
     let number: [u8; 4] = [0u8; 4]
     put32(mut number, 0, seq)
-    if g.etm { g.ctr[0].apply(mut b[4..body])? }
+    if g.etm { run_ctr(mut g, mut b[4..body])? }
     mac.sign(number, b[0..body], mut sum[0..g.tag])?
-    if !g.etm { g.ctr[0].apply(mut b[0..body])? }
+    if !g.etm { run_ctr(mut g, mut b[0..body])? }
     for i in 0u64..g.tag { b[body + i] = sum[i] }
 }
 
@@ -208,7 +219,7 @@ priv fn next_packet(mut r: Reader) -> Option<Span> needs { crypto.Sys } fails { 
         if r.guard.ctr.len_linear() > 0 && !r.guard.etm {
             // The length is in the first block of the stream, so that block is decrypted ahead of the rest.
             if have < 16 { return .None }
-            r.guard.ctr[0].apply(mut r.buf.slice_mut(at, at + 16)) catch { _ => fail Error.Backend }
+            run_ctr(mut r.guard, mut r.buf.slice_mut(at, at + 16)) catch { _ => fail Error.Backend }
         }
         let len = if r.guard.chacha is .Some(k) {
             k.packet_len(r.count.seq.to_u64(), r.buf.view_range(at, at + 4)) catch { _ => fail Error.Backend }

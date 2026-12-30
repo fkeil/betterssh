@@ -1,0 +1,8 @@
+/// `bssh-server`: SSH-2 on Linux. One program that starts itself again for each of its processes (docs/server.md,
+/// auth.md A4.1): listener, signer, a net process for each connection, helper, checker, login process, session.
+Package {
+    name: "server"
+    caps: [.Stdio, .Env, .Clock]
+    deps: [Dep { name: "server.os", allow_ffi: true }, Dep { name: "server.rules", allow_ffi: true }, Dep { name: "ssh2", allow_ffi: true },
+        Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", allow_ffi: true, caps: [.Clock] }, Dep { name: "crypto", allow_ffi: true }]
+}

@@ -12,21 +12,43 @@ priv fn carry(mut from: ssh2.Conn, mut to: ssh2.Conn) -> bool needs { crypto.Sys
     n > 0
 }
 
-/// Logs in with `password`, first by the method of that name and then again in a dialog, takes new keys, moves some data, calls
-/// `look` after every event and once more while all secrets are in use, and closes both sides. True if everything arrived.
+/// Logs in with `password`, first by the method of that name and then again in a dialog, moves the server's side as if to
+/// another process, takes new keys, moves some data, calls `look` after every event and once more while all secrets are in
+/// use, and closes both sides. True if everything arrived.
 pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { crypto.Sys } fails { ssh2.Error, keys.Error } {
     let host = keys.PrivateKey.parse(HOST_KEY, .None)?
     defer host.close()
     let only = ssh2.Algorithms { kex: [choice.kex], ciphers: [choice.cipher], macs: [choice.mac], ..ssh2.Algorithms.standard() }
-    let methods = ssh2.Methods { password: true, interactive: true }
-    let s = ssh2.Conn.server(ssh2.ServerOptions { version: "SSH-2.0-server", host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(), methods }, 0)?
-    defer s.close()
     let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: only }, 0)?
     defer c.close()
-    let right = true
-    let back: u64 = 0
+    let seen = Seen { right: true, back: 0 }
+    let old = logged_in(mut c, host, password, mut seen, || look())?
+    let parcel = old.pack()?
+    let moved = try ssh2.Conn.unpack(parcel, server_options(host), 0)
+    look()
+    crypto.cleanse(mut parcel)
+    let s = move moved?
+    defer s.close()
+    talk(mut s, mut c, host, password, mut seen, || look())?
+    look()
+    seen.right && seen.back == 10
+}
+@derive(Copy)
+priv struct Seen { right: bool, back: u64 }
+priv fn server_options(host: keys.PrivateKey) -> ssh2.ServerOptions {
+    let methods = ssh2.Methods { password: true, interactive: true }
+    ssh2.ServerOptions { version: "SSH-2.0-server", host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(), methods }
+}
+priv fn logged_in(mut c: ssh2.Conn, host: keys.PrivateKey, password: [u8], mut seen: Seen, look: || -> ()) -> ssh2.Conn needs { crypto.Sys } fails { ssh2.Error, keys.Error } {
+    let s = ssh2.Conn.server(server_options(host), 0)?
+    errdefer s.close()
+    talk(mut s, mut c, host, password, mut seen, || look())?
+    move s
+}
+/// Until nobody has anything to say, or the server's side can move.
+priv fn talk(mut s: ssh2.Conn, mut c: ssh2.Conn, host: keys.PrivateKey, password: [u8], mut seen: Seen, look: || -> ()) needs { crypto.Sys } fails { ssh2.Error, keys.Error } {
     let busy = true
-    while busy {
+    while busy && !s.can_pack() {
         busy = carry(mut s, mut c)
         while c.next()? is .Some(e) {
             match e {
@@ -44,19 +66,20 @@ pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { 
                 .Opened { ch } => c.start_exec(ch, "command")?,
                 .Reply { ch, .. } => { c.rekey()?; let _ = c.keepalive()? }
                 .Alive => { let _ = c.send_data(0, false, "0123456789")? }
-                .Data { .. } => { back += c.data().len() }
+                .Data { .. } => { seen.back += c.data().len() }
                 _ => {}
             }
             look()
         }
         if carry(mut c, mut s) { busy = true }
-        while s.next()? is .Some(e) {
+        while !s.can_pack() {
+            let .Some(e) = s.next()? else { break }
             match e {
                 .SignHost { alg, hash } => s.host_signature(host.sign(alg, hash)?)?,
                 // Refused, although it is right: the dialog has to be used as well.
-                .Password { .. } => { right = right && std.bytes.eq(s.data(), password); s.refuse_login()? }
+                .Password { .. } => { seen.right = seen.right && std.bytes.eq(s.data(), password); s.refuse_login()? }
                 .Dialog { .. } => s.ask("", "", [ssh2.Prompt { text: b"Password: ", echo: false }])?,
-                .Answers { .. } => { right = right && std.bytes.eq(s.answer_at(0), password); s.accept_login()? }
+                .Answers { .. } => { seen.right = seen.right && std.bytes.eq(s.answer_at(0), password); s.accept_login()? }
                 .OpenSession { ch } => s.accept_channel(ch)?,
                 .Exec { .. } => s.reply(true)?,
                 .Data { ch, .. } => { let d = s.data().to_vec(); let _ = s.send_data(ch, false, d)? }
@@ -65,8 +88,6 @@ pub fn converse(choice: Choice, password: [u8], look: || -> ()) -> bool needs { 
             look()
         }
     }
-    look()
-    right && back == 10
 }
 
 /// A server that takes no second try refuses `password`. `look` gets false while the server has it, and true when everything

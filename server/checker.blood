@@ -1,0 +1,103 @@
+/// Answers one question about one account and ends (auth.md A2, A4.1; protocol.md 5.7). It reads the account's files as that
+/// account. Its descriptors: the helper, the settings.
+namespace server
+
+priv fn checker_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Clock } {
+    let .Some(s) = read_shared(FIRST + 1) else { return 1 }
+    let _ = crypto.harden()
+    let .Some(.Request { address, what }) = wait_for(FIRST, server.os.Os.ms() + 5000) else { return 1 }
+    let .Ok(from) = try std.sys.IpAddr.parse(address) else { return 1 }
+    let .Ok(m) = try server.rules.Msg.unpack(what) else { return 1 }
+    let said = match m {
+        .Key { user, alg, blob, message, signature } => {
+            check_key(s, from, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: message.clone(), signature: signature.clone() })
+        }
+        .Password { user, .. } => check_password_door(s, user),
+        _ => return 1
+    }
+    if tell(FIRST, said) { 0 } else { 1 }
+}
+priv fn no(why: str) -> server.rules.Msg { .Denied { why: why.clone(), known: true } }
+
+/// The account, if it can log in at all. As OpenSSH's `allowed_user`: with a shell that exists, and not locked.
+priv fn usable(s: Shared, user: str) -> Result<server.os.Account, server.rules.Msg> needs { server.os.Os } {
+    let .Some(a) = account(s, user) else { return .Err(.Denied { why: "there is no such account", known: false }) }
+    let me = server.os.Os.uid()
+    // Whoever runs this server for himself alone can start nothing as somebody else.
+    if me != 0 && a.uid != me { return .Err(no("this server is only for the account that runs it")) }
+    if server.os.Os.is_program(a.shell) == 0 { return .Err(no("the shell ${a.shell} is not a program")) }
+    if me == 0 && !s.settings.use_pam && server.os.Os.is_locked(user) == 1 { return .Err(no("the account is locked")) }
+    if a.uid == 0 && me == 0 && s.settings.root_login == .No { return .Err(no("PermitRootLogin no")) }
+    .Ok(a)
+}
+priv fn become_account(a: server.os.Account) -> bool needs { server.os.Os } {
+    server.os.Os.uid() != 0 || (server.os.Os.join_groups(a.name, a.gid) == 1 && server.os.Os.become(a.uid, a.gid) == 1)
+}
+
+priv struct Offer { user: str, alg: str, blob: Vec<u8>, message: Vec<u8>, signature: Vec<u8> }
+
+priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Clock } {
+    let a = match usable(s, o.user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
+    let .Some(alg) = keys.UserAlg.from_name(o.alg) else { return no("an unknown algorithm") }
+    let .Ok(key) = try keys.UserKey.from_blob(o.blob) else { return no("a damaged key") }
+    if !key.fits(alg) { return no("the algorithm does not fit the key") }
+    if !become_account(a) { return no("the server cannot become the account") }
+    let from_there = hostfiles.Login { address: from, host: .None, now: server_time(), allow_environment: s.settings.key_environment }
+    // One file that cannot be used does not stop the next, but it must be in the log: nobody else will tell the user.
+    let why = ""
+    for path in s.settings.key_files(a.name, a.home) {
+        let text = match try keys.read_trusted_file(path, a.home, a.uid, hostfiles.MAX_AUTHORIZED_KEYS) {
+            .Ok(t) => t.clone(),
+            .Err(.NotFound) => continue,
+            .Err(.BadOwner) | .Err(.BadMode) => { why = "$path or a directory above it belongs to somebody else, or others may write to it"; continue }
+            .Err(_) => { why = "$path cannot be read"; continue }
+        }
+        let g = match try hostfiles.authorize(text, key, from_there) {
+            .Ok(g) => g.clone(),
+            .Err(.NotListed) => continue,
+            .Err(.WrongAddress) => { why = "$path does not let the key in from this address"; continue }
+            .Err(.Expired) => { why = "the key in $path has expired"; continue }
+        }
+        if a.uid == 0 && s.settings.root_login == .ForcedCommands && g.command is .None { return no("PermitRootLogin forced-commands-only") }
+        let line = g.options.clone()
+        if line.len() > 0 { line.push(' ') }
+        line.push_bytes(key.to_text())
+        if line.len() > server.rules.MAX_LINE { return no("the key's line in $path is too long") }
+        if o.signature.len() > 0 || o.message.len() > 0 {
+            if !server.rules.is_login_request(o.message, o.user, o.alg, o.blob, s.host_keys) { return no("a signature over something else") }
+            let proof: Option<keys.Presence> = try key.verify(alg, o.message, o.signature)
+            let .Some(p) = proof else { return no("a wrong signature") }
+            if !g.accepts(p) { return no("the key's line asks for a touch or a PIN") }
+        }
+        return .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required }
+    }
+    no(why)
+}
+priv fn server_time() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// Whether the account may log in with a password at all (auth.md A2).
+priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { server.os.Os, std.sys.Clock } {
+    let a = match usable(s, user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
+    if a.uid == 0 && (!s.settings.password_login_privileged || s.settings.root_login != .WithoutPassword) { return no("no passwords for root") }
+    match s.settings.password_login {
+        .Never => return no("PasswordLogin never"),
+        .Always => {}
+        .UntilKey => {
+            if !become_account(a) { return no("the server cannot become the account") }
+            // A home directory that is not there now may have a key in it.
+            if server.os.Os.is_directory(a.home) == 0 { return no("the home directory cannot be examined for keys") }
+            for path in s.settings.key_files(a.name, a.home) {
+                match try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) {
+                    .Ok(text) => match hostfiles.has_closing_key(text) {
+                        .Some(false) => {}
+                        .Some(true) => return no("$path has a key, so there are no passwords any more"),
+                        .None => return no("$path is too long to examine"),
+                    },
+                    .Err(.Missing) => {}
+                    .Err(.Unreadable) => return no("$path cannot be examined"),
+                }
+            }
+        }
+    }
+    .Allowed { line: [], waive_touch: false, need_verified: false }
+}

@@ -1,0 +1,167 @@
+/// The server's side of a connection that goes on in another process.
+namespace ssh2
+
+/// Everything stays as it was, except the server's `Conn`. The caller makes sure that it can move.
+priv fn moved(move d: Duo) -> Duo needs { crypto.Sys } fails { Error } {
+    let Duo { c, s, host_keys, log, c_data, s_data, c_error, s_error, chunk, events, eats } = move d
+    errdefer c.close()
+    errdefer std.Vec.drain_with(move host_keys) { move k => k.close() }
+    let o = options_of(s, host_keys)
+    let now = s.now + 7000
+    let parcel = s.pack()?
+    let new = Conn.unpack(parcel, move o, now)?
+    Duo { c: move c, s: move new, host_keys: move host_keys, log, c_data, s_data, c_error, s_error, chunk, events, eats }
+}
+priv fn options_of(s: Conn, host_keys: Vec<keys.PrivateKey>) -> ServerOptions {
+    let public: Vec<keys.PublicKey> = []
+    for i in 0..host_keys.len_linear() { public.push(host_keys[i].public().to_owned()) }
+    ServerOptions { version: std.text.from_utf8_lossy(s.line), host_keys: public, algorithms: s.algs.clone(), methods: s.login.methods, limits: s.limits }
+}
+/// The server has just said yes, and nothing of that has left yet.
+priv fn accepted(move o: Setup) -> Duo needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let d = new_duo(move o)?
+    errdefer close_duo(move d)
+    at_password(mut d, "right")?
+    d.s.accept_login()?
+    move d
+}
+
+/// The same, with the first bytes of another packet of the client's on the server's side.
+priv fn half_sent(cipher: Cipher, mac: Mac, early: u64) -> Duo needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let o = standard()
+    o.client.ciphers = [cipher]
+    o.client.macs = [mac]
+    let d = accepted(move o)?
+    errdefer close_duo(move d)
+    // The client does not know yet that it is in.
+    let _ = heard(mut d)
+    d.c.login.done = true
+    d.c.keepalive()?
+    d.c.login.done = false
+    let part = d.c.output()[0..early].to_vec()
+    assert d.s.feed(part) == early
+    d.c.sent(early)
+    // With AES-CTR the first block is decrypted by now, but nothing is complete.
+    assert next_packet(mut d.s.rx)? is .None && d.s.can_pack() && d.s.output().len() > 0
+    move d
+}
+
+test "a connection moves with every cipher, in the middle of a packet and with output that waits" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for cipher in Algorithms.standard().ciphers {
+            for mac in Algorithms.standard().macs {
+                // Bytes of the client's next packet that have arrived before the move.
+                for early in [0u64, 3, 17, 40] {
+                    if !uses_mac(cipher) && (mac != .Sha256 || early == 3) { continue }
+                    let m = moved(half_sent(cipher, mac, early)?)?
+                    defer close_duo(move m)
+                    talk(mut m)?
+                    let ch = session(mut m)?
+                    expect(mut m, "c LoggedIn; c Alive; s OpenSession 0; c Opened 0; s Exec 0 run; c Reply 0 Request.Exec true")
+                    m.c.rekey()?
+                    talk(mut m)?
+                    m.s.rekey()?
+                    talk(mut m)?
+                    assert m.c.send_data(ch, false, "to")? == 2 && m.s.send_data(ch, false, "fro")? == 3
+                    talk(mut m)?
+                    expect(mut m, "s Data 0 false; c Data 0 false")
+                    assert std.bytes.eq(m.s_data, "to") && std.bytes.eq(m.c_data, "fro") && m.s_error is .None && m.c_error is .None && m.s.login.user == "ann"
+                }
+            }
+        }
+    }
+}
+
+test "a connection without strict key exchange keeps its packet numbers" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let o = standard()
+        o.client = o.client.without_strict_kex()
+        o.server = o.server.without_strict_kex()
+        let d = accepted(move o)?
+        d.s.kex.strict = false
+        d.c.kex.strict = false
+        let seq = (d.s.rx.count.seq, d.s.tx.count.seq)
+        let m = moved(move d)?
+        defer close_duo(move m)
+        assert seq.0 > 0 && m.s.rx.count.seq == seq.0 && m.s.tx.count.seq == seq.1 && !m.s.kex.strict
+        talk(mut m)?
+        let _ = session(mut m)?
+        m.c.rekey()?
+        talk(mut m)?
+        assert m.s_error is .None && m.c_error is .None && m.s.rx.count.seq > seq.0
+    }
+}
+
+test "AES-CTR's counter is added up over all 16 bytes" {
+    let iv: [u8; 16] = [0xffu8; 16]
+    iv[0] = 0
+    iv[15] = 0xfe
+    add_blocks(mut iv, 3)
+    let want: [u8; 16] = [0u8; 16]
+    want[0] = 1
+    want[15] = 1
+    assert iv == want
+    add_blocks(mut iv, 0x0102030405060708)
+    assert iv[8] == 1 && iv[9] == 2 && iv[14] == 7 && iv[15] == 9 && iv[7] == 0
+}
+
+test "only a server that has just said yes can move" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        assert !d.s.can_pack() && !d.c.can_pack()
+        let refused = match try moved(move d) { .Ok(m) => { close_duo(move m); false }, .Err(e) => e == .Misuse }
+        assert refused
+
+        // A key exchange has to end first; then it works.
+        let r = new_duo(standard())?
+        defer close_duo(move r)
+        at_password(mut r, "right")?
+        r.c.login.done = true
+        r.c.rekey()?
+        r.c.login.done = false
+        r.s.accept_login()?
+        assert r.s.can_pack()
+        while carry(mut r.c, mut r.s, 100000) {}
+        assert r.s.next()? is .None && !r.s.can_pack()
+        talk(mut r)?
+        assert r.s.can_pack() && r.s_error is .None && r.c_error is .None
+        // Whoever stays in one process never has to.
+        let _ = session(mut r)?
+        assert !r.s.can_pack()
+    }
+}
+
+test "a parcel that is cut, longer or changed is refused or harmless" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let o = standard()
+        o.client.ciphers = [Cipher.Aes256Ctr]
+        let d = accepted(move o)?
+        let Duo { c, s, host_keys, .. } = move d
+        c.close()
+        let options = options_of(s, host_keys)
+        std.Vec.drain_with(move host_keys) { move k => k.close() }
+        let parcel = s.pack()?
+        let taken: u64 = 0
+        for n in 0u64..parcel.len() { if opens(parcel.view_of()[0..n], options) { taken += 1 } }
+        assert taken == 0 && opens(parcel, options)
+        parcel.push(0)
+        assert !opens(parcel, options)
+        parcel.truncate(parcel.len() - 1)
+        for i in 0u64..parcel.len() {
+            parcel[i] = parcel[i] ^ 0x81
+            if opens(parcel, options) { taken += 1 }
+            parcel[i] = parcel[i] ^ 0x81
+        }
+        // Keys, counters and names have no wrong values; lengths, algorithms and host keys do.
+        assert taken < parcel.len() && opens(parcel, options)
+        // A server with other host keys, or that calls itself something else.
+        assert !opens(parcel, ServerOptions { host_keys: [options.host_keys[1].clone()], ..options.clone() })
+        assert !opens(parcel, ServerOptions { version: "SSH-2.0-other", ..options.clone() })
+    }
+}
+priv fn opens(parcel: [u8], o: ServerOptions) -> bool needs { crypto.Sys } {
+    match try Conn.unpack(parcel, o.clone(), 0) {
+        .Ok(c) => { c.close(); true }
+        .Err(_) => false
+    }
+}

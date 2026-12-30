@@ -1,0 +1,89 @@
+namespace server
+
+/// RFC 8032 section 7.1, test 1.
+priv const HOST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+
+/// Two ends of a TCP connection.
+priv fn wires() -> (Wire, Wire) needs { server.os.Os } {
+    let door = server.os.Os.listen("127.0.0.1", 0)
+    let port = if server.os.place(door, true) is .Some(p) { p.port } else { 0 }
+    let near = server.os.Os.dial("127.0.0.1", port.to_u32(), 0)
+    let far: i32 = -1
+    while far < 0 { far = server.os.Os.accept(door) }
+    server.os.Os.close(door)
+    (new_wire(near), new_wire(far))
+}
+priv fn log_in(mut c: ssh2.Conn, mut s: ssh2.Conn, host: keys.PrivateKey) needs { crypto.Sys } fails { ssh2.Error, keys.Error } {
+    let done = false
+    while !done || c.output().len() + s.output().len() > 0 {
+        c.sent(s.feed(c.output()))
+        while s.next()? is .Some(e) {
+            match e { .SignHost { alg, hash } => s.host_signature(host.sign(alg, hash)?)?, .Password { .. } => s.accept_login()?, _ => {} }
+        }
+        s.sent(c.feed(s.output()))
+        while c.next()? is .Some(e) {
+            match e { .HostKey { .. } => c.accept_host_key()?, .LoginReady => c.login_password("x")?, .LoggedIn => { done = true }, _ => {} }
+        }
+    }
+}
+
+/// Sends `total` bytes through the channel as far as there is room, and counts what comes back.
+priv fn there_and_back(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire, ch: u32, data: [u8], total: u64) -> u64 needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let sent: u64 = 0
+    let back: u64 = 0
+    while back < total {
+        if sent < total && c.room(ch) > 0 { sent += c.send_data(ch, false, data[0..std.num.min(data.len(), total - sent)])? }
+        assert w.push(mut c) && turn(mut x, mut s, 0)?
+        while w.pull(mut c) > 0 {
+            while c.next()? is .Some(e) { if e is .Data { .. } { back += c.data().len(); c.consumed(ch, c.data().len())? } }
+        }
+    }
+    back
+}
+
+test "a session's data allocates nothing: to a program and back, with a terminal beside it" {
+    provide { server.os.Os, crypto.Sys, std.sys.Clock.Live } {
+        let host = keys.PrivateKey.parse(HOST_KEY, .None)?
+        defer host.close()
+        let (near, far) = wires()
+        let c = ssh2.Conn.client(ssh2.ClientOptions { version: "SSH-2.0-client", user: "ann", algorithms: ssh2.Algorithms.standard() }, server.os.Os.ms())?
+        defer c.close()
+        let s = ssh2.Conn.server(ssh2.ServerOptions { version: VERSION, host_keys: [host.public().to_owned()], algorithms: ssh2.Algorithms.standard(), methods: ssh2.Methods { password: true } }, server.os.Os.ms())?
+        defer s.close()
+        log_in(mut c, mut s, host)?
+        let me = server.os.account_of(server.os.Os.uid()).get()?
+        let place = server.os.place(far.fd, true).get()?
+        let grant = hostfiles.Grant {
+            command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
+        }
+        let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
+        let settings = server.rules.Settings.parse("")?
+        let x = Session { s: settings, u, signer: -1, wire: move far, tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
+
+        let quiet = c.open_session()?
+        let ch = c.open_session()?
+        let ready: u32 = 0
+        while ready < 3 {
+            assert near.push(mut c) && turn(mut x, mut s, 1)?
+            while near.pull(mut c) > 0 {
+                while c.next()? is .Some(e) {
+                    match e {
+                        .Opened { ch: at } if at == quiet => { c.request_pty(at, "xterm", ssh2.Size { cols: 80, rows: 24 }, [])?; c.start_exec(at, "exec sleep 60")? }
+                        .Opened { ch: at } => c.start_exec(at, "exec cat")?,
+                        .Reply { ok, .. } => { assert ok; ready += 1 }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let data = Vec.filled<u8>(32768, 'x')
+        // The buffers get their size.
+        let _ = there_and_back(mut x, mut s, mut c, mut near, ch, data, 3000000)?
+        let before = std.perf.heap_allocs()
+        assert there_and_back(mut x, mut s, mut c, mut near, ch, data, 6000000)? == 6000000
+        assert before > 0
+        assert std.perf.heap_allocs() == before
+        for t in x.tasks { t.stop() }
+        server.os.close_all([near.fd, x.wire.fd])
+    }
+}
