@@ -3,20 +3,28 @@ namespace bssh
 
 priv const NUMBER: str = "0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Process } {
     provide { crypto.Sys, keys.Files, bssh.os.Os } {
         // On Windows it makes room for the memory that the other one locks.
         bssh.os.Os.start()
         let _ = crypto.harden()
         provide { HerePlace } {
-            let code: u8 = try { run()? } catch { bssh.plan.Wrong { text, .. } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
+            let list = false
+            let code: u8 = try { run(mut list)? } catch { bssh.plan.Wrong { text, .. } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
+            // Only here, so that `bssh host` has nothing to do with the library that paints the list.
+            if list {
+                code = provide { bssh.cockpit.Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+                    match try here() { .Ok(me) => bssh.cockpit.run(me), .Err(_) => 255 }
+                }
+            }
             bssh.os.Os.finish()
             code
         }
     }
 }
 
-priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns } fails { bssh.plan.Wrong } {
+/// `list`: `main` shows the host list (docs/cli.md section 12) and has the exit status.
+priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
     let me = here()?
@@ -28,7 +36,11 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
             std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.USAGE))
             255
         }
-        .HostList => { std.sys.Stdio.eprintln("The host list is not there yet.\n${std.text.trim_end(bssh.plan.USAGE)}"); 255 }
+        .HostList => {
+            if bssh.cockpit.fits() { list = true; return 0 }
+            std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.USAGE))
+            255
+        }
         .Own(word) => {
             tell_namesake(word, me)?
             std.sys.Stdio.eprintln("bssh: the command \"$word\" is not there yet")

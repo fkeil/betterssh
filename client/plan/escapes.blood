@@ -61,6 +61,8 @@ pub fn detach_warning(host: str, key: u8, seconds: u32, forwards: u64) -> str {
 }
 /// The program may never read what was typed.
 pub fn detach_waits(key: u8) -> str { "[detaches as soon as the program has read what you typed. To leave without that, press ${shown_key(key)}d again.]" }
+/// One line before the shell of a session that the list of hosts started. Short: the first `~d` says the rest.
+pub fn leaving_reminder(key: u8) -> str { "To leave this session running: Enter ${shown_key(key)} d" }
 /// `back`: the command that leads to the session again.
 pub fn detached_line(host: str, seconds: u32, back: str) -> str { "Detached. The session on $host goes on without bssh, for up to ${duration(seconds)}. To come back to it:\n$back" }
 priv fn duration(seconds: u32) -> str {

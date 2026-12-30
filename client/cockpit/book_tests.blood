@@ -1,0 +1,64 @@
+namespace bssh.cockpit
+
+priv const BOOK: str = """
+    # my hosts
+    version = 1
+
+    [host.web1]
+    address    = "web1.example.lan"
+    port       = 2222
+    user       = "deploy"   # the one that may restart
+    protocol   = "auto"
+    credential = "infisical://lab/x/prod/ssh/KEY"
+    aliases    = ["web", 'w']
+    # a comment that stays
+    secret_host_keys = ["SHA256:abc"]
+    group = "prod"
+    tags = ["eu", "db"]
+    jump = "bastion"
+
+    [host."db.example"]
+    """
+
+test "hosts.toml: what the list shows, and the rest stays" {
+    let b = read_book(BOOK)?
+    assert b.header == ["# my hosts"]
+    assert b.hosts.len() == 2
+    let h: view Host = b.hosts[0]
+    assert h.name == "web1" && h.address == "web1.example.lan" && h.port == .Some(2222) && h.user == "deploy" && h.jump == "bastion"
+    assert h.group == "prod" && h.tags == ["eu", "db"] && h.aliases == ["web", "w"]
+    assert h.rest == ["protocol   = \"auto\"", "credential = \"infisical://lab/x/prod/ssh/KEY\"", "# a comment that stays", "secret_host_keys = [\"SHA256:abc\"]"]
+    assert b.hosts[1].name == "db.example"
+    // Written and read again it says the same.
+    let again = read_book(b.text())?
+    assert again.text() == b.text()
+    assert again.hosts[0].rest == h.rest && again.hosts[1].name == "db.example"
+    assert b.text().contains("[host.\"db.example\"]") && b.text().contains("[host.web1]")
+}
+
+priv fn flaw(text: str) -> Flaw { match try read_book(text) { .Ok(_) => Flaw { line: 0, why: "" }, .Err(e) => e } }
+
+test "hosts.toml: what is refused, with its line" {
+    assert flaw("version = 1\n[host.a]\npassword = \"x\"\n").line == 3
+    assert flaw("version = 1\n[host.a]\npassword = \"x\"\n").why.contains("password")
+    assert flaw("version = 2\n[host.a]\n").line == 1
+    assert flaw("[host.a]\n").why.contains("version")
+    assert flaw("version = 1\n[vault.a]\n").line == 2
+    assert flaw("version = 1\n[host.a]\n[host.A]\n").why.contains("twice")
+    assert flaw("version = 1\n[host.\"a b\"]\n").line == 2
+    assert flaw("version = 1\n[host.a]\nport = 70000\n").line == 3
+    assert flaw("version = 1\n[host.a]\nport = \"22\"\n").line == 3
+    assert flaw("version = 1\n[host.a]\naddress = \"x\" y\n").line == 3
+    assert flaw("version = 1\n[host.a]\nsecret_host_keys = [\n\"x\"]\n").line == 3
+    assert flaw("version = 1\n[host.a]\naddress = \"a\\nb\"\n").line == 3
+    let raw: Vec<u8> = std.bytes.of_str("version = 1\n[host.a]\naddress = \"")
+    raw.push(0xff)
+    assert (match try read_book(raw) { .Ok(_) => 0, .Err(e) => e.line }) == 3
+    assert flaw("").why == "" && flaw("# nothing\n").why == ""
+}
+
+test "hosts.toml: quotes and backslashes come back" {
+    let b = Book { hosts: [Host { name: "a", source: .Own, user: "do\\main\"x", tags: ["a b"] }] }
+    let again = read_book(b.text())?
+    assert again.hosts[0].user == "do\\main\"x" && again.hosts[0].tags == ["a b"]
+}

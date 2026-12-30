@@ -15,7 +15,7 @@ run() { local name=$1; shift; "$@" >"out/$name.log" 2>&1 & job[$name]=$!; }
 c_warnings() { # COMPILER
     local flags=(-std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only)
     "$1" "${flags[@]}" -Icrypto/c -Icrypto/vendor/compat -Icrypto/vendor/openssh crypto/c/*.c crypto/vendor/openssh/*.c &&
-        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c client/names.c ssh2drive/os/drive.c nativedrive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/*.c
+        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c client/names.c ssh2drive/os/drive.c nativedrive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/*.c client/cockpit/run.c
 }
 memory() { # NAME MODE: looks for key material left in memory
     blood build memtest.main "$2" -o "out/memtest-$1" && wait_for_fixtures && MEMTEST_DIR=$keys "out/memtest-$1" &&
@@ -69,6 +69,7 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/against_openssh.py & all+=($!)
     client/native.py & all+=($!)
     client/attach.py & all+=($!)
+    client/cockpit.py & all+=($!)
     client/register.py & all+=($!) # client/passwords.py does this with real accounts, in 60 s
     client/compare_config.py out/bssh & all+=($!)
     for p in "${all[@]}"; do wait "$p" || bad=1; done

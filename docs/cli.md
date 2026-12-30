@@ -229,6 +229,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
 | Accounts never to ask about (section 11) | `%APPDATA%\bssh\no_key_offer` |
+| The hosts of the list (section 12) | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
 | `TERM` | `xterm-256color`, unless the variable is set |
@@ -379,3 +380,94 @@ again, deletes the new key, says that the password works as before, and goes on 
 | The connection is lost before there was an answer | bssh tries the key. If it works, the session goes on. If not, it says that nobody can tell whether the server has the key, and keeps the file |
 | The first connection is lost later, and the key does not work | bssh says that the key is still on the server, and keeps the file |
 | The disk here is full, or nobody may write to `~/.ssh` | Says so. The server has seen nothing |
+
+## 12. The list of hosts
+
+`bssh` without arguments, with a terminal on stdin and stdout and a `TERM` that is not `dumb`, shows a list of hosts to choose from. Called as
+`ssh`, without a terminal or with arguments nothing changes: `bssh user@server` is `ssh user@server`, and does not load the code that paints.
+
+**Where the hosts come from.** Three files, each host once:
+
+| File | What counts | Written by the list |
+| --- | --- | --- |
+| bssh's `hosts.toml` ([vaults.md](vaults.md) section 9) | every entry | yes: add, change, remove |
+| `~/.ssh/config` and what it includes | the names of `Host` lines without `*`, `?` or `!` | never |
+| `~/.ssh/known_hosts`, `known_hosts2` | names that are not hashed; `[name]:port`; a name before its address | never |
+
+The system's ssh_config is not searched for names: it seldom has hosts of this user.
+
+**The order.** First the hosts of hosts.toml: those without a group, then each group under its name, as the file has them. Then `+ Add host`,
+then the hosts of ssh_config under `From ~/.ssh/config: N`, then those of known_hosts. In each part the host that was chosen last is on top,
+and the one that was chosen last of all is the chosen one when the list opens. The times are in `recent_hosts`, next to `native_hosts`, in a
+directory that only the user can write to. On the right of a host: `session left`, or when it was last used.
+
+**What it shows.** For the chosen host: user, address, port, the way through jump hosts, the key files that are there, whether an agent is
+asked, whether the server spoke bssh's protocol the last time, and the fingerprints in known_hosts. All of it is worked out by the code that
+`bssh host` runs, with the same files, and nothing connects anywhere. If `bssh host` would stop with an error, the list says that error.
+Vaults are not there yet, and the first line says so. From 90 columns there are three panes, from 64 two, below that the list and a frame with
+a few lines about the chosen host, down to a few rows. What is opened (the keys, the form for a host, a question, the sessions) takes the place
+of the panes beside the list; the first line names it and the last line has its keys.
+
+**Colours.** Text and ground are the terminal's own. On top there are the few colours of docs/design/tui-options.html: an accent for bssh, the
+chosen line and what is open; green for what is good; amber for what waits or is worth a look (a session that was left, a host key that is not
+known); red for bad news only; grey for frames and for the words beside keys. A colour never says something alone: a word or a mark says it
+too.
+
+| The terminal | What the list uses |
+| --- | --- |
+| 24 bits (`COLORTERM=truecolor`, Windows Terminal) | the colours as drawn |
+| 256 colours | the nearest of them |
+| 16 colours | the terminal's own magenta, green, yellow and red; the chosen line inverted; faint text instead of grey |
+| `NO_COLOR`, or none | no colour; the chosen line inverted, with its mark |
+
+On a light ground a second set with enough contrast is used. The list asks the terminal for its ground when it opens and does not wait for the
+answer: until it comes, or if it never does, `COLORFGBG` counts where it is set, and otherwise a dark ground. `BSSH_THEME=light` or
+`BSSH_THEME=dark` says it instead, and then the terminal's answer changes nothing. Frames have round corners where the terminal is known to
+show them (a UTF-8 locale, Windows Terminal), square ones in the older Windows console, and `+ - |` elsewhere.
+
+**Keys.** Typing filters, so the commands are Ctrl keys. Every key in the last line can be clicked, and so can `+ Add host` and the keys in
+the panes.
+
+| Key | What it does |
+| --- | --- |
+| letters | filter by name, address, user, group or tag; every word has to fit |
+| Up, Down, PgUp, PgDn, Home, End, the wheel | choose |
+| Enter, double click | connect |
+| Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
+| Ctrl+S | ask the chosen server for the sessions it keeps (section 10), and go into one |
+| Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
+| Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
+| Ctrl+L | read the files again |
+| Ctrl+U, Ctrl+W | empty the search, take its last word away |
+| ? | the keys; they scroll where the terminal is small |
+| Esc | empty the search, then quit. Ctrl+Q and Ctrl+C quit at once |
+
+To copy text, select it with Shift held, as in every program that uses the mouse. The list never connects by itself: not to test, and not to
+ask for sessions.
+
+**Connecting.** The list leaves the terminal as it found it (the usual screen, no mouse, the cursor, the settings) and starts `bssh` for the
+host as a program of its own: options first, then `--`, then the name. What hosts.toml states goes as `-o HostName=`, `-p`, `-l` and `-J`, so it
+wins over ssh_config, which fills in the rest. The session is the one of `bssh host`, with its questions and its `~` keys. When it ends, the
+list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. Ctrl-C at a
+question of the client ends the client and not the list. If the list is killed, the terminal is put back; only `kill -9` cannot be caught.
+
+**Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line: Enter `~` `d`
+leaves a session running, Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session, Ctrl+S shows the sessions there. A session that is started from the list says one line before the shell appears:
+`To leave this session running: Enter ~ d`. After `~d` the list says with that host that a session was left, when, and for how long the
+server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as a fact: Ctrl+S asks the server, and
+what the server does not name is forgotten. Ctrl+S runs `bssh sessions` for the host and shows its answer; Enter runs `bssh attach HOST
+SESSION`, which asks before it takes a session over that another client is in.
+
+The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
+reads it.
+
+**On Windows.** The list is the same in Windows Terminal. In another console it has square corners and 16 colours, unless `COLORTERM`
+or `TERM` say more. If the colour scheme is a light one and the list does not see that by itself, `BSSH_THEME=light` says it. The session
+runs in the same window, as a `bssh.exe` of its own that the list starts from where it was started itself, also as `.\bssh`. Ctrl-C at a
+question of that client ends the client, and the list comes back; Ctrl-Break and a closed window end both. After a client that was killed
+the list puts the console back as it was. If the list itself is killed, nothing can: the window keeps the list's screen, and a new tab is the
+way out. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
+can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
+
+**Not there yet.** A status line while a session is connected, a side panel, and `Ctrl+]` as the key for both.
+
