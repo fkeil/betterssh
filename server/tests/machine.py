@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """The server as root, with accounts and PAM of its own: in small virtual machines, because that needs root and must not touch this
 one. `machine.py PROGRAM [PART...]` packs programs of this machine and whole.py into a file system in memory and boots it with a
-kernel; BSSH_TEST_KERNEL says which. It needs qemu, busybox and what whole.py runs. Eight machines side by side take a minute, or two on a busy computer without KVM."""
+kernel; BSSH_TEST_KERNEL says which. It needs qemu, busybox and what whole.py runs. Nine machines side by side take a minute, or two on a busy computer without KVM."""
 import concurrent.futures, glob, os, re, shutil, subprocess, sys, sysconfig, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ["bash", "python3", "ssh", "scp", "sftp", "ssh-keygen", "git", "rsync", "openssl", "diff"]
 MODULES = ["unix", "permit", "deny", "env", "limits", "exec", "motd", "nologin", "faildelay", "group"]
-SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets", "sshd registering", "names daily", "native", "codes", "clock", "lies"]
+SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets", "sshd registering", "names daily", "native", "codes", "inside", "clock", "lies"]
 KERNELS = [os.environ.get("BSSH_TEST_KERNEL", ""), "/boot/vmlinuz", *glob.glob(os.path.expanduser("~/go/pkg/mod/github.com/u-root/u-root@*/pkg/boot/bzimage/testdata/bzImage-debian-signed-*"))]
 
 INIT = """#!/bin/busybox sh
@@ -44,6 +44,8 @@ def copy(path, root):
 
 
 def pack(root, exe):
+    # As on a real system, whoever runs this: nobody else can write to the directories of root.
+    os.umask(0o022)
     for d in ("bin", "proc", "sys", "dev", "tmp", "root", "home", "test", "etc/pam.d", "etc/bssh", "var/log", "run", "srv", "usr/sbin"):
         os.makedirs(root + "/" + d)
     copy("/usr/bin/busybox", root)
@@ -79,7 +81,7 @@ def pack(root, exe):
     shutil.copy(exe, root + "/usr/sbin/bssh-server")
     for lib in re.findall(r"(/\S+) \(0x", subprocess.run(["ldd", exe], capture_output=True, text=True).stdout):
         copy(lib, root)
-    for f in ("codes.py", "common.py", "daily.py", "drive.py", "liar.py", "whole.py"):
+    for f in ("codes.py", "common.py", "daily.py", "drive.py", "inside.py", "liar.py", "whole.py"):
         shutil.copy(HERE + "/" + f, root + "/test")
     for f in ("bssh", "nativedrive"):
         path = os.path.join(os.path.dirname(exe), "bssh-for-server" if f == "bssh" else f)

@@ -5,6 +5,7 @@ namespace bssh
 priv const ANSWER: u64 = 30000
 priv const NOT_FOUND: u8 = 1
 priv const IN_USE: u8 = 2
+priv const LOOP: u8 = 5
 
 /// The sessions of this account that this login may have, the newest first.
 fn Way.list_sessions(mut w: Way) -> Vec<bssh.plan.Visit> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
@@ -13,27 +14,28 @@ fn Way.list_sessions(mut w: Way) -> Vec<bssh.plan.Visit> needs { bssh.os.Os, cry
     while true { if w.event(.Some(end))? is .Sessions(all) { return move all } }
     fail wrong("unreachable")
 }
-priv fn show_sessions(mut w: Way, host: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+priv fn show_sessions(mut w: Way, host: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
     let all = w.list_sessions()?
-    if all.len() == 0 { info(none_there(w, host)) } else { put(1, bssh.plan.session_table(all)) }
+    tell_list("sessions\n${bssh.plan.session_table(all)}")
+    if all.len() == 0 { info(none_there(w, host, all)) } else { put(1, bssh.plan.session_table(all)) }
 }
-priv fn none_there(w: Way, host: str) -> str {
-    "There is no session on $host to come back to.${if w.hops[w.last()].engine.keeps() == 0 { " This server keeps none that nobody is in." } else { "" }}"
+priv fn none_there(w: Way, host: str, all: Vec<bssh.plan.Visit>) -> str {
+    "There is no ${if all.any({ v => v.here }) { "other " } else { "" }}session on $host to come back to.${if w.hops[w.last()].engine.keeps() == 0 { " This server keeps none that nobody is in." } else { "" }}"
 }
 
 /// Goes into the session with this name, or without one into the one that is meant. Returns what runs in it.
-priv fn attach(mut w: Way, s: bssh.plan.Settings, name: str, target: str) -> bssh.plan.Program
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong }
+priv fn attach(mut w: Way, s: bssh.plan.Settings, home: str, name: str, target: str) -> bssh.plan.Program
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
 {
     let all = w.list_sessions()?
     let i = match bssh.plan.choose_session(all, name) {
         .One(i) => i,
-        .Missing => fail wrong(if name.len() == 0 || all.len() == 0 { none_there(w, s.host) } else { "There is no session \"$name\" on ${s.host}, or this login may not have it. These are there:\n${bssh.plan.session_table(all)}" }),
+        .Missing => fail wrong(if name.len() == 0 || all.len() == 0 { none_there(w, s.host, all) } else { "There is no session \"$name\" on ${s.host}, or this login may not have it. These are there:\n${bssh.plan.session_table(all)}" }),
         .Unclear => fail wrong("${bssh.plan.session_table(all)}Which one? $target SESSION"),
     }
     let me = bssh.plan.session_names(all)[i].clone()
     if all[i].terminals != 1 { fail wrong(several(me)) }
-    if all.len() > 1 && name.len() == 0 { info("Session $me, the one that was used last. There are others: ${std.text.replace(target, "bssh attach", "bssh sessions")}") }
+    if name.len() == 0 && [i for i in 0..all.len() if !all[i].here].len() > 1 { info("Session $me, the one that was used last. There are others: ${std.text.replace(target, "bssh attach", "bssh sessions")}") }
     let force = false
     while true {
         match w.ask_for(all[i].handle, force)? {
@@ -49,6 +51,8 @@ priv fn attach(mut w: Way, s: bssh.plan.Settings, name: str, target: str) -> bss
                 if t.term != here { info("The programs in session $me write for a terminal of the type \"${t.term}\", and this one is \"$here\".") }
                 return .Attached { ch: t.ch, history: t.history }
             }
+            .AttachRefused(LOOP) => fail wrong("This command runs in session $me, or in one that is shown there, so $me cannot be shown here."),
+            .AttachRefused(NOT_FOUND) if w.hops[w.last()].engine.is_here() => fail wrong("Session $me is not there any more, or it does not answer, or this login is not good enough for it any more. In that case log in again."),
             .AttachRefused(NOT_FOUND) => fail wrong("Session $me on ${s.host} is not there any more, or it does not answer."),
             .AttachRefused(why) => {
                 // Two who both insist get their turn once a second.
@@ -59,7 +63,7 @@ priv fn attach(mut w: Way, s: bssh.plan.Settings, name: str, target: str) -> bss
             // The server says that it had not come to it (protocol.md 8.8.1).
             _ => {
                 info("The connection to ${s.host} was lost before it answered. Session $me was not touched. Logging in again.")
-                let _ = log_in(mut w, s)?
+                let _ = log_in(mut w, s, home)?
                 force = false
             }
         }

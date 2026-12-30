@@ -1,0 +1,152 @@
+/// The list in a real terminal: it is shown until a host is chosen, gives the terminal back completely, runs `bssh` for that host as a program
+/// of its own, and comes back with what became of it. The client that runs is exactly the one of `bssh host`.
+namespace bssh.cockpit
+
+/// The call in `run.c`.
+pub extern service Child {
+    fn run(packed: [u8]) -> i32 = "bssh_cockpit_run"
+    fn plain_signals() = "bssh_cockpit_plain_signals"
+    fn note_file(path: [u8]) = "bssh_cockpit_note_file"
+}
+
+/// Whether the list can be shown: a terminal on both sides that can do more than print lines.
+pub fn fits() -> bool needs { bssh.os.Os, std.sys.Env } {
+    if bssh.os.Os.is_terminal(0) == 0 || bssh.os.Os.is_terminal(1) == 0 { return false }
+    match std.sys.Env.var("TERM") { .Some(t) => !(t == "dumb" || t == ""), .None => std.os.windows() }
+}
+
+/// What a client that died may have left switched on: the mouse, pasting in brackets, the other screen, a hidden cursor, colours.
+priv const PUT_BACK: str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?25h\x1b[0m\r\n"
+
+/// Runs this program again with `arguments` and waits. The exit status, 256 and more if it was ended before its time (on Linux and macOS
+/// with the number of the signal, on Windows 258 for Ctrl-C and 256 for everything else), or -1.
+priv fn start(arguments: Vec<str>) -> i32 needs { std.sys.Process, bssh.os.Os, Child } {
+    let .Ok(me) = try std.sys.Process.self_path() else { return -1 }
+    let packed = std.bytes.Bytes.new()
+    packed.push_str(me)
+    packed.push_byte(0)
+    for a in arguments { packed.push_str(a); packed.push_byte(0) }
+    let status = Child.run(packed)
+    if status >= 256 { let _ = bssh.os.Os.write(1, PUT_BACK) }
+    status
+}
+
+/// What became of a session, for the line at the bottom of the list.
+pub fn outcome(name: str, status: i32) -> Note {
+    if status == 0 { return Note { text: "$name: the session ended.", tone: .Good } }
+    if status < 0 { return Note { text: "$name: bssh could not be started again.", tone: .Bad } }
+    // Windows has no signals.
+    if std.os.windows() && status >= 256 { return Note { text: "$name: bssh was ended ${if status == 258 { "by Ctrl-C" } else { "from outside" }}.", tone: .Bad } }
+    if status >= 256 { return Note { text: "$name: bssh was ended by signal ${status - 256}.", tone: .Bad } }
+    if status == 255 { return Note { text: "$name: bssh ended with an error (255). Its message is above the list: quit to read it again.", tone: .Bad } }
+    Note { text: "$name: the session ended with status $status.", tone: .Plain }
+}
+
+priv fn var(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// The colours to begin with. `BSSH_THEME=light` or `dark` says which ground the terminal has; without it the terminal is asked when the
+/// list is shown (`on_event`), and until it answers, or if it never does, `COLORFGBG` counts, and then a dark ground. `NO_COLOR` and a
+/// terminal without colours give none.
+priv fn choose_look(mut s: State) needs { std.sys.Env } {
+    // Windows Terminal says who it is; the console before it shows only the signs of its font.
+    let signs: u8 = if std.os.windows() { if var("WT_SESSION").len() > 0 { 2 } else { 1 } } else if utf8_named(var("LC_ALL"), var("LC_CTYPE"), var("LANG")) { 2 } else { 0 }
+    s.depth = terminal.caps_from_env().color
+    let set = theme_named(var("BSSH_THEME"))
+    s.look_set = set is .Some(_)
+    s.look = look_for(s.depth, set ?? (light_by_colorfgbg(var("COLORFGBG")) ?? false), signs)
+}
+
+/// One picture of the list until the user leaves it. What it is left for is in `s.leave`.
+priv fn show(mut s: State) -> i32
+    needs { bssh.plan.Place, Shelf, Reach, crypto.Sys, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+{
+    let config = tui.RunConfig { title: "bssh" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    // Text and ground stay the terminal's own, which the user chose and can read: the library paints none of its own, and `look.blood`
+    // has the colours on top.
+    rt.set_theme(tui.Theme { depth: terminal.caps_from_env().color })
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    tui.run(
+        mut rt, mut s, config, wake, inbox,
+        { mut s, mut v => draw(mut s, mut v, Shelf.now()) },
+        { mut s, move msg => on_msg(mut s, msg) },
+        { mut s, ev, rx => on_event(mut s, ev, rx) },
+    )
+}
+
+/// After an error the client's message must stay readable, so the list does not cover it before Enter is pressed. The terminal stays as it
+/// is: a line is read as any program reads one, and Ctrl-C ends bssh.
+priv fn wait_for_enter() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bssh: press Enter for the host list.")
+    let line = std.bytes.Bytes.new()
+    (std.sys.Stdio.read_in(mut line) ?? 0) > 0
+}
+
+/// What the client that has just ended said in the file for it.
+priv fn told(file: str) -> Told needs { Shelf } {
+    match Shelf.read(file) { .Bytes(text) => told_by(std.text.from_utf8_lossy(text.view_of())), _ => .Nothing }
+}
+
+/// The list, until the user quits. Returns the exit status of bssh.
+pub fn run(me: bssh.plan.Local) -> u8
+    needs { bssh.plan.Place, bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio, Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+{
+    Child.plain_signals()
+    provide { Shelf.Live, Reach.Live } {
+        let s = State.new(me, paths(me.home))
+        choose_look(mut s)
+        let file = std.bytes.Bytes.new()
+        file.push_str(s.paths.note)
+        file.push_byte(0)
+        Child.note_file(file)
+        s.load()
+        while true {
+            if show(mut s) != 0 { return 255 }
+            let leave = std.mem.replace(mut s.leave, .Stay)
+            if leave is .Stay | .Quit { return 0 }
+            // What the last client said is not about this one.
+            let _ = Shelf.write(s.paths.note, "")
+            match move leave {
+                .Connect { arguments, name, session } => {
+                    let status = start(arguments)
+                    // Without an answer nobody is there any more.
+                    if status == 255 && !wait_for_enter() { return 255 }
+                    let note = match told(s.paths.note) {
+                        .Left { keeps, session: left } => {
+                            note_left(s.paths.left, name, left, keeps)
+                            Note { text: "$name: session $left goes on there without you, for up to ${long(keeps)}. Ctrl+S brings you back.", tone: .Good }
+                        }
+                        _ => {
+                            // A session that was entered again and has ended since is not waiting any more.
+                            if status == 0 && session.len() > 0 { forget_left(s.paths.left, name, session) }
+                            outcome(name, status)
+                        }
+                    }
+                    s.load()
+                    s.note = note
+                }
+                .Sessions { arguments, name } => {
+                    std.sys.Stdio.eprintln("bssh: asking ${bssh.plan.harmless_line(name, 255)} for its sessions.")
+                    let status = start(arguments)
+                    match told(s.paths.note) {
+                        .Sessions(all) => {
+                            keep_left(s.paths.left, name, [w.name.clone() for w in all])
+                            s.load()
+                            s.show_sessions(name, all)
+                        }
+                        _ => {
+                            if status == 255 && !wait_for_enter() { return 255 }
+                            s.load()
+                            s.note = Note { text: "$name: bssh could not ask for the sessions.${if status == 255 { " Its message is above the list: quit to read it again." } else { "" }}", tone: .Bad }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+}

@@ -80,6 +80,19 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
 - **The client, 2026-12-30**, on the same laptop (Windows build 28000): every line of `check.cmd` is ok, built from `77c207d`. That includes the
   locked memory, the clock that counts sleep, the check of key files, the console, and `bssh.exe` itself against a server in the check. No agent
   ran there. **Next:** a login to a real server.
+- **The list of hosts** (`bssh` without arguments, cli.md section 13) runs on Windows x64, in a pseudo console of the VM, 2026-12-30:
+  `client/windows/run.py cockpit.py` runs the cases of Linux there with `bssh.exe`, and two of its own. Checked there: the keys as
+  Windows Terminal sends them, the mouse, the wheel, a paste, new sizes, the colours for 24 bits, 256, 16 and none, square corners outside
+  Windows Terminal; a session in the same window and back, also when bssh was started as `.\bssh`; the questions of the client, with yes, no
+  and Ctrl-C; the settings of the console after the list, after a session and after a client that was killed; both programs gone after
+  the window was closed; hosts.toml and the list's own files in `%APPDATA%` and `%LOCALAPPDATA%`, with nobody but the user, the system
+  and the administrators in their rights, and a hosts.toml that others can write to refused. `check.cmd` opens the list once and closes
+  it with Ctrl+Q, so the Arm laptop says whether that works there.
+  **Not checked:** Arm; a real Windows Terminal window (the VM has a pseudo console, which keeps the list's question about the colour
+  of the ground to itself, so a light scheme was only tried with `BSSH_THEME=light`); the console before Windows Terminal with its own
+  font; Ctrl-Break. **Known:** when the list itself is killed, its screen stays in the window. To build there, the machine needs the
+  Blood packages `tui`, `terminal` and `ui.tokens` and what they need in its cache (`package.lock` names them): the release archive
+  has only the repository's own files, and the VM got them as copies from the Linux cache.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on

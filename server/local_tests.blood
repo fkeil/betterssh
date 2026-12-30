@@ -1,0 +1,135 @@
+/// Who may attach on the server itself, and what the helper takes from the processes for that.
+namespace server
+
+/// The number of this process.
+priv fn own_pid() -> i32 needs { server.os.Os } {
+    let .Ok(text) = try server.os.read_file("/proc/self/stat", 4096) else { return 0 }
+    let n: Option<u64> = try std.text.parse_u64(std.text.split(std.text.from_utf8_lossy(text), " ")[0])
+    (n ?? 0).to_i32()
+}
+priv fn a_login(pid: i32, life: u32) -> Login { Login { id: 7, pid, uid: 1000, user: "ann", life, pass: a_pass() } }
+priv fn from_inside(within: u32) -> Pass { Pass { through: 7, within, ..a_pass() } }
+
+test "a process runs in the login that is above its parent" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let me = own_pid()
+        let (parent, since) = parent_of(me) ?? (0, 0)
+        let (above, earlier) = parent_of(parent) ?? (0, 0)
+        assert above > 1 && earlier <= since
+        let h = empty_helper()?
+        assert h.login_of(me) is .None && h.login_of(0) is .None && h.login_of(1) is .None && h.login_of(-5) is .None
+        // The login process itself and the session process, which may connect to something for its client.
+        for (pid, good) in [(me, false), (parent, false), (above, true)] {
+            h.logins = [a_login(5, 0), a_login(pid, 0)]
+            assert (h.login_of(me) == .Some(1)) == good && (good || h.login_of(me) is .None)
+        }
+    }
+}
+
+test "what a login may do from inside is what it may do now" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let above = (parent_of((parent_of(own_pid()) ?? (0, 0)).0) ?? (0, 0)).0
+        let .Some((fd, other)) = server.os.pair() else { assert false; return }
+        // SSH-2 first, then the native protocol, where the session's present login counts.
+        for own in [false, true] {
+            for how in 0u32..10 {
+                let h = empty_helper()?
+                let its = h.settle(1)
+                let l = a_login(above, if own { h.lives[0].held.id } else { 0 })
+                l.pass.fresh = 99999
+                h.logins = [move l]
+                h.lives[0].pass.fresh = 99999
+                let uid = 1000u32
+                let no: Option<native.LocalNo> = match how {
+                    0 => .None,
+                    1 => { uid = 0; .Some(.NoLogin) }
+                    2 => { uid = 1001; .Some(.NoLogin) }
+                    3 => { h.logins[0].pid = 1; .Some(.NoLogin) }
+                    4 => { if own { h.lives[0].pass.restricted = true } else { h.logins[0].pass.restricted = true }; .Some(.NotAllowed) }
+                    5 => { if own { h.lives[0].pass.factor = .Ticket } else { h.logins[0].pass.factor = .Ticket }; .Some(.NotAllowed) }
+                    6 => {
+                        h.s.settings.mfa_max_age_ms = 1000
+                        if own { h.lives[0].pass.factor = .Code } else { h.logins[0].pass.factor = .Code }
+                        .Some(.NotAllowed)
+                    }
+                    // Only a session has these.
+                    7 if own => { h.lives[0].held.restricted = true; .Some(.NotAllowed) }
+                    8 if own => { h.lives[0].held.alone = .Some(5); .Some(.NoLogin) }
+                    9 if own => { h.bury(0); .Some(.NoLogin) }
+                    _ => .None,
+                }
+                match h.look_at(fd, uid, own_pid(), 5000) {
+                    .Ok(x) => {
+                        assert no is .None && x.0 == 0 && x.1.through == 7 && x.1.within == (if own { 1 } else { 0 }) && x.1.fresh == 0
+                        let .Some(.Success { grant }) = native.AuthMsg.decode(x.1.granted) else { assert false; return }
+                        assert grant.max_channels == 0 && grant.flags == 0
+                    }
+                    .Err(e) => { assert no == .Some(e.0) && e.1.len() > 0 }
+                }
+                server.os.Os.close(its)
+            }
+        }
+        server.os.close_all([fd, other])
+    }
+}
+
+test "a connection from inside gets no session of its own, no way back, and none that shows it" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        // 1 has a client who runs a program in it, which is shown 2; and a program in 2 asks.
+        let (one, two, three) = (h.settle(1), h.settle(2), h.settle(3))
+        h.logins = [Login { id: 7, pid: 900, uid: 1000, user: "ann", life: 1, pass: a_pass() }]
+        h.lives[1].pass = from_inside(1)
+        let a = h.begin()
+        h.lives[3].pass = from_inside(2)
+        for b in [1u8, 2] { assert h.wants(3, a, name(b), true) && why_not(a) == 5 }
+        // 2 = one that it runs in.
+        assert h.say(3, a, .List { serial: 5 })
+        let (.Sessions { entries, .. }, _) = next_message(a) else { assert false; return }
+        let l = native.List { n: 3, raw: entries }
+        for i in 0u8..3 { let .Some(e) = l.entry(i) else { assert false; return }; assert (e.state == 2) == (e.handle[0] == 2) }
+        // The third one is good, but there is no way back.
+        assert h.wants(3, a, name(3), true) && next_word(three) is .Visit { .. }
+        assert h.say(2, three, .Welcome { reason: 0 }) && next_message(a).1 && h.say(2, three, new_id(8)) && next_parcel(three) == [11u8, 2]
+        assert h.lives[2].current is .None && h.lives[2].pass.through == 7
+        // Nothing about the second factor but what there is.
+        assert h.say(2, three, factor(.NewCodes, "")) && next_word(three) is .FactorResult { status: NOT_BY_POLICY, .. }
+        // No session of its own.
+        assert h.say(3, a, about(4, 0)) && !h.say(3, a, new_id(4))
+        h.bury(3)
+        // With the login both are told, and nobody else.
+        h.login_over(901)
+        assert h.logins.len() == 1
+        h.login_over(900)
+        assert h.logins.len() == 0 && next_word(two) is .LoginOver && next_word(three) is .LoginOver && next_word(one) is .Left
+        // Also if it ends while the connection moves.
+        let c = h.begin()
+        h.lives[4].pass = from_inside(0)
+        assert h.wants(4, c, name(1), true) && next_word(one) is .Visit { .. } && h.say(0, one, .Welcome { reason: 0 }) && h.say(0, one, new_id(9)) && next_parcel(one) == [11u8, 2] && next_word(one) is .LoginOver
+        h.end_all([one, two, three, a, c])
+    }
+}
+
+test "those from inside take no place from a login, and are few" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let fds: Vec<i32> = []
+        for _ in 0..4 { fds.push(h.begin()); let k = h.lives.len() - 1; h.lives[k].pass = from_inside(0) }
+        fds.push(h.connect(1))
+        h.links[0].user = "ann"
+        for _ in 0..16 { fds.push(h.begin()) }
+        for k in 4u64..20 { h.lives[k].since = 100 + k }
+        assert h.find_place(0) && h.lives.count({ v => v.ending }) == 1 && h.lives[4].ending
+        // One more, by this process.
+        let above = (parent_of((parent_of(own_pid()) ?? (0, 0)).0) ?? (0, 0)).0
+        h.logins = [a_login(above, 0)]
+        let .Some((fd, other)) = server.os.pair() else { assert false; return }
+        assert h.let_visitor_in(fd, 1000, own_pid(), 5) == .Some(.Busy)
+        for _ in 1..10 { assert h.let_visitor_in(fd, 1001, own_pid(), 5) == .Some(.NoLogin) }
+        assert h.let_visitor_in(fd, 1001, own_pid(), 5) == .Some(.NoLogin) && h.let_visitor_in(fd, 1001, own_pid(), 5) == .Some(.Busy)
+        assert h.let_visitor_in(fd, 1001, own_pid(), 10005) == .Some(.NoLogin) && h.hall.knocks.len() == 1
+        fds.push(fd)
+        fds.push(other)
+        h.end_all(fds)
+    }
+}

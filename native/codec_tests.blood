@@ -345,6 +345,7 @@ priv fn samples() -> Vec<Sample> {
     add_session(mut v, .KeyRemoveReply { status: 3, text: "text" })
     add_session(mut v, .MfaStatus)
     add_session(mut v, .MfaStatusReply { policy: 2, totp: true, recovery_left: 8, fresh: false })
+    add_session(mut v, .MfaStatusReply { policy: 3, totp: false, recovery_left: 0, fresh: false })
     add_session(mut v, .MfaEnrolStart { ticket: "ticket" })
     add_session(mut v, .MfaEnrolChallenge { status: 0, seed: "0123456789abcdefghij", digits: 6, period: 30, label: "me", issuer: "bssh" })
     add_session(mut v, .MfaEnrolConfirm { code: "123456" })

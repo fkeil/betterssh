@@ -53,7 +53,7 @@ pub extern service Os {
     priv fn remove_in(dir: i32, name: [u8]) -> i32 = "bssh_os_remove_in"
     priv fn names_in(dir: i32, mut out: [u8]) -> i64 = "bssh_os_names_in"
     priv fn group_names(name: [u8], gid: u32, mut out: [u8]) -> i64 = "bssh_os_group_names"
-    fn is_group(name: [u8]) -> i32 = "bssh_os_is_group"
+    priv fn group_called(name: [u8], mut out: [u8]) -> i64 = "bssh_os_group_called"
 
     priv fn pair(mut fds: [i32]) -> i32 = "bssh_os_pair"
     fn send(fd: i32, b: [u8], fds: [i32]) -> i64 = "bssh_os_send"
@@ -69,6 +69,11 @@ pub extern service Os {
     fn wait_for(fd: i32, what: i32, ms: i64) -> i32 = "bssh_os_wait_for"
     fn listen(address: [u8], port: u32) -> i32 = "bssh_os_listen"
     fn accept(s: i32) -> i32 = "bssh_os_accept"
+    /// For the programs of this machine, see `channel.c`.
+    fn listen_local(path: [u8]) -> i32 = "bssh_os_listen_local"
+    fn remove_socket(path: [u8]) = "bssh_os_remove_socket"
+    fn accept_local(s: i32, mut who: [u32]) -> i32 = "bssh_os_accept_local"
+    fn is_peer_there(fd: i32) -> i32 = "bssh_os_is_peer_there"
     priv fn name(s: i32, own: i32, mut out: [u8]) -> i64 = "bssh_os_name"
     fn dial(address: [u8], port: u32) -> i32 = "bssh_os_dial"
     priv fn addresses(host: [u8], mut out: [u8]) -> i64 = "bssh_os_addresses"
@@ -215,8 +220,8 @@ pub fn KeyFile.is_there(f: KeyFile) -> bool needs { Os } { Os.is_file_at(f.fd, f
 @derive(Copy, Eq, Show)
 pub struct Store { priv dir: i32 }
 @derive(Copy, Eq, Show)
-pub enum StoreError { Unsafe, Failed, Missing }
-priv fn store_error(n: i64) -> StoreError { match n { -1 => .Unsafe, -3 => .Missing, _ => .Failed } }
+pub enum StoreError { Unsafe, Failed, Missing, Above }
+priv fn store_error(n: i64) -> StoreError { match n { -1 => .Unsafe, -3 => .Missing, -4 => .Above, _ => .Failed } }
 /// `lock`: nobody else gets it with a lock before it is closed. Whoever writes needs that.
 pub fn open_store(path: str, lock: bool) -> Store needs { Os } fails { StoreError } {
     let fd = Os.open_store(path, if lock { 1 } else { 0 })
@@ -245,6 +250,12 @@ pub fn group_names(a: Account) -> Option<Vec<str>> needs { Os } {
     let out = Vec.filled<u8>(1048576, 0)
     let n = Os.group_names(a.name, a.gid, mut out)
     if n < 0 { .None } else { .Some(split_zero(out.view_of()[0..n.to_u64()])) }
+}
+/// The group that this name leads to, by its own name.
+pub fn group_called(name: str) -> Option<str> needs { Os } {
+    let out: [u8; 256] = [0u8; 256]
+    let n = Os.group_called(name, mut out)
+    if n < 0 { .None } else { .Some(std.text.from_utf8_lossy(out[0..n.to_u64()])) }
 }
 
 @derive(Copy, Eq, Show)

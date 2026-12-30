@@ -1,0 +1,97 @@
+/// A connection inside the server's machine, over a Unix socket (protocol.md section 8.8.8). Nobody logs in on it: the server
+/// has found out by itself which login it belongs to. The server speaks first, with one greeting of [[LOCAL_GREETING]] bytes:
+///
+///     "BSSHLOC1" | u8 answer: 0 yes, 1 no login, 2 not allowed, 3 busy | 32 bytes
+///
+/// After a no the 32 bytes are zero, and the connection ends. After a yes they are a secret for this connection alone, and what
+/// follows is that of a connection whose login is under way: AuthSuccess, and then everything of the state SELECT. The keys only
+/// give both sides one way to read frames; what keeps others out is the socket. No resume is possible: the client has no pair.
+namespace native
+
+priv const LOCAL_MAGIC: str = "BSSHLOC1"
+pub const LOCAL_GREETING: u64 = 41
+
+/// Why there is no connection.
+@derive(Copy, Eq, Show)
+pub enum LocalNo {
+    /// The client does not run in a login to this server, or not as the account of that login.
+    NoLogin,
+    /// It does, but this login may not attach to anything from here.
+    NotAllowed,
+    /// Too many of these, or too often: later.
+    Busy,
+    /// That was no greeting.
+    Nonsense,
+}
+/// The whole answer of the server.
+pub fn LocalNo.greeting(n: LocalNo) -> [u8; 41] { greeting_with(match n { .NoLogin => 1, .NotAllowed => 2, .Busy | .Nonsense => 3 }) }
+priv fn greeting_with(answer: u8) -> [u8; 41] {
+    let b: [u8; 41] = [0u8; 41]
+    let _ = std.slice.copy_bytes(mut b[0..8], std.bytes.of_str(LOCAL_MAGIC))
+    b[8] = answer
+    b
+}
+
+priv fn AppSecrets.local(secret: [u8]) -> AppSecrets needs { crypto.Sys } fails { crypto.Error } {
+    let s = AppSecrets { master: Secret.copy_of(secret), client: Secret.zeros(32), server: Secret.zeros(32) }
+    errdefer s.close()
+    label(secret, "c local", "", mut s.client.room())?
+    label(secret, "s local", "", mut s.server.room())?
+    move s
+}
+priv fn local_id(secret: [u8]) -> [u8; 40] needs { crypto.Sys } fails { crypto.Error } {
+    let id: [u8; 32] = [0u8; 32]
+    label(secret, "local id", "", mut id)?
+    session_id(id)
+}
+
+/// The server's side. `greeting` goes out before anything else, and is to be wiped then.
+pub fn Admitted.local(grant: AuthSuccess, now: u64, mut greeting: [u8; 41]) -> Option<Admitted> needs { crypto.Sys } {
+    let r: Option<Admitted> = try admit_local(grant, now, mut greeting)
+    move r
+}
+priv fn admit_local(grant: AuthSuccess, now: u64, mut greeting: [u8; 41]) -> Admitted needs { crypto.Sys } fails { crypto.Error, Fault } {
+    greeting = greeting_with(0)
+    crypto.random(mut greeting[9..])?
+    let app = AppSecrets.local(greeting[9..])?
+    defer app.close()
+    let id: [u8; 16] = [0u8; 16]
+    crypto.random(mut id)?
+    // Nobody else ever hears of this pair. It is there because a session always has one.
+    let pair = Pair.restore(id, NO_PSK)
+    errdefer pair.close()
+    crypto.random(mut pair.psk.room())?
+    let link = Link.new(.Server)
+    errdefer link.close()
+    link.read_with(.Login, app.traffic(.ChaCha20Poly1305, .Client, false)?)
+    link.write_with(now, app.traffic(.ChaCha20Poly1305, .Server, true)?)
+    if !link.put_auth(now, .Success { grant })? { fail .Internal }
+    link.open_up()
+    let session_id = local_id(greeting[9..])?
+    Admitted.new(move link, move pair, grant, 0, session_id)
+}
+
+/// The client's side, once the caller has read the greeting; it wipes that then. The connection has the number 1. The first event
+/// is `.Auth` with the AuthSuccess. If the connection is lost, the client is over.
+pub fn Client.local(move config: ClientConfig, greeting: [u8], now: u64) -> Client needs { crypto.Sys } fails { LocalNo } {
+    if greeting.len() != LOCAL_GREETING || !std.bytes.starts_with(greeting, LOCAL_MAGIC) { fail .Nonsense }
+    match greeting[8] { 0 => {}, 1 => fail .NoLogin, 2 => fail .NotAllowed, 3 => fail .Busy, _ => fail .Nonsense }
+    let r: Option<Dial> = try local_dial(greeting[9..], now)
+    let .Some(d) = move r else { fail .Nonsense }
+    let c = Client.new(move config, now)
+    c.events.clear()
+    set(mut c.main, move d)
+    c.asked = .Verdict
+    move c
+}
+priv fn local_dial(secret: [u8], now: u64) -> Dial needs { crypto.Sys } fails { crypto.Error } {
+    let app = AppSecrets.local(secret)?
+    defer app.close()
+    let d = Dial.new(1, now)
+    errdefer d.close()
+    d.step = .Login
+    d.session_id = local_id(secret)?
+    d.link.read_with(.Login, app.traffic(d.alg, .Server, false)?)
+    d.link.write_with(now, app.traffic(d.alg, .Client, true)?)
+    move d
+}

@@ -1,0 +1,19 @@
+/// What a session owes the list of hosts that started it (client/cockpit, docs/cli.md section 13): a reminder before the shell appears, and
+/// word of what the list cannot see from outside. The list names a file for that in the environment. A plain `bssh host` has neither.
+namespace bssh
+
+/// The file that the list reads when this program has ended, if the list started it.
+priv fn list_note() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BSSH_LIST_NOTE") { .Some(p) if bssh.plan.is_absolute(p) => .Some(p), _ => .None }
+}
+
+/// Before the shell of a session that the server keeps: how to leave it running. Ctrl+D would end it.
+priv fn remind_of_leaving(escape: Option<u8>) needs { std.sys.Env, Say } {
+    if list_note() is .Some(_) && escape is .Some(key) { info(bssh.plan.leaving_reminder(key)) }
+}
+
+/// `left SECONDS NAME`: the session NAME goes on without a client, for so long at most. `sessions` and the table of `bssh sessions`: what
+/// the server has now.
+priv fn tell_list(text: str) needs { std.sys.Env, std.sys.Fs, Say } {
+    if list_note() is .Some(file) { rewrite(file, text) }
+}

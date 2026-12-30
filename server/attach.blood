@@ -25,6 +25,14 @@ struct Pass { key: Vec<u8>, alg: str, line: [u8; 32], restricted: bool, stamp: V
     factor: server.rules.Factor = .None
     at: u64 = 0
     fresh: u64 = 0
+    /// What this login has asked about second factors, and how often it has begun to set one up. That goes with it, over resumes and to
+    /// the session that it attaches to.
+    asked: u32 = 0
+    starts: u32 = 0
+    /// For a connection from this machine itself, see `server/local.blood`: the login that its client runs in, and the session, if that
+    /// login has one. 0: none.
+    through: u64 = 0
+    within: u32 = 0
 }
 
 /// Somebody who wants to attach to a session.
@@ -56,7 +64,7 @@ fn Helper.on_list(mut h: Helper, k: u64, serial: u32, now: u64) -> bool needs { 
         let i = x.1
         let v = h.lives[i]
         native.push_entry(mut entries, native.SessionEntry {
-            handle: v.handle, state: if i == k { 2 } else if v.held.alone is .Some(_) { 0 } else { 1 }, age: seconds(v.since, now),
+            handle: v.handle, state: if i == k || (v.held.id == h.lives[k].pass.within && !h.lives[k].listed) { 2 } else if v.held.alone is .Some(_) { 0 } else { 1 }, age: seconds(v.since, now),
             detached: seconds(v.held.alone ?? now, now), ptys: v.terminals, cols: v.cols, rows: v.rows,
         })
     }
@@ -86,7 +94,8 @@ fn Helper.on_about(mut h: Helper, k: u64, handle: [u8], terminals: u8, size: (u1
 fn Helper.on_attach(mut h: Helper, k: u64, handle: [u8], force: bool, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     if h.lives[k].listed || h.lives[k].asks || h.lives[k].child >= 0 || h.lives[k].pass.factor == .Ticket { return false }
     if h.lives[k].pass.is_too_old(h.s.settings, now) { return h.keep_out(k, handle, NOT_FOUND, "its login is older than MfaMaxAge") }
-    if h.wanted(k, handle) is .None { return h.keep_out(k, handle, NOT_FOUND, "there is none for this login") }
+    let .Some(t) = h.wanted(k, handle) else { return h.keep_out(k, handle, NOT_FOUND, "there is none for this login") }
+    if h.is_inside(k, t) { return h.keep_out(k, handle, LOOP, "it runs inside of that session") }
     if !h.lives[k].may_move(now) { return h.keep_out(k, handle, TOO_OFTEN, "too many tries") }
     h.lives[k].moves.push(now)
     let from = h.lives[k].pass.address.clone()
@@ -124,13 +133,14 @@ fn Helper.may_attach(mut h: Helper, k: u64, m: Option<server.rules.Msg>, handle:
 priv const NOT_FOUND: u8 = 1
 priv const IN_USE: u8 = 2
 priv const TOO_OFTEN: u8 = 3
+priv const LOOP: u8 = 5
 priv const SILENT: str = "it does not answer"
 /// No, for the login behind `k`. The client hears only the number.
 priv fn Helper.keep_out(mut h: Helper, k: u64, handle: [u8], reason: u8, why: str) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     h.lives[k].asks = false
-    h.lives[k].refused += 1
+    h.lives[k].refused = h.lives[k].refused.saturating_add(1)
     let v = h.lives[k]
-    if v.refused <= REFUSALS { log("refused session ${short(handle)} to ${v.held.user} from ${v.pass.address} port ${v.pass.port}: $why${if v.refused == REFUSALS { ". No more lines about this login" } else { "" }}") }
+    if v.refused <= REFUSALS { log("refused session ${short(handle)} to ${v.held.user} from ${v.pass.words()}: $why${if v.refused == REFUSALS { ". No more lines about this login" } else { "" }}") }
     tell(h.lives[k].steady, .Welcome { reason })
 }
 /// How often the log says so of one login, which could ask on and on.
@@ -180,12 +190,13 @@ fn Life.thinks_until(v: Life) -> u64 {
 /// that login, too (protocol.md 8.8.4 item 2). What the session itself may do stays as it was.
 fn Helper.move_in(mut h: Helper, k: u64, id: [u8; 16]) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(v) = std.mem.replace(mut h.lives[k].visit, .None) else { return false }
-    // An id that somebody else has can only be made up. Nobody will find this session with it.
-    let taken = h.is_taken(id)
+    // An id that somebody else has can only be made up. Nobody will find this session with it. Nor does anybody come back to a
+    // connection from this machine itself.
+    let taken = h.is_taken(id) || v.pass.is_local()
     let out = if h.lives[k].held.alone is .None { ". The client from ${h.lives[k].at()} is out" } else { "" }
     h.lives[k].address = v.pass.address.clone()
     h.lives[k].port = v.pass.port
-    log("Attached to session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.lives[k].at()} bssh$out")
+    log("Attached to session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${v.pass.words()} bssh$out")
     h.lives[k].pass = v.pass
     h.lives[k].news = 0
     h.lives[k].papers.forget_seed()
@@ -194,5 +205,9 @@ fn Helper.move_in(mut h: Helper, k: u64, id: [u8; 16]) -> bool needs { server.os
     h.lives[k].held.alone = .None
     h.lives[k].ending = false
     h.lives[k].coming = .None
-    tell_parcel(h.lives[k].steady, (if taken { native.Recheck.IdTaken } else { native.Recheck.Allowed }).pack())
+    if !tell_parcel(h.lives[k].steady, (if taken { native.Recheck.IdTaken } else { native.Recheck.Allowed }).pack()) { return false }
+    // The login may have ended while the connection moved.
+    let through = h.lives[k].pass.through
+    if through != 0 && !h.logins.any({ l => l.id == through }) { h.send_off(k) }
+    true
 }

@@ -1,0 +1,131 @@
+/// The connection inside the server's machine (protocol.md section 8.8.8), from its greeting to the attach.
+namespace native.session
+
+priv const LOCAL_GRANT: native.AuthSuccess = native.AuthSuccess { max_channels: 0, resume_timeout: 3600, replay_buffer: 65536, idle_timeout: 90, flags: 0, failed_logins: 0 }
+
+priv linear struct Local { priv c: native.Client, priv s: ServerSession }
+priv fn Local.new() -> Local needs { crypto.Sys } fails { native.LocalNo } {
+    let hello: [u8; 41] = [0u8; 41]
+    let admitted = native.Admitted.local(LOCAL_GRANT, 0, mut hello)
+    let .Some(a) = move admitted else { fail .Nonsense }
+    let s = ServerSession.new(move a, 65536, 0)
+    errdefer s.close()
+    let c = native.Client.local(native.ClientConfig.default(.Native, 1), hello, 0)?
+    move Local { c: move c, s: move s }
+}
+priv fn Local.close(move l: Local) needs { crypto.Sys } {
+    let Local { c, s } = move l
+    c.close()
+    s.close()
+}
+priv fn Local.up(mut l: Local) {
+    let b = l.c.output(1).to_vec()
+    l.c.wrote(1, b.len())
+    { let room = l.s.room(); let _ = std.slice.copy_bytes(mut room[0..b.len()], b) }
+    l.s.filled(b.len())
+}
+priv fn Local.down(mut l: Local) {
+    let b = l.s.output().to_vec()
+    l.s.wrote(b.len())
+    { let room = l.c.room(1); let _ = std.slice.copy_bytes(mut room[0..b.len()], b) }
+    l.c.filled(1, b.len())
+}
+/// The client has seen that it is in.
+priv fn Local.ready() -> Local needs { crypto.Sys } fails { native.LocalNo } {
+    let l = Local.new()?
+    l.down()
+    assert l.c.next(0) == .Some(.Auth) && l.c.grant() == LOCAL_GRANT && l.c.next(0) is .None
+    assert l.c.session_id() == l.s.session_id()
+    move l
+}
+priv fn wanted() -> native.SessionMsg { native.SessionMsg.Attach { handle: "0123456789abcdef", force: true, window: 500, cols: 80, rows: 24, xpixel: 0, ypixel: 0 } }
+
+test "local: a list, and a no for the session that the client runs in" {
+    provide { crypto.Sys } {
+        let l = Local.ready()?
+        defer l.close()
+        assert l.c.send_session(0, .List)
+        l.up()
+        assert l.s.next(0) == .Some(.Session) && l.s.reply(0, .ListReply { entries: native.List.empty() })
+        l.down()
+        assert l.c.next(0) == .Some(.Session)
+        assert l.c.send_session(0, wanted())
+        l.up()
+        assert l.s.next(0) == .Some(.Session) && l.s.reply(0, .AttachFail { reason: 5 })
+        l.down()
+        assert l.c.next(0) == .Some(.Session) && native.SessionMsg.decode(l.c.body()) is .Some(.AttachFail { reason: 5 })
+        // And another try.
+        assert l.c.send_session(0, wanted())
+    }
+}
+
+test "local: the connection goes to another session as one of the network does, and ends for good" {
+    provide { crypto.Sys } {
+        for silent in [false, true] {
+            let h = used(2)?
+            let l = match try Local.ready() { .Ok(l) => move l, .Err(_) => { h.close(); assert false; return } }
+            assert l.c.send_session(0, wanted())
+            l.up()
+            assert l.s.next(0) == .Some(.Session)
+            let Local { c, s } = move l
+            let Hand { s: other, l: old } = move h
+            old.close()
+            let l = Local { c: move c, s: move other }
+            defer l.close()
+            let b = unboxed(.Attach, s.hand_over(0))
+            let wrong = open_attach(b, native.AuthSuccess { max_channels: 1, ..LOCAL_GRANT }, 0)
+            if move wrong is .Some(x) { x.close(); assert false }
+            let came = open_attach(b, LOCAL_GRANT, 0)
+            let .Some(a) = move came else { assert false; return }
+            if l.s.attach(move a, 0, answer(one_pty())) is .Some(o) { o.close() }
+            l.down()
+            assert l.c.next(0) == .Some(.Session) && native.SessionMsg.decode(l.c.body()) is .Some(.AttachOk { .. })
+            assert l.s.send(1, .Data { stderr: false, bytes: "hello" })
+            assert l.s.next(0) is .None
+            l.down()
+            assert l.c.next(0) == .Some(.Channel) && l.c.next(0) is .None
+            // Neither a lost connection nor a silent one is ever replaced.
+            if silent {
+                let now: u64 = 0
+                let over = false
+                while now < 100000 && !over {
+                    now += 100
+                    l.c.tick(now)
+                    while l.c.next(now) is .Some(e) { assert !(e is .Connect { .. } | .Reconnecting { .. }); if e is .Ended { .. } { over = true } }
+                }
+                assert over
+            } else {
+                l.c.lost(1, 5)
+                assert l.c.next(5) == .Some(.Hangup { id: 1 }) && l.c.next(5) == .Some(.Ended { why: .Lost { maybe_started: false } })
+            }
+        }
+    }
+}
+
+test "local: whatever is no yes gives no client" {
+    provide { crypto.Sys } {
+        let l = Local.new()?
+        defer l.close()
+        let c = native.ClientConfig.default(.Native, 1)
+        for (b, why) in [(native.LocalNo.NoLogin.greeting().to_vec(), native.LocalNo.NoLogin), (native.LocalNo.NotAllowed.greeting().to_vec(), .NotAllowed), (native.LocalNo.Busy.greeting().to_vec(), .Busy),
+            (Vec<u8>.new(), .Nonsense), (native.LocalNo.Busy.greeting()[0..40].to_vec(), .Nonsense), (Vec.filled<u8>(41, 0), .Nonsense)] {
+            match try native.Client.local(native.ClientConfig.default(.Native, 1), b, 0) {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => { assert e == why }
+            }
+        }
+        // Another secret: nothing of the server's verifies, and nothing is taken for a login.
+        let (one, two): ([u8; 41], [u8; 41]) = ([0u8; 41], [0u8; 41])
+        let a = native.Admitted.local(LOCAL_GRANT, 0, mut one)
+        let b = native.Admitted.local(LOCAL_GRANT, 0, mut two)
+        assert one != two
+        if move b is .Some(b) { b.close() }
+        let .Some(a) = move a else { assert false; return }
+        let c = match try native.Client.local(move c, two, 0) { .Ok(c) => move c, .Err(_) => { a.close(); assert false; return } }
+        let l = Local { c: move c, s: ServerSession.new(move a, 65536, 0) }
+        defer l.close()
+        l.down()
+        while l.c.next(0) is .Some(e) { assert e is .Hangup { .. } | .Ended { .. } }
+        assert l.c.grant().idle_timeout == 0
+    }
+}

@@ -25,6 +25,8 @@ struct Person {
     /// Whether to say that the server does not answer, and the seconds that are there now.
     tells: bool
     told: Option<u64>
+    /// The program is on the terminal's other screen.
+    elsewhere: bool = false
     /// The command that leads to the session again.
     back: str = ""
 }

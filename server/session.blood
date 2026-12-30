@@ -199,6 +199,8 @@ fn Session.environment(x: Session, t: Task) -> Vec<(str, Vec<u8>)> {
     set(mut env, "SSH_CLIENT", "$from ${u.here.port}")
     set(mut env, "SSH_CONNECTION", "$from ${u.here.address.text()} ${u.here.port}")
     if t.terminal is .Some(p) { set(mut env, "SSH_TTY", p.path) }
+    // Where a bssh that runs in here finds this server and not another one.
+    if x.s.native && x.s.local_attach.len() > 0 { set(mut env, "BSSH_ATTACH", x.s.local_attach) }
     env
 }
 priv fn set(mut env: Vec<(str, Vec<u8>)>, name: str, value: [u8]) {

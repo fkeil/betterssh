@@ -31,6 +31,10 @@ linear struct Hop {
     lines: Vec<Line>
     /// The host key, once it is known to be the right one.
     key: Option<keys.PublicKey> = .None
+    /// The login has shown a code.
+    coded: bool = false
+    /// It has shown a code, or a security key that may be as good as one (auth.md A11.3).
+    doubly: bool = false
     /// Why it is over, while the one inside still has something to read.
     over: Option<bssh.plan.Wrong> = .None
     /// The hop before it does not answer.
@@ -52,6 +56,10 @@ linear struct Way {
     warned: bool
     /// What the user can do if the session is out of reach. Empty, or a line of its own.
     hint: str
+    /// The session can go on after another login: see [[Session.come_back]].
+    returns: bool
+    /// The user has said that the session is to end.
+    ends: bool = false
     mending: Mending
 }
 
@@ -60,13 +68,14 @@ priv const LAST_WORDS: u64 = 2000
 /// How long one address of several may take before the next one gets its chance.
 priv const ONE_SPOT: u64 = 4000
 
-priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), aside: Vec.new_linear<Hop>(), place: 0, spots: [], lookup: -1, network: -1, warned: false, hint: "", mending: Mending { person: nobody() } } }
+priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), aside: Vec.new_linear<Hop>(), place: 0, spots: [], lookup: -1, network: -1, warned: false, hint: "", returns: false, mending: Mending { person: nobody() } } }
 fn Way.last(w: Way) -> u64 { w.hops.len_linear() - 1 }
 fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index({ l => l.id == id }) }
 
 /// The next thing the last server did. `.None`: nothing more until [[Way.wait]] says so. When a connection before the last one ends,
 /// what the last one got until then still comes first.
 fn Way.next(mut w: Way) -> Option<Event> needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    if w.expires_at() is .Some(t) { if now() >= t { fail w.hops[w.last()].engine.native[0].expired(w.hops[w.last()].name) } }
     while true {
         w.read_sockets()
         for i in 0..w.hops.len_linear() {
@@ -105,7 +114,8 @@ fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys,
             .SessionLost { maybe_started: true } => fail wrong(nobody_knows(name)),
             // Nothing has begun yet.
             .SessionLost { untouched: true, .. } => { return .Some(.SessionLost { maybe_started: false, untouched: true }) }
-            .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not let this client back into the session: it has ended, or another client has it.${w.hint}"),
+            .SessionLost { .. } if w.returns && i == w.last() => { return .Some(.SessionLost { maybe_started: false, untouched: false }) }
+            .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not let this client back into the session: it has ended, another client has it, or it wants another login first.${w.hint}"),
             other => if w.keep_for_aside(i, other) {} else if i == w.last() { return .Some(move other) } else { w.relay(i, other) },
         }
     }
@@ -116,6 +126,13 @@ fn Way.lose(mut w: Way, i: u64, why: bssh.plan.Wrong) fails { bssh.plan.Wrong } 
     if i == w.last() { fail bssh.plan.Wrong { text: why.text.clone(), passing: why.passing } }
     w.hops[i].over = .Some(bssh.plan.Wrong { text: why.text.clone(), passing: why.passing })
     for k in 0..w.hops[i + 1].lines.len() { w.hops[i + 1].lines[k].ended = true; w.hops[i + 1].lines[k].ch = .None }
+}
+/// When the last server has given up its session, although a server before it, which does not answer, would wait longer. The engine cannot know: its
+/// timers stand still meanwhile.
+fn Way.expires_at(w: Way) -> Option<u64> needs { bssh.os.Os } {
+    if w.hops.len_linear() < 2 || !w.hops[w.last()].engine.survives() { return .None }
+    let since = w.silent_since()?
+    .Some(since + w.hops[w.last()].engine.keeps().to_u64() * 1000)
 }
 /// While a connection does not answer, nothing can be said about those inside it (protocol.md 7.3).
 fn Way.pause_inner(mut w: Way) needs { bssh.os.Os, crypto.Sys } {
@@ -405,7 +422,7 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
     // Whatever went out may have made room for something else.
     let at_once = w.flush()? || ms == .Some(0)
     let nothing = w.hops.len_linear() == 0
-    let end: Option<u64> = match ms { .Some(m) => .Some(now() + m), .None => .None }
+    let end = sooner(match ms { .Some(m) => .Some(now() + m), .None => .None }, w.expires_at())
     let all = fds.to_vec()
     let ready = events.clone()
     for i in 0..w.hops.len_linear() {
@@ -488,6 +505,8 @@ fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
     engine.close()
 }
 fn Way.say_goodbye(mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    // A terminal that is gone or a signal must not end what is only shown here (docs/cli.md section 10.1).
+    if w.hops[i].engine.is_here() && !w.ends { return }
     // A session that could go on without this client has to hear that it is over.
     let matters = w.hops[i].engine.survives()
     // Unless there is no way to say so.

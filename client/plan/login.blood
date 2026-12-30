@@ -43,8 +43,20 @@ pub enum Step {
     Key(u64),
     /// `again`: the last one was wrong.
     Password { again: bool },
-    Dialog,
+    /// `again`: the answers to the last one were not good enough.
+    Dialog { again: bool },
     Over,
+}
+
+/// What the last step of the login has led to.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// Nothing, or there was none.
+    No,
+    /// It was right, and another one must follow.
+    Half,
+    /// The key was right, but not the code that the server wanted with it.
+    WrongCode,
 }
 
 pub struct Login {
@@ -62,6 +74,8 @@ pub struct Login {
     priv asked: bool = false
     /// A key was right, and something else had to follow.
     priv keyed: bool = false
+    /// How often the key at hand was offered.
+    priv offers: u64 = 0
 }
 
 pub fn Login.new(methods: Vec<Method>, keys: u64, prompts: u64) -> Login { Login { left: methods.clone(), keys, prompts } }
@@ -71,10 +85,11 @@ pub fn Login.was_asked(mut l: Login) { l.asked = true }
 /// After the login: whether what the user typed was enough for it, without a key.
 pub fn Login.by_typing(l: Login) -> bool { !l.keyed && (l.at == .Some(.Password) || (l.at == .Some(.Dialog) && l.asked)) }
 
-/// What to try next. `methods` are those the server would take now; `partial`: the last step was right, but another one must follow.
-pub fn Login.next(mut l: Login, methods: ssh2.Methods, partial: bool) -> Step {
+/// What to try next. `methods` are those the server would take now.
+pub fn Login.next(mut l: Login, methods: ssh2.Methods, last: Outcome) -> Step {
+    if last == .WrongCode && l.key > 0 && l.offers < l.prompts { l.offers += 1; return .Key(l.key - 1) }
     // Every key counts again, for servers that want two of them.
-    if partial { l.key = 0; l.keyed = l.keyed || l.at == .Some(.Key) }
+    if last == .Half { l.key = 0; l.keyed = l.keyed || l.at == .Some(.Key) }
     // Another list, another start. What is used up stays used up.
     if l.offered != .Some(methods) { l.offered = .Some(methods); l.at = .None }
     while true {
@@ -87,10 +102,10 @@ pub fn Login.next(mut l: Login, methods: ssh2.Methods, partial: bool) -> Step {
             }
         }
         match m {
-            .Key => { if l.key < l.keys { l.key += 1; return .Key(l.key - 1) } }
+            .Key => { if l.key < l.keys { l.key += 1; l.offers = 1; return .Key(l.key - 1) } }
             .Password => { if l.passwords < l.prompts { l.passwords += 1; return .Password { again: l.passwords > 1 } } }
             // A server that refuses without a question would do so for ever.
-            .Dialog => { if l.dialogs < l.prompts && (l.dialogs == 0 || l.asked) { l.dialogs += 1; return .Dialog } }
+            .Dialog => { if l.dialogs < l.prompts && (l.dialogs == 0 || l.asked) { l.dialogs += 1; return .Dialog { again: l.dialogs > 1 } } }
         }
         l.left.retain { x => x != m }
         l.at = .None

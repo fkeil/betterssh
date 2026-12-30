@@ -104,9 +104,10 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `Mfa` | `off` | A second factor at the login: `off`, `available` (for whoever has set one up), `required`. With `user=NAME` and `group=NAME` behind it only for those; may be repeated (auth.md A7, and section 3.1). |
 | `MfaAfter` | `any` | `password`: only after a password, not after a key. `user=` and `group=` as above. |
 | `MfaSkVerified` | `yes` | Whether a FIDO key that has asked for a PIN or a finger is enough alone. |
-| `MfaMaxAge` | `0` | After this time a session of bssh's own protocol does not come back to its client without a new login with a second factor; its terminals stay. `0`: never. |
-| `MfaStore` | `/var/lib/bssh/mfa` | A directory of root's with mode 0700. The server does not make it. |
+| `MfaMaxAge` | `0` | After this time a session of bssh's own protocol does not come back to its client without a new login with a second factor; its terminals stay. Accounts that need none are not concerned. `0`: never. |
+| `MfaStore` | `/var/lib/bssh/mfa` | A directory of root's with mode 0700, below directories that nobody else can write to. The server does not make it. |
 | `NativeProtocol` | `yes` | Whether the server announces and speaks bssh's own protocol. SSH-2 is always there. |
+| `LocalAttach` | `yes` | Whether programs in a login on this server may list and attach to the sessions of their account (section 3.2). `no`, or another path for the socket than `/run/bssh/attach.sock`. A server without root needs a path. |
 | `ResumeTimeout` | `1d` | How long a session of bssh's own protocol waits for its client after the connection is lost. Its programs run on meanwhile. At most a week; `0`: it ends with its connection. |
 | `TerminalHistory` | 262144 | How many bytes of its newest output each terminal of such a session keeps, for a client that comes back later. At most 4194304; `0`: none. |
 | `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`, and no `internal-sftp`. The user's shell runs the program. |
@@ -122,7 +123,8 @@ Codes of an authenticator app or a password manager, and ten recovery codes (aut
 otherwise. For one account, on a server that runs:
 
 1. `install -d -m 700 /var/lib/bssh /var/lib/bssh/mfa`, once (`install.sh` has done it), and `Mfa available` in the settings, then
-   restart the service. Sessions with a connection go on.
+   restart the service. Sessions with a connection go on. `user=` and `group=` take the name that `id` shows; the log says at the start if
+   one of them counts for nobody.
 2. `bssh-server mfa ticket anna` shows an enrolment code, good for 24 hours. Without one nobody can set up a second factor, or a thief with
    the password could.
 3. With `ssh`, anna logs in with keyboard-interactive or a key, is asked for the code, and reads the rest there. `bssh` sets it up over the connection.
@@ -141,6 +143,18 @@ If a phone is lost, a recovery code gets its owner in. If those are lost as well
 - With `ssh`, the plain method `password` is always refused for an account with a second factor, because it has no room for the code.
   `ssh` tries keyboard-interactive first, so nobody notices.
 
+### 3.2 Sessions from a shell on the server
+
+Whoever logs in with any SSH program can pick up a session of `bssh` there: `bssh sessions`, `bssh attach` (cli.md section 10). The server
+makes the socket `/run/bssh/attach.sock` for that, and everybody on the machine may connect to it. It gives nobody more than a new login would:
+
+- It works only in a login to this server, for the account of that login, and as long as the login lasts. Not from cron, another SSH server, after `su`
+  or `sudo`, or inside `tmux`. Root sees the sessions of root.
+- Keys with restrictions in `authorized_keys` cannot use it at all. A login without a second factor cannot attach once the account needs one, nor can one that
+  is older than `MfaMaxAge`, whose key is gone or whose password has changed. Then a new login helps.
+- The log names the process, the account and the address of the login: `bssh on the server itself: process 4711 of anna, in the login from 192.0.2.7 port 50122`.
+- If the socket cannot be made, the log says why, the server tries again every few seconds, and logins go on.
+
 ## 4. Processes
 
 One program, which starts itself again for each role (auth.md A4.1). `ps` shows the role.
@@ -155,6 +169,7 @@ One program, which starts itself again for each role (auth.md A4.1). `ps` shows 
 | `=login`, one per login | root | PAM, and the second factor. Stays as the parent of the session and closes PAM's at its end. |
 | `=session`, one per login | the account | The connection from then on: programs, terminals, forwarding. |
 | `=reserve` | `bssh`, confined | Holds what the limits refuse for 3 s, at most 16 connections and 4 of one address. Only a client that comes back to its session gets from here to the helper (protocol.md 11.3). |
+| `=local`, one per `bssh attach` on the server itself | the account | Speaks with that program until it has a session. |
 | `=keys`, one per change | the account | Adds a key that a client registers to the account's key file, takes it out again, or marks it as used after the first login with it (auth.md A6.4). |
 | `=mfa`, one per change | root | Sets up a second factor for a client of bssh's own protocol, removes it, or makes new recovery codes. |
 | `=late`, one per client from there | `bssh`, confined | Its net process. There is nothing to sign and no login. |
@@ -225,7 +240,6 @@ Without root all of them run as the one account, and are confined just the same.
 
 ## 6. Not there yet
 
-- `bssh attach` and `bssh sessions` in a shell on the server, for a login with `ssh` (protocol.md 8.8.8).
 - `ResumeOverflow block` (protocol.md 8.6): a program with a terminal always goes on, and loses output that nobody fetches.
 - Sessions that outlive a restart of the server.
 - How often somebody else has failed to log in, in the greeting of bssh's own protocol.
@@ -241,13 +255,14 @@ Without root all of them run as the one account, and are confined just the same.
 
 | | |
 | --- | --- |
-| `./test.sh` | Includes the next seven, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
+| `./test.sh` | Includes the next eight, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
 | `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. `--client out/bssh` takes our client as the `ssh` of all of them, with `--ssh2` without bssh's own protocol. |
 | `server/tests/native.py out/bssh-server out/bssh out/nativedrive` | Sessions that outlive their connection: cuts at every step, a frozen connection, two clients with one session, crowds, limits, and processes that get killed. |
 | `server/tests/attach.py out/bssh-server out/bssh out/nativedrive` | Terminals that nobody looks at, detaching, lists, attaching, who may have what, and two who want the same at the same time. |
+| `server/tests/local.py out/bssh-server out/bssh out/nativedrive` | The same from a login on the server itself: with `ssh` and with `bssh`, one session in another, programs that are in no login, restricted keys, limits, and the socket. |
 | `server/tests/register.py out/bssh-server out/bssh out/nativedrive` | Registering a key: who may, wrong proofs, files that are not as they should be, many at the same time, and `ssh-copy-id`. |
 | `server/tests/factor.py out/bssh-server out/bssh out/nativedrive` | The second factor after a key: enrolment, codes that are used, wrong or typed at the same time, the policy, sessions, a damaged store, root's commands, and FIDO keys, played by a library. |
-| `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session, and a reserve process that does. |
+| `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session, and a reserve process that does. Also: a process that cannot start says why. |
 | `server/tests/attack.py out/bssh-server` | Clients that cut, damage, stall, flood and guess, and processes that get killed. Without a part's name it also runs `strangers` and `stuck`, which wait for time limits. |
 | `server/tests/pam/run.sh` | PAM's questions, with wrong answers. |
-| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords, codes and output left in memory, the second factor after a password, a full disk, a wrong clock, a session that lies to the helper, and `daily.py` again. In eight virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |
+| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords, codes and output left in memory, the second factor after a password, a full disk, a wrong clock, a session that lies to the helper, sessions from a shell on the server for other accounts and root, and `daily.py` again. In nine virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |

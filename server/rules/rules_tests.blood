@@ -12,7 +12,7 @@ priv fn every_message() -> Vec<Msg> {
         .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker { id: 5 },
         .Client { id: 9, address: "192.0.2.1", port: 4711 }, .Ended { id: 9, how: .Failed }, .Request { address: "192.0.2.1", what: b"what" },
         .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true, restricted: true, new: true, verified: false, counter: 70000 }, .Denied { why: "wrong key", known: true },
-        .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77, grant: b"grant", new: true, restricted: false, verified: true, code: b"123456", asked: false }, .Ready { stamp: b"stamp", factor: .Ticket, ticket: b"mark" },
+        .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77, grant: b"grant", new: true, restricted: false, verified: true, code: b"123456", asked: false }, .Ready { stamp: b"stamp", factor: .Ticket, ticket: b"mark", uid: 1000 },
         .Refused { text: "t\n", why: "w", reason: 3, again: true },
         .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0", grant: b"grant", keys_ms: 600000 }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
         .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] }, .Random { bytes: b"random" },
@@ -23,8 +23,14 @@ priv fn every_message() -> Vec<Msg> {
         .KeyOrder { what: .Remove, user: "ann", address: "192.0.2.1", blob: b"blob", comment: "me@here" }, .KeyResult { status: 4, text: "/home" }, .KeyNews { blob: b"blob", added: true },
         .Policy { user: "ann" }, .Dialogue { code: true, offer: false, known: true }, .AskCode { text: b"Hello.\n", label: "Code: " }, .More, .MoreTime,
         .Factor { serial: 7, what: .Confirm, text: b"123456" }, .FactorOrder { what: .NewCodes, user: "ann", text: b"text", seed: b"seed", ticket: b"mark", fresh: true },
-        .FactorResult { serial: 7, status: 3, policy: 2, enrolled: true, left: 9, fresh: true, ticket: b"mark", all: [b"one", b""] },
+        .FactorResult { serial: 7, status: 3, policy: 2, enrolled: true, left: 9, fresh: true, ticket: b"mark", all: [b"one", b""] }, .Needed { user: "ann", by_key: true }, .LoginOver,
     ]
+}
+
+test "the parent of a process, whatever it is called" {
+    let rest = "S 42 7 7 0 -1 4194304 1 0 0 0 1 2 0 0 20 0 1 0 12345 100 5\n"
+    for name in ["bash", "a b", ") S 1 1 (", "x) R 99", ""] { assert parent_in(std.bytes.of_str("17 ($name) $rest")) == .Some((42, 12345u64)) }
+    for bad in ["", "17 (bash", "17 (bash)", "17 (bash) S", "17 (bash) S 42 7 7", "17 (bash) S x${rest[4..]}", "17 (bash) S 99999999999${rest[4..]}"] { assert parent_in(std.bytes.of_str(bad)) is .None }
 }
 
 test "every message arrives as it was sent, and nothing but whole messages does" {
@@ -38,9 +44,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 52
-    for i in 0u64..52 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([53u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 54
+    for i in 0u64..54 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([55u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 

@@ -2,11 +2,11 @@
 /// and sessions in one process, which runs commands as this user; no privileges and no helper. Settings:
 /// `password=`, `code=` (asked for after the password), `resume=` (seconds that a session outlives its connection, 3600), `replay=` (bytes),
 /// `flags=` (what a login may do, 0), `log=` (a file that gets the requests about keys), `register=` (what to say to them: see [[Srv.on_keys]]),
-/// `failed=` (a number of failed logins to tell), `channels=` (how many there may be at a time, 64), `keys=` (a file that gets the secrets of every login, for the search in the client's
+/// `factor=` (a second factor for the key logins: see [[Srv.on_factor]]), `failed=` (a number of failed logins to tell), `channels=` (how many there may be at a time, 64), `keys=` (a file that gets the secrets of every login, for the search in the client's
 /// memory), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
 namespace bssh.testserver
 
-struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64, channels: u64, flags: u64, register: str, log: str }
+struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64, channels: u64, flags: u64, register: str, log: str, factor: str }
 
 /// A channel with a process or a connection behind it.
 struct Task {
@@ -46,6 +46,8 @@ linear struct Life {
 enum Holder { Conn, Session(u64), Leaving }
 linear struct Peer {
     fd: i32
+    /// Who wants to log in, as the last step with a name in it said.
+    user: str
     conn: native.ServerConn
     holder: Holder
     ticket: Option<(u64, native.session.Ticket)>
@@ -61,6 +63,8 @@ linear struct Srv {
     peers: Vec<Peer>
     lives: Vec<Life>
     ids: u64
+    /// There is a second factor.
+    enrolled: bool
 }
 
 const WINDOW: u32 = 2097152
@@ -70,7 +74,8 @@ fn run_native(listener: i32, move setup: Setup, move host: keys.PrivateKey) need
         banner: native.banner("0.1") ?? [], suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups: [crypto.Group.X25519, crypto.Group.X25519MlKem768],
         host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }],
     }
-    let v = Srv { setup, config, host: move host, peers: Vec.new_linear<Peer>(), lives: Vec.new_linear<Life>(), ids: 0 }
+    let enrolled = (setup.factor is "on" | "unsure")
+    let v = Srv { enrolled, setup, config, host: move host, peers: Vec.new_linear<Peer>(), lives: Vec.new_linear<Life>(), ids: 0 }
     defer v.close()
     while true {
         // What went out made room for more of what the sessions have queued.
@@ -199,7 +204,9 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
     let .Some(m) = native.AuthMsg.decode(body) else { return }
     let methods: u8 = if v.setup.password.len() > 0 { 3 } else { 1 }
     let no = native.AuthMsg.Failure { attempts_left: 3, methods, reason: 0 }
-    let user = match m { .Request { ask } => std.text.from_utf8_lossy(ask.user), .Password { user: u, .. } => std.text.from_utf8_lossy(u), _ => "" }
+    let user = match m { .Request { ask } => std.text.from_utf8_lossy(ask.user), .Password { user: u, .. } => std.text.from_utf8_lossy(u), _ => v.peers[i].user.clone() }
+    v.peers[i].user = user.clone()
+    let flags = v.setup.flags.to_u8()
     let good = match m {
         .Methods => { let _ = v.peers[i].conn.reply(now, .MethodsReply { methods }); return }
         .Request { ask } => {
@@ -209,24 +216,28 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
                 let _ = v.peers[i].conn.reply(now, if known { .KeyOk { fingerprint: print } } else { no })
                 return
             }
-            known && v.is_signed(i, ask)
+            let good = known && v.is_signed(i, ask)
+            if good && v.setup.factor.len() > 0 { v.ask_code(i, if v.enrolled { "" } else { "Ask for an enrolment code." }, now); return }
+            good
         }
         .Password { password, .. } => {
             let right = std.bytes.eq(password, v.setup.password)
             if right && v.setup.code.len() > 0 {
-                let prompts: [native.Prompt; 4] = [native.Prompt.blank(); 4]
-                prompts[0] = native.Prompt { kind: 2, echo: true, label: "Verification code:" }
-                let _ = v.peers[i].conn.reply(now, .Prompt { text: "One more thing\x1b[2J", n: 1, prompts })
+                v.ask_code(i, "One more thing\x1b[2J", now)
                 return
             }
             right
+        }
+        .Answer { answers, .. } if v.setup.factor.len() > 0 => {
+            if !v.enrolled { flags = 8 }
+            answers[0] == std.bytes.of_str(if v.enrolled { "123456" } else { "ticket" })
         }
         .Answer { answers, .. } => std.bytes.eq(answers[0], v.setup.code),
         _ => false,
     }
     if !good { let _ = v.peers[i].conn.reply(now, no); return }
     if v.setup.bad == "busy" { v.peers[i].conn.refuse(now, .Busy); return }
-    let grant = native.AuthSuccess { max_channels: v.setup.channels.to_u16(), resume_timeout: v.setup.resume.to_u32(), replay_buffer: v.setup.replay.to_u32(), idle_timeout: 90, flags: v.setup.flags.to_u8(), failed_logins: v.setup.failed.to_u16() }
+    let grant = native.AuthSuccess { max_channels: v.setup.channels.to_u16(), resume_timeout: v.setup.resume.to_u32(), replay_buffer: v.setup.replay.to_u32(), idle_timeout: 90, flags, failed_logins: v.setup.failed.to_u16() }
     let conn = std.mem.replace(mut v.peers[i].conn, native.ServerConn.new(v.config, now))
     // The end of the handshake may still be on its way out.
     let early = conn.output().to_vec()
@@ -242,6 +253,11 @@ fn Srv.on_login(mut v: Srv, i: u64, now: u64) needs { bssh.os.Os, crypto.Sys } {
     // This is all there is room for in the socket for sure.
     let at: u64 = 0
     while at < early.len() { let n = bssh.os.Os.write(v.peers[i].fd, early.view_range(at, early.len())); if n < 0 { break }; at += n.to_u64() }
+}
+fn Srv.ask_code(mut v: Srv, i: u64, text: str, now: u64) needs { bssh.os.Os, crypto.Sys } {
+    let prompts: [native.Prompt; 4] = [native.Prompt.blank(); 4]
+    prompts[0] = native.Prompt { kind: 2, echo: true, label: "Verification code:" }
+    let _ = v.peers[i].conn.reply(now, .Prompt { text: std.bytes.of_str(text), n: 1, prompts })
 }
 /// Writes the content of the Login parcel of `native/handover.blood` to a file, in hex: the only way to these secrets.
 fn told(move a: native.Admitted, grant: native.AuthSuccess, now: u64, file: str) -> Option<native.Admitted> needs { bssh.os.Os, crypto.Sys } {
@@ -316,7 +332,7 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
             .Channel => v.on_channel(k, now),
             .Session => {
                 let body = v.lives[k].s.body().to_vec()
-                match native.SessionMsg.decode(body) { .Some(.Detach) => v.on_detach(k, now), .Some(m) => v.on_keys(k, m, now), .None => {} }
+                match native.SessionMsg.decode(body) { .Some(.Detach) => v.on_detach(k, now), .Some(m) => if m is .KeyRegister { .. } | .KeyRemove { .. } { v.on_keys(k, m, now) } else { v.on_factor(k, m, now) }, .None => {} }
             }
             .Created => {}
             .Detached | .Ended { .. } => {
@@ -326,6 +342,34 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
             }
         }
     }
+}
+/// Auth.md A10. `factor=on`: there is one, and its code is always 123456. `unsure`: the same, and the server cannot say so. Otherwise one can be set up, but the answer to the first code does not
+/// come: `lost` (the connection is gone, and it counts), `gone` (the same, and it does not count, but only the first time) or `late` (it counts,
+/// and the server says that it cannot tell).
+fn Srv.on_factor(mut v: Srv, k: u64, m: native.SessionMsg, now: u64) needs { bssh.os.Os, crypto.Sys } {
+    let raw = Vec.with_capacity<u8>(256)
+    let codes: [[u8]; 2] = ["NEWCODEBAAAA", "NEWCODECAAAA"]
+    for c in codes { let _ = native.push_code(mut raw, c) }
+    let all: native.SessionMsg = .MfaCodes { status: 0, codes: native.List { n: 2, raw } }
+    let answer: native.SessionMsg = match m {
+        .MfaStatus if v.setup.factor == "unsure" => .MfaStatusReply { policy: 3, totp: false, recovery_left: 0, fresh: false },
+        .MfaStatus => .MfaStatusReply { policy: 2, totp: v.enrolled, recovery_left: 2, fresh: v.enrolled },
+        .MfaEnrolStart { .. } => .MfaEnrolChallenge { status: 0, seed: "12345678901234567890", digits: 6, period: 30, label: "me@test", issuer: "test" },
+        .MfaNewRecovery => all,
+        .MfaEnrolConfirm { .. } => {
+            let how = std.mem.replace(mut v.setup.factor, "on")
+            v.enrolled = how != "gone"
+            if how == "lost" || how == "gone" { v.cut(k); return }
+            if how == "late" { .MfaCodes { status: 5, codes: native.List { n: 0, raw: "" } } } else { all }
+        }
+        _ => { return }
+    }
+    let _ = v.lives[k].s.reply(now, answer)
+}
+fn Srv.cut(mut v: Srv, k: u64) needs { bssh.os.Os } {
+    let id = v.lives[k].id
+    v.lives[k].over = true
+    for p in 0..v.peers.len_linear() { if v.peers[p].holder == .Session(id) { v.leave(p, "") } }
 }
 /// Auth.md A6. `register=` is a word for each request to register a key, with commas between: a status and perhaps a text (`5:/home/me/x`),
 /// `add` to do it, `lie` to say so only, `cut` and `cutafter` to lose the connection before or after doing it, `mute` to say nothing. The last
@@ -350,12 +394,7 @@ fn Srv.on_keys(mut v: Srv, k: u64, m: native.SessionMsg, now: u64) needs { bssh.
         if add && !there { v.setup.authorized.push(blob.to_vec()) }
         if !add { v.setup.authorized.retain { x => !std.bytes.eq(x, blob) } }
     }
-    if word.starts_with("cut") {
-        let id = v.lives[k].id
-        v.lives[k].over = true
-        for p in 0..v.peers.len_linear() { if v.peers[p].holder == .Session(id) { v.leave(p, "") } }
-        return
-    }
+    if word.starts_with("cut") { v.cut(k); return }
     let text = ""
     if word[0..1] >= "0" && word[0..1] <= "9" { status = std.bytes.of_str(word)[0] - '0'; if word.len() > 2 { text = word[2..word.len()].clone() } }
     let _ = v.lives[k].s.reply(now, if add { .KeyRegisterReply { status, text } } else { .KeyRemoveReply { status, text } })
@@ -553,7 +592,7 @@ fn Srv.wait(mut v: Srv, listener: i32, more: bool) needs { bssh.os.Os, ssh2drive
     let time = bssh.os.Os.now()
     if events[0] != 0 {
         let fd = ssh2drive.os.Os.accept(listener)
-        if fd >= 0 { v.peers.push_linear(Peer { fd, conn: native.ServerConn.new(v.config, time), holder: .Conn, ticket: .None, tail: std.bytes.Bytes.new(), until: 0 }) }
+        if fd >= 0 { v.peers.push_linear(Peer { fd, user: "", conn: native.ServerConn.new(v.config, time), holder: .Conn, ticket: .None, tail: std.bytes.Bytes.new(), until: 0 }) }
     }
     for i in 0..v.peers.len_linear() { if v.peers[i].holder == .Conn { v.peers[i].conn.tick(time) } }
     for k in 0..v.lives.len_linear() { v.lives[k].s.tick(time) }
@@ -574,6 +613,6 @@ fn setup_from(args: Vec<str>) -> Setup needs { std.sys.Fs } {
     Setup {
         authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), keys: value(args, "keys"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
         replay: std.text.parse_u64(value(args, "replay")) ?? 1048576, failed: std.text.parse_u64(value(args, "failed")) ?? 0,
-        channels: std.text.parse_u64(value(args, "channels")) ?? 64, flags: std.text.parse_u64(value(args, "flags")) ?? 0, register: value(args, "register"), log: value(args, "log"),
+        channels: std.text.parse_u64(value(args, "channels")) ?? 64, flags: std.text.parse_u64(value(args, "flags")) ?? 0, register: value(args, "register"), log: value(args, "log"), factor: value(args, "factor"),
     }
 }

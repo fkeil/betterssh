@@ -116,29 +116,38 @@ test "the signature algorithm suits both sides" {
 test "the methods take turns as in OpenSSH" {
     let every = ssh2.Methods { publickey: true, password: true, interactive: true }
     let l = Login.new([.Key, .Dialog, .Password], 2, 2)
-    let steps: Vec<Step> = [.Key(0), .Key(1), .Dialog]
-    for s in steps { assert l.next(every, false) == s }
+    let steps: Vec<Step> = [.Key(0), .Key(1), .Dialog { again: false }]
+    for s in steps { assert l.next(every, .No) == s }
     l.was_asked()
-    let steps: Vec<Step> = [.Dialog, .Password { again: false }, .Password { again: true }, .Over, .Over]
-    for s in steps { assert l.next(every, false) == s }
+    let steps: Vec<Step> = [.Dialog { again: true }, .Password { again: false }, .Password { again: true }, .Over, .Over]
+    for s in steps { assert l.next(every, .No) == s }
 }
 test "a dialog without questions is not repeated" {
     let l = Login.new([.Dialog, .Password], 0, 3)
     let both = ssh2.Methods { password: true, interactive: true }
-    assert l.next(both, false) == .Dialog && l.next(both, false) == .Password { again: false }
+    assert l.next(both, .No) == .Dialog { again: false } && l.next(both, .No) == .Password { again: false }
 }
 test "a second step starts over with the keys" {
     let l = Login.new([.Key, .Dialog], 2, 3)
-    assert l.next(ssh2.Methods { publickey: true }, false) == .Key(0)
-    assert l.next(ssh2.Methods { publickey: true }, true) == .Key(0)
-    assert l.next(ssh2.Methods { publickey: true }, false) == .Key(1)
-    assert l.next(ssh2.Methods { interactive: true }, true) == .Dialog
-    assert l.next(ssh2.Methods { password: true }, false) == .Over
+    assert l.next(ssh2.Methods { publickey: true }, .No) == .Key(0)
+    assert l.next(ssh2.Methods { publickey: true }, .Half) == .Key(0)
+    assert l.next(ssh2.Methods { publickey: true }, .No) == .Key(1)
+    assert l.next(ssh2.Methods { interactive: true }, .Half) == .Dialog { again: false }
+    assert l.next(ssh2.Methods { password: true }, .No) == .Over
+}
+test "after a wrong code the same key has another go" {
+    let l = Login.new([.Key], 2, 3)
+    let keys = ssh2.Methods { publickey: true }
+    let steps: Vec<(Outcome, Step)> = [(.No, .Key(0)), (.WrongCode, .Key(0)), (.WrongCode, .Key(0)), (.WrongCode, .Key(1)), (.WrongCode, .Key(1)), (.No, .Over)]
+    for (last, s) in steps { assert l.next(keys, last) == s }
+    // Without keys there is none to repeat.
+    let l = Login.new([.Password], 0, 3)
+    assert l.next(ssh2.Methods { password: true }, .WrongCode) == .Password { again: false }
 }
 test "a server cannot get endless attempts out of the client" {
     let l = Login.new([.Key, .Dialog, .Password], 3, 3)
     let n: u64 = 0
-    while l.next(ssh2.Methods { publickey: n % 2 == 0, password: true, interactive: true }, false) != .Over { n += 1; l.was_asked(); assert n < 20 }
+    while l.next(ssh2.Methods { publickey: n % 2 == 0, password: true, interactive: true }, .No) != .Over { n += 1; l.was_asked(); assert n < 20 }
     assert n == 9
 }
 

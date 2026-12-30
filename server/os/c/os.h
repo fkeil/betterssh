@@ -21,7 +21,7 @@ static inline int text(char *out, size_t size, const uint8_t *b, size_t n) {
     return 1;
 }
 /* In a new process: descriptors 0 to 2 stay, `fds` come after them in this order, all others go. */
-void bssh_place(const int32_t *fds, size_t n);
+int bssh_place(const int32_t *fds, size_t n);
 /* In a new process: signals as every program expects them. */
 void bssh_plain_signals(void);
 #endif

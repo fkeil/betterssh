@@ -2,7 +2,7 @@
 import ctypes, fcntl, os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
-import codes, daily, drive, liar
+import codes, daily, drive, inside, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
@@ -877,6 +877,9 @@ def main():
         registering()
     if not parts or "codes" in parts:
         all_at_once([lambda f=f: f(sys.modules[__name__]) for f in (codes.an_account, codes.others, codes.strangers)])
+    if not parts or "inside" in parts:
+        inside.accounts(sys.modules[__name__])
+        all_at_once([lambda f=f: f(sys.modules[__name__]) for f in (inside.factors, inside.ages, inside.doors)])
     if not parts or "clock" in parts:
         codes.clock(sys.modules[__name__])
     if not parts or "other" in parts:

@@ -15,7 +15,7 @@ pub enum SessionMsg {
     Attach { handle: [u8], force: bool, window: u32, cols: u16, rows: u16, xpixel: u16, ypixel: u16 },
     /// `ptys`: see [[List.pty]].
     AttachOk { next_channel: u32, ptys: List },
-    /// 1: not found. 2: in use. 3: limit. 4 and 5 belong to the local attach.
+    /// 1: not found. 2: in use. 3: limit. 5, only on the server's own machine: this client runs inside of that session.
     AttachFail { reason: u8 },
     Detach,
     Opened { handle: [u8] },
@@ -123,7 +123,7 @@ priv fn SessionMsg.read(kind: u8, b: [u8], mut at: u64) -> Option<SessionMsg> {
         }
         0x0C => .Some(SessionMsg.MfaStatus),
         0x0D => {
-            let policy = span_at(b, mut at, 0, 2)?
+            let policy = span_at(b, mut at, 0, 3)?
             let totp = flag_at(b, mut at)?
             let recovery_left = u8_at(b, mut at)?
             .Some(SessionMsg.MfaStatusReply { policy, totp, recovery_left, fresh: flag_at(b, mut at)? })

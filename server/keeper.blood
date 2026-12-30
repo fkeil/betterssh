@@ -144,7 +144,8 @@ priv fn standing(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.s
         // A line that does not let it in now, or that nobody understands, is one all the same.
         let text: Vec<u8> = match trusted {
             .Ok(t) => t.clone(),
-            .Err(.Io) => [],
+            // One that is there only now has not been looked at yet, and nothing is known about its lines.
+            .Err(.Io) | .Err(.NotFound) => [],
             .Err(_) => match try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) { .Ok(t) => t.clone(), .Err(_) => [] },
         }
         for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(std.text.trim_start(line), "#") && std.text.contains(line, base64) { found = .Some(RESTRICTED_KEY) } }

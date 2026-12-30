@@ -84,10 +84,19 @@ priv fn check_mfa(s: server.rules.Settings, path: str) needs { server.os.Os, std
     let all: Vec<server.rules.Whom> = [x.0.clone() for x in s.mfa]
     for x in s.mfa_after { all.push(x.0.clone()) }
     for x in all {
-        match x {
-            .User(n) => if server.os.account(n) is .None { log("$path: user=$n: there is no such account") },
-            .Group(n) => if server.os.Os.is_group(n) == 0 { log("$path: group=$n: there is no such group") },
-            .All => {}
+        let trouble = match x {
+            .User(n) => { let a = server.os.account(n); let called: Option<str> = if a is .Some(a) { .Some(a.name.clone()) } else { .None }; misnamed("user", "account", n, called) }
+            .Group(n) => misnamed("group", "group", n, server.os.group_called(n)),
+            .All => "",
         }
+        if trouble.len() > 0 { log("$path: $trouble") }
+    }
+}
+/// What is wrong with a name in `Mfa` or `MfaAfter`. A directory service may take several names for one account, but a login is
+/// compared with the one that the account has.
+priv fn misnamed(word: str, what: str, name: str, called: Option<str>) -> str {
+    match called {
+        .None => "$word=$name: there is no such $what",
+        .Some(c) => if c == name { "" } else { "$word=$name counts for nobody: that $what is called $c here, so write $word=$c" },
     }
 }

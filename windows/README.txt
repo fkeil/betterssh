@@ -2,6 +2,7 @@ bssh for Windows
 
 bssh.exe is used like ssh:   bssh user@server
 It reads the same files: .ssh\config, .ssh\known_hosts and the keys in .ssh in your user folder.
+bssh alone, without a server, shows the list of your hosts: the arrows and Enter connect, ? shows the keys, Ctrl+Q quits.
 
 To use it from every folder, without administrator rights:
 
@@ -16,7 +17,7 @@ To use it from every folder, without administrator rights:
 3. Open a new Windows Terminal window and enter:  bssh -V
 
 Without step 2 Windows may ask before it starts the program, because it came from the Internet and is not signed.
-To remove bssh, delete the folder, and the folder  %LOCALAPPDATA%\bssh  if it is there.
+To remove bssh, delete the folder, and the folders  %LOCALAPPDATA%\bssh  and  %APPDATA%\bssh  if they are there.
 
 check.cmd tests bssh on this computer. It needs no server, and changes nothing. It writes bssh-check.txt.
 

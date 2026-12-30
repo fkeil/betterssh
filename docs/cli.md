@@ -10,6 +10,7 @@ bssh -p 2222 user@server uptime       one command, exit status passed on
 bssh                                  no arguments, in a terminal: the host list
 bssh sessions user@server             what goes on there without you
 bssh attach user@server               back into it
+bssh mfa setup user@server            a second factor for the account there
 ```
 
 ## 1. Servers you already use
@@ -21,7 +22,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 | Known servers | `~/.ssh/known_hosts` and the system file (protocol.md 4.9). A server `ssh` knows gives no question. |
 | Home directory | that of the account, as in `ssh`, whatever `$HOME` says. For bssh's own tests `BSSH_TEST_HOME` names another one. It must belong to the user, and nobody else may write to it, or bssh does not start; for root it is ignored |
 | Host aliases | `~/.ssh/config`, then `/etc/ssh/ssh_config` (section 4) |
-| Keys | the key that bssh made or saved for exactly this login, in a vault (section 11) or in `~/.ssh`, then the ssh-agent, then `IdentityFile` or the usual files in the order of `ssh` (`~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`) |
+| Keys | the key that bssh made or saved for exactly this login, in a vault (section 14) or in `~/.ssh`, then the ssh-agent, then `IdentityFile` or the usual files in the order of `ssh` (`~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`) |
 | Port | 22, or what the config or `-p` says |
 
 - The server decides the rest: a bssh server gets the bssh protocol with resume, any other server ordinary SSH
@@ -117,6 +118,8 @@ hosts.toml keeps its place: command line first, then hosts.toml, then ssh_config
   status line, no offers of a key (section 11). Only the remote program's bytes go to stdout.
 - Questions go to the terminal device, messages to stderr. With `BatchMode=yes` or without a terminal nothing is
   asked: bssh fails with a message.
+- A server that wants a code of a second factor cannot let a program in without a person. bssh says so and ends with 255. The administrator can
+  exempt an account (auth.md A7.2).
 - Exit status: that of the remote command, or 255 if bssh itself failed.
 - A message with text from the server takes one line of at most 1024 characters, so on a narrow terminal it can wrap.
 
@@ -186,10 +189,12 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Algorithm lists that leave one algorithm, none, or only unknown ones, for both protocols.
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
-  the Windows client.
+  the Windows client. On the server itself (10.1): `client/here.py`.
 - Vaults: `client/vault.py`, with servers of its own that behave like Infisical and Vaultwarden (platforms.md).
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
+- The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
+  for codes and secrets in the client's memory. What passwords have to do with it is in `client/passwords.py`.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
 
@@ -213,7 +218,10 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - The server's name is looked up again for every try. bssh does not wait for that: the last address is tried at once, and a new
   one after it. A name server that is slow or fails stops nothing.
 - A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
-- It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
+- With a second factor and `MfaMaxAge` on the server, a session cannot come back by itself after that time, only with another login. bssh asks for the code in the
+  same window and goes on with the session (section 12). A jump host that is lost for good is logged in to again in the same way.
+- It ends with status 255 when the server has ended or forgotten the session, and when the time is over that the server keeps it. Behind a jump host the time of
+  the target counts, however long the jump host would wait. If the server had not yet confirmed the command,
   bssh says that **nobody can tell whether it was started**; look before you repeat it.
 - `-N` survives a lost connection only while a forwarded connection is open. Without one there is no session to come back to, and
   bssh ends, as `ssh` does.
@@ -229,12 +237,13 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | `~` | `%USERPROFILE%`, so `%USERPROFILE%\.ssh\config`, `known_hosts` and the keys. `/` and `\` both work in paths |
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
-| Accounts never to ask about (section 11), the registered vaults, and which login has its key in one | `%APPDATA%\bssh\no_key_offer`, `vaults.toml`, `hosts.toml` |
+| Accounts never to ask about (section 11), and the registered vaults (section 14) | `%APPDATA%\bssh\no_key_offer`, `vaults.toml` |
+| The hosts of the list (section 13), and which login has its key in a vault | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
 | `TERM` | `xterm-256color`, unless the variable is set |
 
-**The window.** bssh does not clear the screen, has no screen of its own, and leaves the mouse to the terminal: selecting, copying, pasting,
+**The window.** bssh does not clear the screen, has no screen of its own but for the pages of section 12, and leaves the mouse to the terminal: selecting, copying, pasting,
 the wheel and scrolling back work as with `ssh`. A remote program that asks for the mouse gets it. If the connection dies while such a
 program runs, bssh switches off what the program had switched on.
 
@@ -303,6 +312,39 @@ of the session only when it knows:
 | It has ended | That nothing was left that could go on | 255 |
 | None, the connection was lost | That it should go on but is not certain, and the `bssh sessions` command to look | 255 |
 
+### 10.1 On the server itself
+
+In a shell on the server, after a login with any SSH program, the same two commands work **without HOST**: `bssh sessions` and
+`bssh attach [SESSION]`. There is no network and no login: the server gives them the rights of the login that the shell belongs to (protocol.md 8.8.8).
+
+- `bssh attach WORD` means a session on the server itself if WORD has at least six digits as in the names that `sessions` shows (`0` to `9`, `a` to `f`), no
+  option leads to a server, and WORD is no host in ssh_config. For a host with such a name: `bssh attach -- WORD`.
+- ssh_config does not count here. Of the options `-v`, `-q`, `-E`, `-e` and `-o` have a meaning; `-L` is refused.
+- The session that the command runs in is "you are here" in the list. Without a name it is never taken, and it does not count as one of several.
+- **`~d`** detaches as always. In a session that is shown in another bssh the outer one takes the first `~` at the beginning of a line, so it is `~~d`
+  there, and then `~d` as bssh says. `~~.` ends the session that is shown.
+- Only that and the end of its program **end the session**. If the terminal goes away, the login ends, somebody ends bssh with a signal, or nobody reads
+  its output any more, the session goes on. (Over the network the client ends the session in these cases, as `ssh` does.)
+- Without a server, and on Windows and macOS, bssh says so in one sentence that also names the form with a HOST: 255.
+
+How a client does it (`native.Client.local` has the protocol):
+
+1. The path of the socket is in `BSSH_ATTACH`. Without it: `/run/bssh/attach.sock`.
+2. Connect, and ask the kernel who is at the other end (`SO_PEERCRED`): root or the own uid, otherwise stop. Send nothing.
+3. Read exactly 41 bytes and give them to `native.Client.local`. The first event is that of a login that is through. From there on it is an ordinary
+   connection that can only list, attach and detach. It is never resumed.
+4. After a **hangup**, or if its terminal is gone, the client detaches or just ends. It must not send `Close(NORMAL)`, which would end the session.
+
+| Answer | What to say | Status |
+| --- | --- | --- |
+| No socket, or nobody listens | No bssh server with this feature runs on this machine | 255 |
+| `NoLogin` | This works only in a login to the bssh server of this machine, and not after `su` or `sudo` or inside `tmux` | 255 |
+| `NotAllowed` | This login may not: its key is restricted, or its second factor is too long ago. Log in again | 255 |
+| `Busy` | Too many at a time. Try again in a few seconds | 255 |
+| State 2 in the list | "you are here": the command runs in this session. Never taken without a name | |
+| `SessionAttachFail` 5 | The command runs in that session, or in one that is shown there | 255 |
+| `SessionAttachFail` 1 | As above, and also if the login is not good enough any more. Log in again | 255 |
+
 ## 11. A key instead of the password
 
 After a login with a password, bssh offers to use a key from then on, once and before the shell begins:
@@ -332,27 +374,7 @@ nobody to ask.
 **Which key.** If there are keys that fit, in files or in the agent, bssh lists them, and `new` makes another one. After a login with a
 password Enter takes the first of the list; after one with a key it means `new`, because one of them is there already.
 
-**Into a vault.** If a vault is registered (`bssh vault add`, vaults.md section 7), a new key goes there instead of into a file, Enter means `new`, and bssh asks which one:
-
-```
-Use a key for anna@web1 from now on? (yes/no/never) [no] yes
-Where should it be kept?
-  1  the vault "lab" (Infisical, infisical.example.lan)
-  2  the vault "home" (Vaultwarden, vw.example.lan), your favourite
-  3  a file in ~/.ssh
-The number, or the name of a vault [home]:
-API client_secret of the vault "home":
-master password of the vault "home":
-The new key is in the vault "home", and came back from there as it was.
-Trying the key on a connection of its own.
-The key works. From now on web1 takes no password for anna any more, only the key in the vault "home". Take good care of it: without it only the administrator of
-web1 can let you in.
-```
-
-This key is never on the disk. It has no passphrase, because the vault encrypts it. bssh notes in `hosts.toml` where it is, for this user, host and port, and takes it from there at the next login. For other
-logins no vault is asked. The login of the vault comes from the keychain or is typed. If the vault cannot be reached, or does not have the key any more, bssh says so and goes on with the other
-keys and the password. If the vault does not take the new key, the server has heard nothing of it yet, and bssh asks again where to keep it. If the server does not take it, bssh takes it out of the vault
-again.
+**Into a vault.** If a vault is registered, Enter means `new`, and a new key goes there instead of into a file (section 14).
 
 **A new key in a file** is an Ed25519 key in OpenSSH's format, encrypted if there is a passphrase. Its file is `~/.ssh/id_ed25519_USER@HOST`, with `_PORT` at the
 end for another port than 22, and `.2` to `.9` if there is one already: no file is ever written over. Only the user may read it (0600; on Windows the user,
@@ -379,3 +401,203 @@ again, deletes the new key, also in the vault, says that the password works as b
 | The connection is lost before there was an answer | bssh tries the key. If it works, the session goes on. If not, it says that nobody can tell whether the server has the key, and keeps the file |
 | The first connection is lost later, and the key does not work | bssh says that the key is still on the server, and keeps the file |
 | The disk here is full, or nobody may write to `~/.ssh` | Says so. The server has seen nothing |
+
+## 12. A second factor
+
+A server can want a code besides the password or key: six digits from an app on the phone, or a recovery code. Rules and messages are in auth.md A7 to A13.
+
+**At the login** bssh asks for it, for jump hosts too, and says which host asks:
+
+```
+(anna@web1) Verification code:
+```
+
+| What happens | What bssh does |
+| --- | --- |
+| The code is wrong, or was used before | Says so and asks again, up to `NumberOfPasswordPrompts` times for a key. The key's passphrase is not needed again |
+| After a password | The server never tells whether the password or the code was wrong. bssh says that, and asks for both again |
+| Too many wrong codes with this key | Says that the server takes none for a while, and what the administrator can do: `bssh-server mfa unlock USER` |
+| A second factor is required, and none is set up | Asks for the enrolment code, if the administrator has made one (`bssh-server mfa ticket USER`), and otherwise says that one is needed |
+| `BatchMode=yes`, or no terminal | Asks nothing: a message and 255 |
+| The key is on a security key | "Touch the security key when it blinks". With a PIN the server may want no code (auth.md A11.3) |
+
+What is typed is not shown. Codes, secrets and recovery codes are wiped from memory once they are used, and never written to a log or with `-v`.
+
+**Setting one up.** After an enrolment code at the login, or with `bssh mfa setup`, bssh shows a page with a QR code, the same as an address (`otpauth://`),
+and the secret in groups of four for typing. It asks for the first code of the app, and only a right one makes it count. Then it shows ten recovery
+codes, once. Enter goes on; the name of a new file writes them there, for the user only (0600), and never over another file. After a login that was only for
+this, the shell begins, or the command runs.
+
+- The page is on the terminal's other screen, like that of a full-screen program, so nothing of it stays in the scrollback.
+- The QR code needs a terminal with UTF-8 and about 25 rows, or 35 together with the text. If there is no room for both, Enter changes between the two. If there is
+  no room for the QR code at all, bssh says so and shows the text.
+- bssh draws the QR code itself. The secret goes to no other program and no other computer.
+- If the server's answer to the first code is lost, bssh logs in again: that shows whether the new app counts. Then it gets new recovery codes, because the
+  first ones were in that answer.
+
+**`bssh mfa status|setup|codes|remove [option ...] HOST`**
+
+| | |
+| --- | --- |
+| `status` | One line on stdout, such as `anna@web1: set up, 8 recovery codes left`. If the server cannot say it now: a message and status 1 |
+| `setup` | Sets one up, or puts another app in the place of the one there is |
+| `codes` | Ten new recovery codes. The old ones are worth nothing then |
+| `remove` | Takes it away, after a question. Not where the server requires one |
+
+Status 0: done. 1: nothing has changed, and bssh has said why. 255: no login, or the connection was lost. With an ordinary SSH server they say in one sentence
+that it cannot do this.
+
+A change needs a code of the last 10 minutes. If the login had none, or it is too old, bssh logs in once more with a code and goes on; `bssh key add` does the same. A
+server with `MfaAfter password` asks for a code only after a password. If it takes no passwords from this account any more either, only an enrolment code helps:
+`bssh mfa setup`.
+
+**In the middle of a session.** With `MfaMaxAge` a server lets nobody back into a session without another login, once the last one is too old. After a lost connection
+bssh then asks for the code on a page of its own, in the same window, and waits with that until nobody types. Afterwards the screen is as it was, with what
+the program has written meanwhile. A full-screen program is told to paint itself again. What was typed while there was no connection never reached that session: bssh says so on that
+page, and does not send it later. Forwarded connections end, and `-L` takes new ones. Whoever answers with Ctrl-D leaves the session on the server and gets the command that brings it back.
+
+**With ordinary SSH**, also to a bssh server that only speaks that, the server asks everything in words of its own, and bssh shows them without control
+characters, each line with the name of the host. There is no QR code then.
+
+## 13. The list of hosts
+
+`bssh` without arguments, with a terminal on stdin and stdout and a `TERM` that is not `dumb`, shows a list of hosts to choose from. Called as
+`ssh`, without a terminal or with arguments nothing changes: `bssh user@server` is `ssh user@server`, and does not load the code that paints.
+
+**Where the hosts come from.** Three files, each host once:
+
+| File | What counts | Written by the list |
+| --- | --- | --- |
+| bssh's `hosts.toml` ([vaults.md](vaults.md) section 9) | every entry | yes: add, change, remove |
+| `~/.ssh/config` and what it includes | the names of `Host` lines without `*`, `?` or `!` | never |
+| `~/.ssh/known_hosts`, `known_hosts2` | names that are not hashed; `[name]:port`; a name before its address | never |
+
+The system's ssh_config is not searched for names: it seldom has hosts of this user.
+
+**The order.** First the hosts of hosts.toml: those without a group, then each group under its name, as the file has them. Then `+ Add host`,
+then the hosts of ssh_config under `From ~/.ssh/config: N`, then those of known_hosts. In each part the host that was chosen last is on top,
+and the one that was chosen last of all is the chosen one when the list opens. The times are in `recent_hosts`, next to `native_hosts`, in a
+directory that only the user can write to. On the right of a host: `session left`, or when it was last used.
+
+**What it shows.** For the chosen host: user, address, port, the way through jump hosts, the key files that are there, whether an agent is
+asked, whether the server spoke bssh's protocol the last time, and the fingerprints in known_hosts. All of it is worked out by the code that
+`bssh host` runs, with the same files, and nothing connects anywhere. If `bssh host` would stop with an error, the list says that error.
+The first line says how many vaults are registered, and for a host whose key is in one (section 14) the list names that vault. No vault is asked
+for that. From 90 columns there are three panes, from 64 two, below that the list and a frame with
+a few lines about the chosen host, down to a few rows. What is opened (the keys, the form for a host, a question, the sessions) takes the place
+of the panes beside the list; the first line names it and the last line has its keys.
+
+**Colours.** Text and ground are the terminal's own. On top there are the few colours of docs/design/tui-options.html: an accent for bssh, the
+chosen line and what is open; green for what is good; amber for what waits or is worth a look (a session that was left, a host key that is not
+known); red for bad news only; grey for frames and for the words beside keys. A colour never says something alone: a word or a mark says it
+too.
+
+| The terminal | What the list uses |
+| --- | --- |
+| 24 bits (`COLORTERM=truecolor`, Windows Terminal) | the colours as drawn |
+| 256 colours | the nearest of them |
+| 16 colours | the terminal's own magenta, green, yellow and red; the chosen line inverted; faint text instead of grey |
+| `NO_COLOR`, or none | no colour; the chosen line inverted, with its mark |
+
+On a light ground a second set with enough contrast is used. The list asks the terminal for its ground when it opens and does not wait for the
+answer: until it comes, or if it never does, `COLORFGBG` counts where it is set, and otherwise a dark ground. `BSSH_THEME=light` or
+`BSSH_THEME=dark` says it instead, and then the terminal's answer changes nothing. Frames have round corners where the terminal is known to
+show them (a UTF-8 locale, Windows Terminal), square ones in the older Windows console, and `+ - |` elsewhere.
+
+**Keys.** Typing filters, so the commands are Ctrl keys. Every key in the last line can be clicked, and so can `+ Add host` and the keys in
+the panes.
+
+| Key | What it does |
+| --- | --- |
+| letters | filter by name, address, user, group or tag; every word has to fit |
+| Up, Down, PgUp, PgDn, Home, End, the wheel | choose |
+| Enter, double click | connect |
+| Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
+| Ctrl+S | ask the chosen server for the sessions it keeps (section 10), and go into one |
+| Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
+| Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
+| Ctrl+L | read the files again |
+| Ctrl+U, Ctrl+W | empty the search, take its last word away |
+| ? | the keys; they scroll where the terminal is small |
+| Esc | empty the search, then quit. Ctrl+Q and Ctrl+C quit at once |
+
+To copy text, select it with Shift held, as in every program that uses the mouse. The list never connects by itself: not to test, and not to
+ask for sessions.
+
+**Connecting.** The list leaves the terminal as it found it (the usual screen, no mouse, the cursor, the settings) and starts `bssh` for the
+host as a program of its own: options first, then `--`, then the name. What hosts.toml states goes as `-o HostName=`, `-p`, `-l` and `-J`, so it
+wins over ssh_config, which fills in the rest. The session is the one of `bssh host`, with its questions and its `~` keys. When it ends, the
+list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. Ctrl-C at a
+question of the client ends the client and not the list. If the list is killed, the terminal is put back; only `kill -9` cannot be caught.
+
+**Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line: Enter `~` `d`
+leaves a session running, Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session, Ctrl+S shows the sessions there. A session that is started from the list says one line before the shell appears:
+`To leave this session running: Enter ~ d`. After `~d` the list says with that host that a session was left, when, and for how long the
+server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as a fact: Ctrl+S asks the server, and
+what the server does not name is forgotten. Ctrl+S runs `bssh sessions` for the host and shows its answer; Enter runs `bssh attach HOST
+SESSION`, which asks before it takes a session over that another client is in.
+
+The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
+reads it.
+
+**On Windows.** The list is the same in Windows Terminal. In another console it has square corners and 16 colours, unless `COLORTERM`
+or `TERM` say more. If the colour scheme is a light one and the list does not see that by itself, `BSSH_THEME=light` says it. The session
+runs in the same window, as a `bssh.exe` of its own that the list starts from where it was started itself, also as `.\bssh`. Ctrl-C at a
+question of that client ends the client, and the list comes back; Ctrl-Break and a closed window end both. After a client that was killed
+the list puts the console back as it was. If the list itself is killed, nothing can: the window keeps the list's screen, and a new tab is the
+way out. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
+can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
+
+**Not there yet.** A status line while a session is connected, a side panel, and `Ctrl+]` as the key for both. A view of the vaults: until then
+`bssh vault` does all of it (section 14).
+
+## 14. Vaults
+
+A vault keeps keys, passwords and API keys, so that nobody has to keep them in files. bssh knows **Infisical** and **Vaultwarden** so far. How it
+talks to them, what it checks and what each of them can see is in [vaults.md](vaults.md), with the screens in its section 7.9.
+
+| Command | What it does |
+| --- | --- |
+| `bssh vault add` | registers one: asks for the kind, a name, the address and the login, tries the login and reading, and only then writes it to `vaults.toml` |
+| `bssh vault list`, `test [VAULT]` | shows them; tries certificate, login and reading |
+| `bssh vault favourite VAULT`, `--none` | the one that is offered first |
+| `bssh vault remove VAULT` | forgets it, and its login in the keychain. What is in the vault stays there |
+| `bssh vault save key FILE` | puts a key file into a vault. The file stays where it is |
+| `bssh vault save password [NAME]`, `save api [NAME]` | asks for the secret without showing it, or reads it from another program with `--stdin` |
+| `bssh vault keygen [NAME]` | makes a new key in a vault and prints its public half |
+
+`--to VAULT` chooses the vault, and `--target user@host[:port]` says what it is for: what is saved carries the user and the host. A secret is never
+an argument. Everything that is saved is read back and compared before bssh says that it is there.
+
+**The login of a vault** is kept in the system's keychain if there is one and the user wants that, otherwise it is typed each time.
+
+**A new key goes into a vault.** Once one is registered, the question after a login with a password (section 11) goes on like this:
+
+```
+Use a key for anna@web1 from now on? (yes/no/never) [no] yes
+Where should it be kept?
+  1  the vault "lab" (Infisical, infisical.example.lan)
+  2  the vault "home" (Vaultwarden, vw.example.lan), your favourite
+  3  a file in ~/.ssh
+The number, or the name of a vault [home]:
+API client_secret of the vault "home":
+master password of the vault "home":
+The new key is in the vault "home", and came back from there as it was.
+Trying the key on a connection of its own.
+The key works. From now on web1 takes no password for anna any more, only the key in the vault "home". Take good care of it: without it only the administrator of
+web1 can let you in.
+```
+
+This key is never on the disk. It has no passphrase, because the vault encrypts it. bssh notes in `hosts.toml` where it is, for this user, host and
+port, and takes it from there at the next login. For other logins no vault is asked.
+
+| What happens | What bssh does |
+| --- | --- |
+| The vault cannot be reached at a login, or does not have the key any more | Says so, and goes on with the other keys and the password |
+| The vault does not take the new key, or gives back another one | Says so and asks again where to keep it. The server has heard nothing of the key yet |
+| The server does not take the key, or the key does not work | Takes it out of the vault again; in Vaultwarden it is in the trash then. What `hosts.toml` said before counts again |
+| Nobody can tell whether the server has the key | The key stays in the vault, and bssh says so |
+| The login of the vault has to be typed, and nobody can be asked (`BatchMode`, a script) | Says so, and goes on without this key |
+
+**With a second factor** (section 12) the vault is asked once per login, not again for the code.
+

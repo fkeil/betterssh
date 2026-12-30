@@ -24,6 +24,7 @@ fn NewKey.close(move k: NewKey) needs { bssh.os.Os, crypto.Sys } {
 }
 /// `.None`: the agent does not want to, or cannot.
 fn NewKey.sign(mut k: NewKey, mut w: Way, alg: keys.UserAlg, message: [u8]) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    if alg is .SkEd25519 | .SkEcdsa { w.tell(bssh.plan.touch_line(k.source)) }
     if k.in_agent { return bssh.plan.read_signature(k.ring.talk(mut w, bssh.plan.ask_to_sign(k.blob, alg, message))? ?? [], alg) }
     let .Plain(plain) = alg else { return .None }
     try k.key[0].sign(plain, message)
@@ -39,6 +40,13 @@ enum Placed {
     Not,
     /// The user has to do it, and knows what.
     ByHand,
+}
+/// What a login with the key has shown.
+enum Proof {
+    Works,
+    /// The server took it, and asks for something else after that.
+    Taken,
+    Not(str),
 }
 /// How bssh talks to an ordinary server about the key: the line for the file, a word that nobody else says, and which kind of system it is.
 struct Talk { line: str, mark: str, id: str, windows: bool }
@@ -185,16 +193,17 @@ priv fn place_and_prove(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, 
         .There { mine, loose } => (mine, loose.clone())
     }
     info("Trying the key on a connection of its own.")
-    let why = prove(mut w, s, me.home, mut k)
-    if why is .Some(_) && loose.len() > 0 {
+    let proof = prove(mut w, s, me.home, mut k)
+    if proof is .Not(_) && loose.len() > 0 {
         if confirm(mut w, "sshd does not trust the key file as long as others may write to ${std.text.join(loose, " and ")}. Take that right away from them (chmod go-w)?")? {
             let _ = w.run_there(bssh.plan.SHELL, bssh.plan.shell_script(.Close, talk.line, talk.mark, talk.id), ONE_STEP)?
-            why = prove(mut w, s, me.home, mut k)
+            proof = prove(mut w, s, me.home, mut k)
         }
     }
-    let .Some(reason) = why else {
+    let .Not(reason) = proof else {
         let where = if k.path.len() > 0 { shown_place(k.path) } else { "the agent" }
-        info(if closes { "The key works. From now on ${s.host} takes no password for ${s.user} any more, only the key in $where. Take good care of it: without it only the administrator of ${s.host} can let you in." }
+        info(if proof is .Taken { "${s.host} takes the key, and asks for something else after it. The next login uses the key.${if closes { " From then on ${s.host} takes no password for ${s.user} any more, so take good care of $where: without it only the administrator can let you in." } else { "" }}" }
+            else if closes { "The key works. From now on ${s.host} takes no password for ${s.user} any more, only the key in $where. Take good care of it: without it only the administrator of ${s.host} can let you in." }
             else { "The key works, and the next login uses it.${if typed { " ${s.host} still takes the password as well." } else { "" }}" })
         return true
     }
@@ -237,14 +246,16 @@ priv fn Way.key_answer(mut w: Way) -> Result<(u8, str), Option<bssh.plan.Wrong>>
     .Err(.None)
 }
 priv fn register(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, mut k: NewKey) -> Placed
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let .Some(alg) = usable(w, s, k.blob, k.source) else { return .Not }
-    let message = w.hops[i].engine.key_proof(alg, k.blob)
-    let .Some(signature) = k.sign(mut w, alg, message)? else { info("${k.source} does not sign."); return .Not }
     let shared = false
+    let fresh = false
     while true {
+        // It is for this connection only.
+        let message = w.hops[i].engine.key_proof(alg, k.blob)
+        let .Some(signature) = k.sign(mut w, alg, message)? else { info("${k.source} does not sign."); return .Not }
         w.hops[i].engine.register_key(alg, k.blob, bssh.plan.key_comment(me), signature, shared)?
         match w.key_answer() {
             // One that is there already may be from an earlier try. What cannot be taken back stays.
@@ -252,6 +263,10 @@ priv fn register(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, mut k: 
             .Ok((6, _)) if !shared => {
                 if !confirm(mut w, shared_question(s))? { return .Not }
                 shared = true
+            }
+            .Ok((9, _)) if !fresh => {
+                if !become_fresh(mut w, s, me.home, w.hops[i].coded)? { info(bssh.plan.register_refused(9, "", s.host)); return .Not }
+                fresh = true
             }
             .Ok((status, text)) => {
                 info(bssh.plan.register_refused(status, text, s.host))
@@ -342,20 +357,20 @@ priv fn uninstall(mut w: Way, t: Talk) -> bool needs { bssh.os.Os, crypto.Sys, s
 
 // The proof.
 
-/// Logs in once more, with this key and nothing else. `.None`: it works, and the way leads through the new connection from now on. Otherwise
-/// the reason, and everything is as before.
-priv fn prove(mut w: Way, s: bssh.plan.Settings, home: str, mut k: NewKey) -> Option<str>
+/// Logs in once more, with this key and nothing else. If that is enough, the way leads through the new connection from now on. Otherwise everything
+/// is as before.
+priv fn prove(mut w: Way, s: bssh.plan.Settings, home: str, mut k: NewKey) -> Proof
     needs { bssh.os.Os, crypto.Sys, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say }
 {
     let same = w.hops[w.last()].key.clone()
     let t = s.clone()
     if t.connect_timeout is .None { t.connect_timeout = .Some(ONE_STEP) }
     w.step_aside()
-    let why: Option<str> = match move try log_in_with(mut w, t, home, same, mut k) { .Ok(why) => why, .Err(e) => .Some(e.text) }
-    if why is .None { w.stay() } else { w.step_back() }
-    why
+    let proof: Proof = match move try log_in_with(mut w, t, home, same, mut k) { .Ok(proof) => proof, .Err(e) => .Not(e.text) }
+    if proof is .Works { w.stay() } else { w.step_back() }
+    proof
 }
-priv fn log_in_with(mut w: Way, s: bssh.plan.Settings, home: str, same: Option<keys.PublicKey>, mut k: NewKey) -> Option<str>
+priv fn log_in_with(mut w: Way, s: bssh.plan.Settings, home: str, same: Option<keys.PublicKey>, mut k: NewKey) -> Proof
     needs { bssh.os.Os, crypto.Sys, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
 {
     meet(mut w, s, home, same)?
@@ -363,18 +378,19 @@ priv fn log_in_with(mut w: Way, s: bssh.plan.Settings, home: str, same: Option<k
     w.hops[i].engine.login_start(true)?
     match w.next_step()? {
         .LoginFailed { methods, .. } if methods.publickey => {}
-        .LoginFailed { .. } => { return .Some("${s.host} takes no keys at all.") }
-        _ => { return .Some("${s.host} lets people in without a key.") }
+        .LoginFailed { .. } => { return .Not("${s.host} takes no keys at all.") }
+        _ => { return .Not("${s.host} lets people in without a key.") }
     }
-    let .Some(alg) = usable(w, s, k.blob, k.source) else { return .Some("${s.host} does not take keys of this kind.") }
+    let .Some(alg) = usable(w, s, k.blob, k.source) else { return .Not("${s.host} does not take keys of this kind.") }
     let message = w.hops[i].engine.key_message(alg, k.blob)?
-    let .Some(signature) = k.sign(mut w, alg, message)? else { return .Some("${k.source} does not sign.") }
+    let .Some(signature) = k.sign(mut w, alg, message)? else { return .Not("${k.source} does not sign.") }
     w.hops[i].engine.login_key(alg, k.blob, signature)?
     match w.next_step()? {
-        .LoggedIn => .None,
-        .LoginFailed { partial: true, .. } => .Some("${s.host} wants something else besides the key."),
-        .LoginFailed { why, .. } => .Some(if why.len() > 0 { why } else { "${s.host} does not take the key." }),
-        _ => .Some("${s.host} wants something else besides the key."),
+        .LoggedIn => .Works,
+        // Nobody hears more than no before the key was right (auth.md A9.1, RFC 4252 section 5.1).
+        .LoginFailed { last: .Half, .. } | .Questions(_) => .Taken,
+        .LoginFailed { why, .. } => .Not(if why.len() > 0 { why } else { "${s.host} does not take the key." }),
+        _ => .Not("${s.host} wants something else besides the key."),
     }
 }
 /// What the server says to a step of the login. Its greeting was there before.

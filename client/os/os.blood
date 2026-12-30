@@ -65,6 +65,9 @@ pub extern service Os {
     fn quiet(fd: i32) -> i32 = "bssh_os_quiet"
     /// What was typed and that nobody has read yet is gone.
     fn forget_typed(fd: i32) = "bssh_os_forget_typed"
+    /// Says whether the terminal shows its other screen (`CSI ? 1049 h`) for a question, and returns whether it did. A signal that ends or stops the
+    /// program goes back to the usual one.
+    fn cover(on: i32) -> i32 = "bssh_os_cover"
     /// Undoes [[Os.raw]] and [[Os.quiet]].
     fn restore() = "bssh_os_restore"
     /// Stops the program as Ctrl-Z does, and comes back once it goes on.
@@ -100,6 +103,9 @@ pub extern service Os {
     fn accept(fd: i32) -> i32 = "bssh_os_accept"
     /// The ssh-agent at this path. [[INSECURE]]: it belongs to somebody else, and was told nothing.
     fn agent(path: [u8]) -> i32 = "bssh_os_agent"
+    /// The bssh server of this machine behind this socket, and all of what it says first, which has as many bytes as `greeting`. It is told
+    /// nothing. [[MISSING]]: nobody is there. [[INSECURE]]: it is neither root nor this user. [[FAILED]]: it says too little. Only on Linux.
+    fn local_server(path: [u8], mut greeting: [u8]) -> i32 = "bssh_os_local_server"
     /// For a socket that carries a connection: small pieces go out at once, and the system asks now and then whether the other
     /// computer is still there.
     fn tune(fd: i32) = "bssh_os_tune"

@@ -1,0 +1,121 @@
+/// The QR code against numbers from elsewhere, and read back the way a camera's program does it.
+namespace bssh.plan
+
+test "error correction, and what a code says about itself" {
+    // The usual example: HELLO WORLD at version 1, level M.
+    assert check_bytes([32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17], 10) == [196, 35, 39, 119, 235, 215, 231, 226, 93, 23]
+    // Table 7 of the standard.
+    let most: Vec<(u64, u64)> = [(1, 17), (2, 32), (3, 53), (4, 78), (5, 106), (6, 134), (7, 154), (8, 192), (9, 230), (10, 271), (15, 520), (20, 858)]
+    for (version, n) in most { assert data_len(version) * 8 - 4 - count_bits(version) - 8 * n < 8 }
+    assert marks(7) == [6, 22, 38] && marks(14) == [6, 26, 46, 66] && marks(20) == [6, 34, 62, 90] && marks(2) == [6, 18]
+}
+
+/// Reads what [[Qr.shown]] has printed.
+priv fn read_back(shown: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let rows: Vec<Vec<bool>> = []
+    for line in std.text.split(std.text.trim_end(std.text.from_utf8_slice(shown.view_of())?), "\n") {
+        let bare = std.text.replace(std.text.replace(line, "\x1b[38;5;16;48;5;231m", ""), "\x1b[0m", "")
+        let (top, bottom): (Vec<bool>, Vec<bool>) = ([], [])
+        for c in std.text.chars(bare) { top.push(c == '█' || c == '▀'); bottom.push(c == '█' || c == '▄') }
+        rows.push(top)
+        rows.push(bottom)
+    }
+    let n = rows[0].len() - 2 * QUIET
+    for i in 0..rows[0].len() { for k in [0u64, 1, n + 2, n + 3, n + 4] { assert !rows[k][i]; if k < rows[0].len() { assert !rows[i][k] } } }
+    let version = (n - 17) / 4
+
+    // Which mask: the three bits after the level, without the pattern that lies over them.
+    let mask: u64 = 0
+    for x in 2..5u64 { mask = mask * 2 + (if rows[8 + QUIET][x + QUIET] { 1 } else { 0 }) }
+    mask = mask ^ 0b101
+    let bits: Vec<bool> = []
+    let columns = [c for c in 0..n if c != 6]
+    let up = true
+    let c = columns.len()
+    while c > 0 {
+        for i in 0..n {
+            let y = if up { n - 1 - i } else { i }
+            for x in [columns[c - 1], columns[c - 2]] { if !is_pattern(n, x, y) { bits.push(rows[y + QUIET][x + QUIET] != is_masked(mask, x, y)) } }
+        }
+        up = !up
+        c -= 2
+    }
+    let words = [byte_of(bits, 8 * i) for i in 0..bits.len() / 8]
+    assert words.len() == all_len(version)
+
+    // The bytes of the blocks were taken in turns.
+    let (blocks, checks) = (BLOCKS[version - 1].to_u64(), CHECKS[version - 1].to_u64())
+    let short = data_len(version) / blocks
+    let longer = data_len(version) % blocks
+    let data: Vec<u8> = []
+    for b in 0..blocks {
+        let block = [words[i * blocks + b] for i in 0..short]
+        if b + longer >= blocks { block.push(words[short * blocks + b + longer - blocks]) }
+        data.append_copy(block)
+        for i in 0..checks { block.push(words[data_len(version) + i * blocks + b]) }
+        // Without an error, all the sums are 0.
+        let root: u8 = 1
+        for _ in 0..checks {
+            let sum: u8 = 0
+            for w in block { sum = times(sum, root) ^ w }
+            assert sum == 0
+            root = times(root, 2)
+        }
+    }
+    let bits = [(data[i / 8] >> (7 - i % 8).to_u8()) & 1 == 1 for i in 0..data.len() * 8]
+    assert byte_of(bits, 0) >> 4 == 4
+    let len = byte_of(bits, 4).to_u64()
+    let start: u64 = 12
+    if version >= 10 { len = len * 256 + byte_of(bits, 12).to_u64(); start = 20 }
+    [byte_of(bits, start + 8 * i) for i in 0..len]
+}
+priv fn is_pattern(n: u64, x: u64, y: u64) -> bool {
+    let corner = (x < 9 && y < 9) || (x + 8 >= n && y < 9) || (x < 9 && y + 8 >= n)
+    let named = n >= 45 && ((x + 11 >= n && y < 6) || (x < 6 && y + 11 >= n))
+    let at = marks((n - 17) / 4)
+    let small = false
+    for a in at { for b in at { if is_near(x, a) && is_near(y, b) && !((a == 6 && (b == 6 || b + 7 == n)) || (b == 6 && a + 7 == n)) { small = true } } }
+    corner || named || small || x == 6 || y == 6
+}
+priv fn is_near(a: u64, m: u64) -> bool { a + 2 >= m && a <= m + 2 }
+priv fn byte_of(bits: Vec<bool>, at: u64) -> u8 {
+    let out: u8 = 0
+    for i in at..at + 8 { out = (out << 1) | (if bits[i] { 1 } else { 0 }) }
+    out
+}
+
+test "what is printed can be read back, in every size" {
+    for n in [0u64, 1, 17, 18, 32, 53, 78, 106, 107, 134, 154, 155, 192, 230, 231, 271, 321, 367, 425, 458, 520, 586, 644, 718, 792, 858] {
+        let text = [((i * 7 + n) % 251).to_u8() for i in 0..n]
+        let .Some(q) = Qr.of(text) else { assert false; return }
+        let shown = q.shown()
+        assert std.bytes.count_byte(shown, '\n') == q.height()
+        q.close()
+        assert read_back(shown)? == text
+    }
+    if Qr.of(Vec.filled<u8>(859, 'a')) is .Some(q) { q.close(); assert false }
+}
+
+/// `#` is dark, as other programs show it.
+priv fn picture(move q: Qr) -> str {
+    let out = ""
+    for y in 0..q.size { for x in 0..q.size { out.push(if q.is_dark(x, y) { "#" } else { "." }) }; out.push("\n") }
+    q.close()
+    out
+}
+test "the same code as another program makes" {
+    // The crate qrcode 0.15.0, for bytes at level L. It weighs the masks in another way.
+    assert picture(Qr.drawn(code_words("otpauth://totp/a", 1), 1, 7)) == "#######...#...#######\n#.....#.#.#...#.....#\n#.###.#.#.#...#.###.#\n#.###.#..#..#.#.###.#\n#.###.#.###...#.###.#\n#.....#.###...#.....#\n#######.#.#.#.#######\n........#..#.........\n##.#..##..###.###.##.\n#.####..#...###.#...#\n#.#.###..#.###....#.#\n##.#.#...#...###.#...\n.#.#..#....##....#.#.\n........##..####.#..#\n#######.#...########.\n#.....#..##.##.#...#.\n#.###.#..#.#.#.#...##\n#.###.#.##..#...#...#\n#.###.#....###.####.#\n#.....#.#.##.#..#....\n#######.#...#####..#.\n"
+    let all: Vec<(u64, u64, u64, str)> = [
+        (16, 1, 5, "973f7b36b2978f379a17176f0fb885e071dd75d251699db8bc10152e34b016b6"),
+        (60, 4, 7, "6dc4432c0d0e50965a90cb7d1c8f4fd6d2260986f8d65ea96d3d70c5177034ed"),
+        (150, 7, 2, "1870b71e47e0689b9eaf9a99f1819be61fb8cc9d3b0f4b27c4b1b8a2677c6362"),
+        (300, 11, 2, "b3a18bcf60094c77e6dc4e4177a6463ae7836a936ee6d6e878a8c7a77520b3f2"),
+        (520, 15, 2, "1ececa2cbee98cf51ef5cd74305461519627687f608f76a7009af4b3c307e60b"),
+        (858, 20, 2, "08962185c3fb127b73257f217a3907224d740750f98948f8fbf1a252ef27a237"),
+    ]
+    for (n, version, mask, digest) in all {
+        let text = ['a' + (i * 7 % 26).to_u8() for i in 0..n]
+        assert std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(picture(Qr.drawn(code_words(text, version), version, mask))))) == digest
+    }
+}

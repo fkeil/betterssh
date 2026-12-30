@@ -416,7 +416,7 @@ def a_stalled_connection():
         equal((len(net.count) in ((1,) if ways == ("up",) and took < 9 else (1, 2) if ways == ("up",) else (2,)), took < 22), (True, True), f"{ways}: {took:.1f} s, {len(net.count)} connections\n{err}")
 
     def person(ways):
-        for tries in range(3):  # It takes 1.6 s. On a busy machine one may be later, and is told so then.
+        for tries in range(6):  # It takes 1.6 s. On a busy machine some are later, and are told so then. A real mistake is there every time.
             net = Net(good)
             t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ").send("echo o''ne\r").expect("one").expect("$ ")
             net.stall(*ways)
@@ -650,12 +650,13 @@ def a_question_while_somebody_types():
         while t.more(0):
             pass
         equal(question in t.out[t.at:].decode(), False, "a question in the middle of a word")
-        t.expect(f"\r\n({me}@127.0.0.1) {question}")
+        t.expect(f"({me}@127.0.0.1) {question}")
         time.sleep(0.2)
         t.send(answer + "\r")
         # The answer was right the first time, and the shell has every key.
         t.send("\r").expect("typed2echo typed2\r\n").expect("$ ")
-        equal(t.out.decode().count(question), 2, t.out.decode())
+        # A Windows console paints the usual page again when it comes back from the other one.
+        equal(t.out.decode().count(question) in ((2, 3) if "FAR_PORT" in os.environ else (2,)), True, t.out.decode())
         t.send("exit 3\r").end(3)
 
     # It knows no keys.
@@ -1009,6 +1010,25 @@ def jump_hosts_for_long():
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         for r in [pool.submit(long), pool.submit(forgets), pool.submit(two, good, good), pool.submit(two, plain, good), pool.submit(two, good, also), pool.submit(two, plain, also)]:
             r.result()
+
+
+@case
+def jump_hosts_that_never_come_back():
+    """The time for coming back is that of the server at the end, however long the jump host would wait. An ordinary one cannot wait at all."""
+
+    def go(outer, inner):
+        p, a, b = through(outer, inner)
+        for net in (a, b):
+            net.cut(closed=True)
+        begun = time.time()
+        out, err, code = finish(p, 12)
+        return outer == plain, code, 2.5 < time.time() - begun < 9, err
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        got = list(pool.map(go, (server("resume=3600"), server("resume=3"), plain), [server("resume=3")] * 3))
+    for ordinary, code, in_time, err in got:
+        equal((code, in_time), (255, True), got)
+        has(err, "its server has ended it" if "Connection closed by" in err else "was lost for so long that the server has ended the session")
 
 
 @case

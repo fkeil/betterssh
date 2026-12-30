@@ -15,7 +15,7 @@ run() { local name=$1; shift; "$@" >"out/$name.log" 2>&1 & job[$name]=$!; }
 c_warnings() { # COMPILER
     local flags=(-std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only)
     "$1" "${flags[@]}" -Icrypto/c -Icrypto/vendor/compat -Icrypto/vendor/openssh crypto/c/*.c crypto/vendor/openssh/*.c &&
-        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c client/names.c ssh2drive/os/drive.c nativedrive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/*.c
+        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c client/names.c ssh2drive/os/drive.c nativedrive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/*.c client/cockpit/run.c
 }
 memory() { # NAME MODE: looks for key material left in memory
     blood build memtest.main "$2" -o "out/memtest-$1" && wait_for_fixtures && MEMTEST_DIR=$keys "out/memtest-$1" &&
@@ -41,6 +41,7 @@ server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it 
     for_older out/bssh-server && for_older out/bssh-for-server || bad=1
     server/tests/native.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/attach.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
+    server/tests/local.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/register.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/factor.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/liar.py out/bssh-server & all+=($!)
@@ -68,6 +69,9 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/against_openssh.py & all+=($!)
     client/native.py & all+=($!)
     client/attach.py & all+=($!)
+    client/cockpit.py & all+=($!)
+    client/here.py & all+=($!)
+    client/factor.py & all+=($!)
     client/register.py & all+=($!) # client/passwords.py does this with real accounts, in 60 s
     client/vault.py & all+=($!) # against servers of its own that behave like Infisical and Vaultwarden
     client/compare_config.py out/bssh & all+=($!)

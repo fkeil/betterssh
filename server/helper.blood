@@ -99,16 +99,23 @@ struct Helper {
     last_late: u32 = 0
     /// The net processes for them, and by when they have to be gone.
     lates: Vec<(i32, u64)> = []
+    /// For `bssh attach` on this machine itself, see `server/local.blood`: its socket, and all logins that are not over.
+    hall: Hall = Hall {}
+    logins: Vec<Login> = []
+    last_login: u64 = 0
 }
 /// A connection this process is through with, until the listener knows: it holds a place for each.
 @derive(Copy)
 struct Over { id: u32, how: server.rules.How }
 
+/// Where the first link is among the descriptors that the helper watches.
+priv const FIRST_LINK: u64 = 4
+
 priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
+    let .Some(s) = read_shared(FIRST + 2) else { log("the helper cannot read the settings: ${server.os.reason()}"); return 1 }
     let files = server.os.Os.raise_files().to_u64()
     let _ = crypto.harden()
-    let .Some(key) = random_key() else { return 1 }
+    let .Some(key) = random_key() else { log("the helper gets no random numbers"); return 1 }
     let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key), over: [], most: lives_for(files, s.settings.startups.full), binders: server.rules.Binders.new(), counters: server.rules.Counters.new(), reserve: FIRST + 3 }
     let fds: Vec<i32> = []
     let ready: Vec<i32> = []
@@ -119,9 +126,12 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         fds.clear()
         ready.clear()
         h.report()
-        for fd in [h.listener, h.teller, h.reserve] { fds.push(fd); ready.push(1) }
+        h.open_hall(now)
+        for fd in [h.listener, h.teller, h.reserve, h.hall.fd] { fds.push(fd); ready.push(1) }
         if h.over.len() > 0 { ready[0] = 3 }
         let next = now + 3600000
+        if h.hall.fd >= 0 && now < h.hall.next { ready[3] = 0 }
+        if h.wants_hall() || (h.hall.fd >= 0 && now < h.hall.next) { next = h.hall.next }
         for l in h.links {
             fds.push(l.net)
             // While somebody else talks to the net process, or has not decided yet, this process does not listen to it.
@@ -135,34 +145,36 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         for v in h.lives {
             // A session that may still talk waits until its last question about the second factor is answered.
             for fd in [v.steady, v.child] { fds.push(fd); ready.push(if fd == v.steady && v.is_at_factor() { 0 } else { 1 }) }
-            if v.child >= 0 { next = std.num.min(next, v.child_until) }
-            next = std.num.min(next, v.thinks_until())
+            next = std.num.min(next, v.is_due())
         }
         for p in h.lates { next = std.num.min(next, p.1) }
-        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
+        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { log("the helper cannot wait: ${server.os.reason()}"); return 1 }
         let how: i32 = 0
         loop {
             let pid = server.os.Os.reap(-1, mut how)
             if pid <= 0 { break }
             h.ended(pid)
+            h.login_over(pid)
         }
         h.end_lates(server.os.Os.ms())
         let (old, lives) = (h.links.len(), h.lives.len())
         // Without the signer or the listener nobody can log in.
         let goes_on = if ready[1] != 0 { h.learn() } else { ready[0] & 1 == 0 || !(h.welcome() is .Gone) }
-        if !goes_on { h.say_goodbye(); return 0 }
+        if !goes_on { h.close_hall(); h.say_goodbye(); return 0 }
         if ready[2] != 0 { h.welcome_back() }
         // Newest first, so that a link that goes does not move those still to come.
         for k in 0u64..old {
             let i = old - 1 - k
-            if !h.step(i, Woken { other: ready[2 * i + 3] != 0, child: ready[2 * i + 4] != 0 }) { h.drop(i) }
+            if !h.step(i, Woken { other: ready[2 * i + FIRST_LINK] != 0, child: ready[2 * i + FIRST_LINK + 1] != 0 }) { h.drop(i) }
         }
         for i in 0u64..lives {
-            let at = 2 * (old + i) + 3
+            let at = 2 * (old + i) + FIRST_LINK
             if !h.live(i, Woken { other: ready[at] != 0, child: ready[at + 1] != 0 }) { h.bury(i) }
         }
         h.links.retain { l => l.id != 0 }
         h.lives.retain { v => v.steady >= 0 }
+        // Last, because a login that this one runs in may have become one just now.
+        if ready[3] != 0 { h.on_visitor(server.os.Os.ms()) }
     }
 }
 /// A child has ended. Its number is free for any other process now, which nobody here may kill.
@@ -475,11 +487,14 @@ fn Helper.verdict(mut h: Helper, i: u64, pid: i32, m: server.rules.Msg, now: u64
         }
         .Denied { why, known } if step == .Key || step == .Door || step == .Policy => { h.links[i].known = known; h.refuse(i, "", why, now); true }
         // Not before this, so that nobody learns how full it is, or takes another's place, without having proven who he is.
-        .Ready { stamp, factor, ticket } if step == .Login => {
+        .Ready { stamp, factor, ticket, uid } if step == .Login => {
             h.links[i].factor = factor
             h.links[i].ticket = ticket.clone()
             if native && !h.find_place(i) { return h.no_place(i, pid) }
+            let (user, pass) = (h.links[i].user.clone(), h.pass_of(i, stamp, now))
             h.let_in(i, stamp, now)
+            // Without a number it has ended already.
+            if pid > 0 { h.last_login += 1; h.logins.push(Login { id: h.last_login, pid, uid, user, life: if native { h.last } else { 0 }, pass }) }
             true
         }
         .Refused { text, why, reason, again } if step == .Login => {

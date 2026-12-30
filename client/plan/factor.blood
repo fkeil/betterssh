@@ -1,0 +1,188 @@
+/// The second factor at a server with bssh's own protocol (auth.md A7 to A13; docs/cli.md section 12): what bssh says about it, and what
+/// it shows of a new one. What has a secret in it is `Vec<u8>`, and never grows, so that the caller can wipe it.
+namespace bssh.plan
+
+/// What the server says about the account.
+@derive(Copy)
+pub struct Factor {
+    /// 0: nobody is asked for one here. 1: whoever has set one up. 2: everybody. 3: the server cannot say it now.
+    pub policy: u8
+    pub set_up: bool
+    pub recovery_left: u8
+    /// This connection has shown a code within the last 10 minutes, so it may change something.
+    pub fresh: bool
+}
+/// In a few words, for `bssh mfa status` and any other place that has room for a line.
+pub fn Factor.words(f: Factor) -> str {
+    if f.policy == 0 { return "not used on this server" }
+    if f.policy > 2 { return "not known now, try again later" }
+    if !f.set_up { return if f.policy == 2 { "required, and not set up yet" } else { "not set up" } }
+    "set up, ${match f.recovery_left { 0 => "no recovery codes", 1 => "1 recovery code", n => "$n recovery codes" }} left"
+}
+/// So few recovery codes are a reason to get new ones.
+pub fn Factor.runs_low(f: Factor) -> bool { f.policy != 0 && f.set_up && f.recovery_left <= 3 }
+
+/// The command with which an administrator lets somebody set up a second factor, or gets them in again.
+pub fn admin_command(word: str, user: str) -> str { "bssh-server mfa $word ${if user.len() == 0 { "USER" } else { user.clone() }}" }
+
+/// What the server has seen in a login so far: a key, and the answer to its question for a code.
+@derive(Copy)
+pub struct Given { pub key: bool = false, pub code: bool = false }
+/// Why a server with bssh's own protocol lets nobody in, or nothing if there is nothing to add to that. After a password the server never says which of the two was wrong (auth.md A9.1). The reasons are those of protocol.md 5.1.
+pub fn login_refused(reason: u8, given: Given, user: str, name: str) -> str {
+    match reason {
+        0 if given.key && given.code => "$name does not take that code: it is wrong, or was used before. The app has a new one every 30 seconds.",
+        0 if given.code => "$name does not take that. The password is wrong, or the code is, or the code was used before.",
+        1 if given.key => "There were too many wrong codes with this key, so $name takes none with it for a while, 15 minutes at least. Another key may work, or the administrator helps: ${admin_command("unlock", user)}",
+        1 => "$name has seen too many failed logins and lets nobody try for a while.",
+        3 => "The password was not changed.",
+        4 if given.code => "$name does not take that enrolment code: it is wrong, has expired, or was used already.",
+        4 => "$name wants a second factor for $user, and none is set up. Ask the administrator for an enrolment code: ${admin_command("ticket", user)}",
+        _ => "",
+    }
+}
+
+/// What the user wants to do with it.
+@derive(Copy, Eq, Show)
+pub enum FactorWish { Status, SetUp, NewCodes, Remove }
+
+/// Why the server did not do it. The statuses are those of auth.md A10; 3 and 0 are no refusals.
+pub fn factor_refused(status: u8, wish: FactorWish, user: str, host: str) -> str {
+    let ask = "Ask the administrator for an enrolment code: ${admin_command("ticket", user)}"
+    match status {
+        1 => "$host wants to see a code first, in a login of the last 10 minutes.${if wish == .NewCodes || wish == .Remove { " Without one, a new app with new recovery codes can take the place of the old one: bssh mfa setup, with an enrolment code of the administrator (${admin_command("ticket", user)})." } else { "" }}",
+        2 => "$host does not take that enrolment code: it is wrong, has expired, or was used already. $ask",
+        4 => if wish == .Remove { "$host requires a second factor for $user, so it cannot be removed. A new one can take its place: bssh mfa setup" }
+            else { "$host does not let this login change the second factor." },
+        5 => "$host cannot do that now. Try again later.",
+        _ => "$host refuses ($status).",
+    }
+}
+
+// The new app.
+
+/// What an app reads from the QR code: `otpauth://totp/ISSUER:LABEL?secret=...&issuer=ISSUER`. The other values are those that every app takes
+/// when nothing is said about them.
+pub fn app_address(seed: [u8], label: [u8], issuer: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64 + 3 * (label.len() + 2 * issuer.len()) + 2 * seed.len())
+    out.push_bytes(b"otpauth://totp/")
+    push_escaped(mut out, issuer)
+    out.push(':')
+    push_escaped(mut out, label)
+    out.push_bytes(b"?secret=")
+    push_base32(mut out, seed, 0)
+    out.push_bytes(b"&issuer=")
+    push_escaped(mut out, issuer)
+    out
+}
+priv fn push_escaped(mut out: Vec<u8>, text: [u8]) {
+    for c in text {
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '-' | '.' | '_' | '~' | '@' { out.push(c); continue }
+        out.push_bytes(['%', std.enc.hex_digit_upper((c >> 4).to_u64()), std.enc.hex_digit_upper((c & 15).to_u64())])
+    }
+}
+/// In groups of so many letters, or in one piece.
+priv fn push_base32(mut out: Vec<u8>, bytes: [u8], group: u64) {
+    let letters: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    for i in 0..(bytes.len() * 8 + 4) / 5 {
+        if group > 0 && i > 0 && i % group == 0 { out.push(' ') }
+        let at = i * 5
+        let two = (bytes[at / 8].to_u32() << 8) | (if at / 8 + 1 < bytes.len() { bytes[at / 8 + 1].to_u32() } else { 0 })
+        out.push(letters[((two >> (11 - at % 8).to_u32()) & 31).to_u64()])
+    }
+}
+
+/// What the terminal can show.
+@derive(Copy)
+pub struct Window {
+    pub cols: u64
+    pub rows: u64
+    /// It understands colours and more letters than those of ASCII.
+    pub able: bool
+}
+/// What of a new app is on the screen, above the question for its first code.
+@derive(Copy, Eq, Show)
+pub enum View {
+    All,
+    /// There is no room for both, and Enter leads from the one to the other.
+    Picture,
+    Words,
+    /// Only the words. The window is too small for the picture.
+    Small,
+    /// Or it cannot show one.
+    Unable,
+}
+/// Lines around the picture: those that [[app_page]] writes besides the address, and the question.
+priv const AROUND: u64 = 9
+pub fn first_view(w: Window, q: Qr, address: u64) -> View {
+    if !w.able { return .Unable }
+    if q.width() > w.cols || q.height() + 2 > w.rows { return .Small }
+    if q.height() + AROUND + address / w.cols <= w.rows { .All } else { .Picture }
+}
+/// Everything about it that this view has. The last line is the question. `again`: the code before was wrong.
+pub fn app_page(v: View, q: Qr, address: [u8], seed: [u8], account: str, again: str) -> Vec<u8> {
+    let picture = v is .All | .Picture
+    let words = v != .Picture
+    let out = Vec.with_capacity<u8>(2048 + 2 * address.len() + 3 * account.len() + again.len() + (if picture { q.height() * (3 * q.width() + 32) } else { 0 }))
+    if words {
+        push(mut out, "A second factor for $account\n\n")
+        push(mut out, "Add it to an app for codes on your phone${if v == .All { ": scan the picture, or type the secret" } else { ". The secret to type" }} (time-based, 6 digits):\n    ")
+        push_base32(mut out, seed, 4)
+        push(mut out, "\nOr as an address:\n")
+        out.push_bytes(address)
+        push(mut out, "\n\n")
+        if v == .Small { push(mut out, "There is a QR code as well, but this window is too small for it.\n") }
+    }
+    if picture {
+        let shown = q.shown()
+        out.push_bytes(shown)
+        shown.zeroize()
+    }
+    push(mut out, again)
+    push(mut out, match v {
+        .Picture => "Code from the app (only Enter: the secret to type): ",
+        .Words => "Code from the app (only Enter: the QR code): ",
+        _ => "The first code that the app shows: ",
+    })
+    out
+}
+priv fn push(mut out: Vec<u8>, text: str) { out.push_bytes(std.bytes.of_str(text)) }
+/// The code was wrong, or something else was typed.
+pub fn wrong_first_code(host: str) -> str { "${host} says that this is not the code. If it stays wrong, the clock of the phone or of $host is.\n" }
+
+// Recovery codes.
+
+/// The page that shows them. The last line is the question for a file.
+pub fn recovery_page(codes: Vec<Vec<u8>>, account: str, again: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(1024 + codes.len() * 64 + account.len() + again.len())
+    push(mut out, "Recovery codes for $account\n\nEach one gets you in once without the app, if the phone is lost:\n\n")
+    push_codes(mut out, codes, 2)
+    push(mut out, "\nNobody can show them again. Write them down or print them, and keep them apart from this computer and the phone.\n\n$again")
+    push(mut out, "Press Enter once you have them, or type the name of a new file for them: ")
+    out
+}
+/// What goes into the file that the user has named.
+pub fn recovery_file(codes: Vec<Vec<u8>>, account: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(256 + codes.len() * 64 + account.len())
+    push(mut out, "Recovery codes for $account. Each one works once.\n\n")
+    push_codes(mut out, codes, 1)
+    out
+}
+priv fn push_codes(mut out: Vec<u8>, codes: Vec<Vec<u8>>, in_line: u64) {
+    for i in 0..codes.len() {
+        if in_line > 1 { push(mut out, "    ") }
+        for k in 0..codes[i].len() {
+            if k > 0 && k % 4 == 0 { out.push('-') }
+            let c = codes[i][k]
+            // They come from the server, and what is no letter could do something to the terminal.
+            out.push(if c > ' ' && c < 0x7f { c } else { '?' })
+        }
+        if i % in_line == in_line - 1 || i + 1 == codes.len() { out.push('\n') }
+    }
+}
+
+// Security keys in an agent. The server says nothing about them before it has a signature, and the agent nothing at all.
+
+pub fn touch_line(source: str) -> str { "Touch the security key when it blinks: $source" }
+/// Behind the news that there is no signature.
+pub const NO_TOUCH: str = ". Nobody touched the security key in time, it is not plugged in, or it wants a PIN that the agent cannot ask for (it needs ssh-askpass)"

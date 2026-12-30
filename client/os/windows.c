@@ -350,6 +350,13 @@ static BOOL the_keyboard(void) {
     run(read_keys, NULL);
     return TRUE;
 }
+/* What was on the screen comes back, and what a question has shown is gone. */
+static volatile LONG covered;
+static void uncover(void) {
+    DWORD n;
+    if (InterlockedExchange(&covered, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?1049l", 8, &n, NULL);
+}
+int32_t bssh_os_cover(int32_t on) { return InterlockedExchange(&covered, on != 0); }
 static BOOL WINAPI on_end(DWORD what) {
     if (catching) {
         EnterCriticalSection(&lock);
@@ -360,11 +367,13 @@ static BOOL WINAPI on_end(DWORD what) {
         if (what != CTRL_C_EVENT && what != CTRL_BREAK_EVENT) Sleep(4500);
         return TRUE;
     }
+    uncover();
     put_back();
     return FALSE;
 }
 static LONG WINAPI on_crash(EXCEPTION_POINTERS *e) {
     (void)e;
+    uncover();
     put_back();
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -858,6 +867,10 @@ int32_t bssh_os_agent(const uint8_t *path, size_t n) {
     if (GetFileType(h) != FILE_TYPE_PIPE || bssh_file_acl(h, ANYBODY) != 0) { CloseHandle(h); return INSECURE; }
     if (!DuplicateHandle(self, h, self, &twin, 0, FALSE, DUPLICATE_SAME_ACCESS)) { CloseHandle(h); return FAILED; }
     return keep(new_flow(h), new_flow(twin));
+}
+int32_t bssh_os_local_server(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
+    (void)path, (void)pn, (void)out, (void)n;
+    return MISSING;
 }
 
 struct question { struct flow *to; WCHAR host[1025]; };

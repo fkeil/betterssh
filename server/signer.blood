@@ -12,7 +12,7 @@ priv struct Asker { fd: i32, id: u32, random: [u8; 32] = [0u8; 32] }
 priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
     let listener = FIRST
     let helper = FIRST + 1
-    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
+    let .Some(s) = read_shared(FIRST + 2) else { log("the signer cannot read the settings: ${server.os.reason()}"); return 1 }
     server.os.Os.close(FIRST + 2)
     let _ = server.os.Os.raise_files()
     let hosts = Vec.new_linear<keys.PrivateKey>()
@@ -26,8 +26,8 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
             _ => log("host key $path: it is not a private key without a passphrase, or cannot be read"),
         }
     }
-    if !leave_root(s.settings.net_user) || server.os.Os.confine(0) == 0 { log("the signer cannot give up its privileges"); return 1 }
-    if !tell(listener, .HostKeys { blobs: [hosts[i].public().blob().to_vec() for i in 0..hosts.len_linear()] }) { return 1 }
+    if !leave_root(s.settings.net_user) || server.os.Os.confine(0) == 0 { log("the signer cannot give up its privileges: ${server.os.reason()}"); return 1 }
+    if !tell(listener, .HostKeys { blobs: [hosts[i].public().blob().to_vec() for i in 0..hosts.len_linear()] }) { log("the signer cannot reach the listener: ${server.os.reason()}"); return 1 }
 
     let askers: Vec<Asker> = []
     let fds: Vec<i32> = []
@@ -39,7 +39,7 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
         fds.push(listener)
         for a in askers { fds.push(a.fd) }
         for fd in fds { ready.push(1) }
-        if server.os.Os.poll(fds, mut ready, -1) < 0 { return 1 }
+        if server.os.Os.poll(fds, mut ready, -1) < 0 { log("the signer cannot wait: ${server.os.reason()}"); return 1 }
         if ready[0] != 0 {
             let asker: [i32; 1] = [-1]
             match move hear(listener, mut asker) {
@@ -48,7 +48,7 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
                     let a = Asker { fd: asker[0], id }
                     if a.fd >= 0 && askers.len() < ASKERS && greet(mut a) { askers.push(a) } else { server.os.Os.close(a.fd) }
                 }
-                .Msg(_) => return 1,
+                .Msg(_) => { log("the signer does not understand the listener"); return 1 }
                 .Nothing => {}
                 .Gone => { server.os.Os.close(listener); listener = -1 }
             }

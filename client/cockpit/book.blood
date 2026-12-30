@@ -1,0 +1,194 @@
+/// hosts.toml (docs/vaults.md section 9), as far as the list goes: name, address, port, user, jump host, group, tags and aliases. What belongs
+/// to vaults is kept line by line and written back untouched. Unknown keys are refused, so a pasted secret is not silently kept.
+///
+/// This reads the part of TOML that the file needs: tables `[host.NAME]`, strings, whole numbers, `true` and `false`, and lists of strings on
+/// one line. Anything else is an error with its line, and a file with an error is never written over.
+namespace bssh.cockpit
+
+/// Why hosts.toml cannot be used. `line` 0: the file as a whole.
+@derive(Show, Eq)
+pub struct Flaw { pub line: u64, pub why: str }
+
+pub struct Book {
+    /// Comments in front of the first host.
+    pub header: Vec<str> = []
+    pub hosts: Vec<Host> = []
+}
+
+/// Keys that the list does not show. Their lines stay as they are.
+priv const KEPT: [str; 9] = ["protocol", "auth", "credential", "passphrase", "password_fallback", "suggest_key", "totp", "totp_fill", "secret_host_keys"]
+
+priv fn skip_blanks(b: [u8], mut at: u64) { while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 } }
+priv fn is_bare(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+
+/// A string in quotes of either kind, from `at`, which ends up behind it.
+priv fn read_string(b: [u8], mut at: u64) -> Option<str> {
+    let quote = b[at]
+    at += 1
+    let out = std.bytes.Bytes.new()
+    while at < b.len() {
+        let c = b[at]
+        at += 1
+        if c == quote { return match try out.to_str() { .Ok(s) => .Some(s), .Err(_) => .None } }
+        if c < ' ' || c == 0x7f { return .None }
+        if c == '\\' && quote == '"' {
+            if at == b.len() || !(b[at] == '\\' || b[at] == '"') { return .None }
+            out.push_byte(b[at])
+            at += 1
+            continue
+        }
+        out.push_bytes([c])
+    }
+    .None
+}
+/// Only a comment may follow.
+priv fn ends(b: [u8], at: u64) -> bool {
+    let i = at
+    skip_blanks(b, mut i)
+    i == b.len() || b[i] == '#'
+}
+priv fn string_value(b: [u8], at: u64) -> Option<str> {
+    let i = at
+    if i == b.len() || !(b[i] == '"' || b[i] == '\'') { return .None }
+    let s = read_string(b, mut i)
+    if ends(b, i) { s } else { .None }
+}
+priv fn list_value(b: [u8], at: u64) -> Option<Vec<str>> {
+    let i = at
+    if i == b.len() || b[i] != '[' { return .None }
+    i += 1
+    let out: Vec<str> = []
+    while true {
+        skip_blanks(b, mut i)
+        if i == b.len() { return .None }
+        if b[i] == ']' { i += 1; break }
+        if !(b[i] == '"' || b[i] == '\'') { return .None }
+        let .Some(s) = read_string(b, mut i) else { return .None }
+        out.push(s)
+        skip_blanks(b, mut i)
+        if i < b.len() && b[i] == ',' { i += 1 } else if i == b.len() || b[i] != ']' { return .None }
+    }
+    if ends(b, i) { .Some(out) } else { .None }
+}
+priv fn number_value(b: [u8], at: u64) -> Option<u64> {
+    let i = at
+    let n: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' && n < 1000000 { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+    if i == at || !ends(b, i) { .None } else { .Some(n) }
+}
+
+/// The name in `[host.NAME]` or `[host."NAME"]`.
+priv fn table_name(b: [u8]) -> Option<str> {
+    if !std.bytes.starts_with(b, "[host.") { return .None }
+    let i: u64 = 6
+    let name = if i < b.len() && (b[i] == '"' || b[i] == '\'') { let .Some(s) = read_string(b, mut i) else { return .None }; s } else {
+        let from = i
+        while i < b.len() && is_bare(b[i]) { i += 1 }
+        std.text.from_utf8_lossy(b[from..i])
+    }
+    if i == b.len() || b[i] != ']' || !ends(b, i + 1) { return .None }
+    .Some(name)
+}
+
+pub fn read_book(text: [u8]) -> Book fails { Flaw } {
+    let book = Book {}
+    let at: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let n: u64 = 0
+    let versioned = false
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        n += 1
+        let raw = std.bytes.to_str(text[start..end]) catch { _ => fail Flaw { line: n, why: "not valid UTF-8" } }
+        let line = std.text.trim(raw)
+        let b: [u8] = line
+        if b.len() == 0 { continue }
+        let last = book.hosts.len()
+        if b[0] == '#' {
+            if last == 0 { book.header.push(line.clone()) } else { book.hosts[last - 1].rest.push(line.clone()) }
+            continue
+        }
+        if b[0] == '[' {
+            let .Some(name) = table_name(b) else { fail Flaw { line: n, why: "only tables of the form [host.NAME] are allowed" } }
+            if !is_host_word(name) { fail Flaw { line: n, why: "\"${bssh.plan.harmless_line(name, 80)}\" cannot be the name of a host" } }
+            if book.hosts.any({ h => lower(h.name) == lower(name) }) { fail Flaw { line: n, why: "the host \"$name\" is there twice" } }
+            book.hosts.push(Host { name, source: .Own })
+            continue
+        }
+        let k: u64 = 0
+        while k < b.len() && is_bare(b[k]) { k += 1 }
+        let key = line[0..k].clone()
+        let v = k
+        skip_blanks(b, mut v)
+        if k == 0 || v == b.len() || b[v] != '=' { fail Flaw { line: n, why: "expected `key = value`" } }
+        v += 1
+        skip_blanks(b, mut v)
+        if last == 0 {
+            if key != "version" { fail Flaw { line: n, why: "\"$key\" stands in front of the first [host.NAME]" } }
+            if number_value(b, v) != .Some(1) { fail Flaw { line: n, why: "this bssh reads version 1 of hosts.toml only" } }
+            versioned = true
+            continue
+        }
+        let bad = Flaw { line: n, why: "the value of \"$key\" is not what bssh expects there" }
+        match key {
+            "address" => { let .Some(s) = string_value(b, v) else { fail bad }; book.hosts[last - 1].address = s }
+            "user" => { let .Some(s) = string_value(b, v) else { fail bad }; book.hosts[last - 1].user = s }
+            "jump" => { let .Some(s) = string_value(b, v) else { fail bad }; book.hosts[last - 1].jump = s }
+            "group" => { let .Some(s) = string_value(b, v) else { fail bad }; book.hosts[last - 1].group = s }
+            "tags" => { let .Some(l) = list_value(b, v) else { fail bad }; book.hosts[last - 1].tags = l }
+            "aliases" => { let .Some(l) = list_value(b, v) else { fail bad }; book.hosts[last - 1].aliases = l }
+            "port" => {
+                let .Some(p) = number_value(b, v) else { fail bad }
+                if p == 0 || p > 65535 { fail bad }
+                book.hosts[last - 1].port = .Some(p.to_u16())
+            }
+            _ => {
+                if !KEPT.any({ x => x == key }) { fail Flaw { line: n, why: "bssh does not know the key \"${bssh.plan.harmless_line(key, 40)}\"" } }
+                // A list that goes on in the next line would be cut in two.
+                if b[v] == '[' && list_value(b, v) is .None { fail Flaw { line: n, why: "bssh reads a list only if it is on one line" } }
+                book.hosts[last - 1].rest.push(line.clone())
+            }
+        }
+    }
+    if book.hosts.len() > 0 && !versioned { fail Flaw { line: 0, why: "`version = 1` is missing" } }
+    book
+}
+
+/// The vault that has the key of this host, as its entry says.
+pub fn Host.vault(h: Host) -> Option<str> {
+    for l in h.rest {
+        let b: [u8] = l
+        let at: u64 = 0
+        while at < b.len() && is_bare(b[at]) { at += 1 }
+        if l[0..at] != "credential" { continue }
+        while at < b.len() && b[at] != '=' { at += 1 }
+        at += 1
+        skip_blanks(b, mut at)
+        if string_value(b, at) is .Some(place) { if (try vault.base.ResourceId.parse(place)) is .Ok(id) { return .Some(id.profile.clone()) } }
+    }
+    .None
+}
+
+priv fn quoted(s: str) -> str { "\"${std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")}\"" }
+priv fn quoted_list(l: Vec<str>) -> str { "[${std.text.join([quoted(x) for x in l], ", ")}]" }
+
+/// The file for these hosts.
+pub fn Book.text(b: Book) -> str {
+    let out = ""
+    for l in b.header { out.push("$l\n") }
+    out.push("version = 1\n")
+    for h in b.hosts {
+        if h.source != .Own { continue }
+        out.push(if all_bare(h.name) { "\n[host.${h.name}]\n" } else { "\n[host.${quoted(h.name)}]\n" })
+        if h.address.len() > 0 { out.push("address = ${quoted(h.address)}\n") }
+        if h.port is .Some(p) { out.push("port = $p\n") }
+        if h.user.len() > 0 { out.push("user = ${quoted(h.user)}\n") }
+        if h.jump.len() > 0 { out.push("jump = ${quoted(h.jump)}\n") }
+        if h.group.len() > 0 { out.push("group = ${quoted(h.group)}\n") }
+        if h.tags.len() > 0 { out.push("tags = ${quoted_list(h.tags)}\n") }
+        if h.aliases.len() > 0 { out.push("aliases = ${quoted_list(h.aliases)}\n") }
+        for l in h.rest { out.push("$l\n") }
+    }
+    out
+}
+priv fn all_bare(s: str) -> bool { let b: [u8] = s; b.all({ c => is_bare(c) }) }

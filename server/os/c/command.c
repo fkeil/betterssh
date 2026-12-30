@@ -97,7 +97,7 @@ int32_t bssh_os_start(const uint8_t *command, size_t cn, const uint8_t *env, siz
             in[0] = out[1] = err[1] = s;
         }
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0) _exit(1);
-        bssh_place(NULL, 0);
+        if (!bssh_place(NULL, 0)) _exit(126);
         bssh_old_limits();
         if (chdir(dir) != 0) {
             complain("Could not chdir to home directory ", dir);

@@ -576,6 +576,43 @@ def a_key_with_a_passphrase_and_one_of_two_vaults():
 
 
 @case
+def a_key_from_a_vault_and_a_second_factor():
+    """The vault is asked once per login, and not again when the code is due."""
+    if WINDOWS:
+        return print("     skip: factor.py sets one up there, and the rest is the same code")
+    for make in (infisical, vaultwarden):
+        s, store = make(), pathlib.Path(tempfile.mkdtemp(dir=dir, prefix="mfa-"))
+        port, _ = real_server(f"Mfa required\nMfaStore {store}\n")
+        conf = next(f for f in dir.glob("real*.conf") if f"Port {port}\n" in f.read_text())
+        home = register(new_home([port], key=None), lab=s)
+        t = vault(home, "save", "key", dir / "user-ed25519", "--target", f"{me}@{HOST}:{port}", "--name", "mine").expect("The key: ssh-ed25519")
+        unlock(t, s, "lab").expect("came back from there as it was").end(0)
+        ticket = re.search(r"\n    ([A-Z2-7-]{19})\n", sh(real, "-f", conf, "mfa", "ticket", me))[1]
+
+        def code():
+            seed = bytes.fromhex(re.search(r"(?m)^seed (\S+)$", (store / str(os.getuid())).read_text())[1])
+            b = hmac.new(seed, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
+            return "%06d" % ((struct.unpack(">I", b[(at := b[19] & 15):at + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+        # Without a terminal for the login of the vault there is no key, and no way in.
+        equal(run(home, "-p", port, "-oBatchMode=yes", f"{me}@{HOST}", "echo in")[::2], ("", 255))
+        asked = len(s.asked)
+        t = unlock(Terminal(home, "-p", port, f"{me}@{HOST}", size=(60, 100)), s, "lab").expect("Verification code: ").send(ticket + "\r")
+        seed = base64.b32decode(re.search(r"[?&]secret=([A-Z2-7]{32})", re.sub(r"\s", "", t.expect("The first code that the app shows:").out.decode()))[1])
+        b = hmac.new(seed, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
+        t.send("%06d\r" % ((struct.unpack(">I", b[(at := b[19] & 15):at + 4])[0] & 0x7FFFFFFF) % 1000000))
+        t.expect("type the name of a new file for them:").send("\r").expect("The second factor is set up").expect("$ ").send("exit 3\r").end(3)
+        equal([a[0] for a in s.asked[asked:]], ["POST", "GET"])
+        # The codes of this time step are good again.
+        f = store / str(os.getuid())
+        f.write_text(re.sub(r"(?m)^used .*$", "used 0", f.read_text()))
+        asked = len(s.asked)
+        t = unlock(Terminal(home, "-p", port, f"{me}@{HOST}"), s, "lab").expect("Verification code: ").send(code() + "\r").expect("$ ").send("exit 4\r")
+        t.end(4)
+        equal([a[0] for a in s.asked[asked:]], ["POST", "GET"])
+
+
+@case
 def nothing_secret_is_left_behind():
     """In the memory of the client after the login, and in what -v says."""
     if WINDOWS:

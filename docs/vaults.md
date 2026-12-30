@@ -1176,6 +1176,13 @@ aliases    = ["web"]
 # secret_host_keys = ["SHA256:..."]   # server keys that may get the saved password or code (10.1)
 ```
 
+The list of hosts (`bssh` without arguments, [cli.md](cli.md) section 13) reads and writes this file as well. It shows which vault has the key of a host, and leaves
+`credential` as it is when a host is changed: right before it writes, it reads the file again. It knows these
+keys more, all optional: `group = "prod"` and `tags = ["eu", "db"]` to find hosts by, and `jump = "[user@]host[:port]"`, which is `-J` for
+this host. It writes `address`, `port`, `user`, `jump`, `group`, `tags` and `aliases`, and keeps every other line of an entry as it is, comments
+too. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
+`%APPDATA%\bssh`. A file that cannot be understood is not used and never written over: the list names the line.
+
 `secret_host_keys` is written when a password or code seed is saved after a login, with the key that server showed.
 Without it a saved secret would follow the host **name**: whoever cleans up `known_hosts` after a "changed key"
 warning would hand the password to the new key's owner without noticing.
@@ -1230,7 +1237,7 @@ the vault (7). KeePass is never offered. If no writable vault is registered, rec
 
 ### 10.3 Switching to a key
 
-**What the client does is in cli.md section 11**, with a file in `~/.ssh` or with a vault. 10.4 and 10.5 describe it as it is built, except for `test-key`, targets that are added to an item, and stored passwords.
+**What the client does is in cli.md**, with a file in `~/.ssh` in section 11, with a vault in section 14. 10.4 and 10.5 describe it as it is built, except for `test-key`, targets that are added to an item, and stored passwords.
 
 After a successful password login, recommend a key: yes, no, or never for this account. `never` sets
 `suggest_key = false`. Never offered in non-interactive runs. Nothing runs on the server before the user says yes. A bssh server says in `AuthSuccess` whether this connection may register a key
@@ -1377,7 +1384,7 @@ See [sshd_config(5)](https://man.openbsd.org/sshd_config.5).
 
 ### 10.7 Screens
 
-The real screens for a new key are in cli.md section 11. What follows is the design for stored passwords and for what is not built yet.
+The real screens for a new key are in cli.md sections 11 and 14. What follows is the design for stored passwords and for what is not built yet.
 
 **Password login**
 
@@ -1608,7 +1615,7 @@ The server issues SHA-1, 6 digits, 30 s. The other formats in 11.1 are for codes
 **Enrolment**
 
 ```
-$ bssh mfa enrol web1
+$ bssh mfa setup web1
 Enrolment ticket from the server's administrator (hidden):
 [QR code]
 Secret (if you cannot scan): JBSW Y3DP EHPK 3PXP

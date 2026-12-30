@@ -35,19 +35,57 @@ pub fn Past.is_empty(p: Past) -> bool { p.kept.len() == 0 }
 priv fn is_report(n: u64) -> bool { n is 1 | 9 | 1000 | 1002 | 1003 | 1004 | 1005 | 1006 | 1015 | 1016 | 2004 | 2031 | 2048 | 9001 }
 
 /// What to show of it, and how many bytes at its start are not worth it.
-pub fn Past.shown(p: Past) -> (Vec<u8>, u64) {
+pub fn Past.shown(p: Past) -> (Vec<u8>, u64) { made_fit(p.kept.view_range(0, p.kept.len()), p.lost > 0, false) }
+/// The same for a terminal that was in this session before: only what is new to it. `.None`: its place cannot be found.
+pub fn Past.news(p: Past, seen: Seen) -> Option<Vec<u8>> {
     let raw = p.kept.view_range(0, p.kept.len())
+    match seen.end_in(raw) { .Some(at) => .Some(made_fit(raw[at..], false, true).0), .None => .None }
+}
+/// As it came.
+pub fn Past.bytes(p: Past) -> [u8] from { p } { p.kept.view_range(0, p.kept.len()) }
+
+/// The end of what a terminal has shown of a session, by which it finds its place in the past.
+pub struct Seen {
+    priv last: Vec<u8> = []
+    /// Something was before that.
+    priv more: bool = false
+}
+/// Long enough to be there only once.
+priv const MARK: u64 = 4096
+pub fn Seen.new() -> Seen { Seen {} }
+pub fn Seen.note(mut s: Seen, out: [u8]) {
+    let new = out[out.len().saturating_sub(MARK)..]
+    let keep = std.num.min(s.last.len(), MARK - new.len())
+    if keep < s.last.len() || new.len() < out.len() { s.more = true }
+    if s.last.len() + new.len() > 4 * MARK { s.last = s.last.view_of()[s.last.len() - keep..].to_vec() }
+    s.last.push_bytes(new)
+}
+/// Where in `raw` it ends.
+priv fn Seen.end_in(s: Seen, raw: [u8]) -> Option<u64> {
+    let mark = s.last.view_of()[s.last.len().saturating_sub(MARK)..]
+    if !s.more { return if std.bytes.starts_with(raw, mark) { .Some(mark.len()) } else { .None } }
+    let at = raw.len()
+    while at >= mark.len() {
+        if std.bytes.eq(raw[at - mark.len()..at], mark) { return .Some(at) }
+        at -= 1
+    }
+    .None
+}
+
+/// `cut`: something was before it, and nobody has it any more. `continues`: the terminal has the rest.
+priv fn made_fit(raw: [u8], cut: bool, continues: bool) -> (Vec<u8>, u64) {
     let out: Vec<u8> = []
     let on: Vec<u64> = []
+    let off: Vec<u64> = []
     // The start may be in the middle of anything.
     let skipped: u64 = 0
-    if p.lost > 0 {
+    if cut {
         let end = std.bytes.find_byte(raw, 0, std.num.min(raw.len(), FIRST_LINE), '\n')
         if end < std.num.min(raw.len(), FIRST_LINE) { skipped = end + 1 }
     }
     let i = skipped
     // Whether the other screen was seen to begin. If it only ends, all before that was on it, and is gone.
-    let other = p.lost == 0
+    let other = !cut
     while i < raw.len() {
         if raw[i] != 0x1b {
             // A bell has rung, and an enquiry was answered.
@@ -68,7 +106,7 @@ pub fn Past.shown(p: Past) -> (Vec<u8>, u64) {
                     let rest: Vec<str> = []
                     for w in std.text.split(args[1..args.len()].clone(), ";") {
                         let n = whole(w, 65535) ?? 0
-                        if is_report(n) { on.retain({ x => x != n }); if last == 'h' { on.push(n) }; continue }
+                        if is_report(n) { on.retain({ x => x != n }); off.retain({ x => x != n }); if last == 'h' { on.push(n) } else { off.push(n) }; continue }
                         // An update that never ends would leave the screen as it is.
                         if n == 2026 { continue }
                         if is_other_screen(n) {
@@ -88,6 +126,7 @@ pub fn Past.shown(p: Past) -> (Vec<u8>, u64) {
             _ => out.push_bytes(s),
         }
     }
+    if continues { for n in off { out.push_bytes(std.bytes.of_str("\x1b[?${n}l")) } }
     for n in on { out.push_bytes(std.bytes.of_str("\x1b[?${n}h")) }
     out.push_bytes(raw[i..])
     (out, skipped)

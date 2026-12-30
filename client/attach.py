@@ -98,7 +98,8 @@ def which_session():
     leave(t)
     out = attach(home, port, "ffffffff").end(255)
     has(out, f'There is no session "ffffffff" on {AT}', *names)
-    for wrong, why in ((["attach", "-p", port, WHO, "ls"], '"ls" is not the name of a session'), (["attach", "-p", port, WHO], "needs a terminal"), (["attach", "-N", WHO], "means nothing here")):
+    for wrong, why in ((["attach", "-p", port, WHO, "ls"], '"ls" is not the name of a session'), (["attach", "-p", port, WHO], "needs a terminal"), (["attach", "-N", WHO], "means nothing here"),
+                       *([(["sessions"], "Without a HOST this works only on a Linux server, in a login to its bssh server. For another computer: bssh sessions HOST")] if WINDOWS else [])):
         out, err, code = run(home, *wrong)
         equal((out, code), ("", 255))
         has(err, why)
@@ -364,7 +365,7 @@ def after_an_attach():
     net.cut(closed=True)
     u = attach(home, port).expect("$ ")
     net.open()
-    has(t.send("x").end(255, 20), "does not let this client back into the session: it has ended, or another client has it", f"bssh sessions -p {net.port} {WHO}")
+    has(t.send("x").end(255, 20), "does not let this client back into the session: it has ended, another client has it, or it wants another login first", f"bssh sessions -p {net.port} {WHO}")
     u.send("exit 2\r").end(2)
 
 

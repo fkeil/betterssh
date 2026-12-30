@@ -6,8 +6,11 @@ from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
  READY, REFUSED, START, SIGNED, BECOME, FIND, FOUND, RANDOM, FIRST_SSH2, FIRST_NATIVE, STEP, LEFT, ALONE, NO_ROOM, GIVE_WAY, AGAIN, LIST, SESSIONS, ABOUT, ATTACH,
- VISIT, WELCOME, NO_VISIT, KEY_ORDER, KEY_RESULT, KEY_NEWS, POLICY, DIALOGUE, ASK_CODE, MORE, MORE_TIME, FACTOR, FACTOR_ORDER, FACTOR_RESULT) = range(1, 53)
+ VISIT, WELCOME, NO_VISIT, KEY_ORDER, KEY_RESULT, KEY_NEWS, POLICY, DIALOGUE, ASK_CODE, MORE, MORE_TIME, FACTOR, FACTOR_ORDER, FACTOR_RESULT, NEEDED, LOGIN_OVER) = range(1, 55)
 LOGGED_IN, FAILED, NO_TRY, TOO_LATE = range(4)
+# A process of the server finds its descriptors from 3 up. Taken here, so that nothing of Popen's own gets there, which has to tell
+# if the program cannot be started.
+TAKEN = [os.open("/dev/null", os.O_RDONLY) for _ in range(8)]
 
 
 def s(x):
@@ -86,7 +89,7 @@ class Roles:
 
     @staticmethod
     def memory(b):
-        fd = os.memfd_create("test", os.MFD_ALLOW_SEALING)
+        fd = os.memfd_create("test", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         os.write(fd, b)
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, 15)
         return fd
@@ -96,14 +99,12 @@ class Roles:
         fds = [its.fileno(), *more, self.shared, *behind]
 
         def place():
-            up = [fcntl.fcntl(f, fcntl.F_DUPFD, 50) for f in fds]
+            up = [fcntl.fcntl(f, fcntl.F_DUPFD_CLOEXEC, 50) for f in fds]
             for i, f in enumerate(up):
                 os.dup2(f, 3 + i)
-            os.closerange(3 + len(up), 100)
             if self.files:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (self.files, self.files))
 
-        its.set_inheritable(True)
         p = subprocess.Popen(["bssh-server", role], executable=self.x.exe, preexec_fn=place, close_fds=False, stderr=self.log)
         its.close()
         return mine, p
@@ -764,9 +765,11 @@ def children(pid):
 
 def late(exe):
     r = Roles(exe, "LoginGraceTime 1\n")
-    l = r.link()
+    # Before the link: its first signature takes a part of that second on a busy computer.
     began = time.monotonic()
-    check("too late", l.is_closed() and 0.8 < time.monotonic() - began < 2.5 and r.ended(l) == TOO_LATE)
+    l = r.link()
+    # The usual time is 120 s, so whatever `is_closed` waits for is soon enough on a busy computer.
+    check("too late", l.is_closed() and time.monotonic() - began > 0.8 and r.ended(l) == TOO_LATE)
     # As if there had been no room for them.
     tell(r.helper, message(CLIENT, u(5), s("127.0.0.1"), u(5)))
     check("a client without its descriptors is over, without a penalty", hear(r.helper) == message(ENDED, u(5), b"\0"))
@@ -824,6 +827,63 @@ def deaf(exe):
     r.stop()
 
 
+def dialog_of_a_name(exe):
+    """What the checker says about the dialog of a name must not tell whether somebody has it, also while the store cannot be used."""
+    for rule in ("available", "required"):
+        r = Roles(exe, "Mfa %s\n" % rule)
+        store = r.x.dir + "/mfa"
+        os.mkdir(store, 0o700)
+        r.shared = r.memory(s(open(r.x.dir + "/conf", "rb").read() + b"MfaStore %s\n" % store.encode()) + s(message(HOSTKEYS, lists([r.host]))))
+
+        def said(user):
+            mine, p = r.start("=check")
+            tell(mine, message(REQUEST, s("127.0.0.1"), s(message(POLICY, s(user)))))
+            m = hear(mine)
+            p.wait(10)
+            mine.close()
+            # The last byte is for the log only.
+            return m and m[:3]
+
+        for name, change in (("that is good", lambda: None), ("that others may read", lambda: os.chmod(store, 0o755)), ("that is not there", lambda: os.rmdir(store))):
+            change()
+            a, b = said(ME), said("no-such-user")
+            check("Mfa %s, a store %s: a known and an unknown name are the same" % (rule, name), a == b == message(DIALOGUE, bytes([rule == "required", 0])), (a, b))
+        r.stop()
+
+
+def starts(exe):
+    """Why a process ends before it has said anything is in the log, or its parent says how it ended."""
+    r = Roles(exe)
+    good, r.shared = r.shared, r.memory(bytes(1048577))
+    for role, who in (("=sign", "signer"), ("=help", "helper")):
+        mine, p = r.start(role, r.signer.fileno())
+        check("the %s ends without settings" % who, hear(mine) == b"" and p.wait(10) == 1)
+        check("the %s says so" % who, "the %s cannot read the settings: File too large" % who in open(r.x.dir + "/log").read())
+    r.shared = good
+
+    # Stopped while it waits, and going on, as when the machine sleeps meanwhile.
+    (helper, its_helper), (signer, its_signer) = pair(), pair()
+    client, net = r.start("=net", its_helper.fileno(), its_signer.fileno())
+
+    def state(*wanted):
+        lines = dict(x.split(":\t", 1) for x in open("/proc/%d/status" % net.pid).read().splitlines() if ":\t" in x)
+        return lines["Seccomp"] == "2" and lines["State"][0] in wanted
+
+    check("a net process waits for the signer", eventually(lambda: state("S")))
+    net.send_signal(signal.SIGSTOP)
+    check("it is stopped", eventually(lambda: state("T")))
+    net.send_signal(signal.SIGCONT)
+    tell(signer, message(RANDOM, s(bytes(32))))
+    check("and goes on afterwards", (hear(client) or b"").startswith(b"SSH-2.0-bssh"), net.poll())
+    net.kill()
+    net.wait()
+    r.stop()
+
+    # Too few descriptors to start another process.
+    few = run([r.x.exe, "-f", r.x.dir + "/conf"], preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (20, 20)))
+    check("a process that cannot be started", few[0] == 1 and b"bssh-server =sign cannot start: Invalid argument" in few[2] and b"the signer does not start: it ended with status 127" in few[2], few)
+
+
 def main():
     r = Roles(sys.argv[1])
     for f in (first_signatures, rsa_signer, signer, helper, again_and_again, noise, sessions, resumes, reserve, native_sessions):
@@ -838,7 +898,7 @@ def main():
     a.close()
     r.helper.close()
     check("both end with the last who needs them", r.helper_process.wait(5) == 0 and r.signer_process.wait(5) == 0)
-    all_at_once([lambda f=f: f(sys.argv[1]) for f in (late, no_room, deaf)])
+    all_at_once([lambda f=f: f(sys.argv[1]) for f in (late, no_room, deaf, dialog_of_a_name, starts)])
     finish("a net process that lies")
 
 

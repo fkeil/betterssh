@@ -75,6 +75,11 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys
     f.pipes.push(Pipe { fd, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
 }
 fn Forwards.find(f: Forwards, ch: u32) -> Option<u64> { f.pipes.find_index({ p => p.ch == ch && !p.gone }) }
+/// The server has forgotten all of them.
+fn Forwards.lose_all(mut f: Forwards) needs { bssh.os.Os } {
+    for p in f.pipes { bssh.os.Os.cut(p.fd) }
+    f.pipes.clear()
+}
 /// Forgets the connections that are over.
 fn Forwards.sweep(mut f: Forwards) { f.pipes.retain { p => p.fd >= 0 || !p.gone } }
 

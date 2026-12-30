@@ -99,7 +99,10 @@ class Server:
             self.authorized = self.home + "/authorized"
             for name in (".bash_profile", ".bashrc", ".profile", ".zshenv"):
                 open(self.home + "/" + name, "w").write("unset HISTFILE\nPS1='$ '\n")
-        self.exe = shutil.copy(exe, self.dir + "/bssh-server")
+        # Not by this process: what another thread starts meanwhile would hold the copy open for writing until its own exec, and so
+        # long nobody can run it (ETXTBSY).
+        self.exe = self.dir + "/bssh-server"
+        subprocess.run(["cp", exe, self.exe], check=True)
         self.host = keygen(self.dir + "/host")
         self.key = keygen(self.dir + "/key")
         # Only for the look at the home, whatever the test makes of the others.

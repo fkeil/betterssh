@@ -13,6 +13,8 @@ struct Stay {
     /// Its connection, -1 without one.
     wire: i32
     resume_ms: u64
+    /// Whether its client may open channels: not one on this machine itself (protocol.md 8.8.8).
+    opens: bool = true
     /// The helper has it in its table.
     listed: bool = false
     /// Its client is leaving on purpose.
@@ -160,7 +162,8 @@ fn Session.pump(mut x: Session, mut c: Channels, mut h: Stay, now: u64) -> Optio
         while c.s.next(now) is .Some(e) {
             heard = true
             match e {
-                .Created => {}
+                // Without a session of its own, it can only attach to one.
+                .Created => if !h.opens { c.s.end(now, .ProtocolError) },
                 .Channel => if !x.on_channel(mut c, mut h) { c.s.end(now, .ProtocolError) },
                 .Session => x.answer_session(mut c, mut h, now),
                 .Detached => {
@@ -209,6 +212,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
         }
         .OpenTcp { host, port, .. } => {
             let name = std.text.from_utf8_lossy(host)
+            if !h.opens { c.say(id, .Refuse(1)); return true }
             if !h.list(mut c) { c.say(id, .Refuse(4)); return true }
             if x.connect(id, name, port) is .Some(why) { c.say(id, .Refuse(why)) }
         }
@@ -235,6 +239,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
 fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode: u8, command: Vec<u8>, terminal: Option<(str, ssh2.Size, Vec<u8>)>) needs { server.os.Os, crypto.Sys } {
     let id = t.ch
     // 4: resource shortage. 1: not allowed.
+    if !h.opens { return c.say(id, .Refuse(1)) }
     if x.is_full() || !h.list(mut c) { return c.say(id, .Refuse(4)) }
     let program = command.clone()
     if mode == 2 && command.len() == 0 { return c.say(id, .Refuse(1)) }
@@ -371,6 +376,8 @@ fn Session.on_message(mut x: Session, mut c: Channels, mut h: Stay, m: server.ru
         // The login has waited for its first channel for longer than others that need its place.
         .GiveWay if !h.listed => { c.s.end(server.os.Os.ms(), .Busy); true }
         .GiveWay => h.alone is .None,
+        // If somebody else has the session by now, that is not about them.
+        .LoginOver => { if !h.opens { x.detach(mut c, mut h, server.os.Os.ms()) }; true }
         .Step { parcel } => {
             let good = if h.asked.len() == 0 { h.on_ask(mut c, parcel) } else { h.on_decision(mut c, parcel, fds) }
             good || h.leave_helper()

@@ -168,7 +168,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
     defer box.close()
     let content = box.content() ?? ""
     let .Some(.Attach { handle, window, cols, rows, xpixel, ypixel, .. }) = native.session.attach_request(content) else { return false }
-    if !std.bytes.eq(handle, c.s.handle()) || x.about().terminals == 0 || server.os.place(wire, false) is .None { return false }
+    if !std.bytes.eq(handle, c.s.handle()) || x.about().terminals == 0 || (server.os.place(wire, false) is .None && g.granted.max_channels > 0) { return false }
     let came = native.session.open_attach(content, g.granted, server.os.Os.ms())
     let .Some(a) = move came else { return false }
     let desk = desk_of(g.granted, a.session_id, g.keys_ms)
@@ -201,6 +201,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
     }
     x.move_to(mut h, wire)
     h.desk = desk
+    h.opens = g.granted.max_channels > 0
     true
 }
 /// What a new client may send: what the last one sent and the program has not taken yet has its place in the window.

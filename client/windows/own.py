@@ -4,7 +4,7 @@ import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from rig import *
 
-THERE = f"C:/Users/bssh/AppData/Local/Temp/{dir.name}"
+THERE = f"{os.environ['FAR_THERE']}/{dir.name}"
 EXE = os.environ.get("FAR_EXE", "C:/b/out/bssh-x64.exe")
 USER = ["-l", me]
 

@@ -18,6 +18,7 @@ pub struct Command {
     pub options: Options
     /// `-F`
     pub file: Option<str>
+    /// Nothing for [[Task.Sessions]] and [[Task.Attach]] on the server that this program runs on.
     pub host: str
     /// The remote command, as raw as it was typed.
     pub command: Option<Vec<u8>>
@@ -44,9 +45,11 @@ pub enum Task {
     Attach(str)
     /// Give the account there a key.
     AddKey
+    /// Something about the account's second factor there.
+    SecondFactor(FactorWish)
 }
 
-priv const OWN_WORDS: [str; 4] = ["vault", "mfa", "scp", "sftp"]
+priv const OWN_WORDS: [str; 3] = ["vault", "scp", "sftp"]
 /// Letters that take a value, as OpenSSH's `getopt` has them.
 priv const WITH_VALUE: str = "bceilmopBDEFIJLOPQRSWw"
 /// Letters for things that bssh cannot do. Those without a row in docs/cli.md are here, too.
@@ -61,9 +64,10 @@ pub const USAGE: str = """
                 [-F configfile] [-i identity_file] [-J destination] [-L address]
                 [-l login_name] [-o option] [-p port] [-W host:port]
                 destination [command [argument ...]]
-           bssh sessions [option ...] destination
-           bssh attach [option ...] destination [session]
+           bssh sessions [[option ...] destination]
+           bssh attach [[option ...] destination] [session]
            bssh key add [option ...] destination
+           bssh mfa status|setup|codes|remove [option ...] destination
            bssh vault add | list | test | remove | favourite | save | keygen
     """
 
@@ -85,6 +89,12 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
             // One day there may be more to do with them.
             if args.len() < 2 || !std.bytes.eq(args[1], "add") { return .Usage("") }
             task = .AddKey
+            i = 2
+        }
+        if first == "mfa" {
+            task = .SecondFactor(match if args.len() < 2 { "" } else { std.text.from_utf8_lossy(args[1]) } {
+                "status" => .Status, "setup" => .SetUp, "codes" => .NewCodes, "remove" => .Remove, _ => { return .Usage("") }
+            })
             i = 2
         }
     }
@@ -130,6 +140,13 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
         }
         break
     }
+    let words = args.len() - i
+    if !ended && words == 0 && task is .Attach(_) && c.way.len() == 1 && c.way[0] == c.host && could_be_session(c.host, local)? { task = .Attach(c.host.clone()); c.host = ""; c.way = [] }
+    if c.host.len() == 0 && task is .Sessions | .Attach(_) && c.way.len() == 0 {
+        if c.options.entry("localforward") is .Some(_) { fail wrong("Nothing can be forwarded without a connection to another computer") }
+        c.task = task
+        return .Connect(c)
+    }
     if c.host.len() == 0 { return .Usage("") }
     if task != .Run {
         let words = [std.text.from_utf8_lossy(w) for w in args.view_of()[i..args.len()]]
@@ -144,6 +161,13 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
     if i < args.len() { c.command = .Some(join_words(args.view_of()[i..args.len()])) }
     if c.command is .None && word_of(c.options, "sessiontype") is .Some("subsystem") { return .Usage("You must specify a subsystem to invoke.") }
     .Connect(c)
+}
+/// `bssh attach WORD` is about a session on the server itself, if WORD looks like the names that bssh shows and is no host in the files.
+priv fn could_be_session(word: str, local: Local) -> bool needs { Place } fails { Wrong } {
+    if word.len() < SHORT || !is_session_name(word) { return false }
+    let o = Options.new()
+    o.read_files(.None, word, local)?
+    !o.names_host
 }
 priv fn is_called_ssh(name: str) -> bool {
     let start: u64 = 0
