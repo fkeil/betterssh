@@ -2,7 +2,7 @@
 namespace native
 
 pub const HANDLE_LEN: u64 = 16
-priv const ENTRY_LEN: u64 = 30
+pub const ENTRY_LEN: u64 = 30
 priv const MAX_ENTRIES: u8 = 32
 priv const MAX_PTYS: u8 = 8
 priv const MAX_COMMENT: u64 = 64
@@ -92,7 +92,8 @@ priv fn SessionMsg.read(kind: u8, b: [u8], mut at: u64) -> Option<SessionMsg> {
             let n = span_at(b, mut at, 1, MAX_PTYS)?
             let raw = b[at..]
             for _ in 0..n {
-                if u32_at(b, mut at)? == 0 { return .None }
+                let channel = u32_at(b, mut at)?
+                if channel == 0 || channel >= next_channel { return .None }
                 take(b, mut at, 4)?
                 read8(b, mut at)?
                 take(b, mut at, 4)?

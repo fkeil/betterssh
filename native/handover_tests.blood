@@ -240,6 +240,28 @@ test "login: what the connection owes goes with it" {
     }
 }
 
+test "login: a sending key that has nothing left is not taken over" {
+    provide { crypto.Sys } {
+        for (frames, bytes, good) in [(HARD_FRAMES - 1, 0u64, true), (HARD_FRAMES, 0, false), (0, HARD_BYTES - 1, true), (0, HARD_BYTES, false)] {
+            let l = Link.new(.Server)
+            errdefer l.close()
+            l.open_up()
+            l.read_with(.Open, Traffic.from_secret(.Aes256Gcm, [1u8; 32], false)?)
+            l.write_with(0, Traffic.from_secret(.Aes256Gcm, [2u8; 32], true)?)
+            l.frames_out = frames
+            l.bytes_out = bytes
+            let grant = AuthSuccess { max_channels: 1, resume_timeout: 1, replay_buffer: 0, idle_timeout: 90, flags: 0, failed_logins: 0 }
+            let b = Admitted.new(move l, Pair.restore([3u8; 16], [4u8; 32]), grant, 0, session_id([5u8; 32])).pack_login(0)
+            let .Some(b) = move b else { assert false; return }
+            defer b.close()
+            let r = Link.restore(b.bytes()[PARCEL_HEADER + ADMITTED_LEN..], 0)
+            assert (r is .Some(_)) == good
+            // Then the first frame is a Rekey, the last one of this key.
+            if move r is .Some(m) { if frames > 0 { assert (try m.put(0, .Ack, 0, "12345678")) is .Ok(_) && m.frames_out == 1 }; m.close() }
+        }
+    }
+}
+
 test "an ask whose parts do not fit together cannot be made, and an index beyond it finds nothing" {
     provide { crypto.Sys } {
         let long = Vec.filled<u8>(3000, 1)

@@ -1,0 +1,233 @@
+/// Lists and attaching with a session process that lies, to the helper or to the session that it wants.
+namespace server
+
+priv fn name(b: u8) -> Vec<u8> { Vec.filled<u8>(16, b) }
+priv fn about(b: u8, terminals: u8) -> server.rules.Msg { server.rules.Msg.About { handle: name(b), terminals, cols: 80, rows: 24 } }
+/// A session that the helper knows, with one terminal. Its end of the channel.
+fn Helper.settle(mut h: Helper, b: u8) -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let its = h.begin()
+    let k = h.lives.len() - 1
+    assert h.say(k, its, new_id(b)) && next_parcel(its) == [11u8, 0] && h.say(k, its, about(b, 1))
+    its
+}
+/// What waits on a channel, and whether a descriptor came with it.
+priv fn next_message(fd: i32) -> (server.rules.Msg, bool) needs { server.os.Os, crypto.Sys } {
+    let fds: [i32; 2] = [-1; 2]
+    let m: server.rules.Msg = match move hear(fd, mut fds) { .Msg(m) => m, _ => .Left }
+    server.os.close_all(fds)
+    (m, fds[0] >= 0)
+}
+/// The next one that is not just news.
+priv fn next_word(fd: i32) -> server.rules.Msg needs { server.os.Os, crypto.Sys } {
+    loop { let m = next_message(fd).0; if !(m is .About { .. } | .Alone) { return m } }
+}
+priv fn why_not(fd: i32) -> u8 needs { server.os.Os, crypto.Sys } { match next_message(fd) { (.Welcome { reason }, false) => reason, _ => 0 } }
+/// The handles in a list, by their first byte.
+fn Helper.lists(mut h: Helper, k: u64, its: i32) -> Vec<u8> needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    assert h.say(k, its, .List { serial: 5 })
+    let (.Sessions { serial: 5, entries }, _) = next_message(its) else { assert false; return [] }
+    let l = native.List { n: (entries.len() / native.ENTRY_LEN).to_u8(), raw: entries }
+    let all: Vec<u8> = []
+    for i in 0u8..l.n { if l.entry(i) is .Some(e) { all.push(e.handle[0]) } }
+    all
+}
+
+test "a session has one name, its own, and says nothing before it is known" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        for how in 0u32..5 {
+            let h = empty_helper()?
+            let (a, b) = (h.settle(1), h.settle(2))
+            let c = h.begin()
+            match how {
+                0 => { assert !h.say(2, c, about(3, 1)) }
+                // Another's name, instead of the own and as the first one.
+                1 => { assert !h.say(1, b, about(1, 1)) }
+                2 => { assert h.say(2, c, new_id(3)); assert !h.say(2, c, about(1, 1)) }
+                3 => { assert !h.say(1, b, about(7, 1)) }
+                _ => { assert !h.say(1, b, .About { handle: b"short", terminals: 1, cols: 1, rows: 1 }) }
+            }
+            // The one with that name still has it.
+            assert h.lives[0].handle == name(1) && h.lives[1].handle == name(2) && h.lives[2].handle.len() == 0
+            server.os.close_all([a, b, c])
+        }
+    }
+}
+
+test "a list has what the login may have, whatever the sessions say about themselves" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let fds = [h.settle(b) for b in 1u8..8]
+        // 2 has no terminal any more, 3 is another account's, 4 is about to end. 5 was made by a restricted key, which now asks as 6,
+        // and once more with other options as 7.
+        assert h.say(1, fds[1], about(2, 0))
+        h.lives[2].held.user = "bob"
+        h.lives[3].ending = true
+        h.lives[4].held.key = b"key"
+        h.lives[4].line = [9u8; 32]
+        for k in 5u64..7 { h.lives[k].pass = Pass { key: b"key", restricted: true, line: [(4 + k).to_u8(); 32], ..a_pass() } }
+        assert h.lives[5].pass.line == [9u8; 32]
+        for i in 0u64..h.lives.len() { h.lives[i].since = i }
+        assert h.lists(0, fds[0]) == [7u8, 6, 5, 1]
+        assert h.lists(2, fds[2]) == [3u8]
+        assert h.lists(5, fds[5]) == [5u8] && h.lists(6, fds[6]) == []
+        // One who asks as somebody else's key.
+        h.lives[5].pass.key = b"yek"
+        assert h.lists(5, fds[5]) == []
+        // As many as an account may have: 32 with the one that has no terminal.
+        for b in 100u8..127 { let _ = h.settle(b); let k = h.lives.len() - 1; h.lives[k].since = k }
+        let all = h.lists(0, fds[0])
+        assert all.len() == 31 && all[0] == 126 && all[26] == 100 && all[27] == 7
+        for v in h.lives { server.os.Os.close(v.steady) }
+        server.os.close_all(fds)
+    }
+}
+
+test "an attach goes from step to step, and whoever leaves one out is over" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let (t, other) = (h.settle(1), h.settle(2))
+        let (a, b) = (h.begin(), h.begin())
+        // Nothing has been asked yet. Each of these would end the session that says it.
+        for m in [server.rules.Msg.Welcome { reason: 0 }, .Welcome { reason: 1 }, .NoVisit, .Visit { granted: [], force: true }, .Sessions { serial: 0, entries: [] }] { assert !h.say(0, t, m) }
+        // One that has a session cannot want another.
+        assert !h.say(0, t, .Attach { handle: name(2), force: true })
+        for wrong in [name(9), Vec<u8>.new(), b"short"] { assert h.say(2, a, .Attach { handle: wrong.clone(), force: true }) && why_not(a) == 1 }
+
+        assert h.say(2, a, .Attach { handle: name(1), force: true })
+        let (m, door) = next_message(t)
+        assert m is .Visit { granted, force: true } && door && std.bytes.eq(granted, "granted") && next_message(a).0 is .Left
+        // The next ones hear at once that somebody was faster.
+        assert h.say(3, b, .Attach { handle: name(1), force: true }) && why_not(b) == 3
+        assert h.say(3, b, .Attach { handle: name(1), force: false }) && why_not(b) == 2
+        assert !h.say(2, a, .Attach { handle: name(2), force: true }) && !h.say(0, t, .NoVisit) && !h.say(0, t, .Welcome { reason: 4 })
+        // Before its yes the id cannot change.
+        assert !h.say(0, t, new_id(5)) && h.lives[0].current == [1u8; 16]
+        assert h.say(0, t, .Welcome { reason: 0 })
+        let (m, door) = next_message(a)
+        assert m is .Welcome { reason: 0 } && door && !h.say(0, t, .Welcome { reason: 0 })
+        // Nobody came, so the id cannot change either.
+        assert h.say(0, t, .NoVisit) && !h.say(0, t, .NoVisit) && !h.say(0, t, new_id(5))
+
+        // Once more, to the end. An id that somebody else has does not become the session's, and the other keeps it.
+        h.lives[2].pass.key = b"new"
+        for (id, said) in [(2u8, 2u8), (5, 0)] {
+            assert h.say(2, a, .Attach { handle: name(1), force: true }) && next_message(t).1
+            assert h.say(0, t, .Welcome { reason: 0 }) && next_message(a).1
+            h.lives[0].held.alone = .Some(5)
+            assert h.say(0, t, new_id(id)) && next_parcel(t) == [11u8, said]
+            assert h.lives[0].current == [if id == 5 { 5u8 } else { 0u8 }; 16] && h.lives[1].current == [2u8; 16]
+            assert h.lives[0].held.alone is .None && h.lives[0].pass.key == b"new" && h.lives[0].held.key.len() == 0
+        }
+        server.os.close_all([t, other, a, b])
+    }
+}
+
+test "whoever waits for a session that does not answer, or ends, hears a no" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        for ends in [false, true] {
+            let h = empty_helper()?
+            let t = h.settle(1)
+            let a = h.begin()
+            assert h.say(1, a, .Attach { handle: name(1), force: false }) && next_message(t).1
+            assert h.lives[0].thinks_until() < server.os.Os.ms() + 6000
+            if ends { h.bury(0) } else {
+                let v = h.lives[0].visit.clone() ?? { assert false; return }
+                h.lives[0].visit = .Some(Visit { until: 0, ..v })
+                assert h.live(0, Woken { other: false, child: false }) && h.lives[0].thinks_until() == 0xffff_ffff_ffff_ffff
+            }
+            assert why_not(a) == 1 && !h.lives[1].asks
+            // An answer that comes too late is taken, but nobody hears of it.
+            if !ends { assert h.say(0, t, .Welcome { reason: 0 }) && next_message(a).0 is .Left && h.say(0, t, .NoVisit) }
+            server.os.close_all([t, a])
+        }
+        // The other way round: nobody waits any more.
+        let h = empty_helper()?
+        let t = h.settle(1)
+        let a = h.begin()
+        assert h.say(1, a, .Attach { handle: name(1), force: false }) && next_message(t).1
+        h.bury(1)
+        assert h.say(0, t, .Welcome { reason: 0 }) && h.say(0, t, .NoVisit)
+        server.os.close_all([t, a])
+    }
+}
+
+test "through a session's door comes only a connection that asked for it, and after anything else it is as before" {
+    provide { server.os.Os, crypto.Sys } {
+        server.os.Os.begin()
+        let (near, far) = wires()
+        let m = Mate { fd: near.fd }
+        let c = native.Client.new(native.ClientConfig.default(.Native, 1), server.os.Os.ms())
+        defer c.close()
+        let .Some(a) = admit(mut m, mut c, far.fd)? else { assert false; return }
+        let s = Channels.new(native.session.ServerSession.new(move a, native.MIN_REPLAY, server.os.Os.ms()))
+        defer s.close()
+        let x = a_session(far.fd)?
+        let .Some((helper, its)) = server.os.pair() else { assert false; return }
+        let h = Stay { helper: its, wire: far.fd, resume_ms: 100000, listed: true }
+        assert c.send(1, .OpenSession { window: 1 << 20, mode: 2, command: "stty -echo; echo up; exec cat", pty: .Some(native.Pty { term: "xterm", cols: 80, rows: 24, xpixel: 0, ypixel: 0, modes: "\x00" }), env: native.List.empty() })
+        for _ in 0u32..200 { m.turn(mut c); assert x.round(mut s, mut h, 10); if m.back >= 4 { break } }
+        assert m.back >= 4
+        let told = next_message(helper).0
+        assert told is .About { terminals: 1, cols: 80, rows: 24, .. }
+        let handle = s.s.handle().to_vec()
+        let other = name(1)
+        let id = s.s.resumption.id()
+
+        // The one who wants it: the right one, one who wants another session, and one with another AuthSuccess than the helper said.
+        for how in 0u32..6 {
+            let (near2, far2) = wires()
+            let m2 = Mate { fd: near2.fd }
+            let c2 = native.Client.new(native.ClientConfig.default(.Native, 1), server.os.Os.ms())
+            defer c2.close()
+            let .Some(a2) = admit(mut m2, mut c2, far2.fd)? else { assert false; return }
+            let granted = a2.grant
+            let s2 = native.session.ServerSession.new(move a2, native.MIN_REPLAY, server.os.Os.ms())
+            {
+                // AuthSuccess, and then the request.
+                let n = server.os.Os.write(far2.fd, s2.output())
+                s2.wrote(n.to_u64())
+            }
+            m2.turn(mut c2)
+            assert m2.logged_in
+            let wanted: [u8] = if how == 1 { other } else { handle }
+            assert c2.send_session(server.os.Os.ms(), .Attach { handle: wanted, force: true, window: 1 << 20, cols: 90, rows: 30, xpixel: 0, ypixel: 0 })
+            m2.turn(mut c2)
+            let n = { let room = s2.room(); server.os.Os.read(far2.fd, mut room) }
+            s2.filled(n.to_u64())
+            assert s2.next(server.os.Os.ms()) == .Some(.Session)
+            let packed = s2.hand_over(server.os.Os.ms())
+            let .Some(p) = move packed else { assert false; return }
+            let parcel = p.bytes().to_vec()
+            p.close()
+            if how == 4 { parcel[parcel.len() / 2] = parcel[parcel.len() / 2] ^ 1; parcel.truncate(parcel.len() - 1) }
+
+            let success: Vec<u8> = []
+            assert native.AuthMsg.Success { grant: if how == 2 { native.AuthSuccess { flags: native.LOGIN_PASSWORD, ..granted } } else { granted } }.encode(mut success)
+            let .Some((door, inside)) = server.os.pair() else { assert false; return }
+            h.forced = .None
+            assert tell_with(helper, .Visit { granted: success, force: true }, [inside])
+            server.os.Os.close(inside)
+            assert x.round(mut s, mut h, 0) && next_word(helper) is .Welcome { reason: 0 } && h.guest is .Some(_)
+            match how {
+                // Without the connection, or nothing at all.
+                3 => { assert tell(door, .Step { parcel }) }
+                5 => server.os.Os.close(door),
+                0 => { assert tell_with(door, .Step { parcel }, [far2.fd]) && tell_parcel(helper, native.Recheck.Allowed.pack()) }
+                _ => { assert tell_with(door, .Step { parcel }, [far2.fd]) }
+            }
+            assert x.round(mut s, mut h, 0) && h.guest is .None
+            if how == 0 {
+                // It is the right one: the helper heard of its id, and it has the session.
+                assert next_parcel(helper)[0] == 10 && s.s.resumption.id() != id && h.wire != far.fd
+                for _ in 0u32..100 { m2.turn(mut c2); assert x.round(mut s, mut h, 5); if m2.back >= 4 { break } }
+                assert m2.back >= 4
+                id = s.s.resumption.id()
+            } else { assert next_word(helper) is .NoVisit && s.s.resumption.id() == id }
+            assert std.bytes.eq(s.s.handle(), handle) && x.about().terminals == 1 && s.all.len() == 1
+            server.os.close_all([near2.fd, far2.fd])
+            if how != 5 { server.os.Os.close(door) }
+        }
+        for t in x.tasks { t.stop() }
+        server.os.close_all([near.fd, helper, its, h.wire])
+    }
+}

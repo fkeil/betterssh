@@ -1,5 +1,5 @@
-/// One session on the server: S5 to S6 of protocol.md section 12.1 and all of 12.2 except attach, which is a
-/// later step. It is created at AuthSuccess and outlives its connections. The loop is that of `native.Client`,
+/// One session on the server: S5 to S6 of protocol.md section 12.1 and all of 12.2 except the local attach of
+/// section 8.8.8. It is created at AuthSuccess and outlives its connections. The loop is that of `native.Client`,
 /// with one socket: that of the current connection.
 namespace native.session
 
@@ -57,6 +57,10 @@ pub linear struct ServerSession {
     priv at_first: bool,
     /// SessionOpened waits for room. Nothing of the session goes out before it.
     priv owes_opened: bool,
+    /// The SessionAttachOk of the last attach, until an Ack shows that the client has it (section 8.8.1), and
+    /// whether this connection still has to get it. Only SessionOpened goes out before it.
+    priv attached: Vec<u8>,
+    priv owes_attached: bool,
     priv event: Option<SessionEvent>,
 }
 
@@ -69,7 +73,8 @@ pub fn ServerSession.new(move a: native.Admitted, replay: u64, now: u64) -> Serv
         resumption: Resumption.new(move pair), link: move link, stream: native.Stream.new(.Server, replay),
         pulse: native.Pulse.new(.Server, now, idle_timeout, 0), idle_timeout, grant, round_trip, session_id,
         stage: if grant.flags & native.LOGIN_ENROL_ONLY != 0 { .EnrolOnly } else { .Select }, since: now, handle: Vec.new<u8>(), seen: .None,
-        seen_from: 0, attach: .None, first: Vec.new<u8>(), at_first: false, owes_opened: false, event: .None,
+        seen_from: 0, attach: .None, first: Vec.new<u8>(), at_first: false, owes_opened: false,
+        attached: Vec.new<u8>(), owes_attached: false, event: .None,
     }
     s.pulse.sample(round_trip)
     move s
@@ -84,7 +89,7 @@ pub fn ServerSession.close(move s: ServerSession) needs { crypto.Sys } {
 
 /// The session's name, empty before it exists.
 pub fn ServerSession.handle(s: ServerSession) -> [u8] from { s } { s.handle }
-/// Of the connection that made this session (section 4.7): a key registration signs it (auth.md section A6.3).
+/// Of the login, or of the last attach (section 4.7): a key registration signs it (auth.md section A6.3).
 pub fn ServerSession.session_id(s: ServerSession) -> [u8; 40] { s.session_id }
 pub fn ServerSession.recv_next(s: ServerSession) -> u64 { s.stream.recv_next() }
 pub fn ServerSession.body(s: ServerSession) -> [u8] from { s } {
@@ -130,7 +135,46 @@ pub fn ServerSession.detach(mut s: ServerSession, now: u64) -> Option<Ticket> ne
     // Perhaps the connection was lost since the client asked.
     if !(s.stage is .Open | .Detached) { return .None }
     if s.stage == .Open { s.link.put_close(now, .Detached, ""); s.let_go(.Detached) }
+    // Nobody will ever ask for these frames again.
+    s.stream.restart()
+    s.first.truncate_zeroize(0)
     s.resumption.wipe()
+}
+
+/// The connection of `a`, which came through [[open_attach]], gets this session (section 8.8.4): the stream
+/// begins anew, `resume_psk` is that of `a`, and the first thing the client gets is the `SessionAttachOk` made
+/// of the other arguments. A resume handshake under way is dead. Everything that belongs to channels is the
+/// caller's part, and so is the helper's table, which has to know the new `resume_id` before this. Answers the
+/// old connection, with its Close still to be written. `.None` if there is no session to attach to, or no such
+/// answer: then nothing has changed here, and the new connection is closed.
+pub fn ServerSession.attach(mut s: ServerSession, move a: native.Admitted, now: u64, answer: native.SessionMsg) -> Option<native.Link> needs { crypto.Sys } {
+    let said: Vec<u8> = Vec.new<u8>()
+    if !(s.stage is .Open | .Detached) || !(answer is .AttachOk { .. }) || !answer.encode(mut said) { a.close(); return .None }
+    if s.stage == .Open { s.link.put_close(now, .TakenOver, "") }
+    s.grant = a.grant
+    s.round_trip = a.round_trip
+    s.session_id = a.session_id
+    s.idle_timeout = a.grant.idle_timeout.to_u64() * 1000
+    let (link, pair) = a.into_parts()
+    let old = std.mem.replace(mut s.link, move link)
+    let before = std.mem.replace(mut s.resumption, Resumption.new(move pair))
+    // So that no ticket from before means anything now.
+    s.resumption.serial = before.serial
+    before.close()
+    s.stream.restart()
+    s.first.truncate_zeroize(0)
+    s.at_first = false
+    s.seen = .None
+    s.event = .None
+    s.stage = .Open
+    s.owes_opened = false
+    s.attached = move said
+    s.owes_attached = true
+    s.since = now
+    s.pulse = native.Pulse.new(.Server, now, s.idle_timeout, 0)
+    s.pulse.sample(s.round_trip)
+    s.flush(now)
+    .Some(move old)
 }
 
 /// Sends a Close and ends the connection, and with it the session unless the code says otherwise. Also for a
@@ -162,6 +206,9 @@ pub fn ServerSession.take_over(mut s: ServerSession, t: Ticket, now: u64, round_
     // Whatever it says, it is about the old connection.
     s.event = .None
     s.owes_opened = true
+    // Whoever has some of the stream has seen the answer before it.
+    if peer_next > 0 { s.attached.clear() }
+    s.owes_attached = s.attached.len() > 0
     s.since = now
     s.pulse = native.Pulse.new(.Server, now, s.idle_timeout, 0)
     s.pulse.sample(round_trip)
@@ -243,6 +290,7 @@ priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> 
             let .Some(upto) = native.decode_ack(b) else { fail .Protocol }
             if s.stage != .Open { fail .Protocol }
             s.stream.acked(upto)?
+            if !s.owes_attached { s.attached.clear() }
             s.pulse.ack(now, upto)
             .None
         }
@@ -282,8 +330,8 @@ pub fn ServerSession.reply(mut s: ServerSession, now: u64, m: native.SessionMsg)
     }
     if !fits || m.sender() != .Server { return false }
     // SessionOpened comes first (section 8.8.1).
-    if s.owes_opened { s.flush(now) }
-    if s.owes_opened || !s.is_live() { return false }
+    if s.owes_first() { s.flush(now) }
+    if s.owes_first() || !s.is_live() { return false }
     match try s.link.put_session(now, m) {
         .Ok(sent) => {
             // An attach that failed, or an enrolment that is complete: it counts for an attach from now on, too.
@@ -305,13 +353,14 @@ pub fn ServerSession.send(mut s: ServerSession, channel: u32, m: native.ChannelM
 }
 /// The most channel data [[ServerSession.send]] takes at once now.
 pub fn ServerSession.send_room(s: ServerSession) -> u64 { s.stream.room() }
-/// Asks for new keys in both directions, or changes only ours. Nothing happens while SessionOpened, which comes first
-/// (section 8.8.1), has no room yet: the keys are as good as new then.
+/// Asks for new keys in both directions, or changes only ours. Nothing happens while SessionOpened or SessionAttachOk,
+/// which come first (section 8.8.1), have no room yet: the keys are as good as new then.
 pub fn ServerSession.rekey(mut s: ServerSession, now: u64, both: bool) needs { crypto.Sys } {
-    if s.owes_opened { s.flush(now) }
-    if s.is_live() && !s.owes_opened { if (try s.link.rekey(now, both)) is .Err(e) { s.end(now, e.code()) } }
+    if s.owes_first() { s.flush(now) }
+    if s.is_live() && !s.owes_first() { if (try s.link.rekey(now, both)) is .Err(e) { s.end(now, e.code()) } }
 }
 
+priv fn ServerSession.owes_first(s: ServerSession) -> bool { s.owes_opened || s.owes_attached }
 priv fn ServerSession.flush(mut s: ServerSession, now: u64) needs { crypto.Sys } {
     let done = try s.flush_inner(now)
     if done is .Err(e) { s.end(now, e.code()) }
@@ -319,6 +368,10 @@ priv fn ServerSession.flush(mut s: ServerSession, now: u64) needs { crypto.Sys }
 priv fn ServerSession.flush_inner(mut s: ServerSession, now: u64) needs { crypto.Sys } fails { native.Fault } {
     if s.owes_opened { s.owes_opened = !s.link.put_session(now, .Opened { handle: s.handle })? }
     if s.owes_opened { return }
+    if s.owes_attached {
+        if native.SessionMsg.decode(s.attached) is .Some(m) { s.owes_attached = !s.link.put_session(now, m)? }
+    }
+    if s.owes_attached { return }
     s.stream.put_owed(mut s.link, now, mut s.pulse)?
     if s.stage != .Open { return }
     s.stream.put_ack(mut s.link, now)?
@@ -331,7 +384,7 @@ priv fn ServerSession.flush_inner(mut s: ServerSession, now: u64) needs { crypto
 pub fn ServerSession.deadline(s: ServerSession) -> Option<u64> {
     if !s.is_live() { return .None }
     let at = s.pulse.deadline()
-    if !s.owes_opened { if s.stream.deadline(s.link) is .Some(t) { at = std.num.min(at, t) } }
+    if !s.owes_first() { if s.stream.deadline(s.link) is .Some(t) { at = std.num.min(at, t) } }
     if s.stage == .EnrolOnly { at = std.num.min(at, s.since + ENROL_LIMIT) }
     .Some(at)
 }

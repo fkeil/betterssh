@@ -20,6 +20,27 @@ struct Stay {
     index: u8 = 0
     /// The resume under way.
     coming: Option<Coming> = .None
+    /// Connections that are over but for their last bytes.
+    leaving: Vec<Leaving> = []
+    /// What the helper said while this process waited for something else from it, with the descriptors that came along.
+    later: Vec<(server.rules.Msg, [i32; 2])> = []
+    // For lists and attaching, see `server/visit.blood`.
+    /// The number of the connection, and what its client has asked for: lists that the helper has not heard of yet, when the next one
+    /// may go there, how many are there, and an answer that waits for room.
+    serial: u32 = 0
+    lists: u32 = 0
+    next_list: u64 = 0
+    listing: u32 = 0
+    list: Option<Vec<u8>> = .None
+    /// What the helper has heard about this session, and when it may hear the next.
+    about: About = About {}
+    next_about: u64 = 0
+    /// The client waits for another session. `door`: where its connection can go now.
+    asks: bool = false
+    door: i32 = -1
+    /// Somebody else is about to get this session, and when that was last done to a client who was in it.
+    guest: Option<Guest> = .None
+    forced: Option<u64> = .None
 }
 /// A connection that wants to take over, and the net process that has its handshake.
 @derive(Copy)
@@ -27,47 +48,69 @@ struct Coming { client: i32, net: i32, ticket: native.session.Ticket, group: cry
 
 fn Session.live(mut x: Session, mut c: Channels, mut h: Stay) needs { server.os.Os, crypto.Sys } {
     while x.round(mut c, mut h, 3600000) {}
+    // The connection goes to another session, and this process has nothing left to do.
+    if h.door >= 0 { return server.os.close_all([h.helper]) }
     // What is left tells the client why.
     if h.wire >= 0 { let _ = push(mut c, h.wire); part(h.wire) }
     h.drop_coming()
     server.os.close_all([h.wire, h.helper])
+    for l in h.leaving { server.os.Os.close(l.fd) }
+    if h.guest is .Some(g) { server.os.Os.close(g.door) }
 }
 
 /// Everything that can be done now, and then a wait of at most `most` ms for more. False once the session is over.
 fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> bool needs { server.os.Os, crypto.Sys } {
     let now = server.os.Os.ms()
     c.s.tick(now)
+    h.tell_about(c, x, now)
+    h.go_on_with_lists(mut c, now)
+    h.see_off(now)
     let .Some(_) = x.pump(mut c, mut h, now) else { return false }
     c.pay()
     for i in 0u64..x.tasks.len() { serve_native(mut x.tasks[i], mut c, mut x.scratch, now) }
+    for i in 0u64..x.tasks.len() { if x.tasks[i].over { x.tasks[i].forget() } }
     x.tasks.retain { t => !t.over }
     // What the tasks have said goes out now. If the client has said something meanwhile, the tasks have more to do.
     let .Some(busy) = x.pump(mut c, mut h, now) else { return false }
     if c.owed.len() > OWED { c.s.end(now, .ProtocolError); let _ = x.pump(mut c, mut h, now); return false }
     let end = now + if busy { 0 } else { most }
-    if h.alone is .Some(since) {
+    if h.guest is .Some(g) {
+        if now >= g.until { h.turn_away(g.door) } else { end = std.num.min(end, g.until) }
+    }
+    if h.alone is .Some(since) && h.guest is .None {
         // Nobody can come back, or nothing is left to come back to (protocol.md 6.5, 8.6).
         if h.helper < 0 || !h.listed || c.all.len() == 0 || now >= since + h.resume_ms { return false }
         end = std.num.min(end, since + h.resume_ms)
     }
+    if h.lists > 0 && h.listing == 0 { end = std.num.min(end, h.next_list) }
+    if h.about != x.about() && h.listed && h.helper >= 0 { end = std.num.min(end, h.next_about) }
+    for l in h.leaving { end = std.num.min(end, l.until) }
+    if h.later.len() > 0 { end = now }
     if h.coming is .Some(k) { if now >= k.until { h.drop_coming() } else { end = std.num.min(end, k.until) } }
 
     x.fds.clear()
     x.ready.clear()
     let reads = c.s.room().len() > 0
-    x.watch(h.wire, (if reads { 1 } else { 0 }) | (if c.s.output().len() > 0 { 2 } else { 0 }))
+    // While somebody is about to get the session, nothing changes in it: neither its client nor another connection is heard.
+    let still = h.guest is .Some(_)
+    x.watch(if still { -1 } else { h.wire }, (if reads { 1 } else { 0 }) | (if c.s.output().len() > 0 { 2 } else { 0 }))
     x.watch(h.helper, 1)
     // While the helper decides about a newer one, the older one waits: so the helper always knows which one takes over.
-    x.watch(if h.coming is .Some(k) { k.net } else { -1 }, if h.asked.len() == 0 { 1 } else { 0 })
+    x.watch(if h.coming is .Some(k) { k.net } else { -1 }, if h.asked.len() == 0 && !still { 1 } else { 0 })
+    x.watch(if h.guest is .Some(g) { g.door } else { -1 }, 1)
     let soon = end.saturating_sub(now)
     for i in 0u64..x.tasks.len() { soon = x.watch_task(i, c.room(x.tasks[i].ch), now, soon) }
+    for l in h.leaving { x.watch(l.fd, if l.at < l.rest.len() { 3 } else { 1 }) }
     if c.s.deadline() is .Some(t) { soon = std.num.min(soon, t.saturating_sub(now)) }
     if server.os.Os.poll(x.fds, mut x.ready, soon.to_i64()) < 0 { return false }
 
     x.reap()
     if x.ready[0] & 1 != 0 { pull(mut c, h.wire) }
+    if x.ready[3] != 0 { x.on_guest(mut c, mut h) }
     if x.ready[2] != 0 { if !x.on_net(mut c, mut h) { h.drop_coming() } }
-    x.ready[1] == 0 || x.on_helper(mut c, mut h)
+    let good = x.ready[1] == 0 || x.on_helper(mut c, mut h)
+    for m in std.mem.replace(mut h.later, []) { if good { good = x.on_message(mut c, mut h, m.0, m.1) } else { server.os.close_all(m.1) } }
+    good
 }
 /// Reads once from the connection.
 priv fn pull(mut c: Channels, wire: i32) needs { server.os.Os, crypto.Sys } {
@@ -86,7 +129,7 @@ priv fn push(mut c: Channels, wire: i32) -> bool needs { server.os.Os, crypto.Sy
     }
     some
 }
-/// Ends a connection so that its last bytes arrive: data that nobody has read would turn the end into a reset.
+/// Ends the session's connection so that its last bytes arrive: data that nobody has read would turn the end into a reset.
 priv fn part(wire: i32) needs { server.os.Os } {
     server.os.Os.shut(wire, 0)
     let nowhere = Vec.filled<u8>(65536, 0)
@@ -104,13 +147,10 @@ fn Session.pump(mut x: Session, mut c: Channels, mut h: Stay, now: u64) -> Optio
             match e {
                 .Created => {}
                 .Channel => if !x.on_channel(mut c, mut h) { c.s.end(now, .ProtocolError) },
-                .Session => answer_session(mut c, now),
+                .Session => x.answer_session(mut c, mut h, now),
                 .Detached => {
-                    let _ = push(mut c, h.wire)
-                    server.os.Os.shut(h.wire, 1)
-                    server.os.Os.close(h.wire)
-                    h.wire = -1
-                    h.alone = .Some(now)
+                    h.leave(c.s.output())
+                    x.set_alone(mut h, .Some(now))
                     if h.listed && !tell(h.helper, .Alone) { return .None }
                 }
                 .Ended { .. } => return .None,
@@ -120,10 +160,23 @@ fn Session.pump(mut x: Session, mut c: Channels, mut h: Stay, now: u64) -> Optio
     }
 }
 
+/// Since when nobody is there. The terminals have to know.
+fn Session.set_alone(mut x: Session, mut h: Stay, since: Option<u64>) {
+    h.alone = since
+    for i in 0u64..x.tasks.len() { x.tasks[i].alone = since is .Some(_) }
+}
 /// False if the client broke the rules.
 fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool needs { server.os.Os, crypto.Sys } {
     let .Some((id, m)) = native.ChannelMsg.decode(.Client, c.s.body()) else { return false }
-    match take(mut c.all, mut c.last, id, m) { .Foul => return false, .Nothing => return true, .New | .Known => {} }
+    match take(mut c.all, mut c.last, id, m) {
+        .Foul => return false,
+        .New | .Known => {}
+        .Nothing => {
+            // The answer to this side's Close, so nothing is left of the channel.
+            if m is .Close { if x.find(id) is .Some(i) { x.tasks[i].over = true } }
+            return true
+        }
+    }
     match m {
         .OpenSession { mode, command, pty, env, .. } => {
             let t = Task { end_last: true, ..Task.new(id) }
@@ -151,7 +204,13 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
         .Resize { cols, rows, xpixel, ypixel } => { if x.find(id) is .Some(i) { x.tasks[i].resize(cols.to_u32(), rows.to_u32(), xpixel.to_u32(), ypixel.to_u32()) } }
         .Signal { name } => { if x.find(id) is .Some(i) { x.tasks[i].signal(std.text.from_utf8_lossy(name)) } }
         .Eof => { if x.find(id) is .Some(i) { x.tasks[i].input_over = true } }
-        .Close => { if x.find(id) is .Some(i) { x.tasks[i].closed_by_client() }; c.owe(id, .Close) }
+        .Close => { if x.find(id) is .Some(i) {
+                // It may have been told of the end once, before somebody else attached (protocol.md 8.8.4 item 6).
+                if x.tasks[i].ended is .Some(_) && !x.tasks[i].said_end && x.tasks[i].keeps { c.owe(id, .Ended(x.tasks[i].how)); c.owe(id, .Eof) }
+                x.tasks[i].closed_by_client()
+            }
+            c.owe(id, .Close)
+        }
         _ => {}
     }
     true
@@ -169,7 +228,7 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
     }
     x.tasks.push(move t)
     let i = x.tasks.len() - 1
-    if terminal is .Some(p) { if !x.give_terminal(i, p.0, p.1, p.2) { x.tasks.truncate(i); return c.say(id, .Refuse(1)) } }
+    if terminal is .Some(p) { if !x.give_terminal(i, p.0, p.1, p.2) { x.tasks.truncate(i); return c.say(id, .Refuse(1)) }; x.tasks[i].keep(x.s.history) }
     if !x.start(i, program, mode == 3) {
         x.tasks[i].stop()
         x.tasks.truncate(i)
@@ -178,7 +237,7 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
     c.say(id, .Open)
     let text = x.greeting()
     let n = std.num.min(text.len(), c.room(id))
-    if n > 0 { c.send_data(id, false, std.bytes.of_str(text)[0..n]) }
+    if n > 0 { c.send_data(id, false, std.bytes.of_str(text)[0..n]); x.tasks[i].ring.add(std.bytes.of_str(text)[0..n]) }
 }
 /// Says what a task has to say.
 priv fn serve_native(mut t: Task, mut c: Channels, mut buffer: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } {
@@ -190,14 +249,21 @@ priv fn serve_native(mut t: Task, mut c: Channels, mut buffer: Vec<u8>, now: u64
         }
     }
 }
-/// Nothing of this is possible yet: lists of sessions, attaching, keys and second factors. A session that is to be left without a
-/// client on purpose could not be found again, so it ends instead (protocol.md 8.8.2 item 3, as without a terminal).
-priv fn answer_session(mut c: Channels, now: u64) needs { crypto.Sys } {
+/// Keys and second factors are not there yet.
+fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs { server.os.Os, crypto.Sys } {
     let .Some(m) = native.SessionMsg.decode(c.s.body()) else { return }
     let answer: native.SessionMsg = match m {
-        .List => .ListReply { entries: native.List.empty() },
-        .Attach { .. } => .AttachFail { reason: 1 },
-        .Detach => return c.s.end(now, .Normal),
+        .List => {
+            h.lists += 1
+            if h.lists > MOST_LISTS { c.s.end(now, .ProtocolError) }
+            return
+        }
+        .Attach { handle, force, .. } => {
+            h.asks = h.helper >= 0 && tell(h.helper, .Attach { handle: handle.to_vec(), force })
+            if h.asks { return }
+            .AttachFail { reason: NOT_FOUND }
+        }
+        .Detach => return x.detach(mut c, mut h, now),
         .KeyRegister { .. } => .KeyRegisterReply { status: 3, text: "" },
         .KeyRemove { .. } => .KeyRemoveReply { status: 3, text: "" },
         .MfaStatus => .MfaStatusReply { policy: 0, totp: false, recovery_left: 0, fresh: false },
@@ -216,7 +282,7 @@ fn Stay.list(mut h: Stay, mut c: Channels) -> bool needs { server.os.Os, crypto.
     if h.listed || h.helper < 0 { return true }
     let .Some(id) = c.s.resumption.id() else { return true }
     if !tell_parcel(h.helper, native.pack_id(id)) { return h.leave_helper() }
-    match move wait_for(h.helper, server.os.Os.ms() + PATIENCE) {
+    match h.wait_word() {
         .Some(.NoRoom) => false,
         .Some(.Step { parcel }) => {
             h.listed = recheck_of(parcel) == .Some(.Allowed)
@@ -226,6 +292,24 @@ fn Stay.list(mut h: Stay, mut c: Channels) -> bool needs { server.os.Os, crypto.
         }
         _ => h.leave_helper(),
     }
+}
+/// The helper's answer to a new id. What else it sent before it knew of that id is about the session as it will be, so that waits.
+fn Stay.wait_word(mut h: Stay) -> Option<server.rules.Msg> needs { server.os.Os, crypto.Sys } {
+    loop {
+        let fds: [i32; 2] = [-1; 2]
+        let .Some(m) = wait_for_with(h.helper, server.os.Os.ms() + 2 * PATIENCE, mut fds) else { return .None }
+        let is_word = match m { .Step { parcel } => parcel.len() > 1 && parcel[1] == RECHECK_PARCEL, .NoRoom => true, _ => false }
+        // Nobody was there when the helper said it, and now somebody is.
+        if m is .GiveWay { continue }
+        if is_word || h.later.len() >= 8 { server.os.close_all(fds); return if is_word { .Some(m) } else { .None } }
+        h.later.push((m, fds))
+    }
+}
+/// The same for a session that the helper knows already. Without an answer there is no helper any more.
+fn Stay.wait_recheck(mut h: Stay) -> Option<native.Recheck> needs { server.os.Os, crypto.Sys } {
+    let said: Option<native.Recheck> = if h.wait_word() is .Some(.Step { parcel }) { recheck_of(parcel) } else { .None }
+    if said is .None { let _ = h.leave_helper() }
+    said
 }
 /// From now on nobody can bring this session to another connection. It goes on on the one it has.
 fn Stay.leave_helper(mut h: Stay) -> bool needs { server.os.Os } {
@@ -250,11 +334,21 @@ fn Session.on_helper(mut x: Session, mut c: Channels, mut h: Stay) -> bool needs
     let fds: [i32; 2] = [-1; 2]
     match move hear(h.helper, mut fds) {
         .Nothing => true,
-        .Msg(.GiveWay) => h.alone is .None,
-        .Msg(.Step { parcel }) => {
+        .Msg(m) => x.on_message(mut c, mut h, m, fds),
+        .Gone => { server.os.close_all(fds); h.leave_helper() }
+    }
+}
+fn Session.on_message(mut x: Session, mut c: Channels, mut h: Stay, m: server.rules.Msg, fds: [i32; 2]) -> bool needs { server.os.Os, crypto.Sys } {
+    if h.helper < 0 { server.os.close_all(fds); return true }
+    match m {
+        .GiveWay => h.alone is .None,
+        .Step { parcel } => {
             let good = if h.asked.len() == 0 { h.on_ask(mut c, parcel) } else { h.on_decision(mut c, parcel, fds) }
             good || h.leave_helper()
         }
+        .Sessions { serial, entries } => { h.on_sessions(serial, entries); true }
+        .Visit { granted, force } => x.on_visit(c, mut h, granted, force, fds[0]) || h.leave_helper(),
+        .Welcome { reason } if h.asks => h.on_welcome(mut c, reason, fds[0]),
         _ => { server.os.close_all(fds); h.leave_helper() }
     }
 }
@@ -316,43 +410,24 @@ fn Session.take_over(mut x: Session, mut c: Channels, mut h: Stay, k: Coming, pa
     let .Some(last) = native.LastFrames.unpack(box.content() ?? "") else { return false }
     let .Ok(.Some(id)) = try c.s.resumption.finish(k.ticket, last.state, last.finished) else { return false }
     if !tell_parcel(h.helper, native.pack_id(id)) { let _ = h.leave_helper(); return true }
-    // The helper may have sent on another client's question just before it got this. That one is about the session as it is
-    // afterwards.
-    let question: Vec<u8> = []
-    let said: Option<native.Recheck> = .None
-    while said is .None {
-        match move wait_for(h.helper, server.os.Os.ms() + 2 * PATIENCE) {
-            .Some(.Step { parcel: answer }) => {
-                if answer.len() > 1 && answer[1] == ASK_PARCEL && question.len() == 0 { question = answer; continue }
-                said = recheck_of(answer)
-                if said is .None { let _ = h.leave_helper(); return true }
-            }
-            // Nobody was there when the helper said it, and now somebody is.
-            .Some(.GiveWay) => {}
-            _ => { let _ = h.leave_helper(); return true }
-        }
-    }
-    let old = c.s.take_over(k.ticket, server.os.Os.ms(), last.round_trip, said ?? .IdTaken)
-    let .Some(link) = move old else {
-        let _ = tell_parcel(k.net, native.pack_result(false))
-        if question.len() > 0 { let _ = h.on_ask(mut c, question) }
-        return false
-    }
-    if h.wire >= 0 {
-        // Its last word, if the network takes it.
-        let _ = server.os.Os.write(h.wire, link.output())
-        server.os.Os.shut(h.wire, 0)
-        server.os.Os.close(h.wire)
-    }
+    let .Some(said) = h.wait_recheck() else { return true }
+    let old = c.s.take_over(k.ticket, server.os.Os.ms(), last.round_trip, said)
+    let .Some(link) = move old else { let _ = tell_parcel(k.net, native.pack_result(false)); return false }
+    h.leave(link.output())
     link.close()
-    h.wire = k.client
-    h.alone = .None
     h.coming = .None
     let _ = tell_parcel(k.net, native.pack_result(true))
     server.os.Os.close(k.net)
-    if server.os.place(h.wire, false) is .Some(p) { x.u.client = p }
-    if server.os.place(h.wire, true) is .Some(p) { x.u.here = p }
-    question.len() == 0 || h.on_ask(mut c, question) || h.leave_helper()
+    x.move_to(mut h, k.client)
+    true
+}
+/// The session has another connection now.
+fn Session.move_to(mut x: Session, mut h: Stay, wire: i32) needs { server.os.Os } {
+    h.wire = wire
+    x.set_alone(mut h, .None)
+    h.forget_lists()
+    if server.os.place(wire, false) is .Some(p) { x.u.client = p }
+    if server.os.place(wire, true) is .Some(p) { x.u.here = p }
 }
 
 /// The session process from the point where it knows who it is for, until its end.
@@ -373,6 +448,7 @@ priv fn native_session(s: Shared, u: User, grant: [u8]) -> i32 needs { server.os
     let x = Session { s: s.settings.clone(), u: u.clone(), signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
     let h = Stay { helper: FIRST + 3, wire: FIRST + 1, resume_ms: granted.resume_timeout.to_u64() * 1000 }
     x.live(mut c, mut h)
+    if h.door >= 0 { return if hand_on(move c, h.door, h.wire) { 0 } else { 1 } }
     c.close()
     for t in x.tasks { t.stop() }
     0

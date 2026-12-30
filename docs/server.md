@@ -65,6 +65,11 @@ takes it away again. By hand, as root:
 The server writes its log to stderr, which systemd keeps in the journal. The lines are worded like those of `sshd`, so filters
 like fail2ban's need little change. Changed settings count after a restart; there is no reload yet.
 
+To update the program, `install` it again and restart the service. A restart leaves every session alone that has a connection at
+that moment, with SSH-2 and with bssh's own protocol. **Sessions without a connection end, with their programs**: those of a
+laptop that sleeps, and those that somebody has detached from. The log says how many. The sessions that go on belong to the old
+program until their end: if one of them loses its connection later, it ends too, because the new server does not know it.
+
 ## 3. Settings
 
 Lines of a keyword and its values, as in `sshd_config(5)`, with the same keyword where the meaning is the same. The first line
@@ -96,6 +101,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `PermitTTY` | `yes` | |
 | `NativeProtocol` | `yes` | Whether the server announces and speaks bssh's own protocol. SSH-2 is always there. |
 | `ResumeTimeout` | `1d` | How long a session of bssh's own protocol waits for its client after the connection is lost. Its programs run on meanwhile. At most a week; `0`: it ends with its connection. |
+| `TerminalHistory` | 262144 | How many bytes of its newest output each terminal of such a session keeps, for a client that comes back later. At most 4194304; `0`: none. |
 | `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`, and no `internal-sftp`. The user's shell runs the program. |
 | `HomeDirectory` | | Only without root: a home directory instead of the account's own, for tests. |
 
@@ -133,8 +139,19 @@ Without root all of them run as the one account, and are confined just the same.
   only then the connection changes hands. The options of the line count as they were at the login; if they have changed since,
   the client has to log in anew.
 - A user has at most 32 such sessions, 8 of them without a connection. One more ends the one that has waited longest.
-- A session without a connection keeps what its programs say until 4 MB are full. Then they wait, as they would for a slow
-  client.
+- A session without a connection keeps what its programs say until 4 MB are full. Then those without a terminal wait, as they
+  would for a slow client. Those with one never do: the newest 256 KB of each terminal are kept, and the client hears how much is
+  lost. With at most 8 terminals this takes at most 6 MB for each session and 192 MB for each user.
+- What a program without a client says is in the memory of its session only, and is wiped there when the terminal ends. The two
+  buffers through which all of a session's data goes, sent or not, keep the newest 4 MB until something else takes their place
+  or the session ends.
+- A client can leave its session on purpose, and any later login of the same account can list the sessions and take one over, also
+  while somebody is in it (protocol.md 8.8). A key whose line restricts it gets only to sessions that it has begun itself, under
+  the same options; every other key and the password get to all. The helper decides that. Then the new login's process hands its
+  connection to that of the session, over a channel between the two, and ends. The session stays what it was: the account, the
+  groups, the restrictions and PAM's session of the login that began it. PAM's session of the new login is closed at once.
+- A session tells the helper how many terminals it has and of what size. A lie about that shows up in the lists of its own account
+  and nowhere else.
 - A session has the account's groups and, with PAM, those that a module adds, but never those of whoever started the server.
 - Descriptors that a process does not need are closed. Passwords are wiped as soon as they have been checked.
 - As root, the processes with keys in them lock their memory, so that nothing reaches the swap space, if the system allows it.
@@ -160,7 +177,8 @@ Without root all of them run as the one account, and are confined just the same.
 
 ## 6. Not there yet
 
-- `bssh attach`, detaching on purpose, and lists of sessions (protocol.md 8.8). A client that detaches ends its session.
+- `bssh attach` and `bssh sessions` in a shell on the server, for a login with `ssh` (protocol.md 8.8.8).
+- `ResumeOverflow block` (protocol.md 8.6): a program with a terminal always goes on, and loses output that nobody fetches.
 - Sessions that outlive a restart of the server.
 - How often somebody else has failed to log in, in the greeting of bssh's own protocol.
 - Second factors and registration of a key over the connection (auth.md A6 to A9).
@@ -176,10 +194,11 @@ Without root all of them run as the one account, and are confined just the same.
 
 | | |
 | --- | --- |
-| `./test.sh` | Includes the next four, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
+| `./test.sh` | Includes the next five, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
 | `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. `--client out/bssh` takes our client as the `ssh` of all of them, with `--ssh2` without bssh's own protocol. |
 | `server/tests/native.py out/bssh-server out/bssh out/nativedrive` | Sessions that outlive their connection: cuts at every step, a frozen connection, two clients with one session, crowds, limits, and processes that get killed. |
+| `server/tests/attach.py out/bssh-server out/bssh out/nativedrive` | Terminals that nobody looks at, detaching, lists, attaching, who may have what, and two who want the same at the same time. |
 | `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session, and a reserve process that does. |
 | `server/tests/attack.py out/bssh-server` | Clients that cut, damage, stall, flood and guess, and processes that get killed. Without a part's name it also runs `strangers` and `stuck`, which wait for time limits. |
 | `server/tests/pam/run.sh` | PAM's questions, with wrong answers. |
-| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords left in memory, and `daily.py` again. In three virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |
+| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords and output left in memory, and `daily.py` again. In four virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |

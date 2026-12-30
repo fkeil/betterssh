@@ -1,0 +1,35 @@
+/// The newest output of a terminal, for whoever comes back to it or to it for the first time (protocol.md 8.6, 8.8.6).
+namespace server
+
+struct Ring {
+    /// As large as the settings say, from the start.
+    b: Vec<u8> = []
+    /// Everything that the program has ever written, in bytes.
+    total: u64 = 0
+    /// How much of that, up to its end, the client has not been sent. None of it is on its way.
+    behind: u64 = 0
+}
+/// What is still there.
+fn Ring.held(r: Ring) -> u64 { std.num.min(r.total, r.b.len()) }
+/// How much of what the client lacks is gone.
+fn Ring.lost(r: Ring) -> u64 { r.behind.saturating_sub(r.held()) }
+fn Ring.add(mut r: Ring, bytes: [u8]) {
+    r.total += bytes.len()
+    if r.b.len() == 0 { return }
+    let new = bytes[bytes.len().saturating_sub(r.b.len())..]
+    let at = (r.total - new.len()) % r.b.len()
+    let first = std.num.min(new.len(), r.b.len() - at)
+    r.b.copy_from_slice(at, new, 0, first)
+    r.b.copy_from_slice(0, new, first, new.len() - first)
+}
+/// The next bytes that the client lacks, if [[Ring.lost]] is 0. How many.
+fn Ring.take(mut r: Ring, mut out: [u8]) -> u64 {
+    let n = std.num.min(out.len(), r.behind)
+    if n == 0 { return 0 }
+    let at = (r.total - r.behind) % r.b.len()
+    let first = std.num.min(n, r.b.len() - at)
+    let _ = std.slice.copy_bytes(mut out[0..first], r.b.view_of()[at..at + first])
+    let _ = std.slice.copy_bytes(mut out[first..n], r.b.view_of()[0..n - first])
+    r.behind -= n
+    n
+}

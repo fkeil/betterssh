@@ -362,7 +362,8 @@ def other_settings():
 
 def slow_pam():
     """PAM's session takes long to open, and is closed all the same."""
-    write("/etc/slow", "#!/bin/bash\n[ $PAM_TYPE = open_session ] && sleep 1.5\necho $PAM_TYPE >> /var/log/slow\n", mode=0o755)
+    def takes(seconds):
+        write("/etc/slow", "#!/bin/bash\n[ $PAM_TYPE = open_session ] && sleep %s\necho $PAM_TYPE >> /var/log/slow\n" % seconds, mode=0o755)
     write("/etc/pam.d/slow", "auth required pam_permit.so\naccount required pam_permit.so\nsession required pam_exec.so quiet /etc/slow\n")
     def one(seconds, stop):
         s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\nLoginGraceTime %d\n" % seconds, "/srv")
@@ -381,9 +382,12 @@ def slow_pam():
         check("nothing is left", eventually(s.is_at_rest), s.processes())
         s.stop()
         return said[0], open("/var/log/slow").read().split(), s.log()
-    r, sessions, log = one(1, False)
+    # The time for the login itself is generous: the machine is emulated, and the computer may have other work.
+    takes(3)
+    r, sessions, log = one(2, False)
     check("too late while PAM opens the session, which is closed again", is_out(r) and "Timeout before" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
-    r, sessions, log = one(2, True)
+    takes(1.5)
+    r, sessions, log = one(3, True)
     check("a login that is ready in time, but that the helper sees late, is closed, too", "Accepted" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
     s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\n", "/srv")
     prepare(s, "anna")
@@ -511,8 +515,63 @@ def native_protocol():
         write("/etc/shadow", shadow, mode=0o640)
         d.quit()
 
+    def listed(d):
+        since = len(d.said)
+        d.do("list")
+        d.wait("list .*", 5)
+        return [l.split()[1] for l in d.said[since:] if l.startswith("entry")]
+
+    def attaching():
+        """Who sees whose sessions, whose processes they are, and what of a terminal stays in memory."""
+        secret = "sesame-" * 4
+        a = begin("anna", command="cat")
+        a.run("read x; for i in 1 2 3 4; do printf sesame-; done; echo; exec cat", 2, pty=1)
+        a.run("exec cat", 3, pty=1)
+        a.wait("open 3")
+        a.type(2, "\n")
+        check("attach: the terminal says its secret", a.has(2, secret.encode()), a.said[-3:])
+        handle = next(l.split()[1] for l in a.said if l.startswith("opened"))
+        a.do("detach")
+        check("attach: detached", a.wait("ended .*Detached.*"), a.said[-3:])
+        where = lambda: {(r, p) for p, r in s.processes().items() if finds(p, secret.encode())}
+        check("attach: what it said is in its session and nowhere else", {r for r, _ in where()} == {"=session"} and len(where()) == 1, where())
+        e, b, c = begin("eve"), begin("ben", password=OLD), drive.Drive(s, user="anna")
+        c.login()
+        check("attach: nobody sees sessions of others", handle not in listed(e) + listed(b) and listed(c) == [handle], (e.said, b.said, c.said))
+        b.quit()
+        b = drive.Drive(s, user="ben")
+        b.wait("ready 0")
+        b.do("password " + text(OLD))
+        b.wait("success .*")
+        b.do("attach %s 1 80 24 100000" % handle)
+        check("attach: nor gets into them", b.wait("attached .*|attachfail .*") == "attachfail 1", b.said)
+        c.do("attach %s 0 90 30 100000" % handle)
+        check("attach: their owner does", c.wait("attached .*") and c.has(2, secret.encode()), (c.said, s.log()[-1500:]))
+        check("attach: in the process of the account it was", [open("/proc/%d/status" % p).read().split("Uid:")[1].split()[0] for _, p in where()] == ["1001"], where())
+        c.type(2, "\x04")
+        check("attach: the terminal ends", c.wait("close 2"), c.said[-3:])
+        c.do("close 2")
+        # The buffers through which everything goes keep the newest 4 MB until something else takes their place. The ring does not.
+        c.run("head -c 5000000 /dev/zero", 4)
+        check("attach: other output goes through", c.wait("close 4", 20), c.said[-1][:200])
+        check("attach: and nothing of what it said is left in its ring", not where(), where())
+        c.type(3, "still\n")
+        check("attach: while the session goes on", c.has(3, b"still"), c.said[-3:])
+        c.do("detach")
+        c.wait("ended .*")
+        for d in (b, c, e):
+            d.quit()
+        d = drive.Drive(s, user="anna")
+        d.login()
+        d.do("attach %s 0 90 30 100000" % handle)
+        d.wait("attached .*")
+        d.quit()
+        check("attach: nothing is left of the session", eventually(lambda: not s.role("=session"), 5), s.processes())
+
     account_closed()
     password_changed()
+    # Alone again: it looks at all processes too.
+    attaching()
     check("native: nothing is left", eventually(s.is_at_rest, 10), (s.at_rest, {(p, r): [os.readlink("/proc/%d/fd/%s" % (p, f)) for f in os.listdir("/proc/%d/fd" % p)] for p, r in s.processes().items()}))
     opened = lambda what: len(re.findall(what + "_session", open("/var/log/pam").read()))
     check("native: PAM's sessions are closed", eventually(lambda: opened("open") == opened("close"), 10), open("/var/log/pam").read())

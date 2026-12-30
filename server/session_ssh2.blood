@@ -87,6 +87,8 @@ priv fn serve(mut t: Task, mut c: ssh2.Conn, mut buffer: Vec<u8>, now: u64) need
     loop {
         match t.next(c.room(t.ch), mut buffer, now) {
             .Nothing => return,
+            // Only for clients that come back.
+            .Gap(_) => {}
             .Open => c.accept_channel(t.ch)?,
             .Refuse(why) => c.refuse_channel(t.ch, why)?,
             .Took(n) => c.consumed(t.ch, n)?,

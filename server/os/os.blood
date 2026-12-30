@@ -62,6 +62,8 @@ pub extern service Os {
     priv fn reason(mut out: [u8]) -> i64 = "bssh_os_reason"
 
     priv fn terminal(modes: [u8], mut name: [u8]) -> i32 = "bssh_os_terminal"
+    /// Asks the program in front of this terminal to paint its screen again.
+    fn repaint(fd: i32) = "bssh_os_repaint"
     fn resize(fd: i32, cols: u32, rows: u32, width: u32, height: u32) = "bssh_os_resize"
     fn start(command: [u8], env: [u8], home: [u8], tty: [u8], mut fds: [i32]) -> i32 = "bssh_os_start"
 }

@@ -42,6 +42,10 @@ void bssh_os_resize(int32_t fd, uint32_t cols, uint32_t rows, uint32_t width, ui
     struct winsize w = {(unsigned short)rows, (unsigned short)cols, (unsigned short)width, (unsigned short)height};
     ioctl(fd, TIOCSWINSZ, &w);
 }
+void bssh_os_repaint(int32_t fd) {
+    pid_t front = tcgetpgrp(fd);
+    if (front > 1) killpg(front, SIGWINCH);
+}
 /* A new terminal: its master, and the path of the other side in `name`. */
 int32_t bssh_os_terminal(const uint8_t *modes, size_t mn, uint8_t *name, size_t nn) {
     int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);

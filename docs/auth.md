@@ -205,7 +205,8 @@ protocol.md §13 and the push towards a key.
 - `AuthPassword` counts as an attempt: at most 3 per connection, within the 6 of protocol.md §5.2.
 - The answer to `AuthPassword` is `AuthSuccess`, `AuthFailure` or `AuthPrompt`. After `AuthPrompt`
   the only valid client message is `AuthAnswer` (state S4D, protocol.md §12.1).
-- At most 8 `AuthPrompt` rounds per attempt.
+- At most 8 `AuthPrompt` rounds per attempt, those without questions included. The server refuses the attempt
+  instead of sending a ninth; for the client a ninth is a PROTOCOL_ERROR.
 - Pipelining is as for keys (protocol.md §5.2): the client MAY send Data or Session frames behind
   `AuthPassword`; they take effect only if the very next Auth message from the server is
   `AuthSuccess`. After `AuthFailure` or `AuthPrompt` the client treats them as never sent.
@@ -254,6 +255,8 @@ logged in, and use the signature the user made there. (The monitor of OpenSSH 10
 - *What the signer checks.* It parses as little as makes the hash unambiguous. Native: each frame is exactly as
   long as its header says, `ServerHello` has its type, and the random part stands at its fixed place. SSH-2: `I_S`
   begins with the KEXINIT number and the cookie; the signer writes the length in front of every field itself.
+  Native also: the `ServerHello` is one of a full handshake (no `resume_index`), and names one of the three
+  algorithms of protocol.md §4.8, of the kind of the key the signer signs with.
 - *Its own host key.* The signer puts in the key it signs with (the `HostKey` frame, or `K_S`), and never takes
   one from the net process. Without this the random part would not help: the attacker's own server could pass it on
   to the user's client. For the same reason the frame lengths matter: otherwise a foreign key that ends with the bytes

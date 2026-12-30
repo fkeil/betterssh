@@ -86,6 +86,20 @@ pub enum Msg {
     NoRoom,
     /// Helper to session: another one takes its place. It ends, unless it has a connection by now.
     GiveWay,
+
+    // Lists of sessions and attaching (protocol.md 8.8). `server/attach.blood` has the order.
+
+    /// Session to helper: which sessions this login may have. `serial` comes back with the entries of a SessionListReply, because
+    /// the client may have another connection by then.
+    List { serial: u32 },
+    Sessions { serial: u32, entries: Vec<u8> },
+    /// Session to helper, whenever it changes: its handle, how many terminals it has, and the size of the first one.
+    About { handle: Vec<u8>, terminals: u8, cols: u16, rows: u16 },
+    Attach { handle: Vec<u8>, force: bool },
+    Visit { granted: Vec<u8>, force: bool },
+    /// `reason`: that of a SessionAttachFail, or 0 for a yes.
+    Welcome { reason: u8 },
+    NoVisit,
 }
 
 /// How a connection's time without a login ended.
@@ -180,6 +194,13 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .NoRoom => b.push(32),
         .GiveWay => b.push(33),
         .Again { user, alg, blob, stamp } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp) }
+        .List { serial } => { b.push(35); b.push_u32_be(serial) }
+        .Sessions { serial, entries } => { b.push(36); b.push_u32_be(serial); keys.push_string(mut b, entries) }
+        .About { handle, terminals, cols, rows } => { b.push(37); keys.push_string(mut b, handle); b.push(terminals); b.push_u32_be(cols.to_u32()); b.push_u32_be(rows.to_u32()) }
+        .Attach { handle, force } => { b.push(38); keys.push_string(mut b, handle); push_bool(mut b, force) }
+        .Visit { granted, force } => { b.push(39); keys.push_string(mut b, granted); push_bool(mut b, force) }
+        .Welcome { reason } => { b.push(40); b.push(reason) }
+        .NoVisit => b.push(41),
     }
     b
 }
@@ -196,6 +217,7 @@ priv fn number_at(b: [u8], mut at: u64) -> u32 fails { Bad } {
     let .Some(n) = keys.read_u32(b, mut at) else { fail Bad.Message }
     n
 }
+priv fn short_at(b: [u8], mut at: u64) -> u16 fails { Bad } { let n = number_at(b, mut at)?; if n > 0xffff { fail Bad.Message }; n.to_u16() }
 priv fn byte_at(b: [u8], mut at: u64) -> u8 fails { Bad } {
     let .Some(x) = keys.read_bytes(b, mut at, 1) else { fail Bad.Message }
     x[0]
@@ -280,6 +302,13 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         32 => .NoRoom,
         33 => .GiveWay,
         34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)? },
+        35 => .List { serial: number_at(b, mut at)? },
+        36 => .Sessions { serial: number_at(b, mut at)?, entries: bytes_at(b, mut at)? },
+        37 => .About { handle: bytes_at(b, mut at)?, terminals: byte_at(b, mut at)?, cols: short_at(b, mut at)?, rows: short_at(b, mut at)? },
+        38 => .Attach { handle: bytes_at(b, mut at)?, force: bool_at(b, mut at)? },
+        39 => .Visit { granted: bytes_at(b, mut at)?, force: bool_at(b, mut at)? },
+        40 => .Welcome { reason: byte_at(b, mut at)? },
+        41 => .NoVisit,
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

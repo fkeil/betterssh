@@ -552,7 +552,7 @@ to a query: this key would be accepted for this user.
 | Field | Type | Notes |
 | --- | --- | --- |
 | max_channels | u16 | Concurrent channels allowed |
-| resume_timeout | u32 | Seconds a detached session is kept. 0: resume is off. |
+| resume_timeout | u32 | Seconds a detached session is kept. 0: resume is off. MUST NOT be more than 604800 (7 days, §8.6): for a client that is a malformed message (PROTOCOL_ERROR). |
 | replay_buffer | u32 | Server's replay buffer in bytes (informational) |
 | idle_timeout | u16 | Seconds without any frame after which the server gives up the connection (§7.3). MUST NOT be 0: a server does not send it, and for a client it is a malformed message (PROTOCOL_ERROR). |
 | flags | u8 | Bit 0: this login used a password. Bit 1: this connection may register a key (auth.md §A6). Bit 2: the server recommends registering a key now (`until-key` and the account has none). Bit 3: enrol only, the connection may do nothing but set up a second factor (auth.md §A7.3). Other bits zero. |
@@ -900,7 +900,8 @@ KeepAlive frame (PacketType `0x04`):
 | token | u64 | Chosen by the pinger, echoed in the pong |
 | recv_next | u64 | Same meaning as in Ack |
 
-A ping MUST be answered with a pong before any other new frame.
+A ping MUST be answered with a pong before any other new frame, except a Rekey and a Close. This also holds for
+a message that answers another frame of the same read.
 
 **When the send buffer is full.** A peer that does not read must cost neither memory nor the session. A
 frame of the connection itself that finds no room is **owed**: it is not an error, it is not queued, and
@@ -1023,6 +1024,11 @@ no `SessionDetach` went out. Otherwise a silent peer is given the 45 s of §7.3.
    while the old connection is open: the session is still attached there and goes on for as long as
    frames verify on it. Only when the old connection ends by the rules of §7.3 does the client tell
    the user that the session can no longer be resumed (§8.4).
+   **In SELECT** (a CH_OPEN or `SessionAttach` was sent and not answered) a decline is not final: the server may
+   have declined only because that frame is still on its way, and the session begins afterwards. So the client
+   starts no further race while it waits, but if the old connection ends it resumes once more, as in §8.8.1, and
+   the answer to that counts. When `SessionOpened` or `SessionAttachOk` arrives on the old connection, the earlier
+   decline has no meaning any more, and races are allowed again.
 
 **Against flapping.** After every race, whatever its outcome, `F` doubles (1.5 s, 3 s, ... up to
 30 s). It halves again after each 60 s without a race. A link that is merely slow raises `RTO`
@@ -1358,6 +1364,9 @@ After a resume the server first retransmits the replay buffer. Then, for each pt
 followed by the newest `min(skipped, ring size)` bytes from the ring as ordinary new CH_DATA. The
 reliable stream itself never has holes; the gap is in what the server chose to put into it.
 
+A client that was away several times can get several gaps on one channel. The order on the channel is
+the order of the output: what came before the gap, CH_GAP, what came after it.
+
 A gap can cut an escape sequence. After a CH_GAP the client SHOULD reset its terminal parser state,
 and the server SHOULD make the foreground program redraw (signal `WINCH`).
 
@@ -1401,6 +1410,8 @@ attach needs a full login again (key or agent, or password, and the second facto
   `recv_next` 0, the `SessionAttachOk` of that attach follows again; the server keeps it until the
   first Ack arrives. A client ignores a repeat it does not need, one per connection. Any other
   `SessionAttachOk` that it did not ask for is a PROTOCOL_ERROR.
+- On the connection of the attach itself there is no `SessionOpened`: the client knows the handle, it
+  has asked for it.
 - A client that loses its connection in SELECT **after sending** a CH_OPEN or a `SessionAttach`,
   answered or not, resumes with the pair of that connection (§8.1). Accepted: the session was created
   or attached, and the repeated frames give it the handle and the rest. Declined: nothing was created
@@ -1421,7 +1432,7 @@ starts with a `u8` type.
 | `0x02` | SessionListReply | server | | `n u8` (at most 32), then n entries |
 | `0x03` | SessionAttach | client | SELECT only | see below |
 | `0x04` | SessionAttachOk | server | | see below |
-| `0x05` | SessionAttachFail | server | | `reason u8`: 1 NOT_FOUND, 2 IN_USE, 3 LIMIT; local attach only (§8.8.8): 4 LOCAL_NOT_ALLOWED, 5 LOOP |
+| `0x05` | SessionAttachFail | server | | `reason u8`: 1 NOT_FOUND, 2 IN_USE, 3 LIMIT; local attach only (§8.8.8), on a network connection a PROTOCOL_ERROR: 4 LOCAL_NOT_ALLOWED, 5 LOOP |
 | `0x06` | SessionDetach | client | OPEN | empty |
 | `0x07` | SessionOpened | server | | `handle 16 bytes` |
 | `0x08` | KeyRegister | client | SELECT, OPEN | auth.md §A6 |
@@ -1454,7 +1465,7 @@ SessionAttachOk:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| next_channel | u32 | Lowest channel id the client may use for new channels |
+| next_channel | u32 | Lowest channel id the client may use for new channels. MUST be higher than every id listed below; otherwise the message is malformed (PROTOCOL_ERROR). |
 | n | u8 | Number of pty channels, 1 to 8 |
 | per channel: channel | u32 | Channel id |
 | per channel: window | u32 | Bytes the server will accept from the client on this channel |
@@ -1479,6 +1490,12 @@ The server, having handled all earlier frames:
 3. if at least one pty channel remains: marks the session detached, starts the expiry timer (§8.6)
    and answers `Close(DETACHED)`; otherwise ends the session and answers `Close(NORMAL)`.
 
+A pty channel remains as long as it is in the session: also one whose program has ended, if the client
+has not answered its CH_CLOSE yet. So whoever detaches while the program ends finds the exit status at
+the next attach. With `resume_timeout` 0 nothing remains, and the answer is `Close(NORMAL)`. **Only
+`Close(DETACHED)` tells the client that something goes on**, and what it tells the user MUST follow the
+answer, not the request.
+
 The client SHOULD warn the user before step 1 destroys running transfers or forwards. If the
 connection breaks before the answer arrives, the session is either detached or will be once the
 server notices the dead connection; in both cases it can be attached later.
@@ -1489,7 +1506,9 @@ This is distinct from `Close(NORMAL)`, which ends the session and its processes.
 
 `SessionList` returns the sessions of the authenticated account that this login is allowed to attach
 (§8.8.5) and that have at least one pty channel. At most 32, newest first. Rate limit: one request per
-second per connection.
+second per connection. The server does not refuse a request that comes too early, it answers it later;
+more than 8 without an answer are a PROTOCOL_ERROR. Meanwhile it answers other Session frames, so the
+client tells the answers apart by their type and not by their order.
 
 What a list reveals, and to whom:
 
@@ -1516,6 +1535,14 @@ The server answers `SessionAttachFail` and stays in SELECT when:
 - a client is attached and `force` is not set: IN_USE;
 - more than one forced attach per second on this session: LIMIT.
 
+LIMIT is about a session that changes hands while somebody is in it: a forced attach to a detached
+session does not count. One attach to a session is handled at a time. A second one that comes before
+the first is through gets IN_USE, or LIMIT if it has `force`; NOT_FOUND also if the session does not
+react. After any of these answers the client may try again on the same connection, with a new
+`SessionAttach`. Between `SessionAttach` and the answer it sends no Data and no other Session frame:
+until then it does not know in which session it is. The answer can take 10 s. If the connection ends
+without one, §8.8.1 says what to do.
+
 Otherwise it does all of the following as one step:
 
 1. **Previous client.** A connection that carries the session gets `Close(TAKEN_OVER)` and is dropped.
@@ -1534,7 +1561,9 @@ Otherwise it does all of the following as one step:
    local socket) that the new process cannot take over, and replaying part of a stream to nobody
    would corrupt it.
 5. **pty channels** stay, with their processes untouched. Both windows are reset: server to client to
-   `window` of the request, client to server to the value in the reply. The terminal size is set to
+   `window` of the request, client to server to the value in the reply. That value can be smaller than
+   it was in CH_OPEN_OK, even 0: input of the previous client that the program has not read yet still
+   takes its room, and CH_WINDOW follows when it is read. The terminal size is set to
    the request's.
 6. It sends `SessionAttachOk`, then on each pty channel the history as described in §8.8.6, then
    live output. A pty channel on which the server has sent CH_CLOSE that no client answered (its
@@ -1604,8 +1633,8 @@ terminal emulation on the server:
 
 1. **Recent output.** On each pty channel the server sends `CH_GAP{lost}` if the channel has produced
    more output than its history ring holds (`lost` = total output minus ring content), then the ring
-   content as CH_DATA. `history` in `SessionAttachOk` tells the client how many bytes this is, so it
-   can tell old from live output.
+   content as CH_DATA. `history` in `SessionAttachOk` tells the client how many bytes of CH_DATA this is, without
+   `lost`, so it can tell old from live output.
 2. **Redraw.** After the history the server makes the foreground program repaint: the size change of
    step 5 in §8.8.4 raises `WINCH`; if the size did not change the server sends `WINCH` to the
    foreground process group itself. On Windows the pseudoconsole is resized (**unconfirmed**: whether
@@ -1641,6 +1670,21 @@ component and is left out of v1 (Q7).
 attach on its own, so two clients can never take a session from each other in a loop. `SUPERSEDED`
 keeps meaning "same client process, newer connection" and still leads to a reconnect; `TAKEN_OVER`
 is the distinct code that ends the old client.
+
+**All of it from the client's side:**
+
+| The user wants | The client sends | The server answers | Then |
+| --- | --- | --- | --- |
+| to leave the session running | Its queued Data, `SessionDetach`, and nothing more | `Close(DETACHED)` | "The session goes on." |
+| | | `Close(NORMAL)` | "The session has ended": no terminal was left, or the server keeps none |
+| | | no Close, the connection is lost | Unknown. "It should go on"; the list says so for sure |
+| to see the sessions | Full login, then `SessionList` | `SessionListReply`, perhaps with 0 entries | Shows them. The login has no session, `Close(NORMAL)` ends it |
+| to attach | Full login, then `SessionAttach` | `SessionAttachOk` | On each channel CH_GAP if there is one, `history` bytes of CH_DATA, live output. New channels from `next_channel` |
+| | | NOT_FOUND | "There is no such session", also if this key may not have it |
+| | | IN_USE | Asks the user whether to take it over, then again with `force` |
+| | | LIMIT | Waits a second, then asks the user again |
+| | | no answer, the connection is lost | Resumes with the pair of this login (§8.8.1). Accepted: it has the session, and `SessionOpened` and `SessionAttachOk` come now. Declined: logs in again |
+| nothing, but someone else attaches | | `Close(TAKEN_OVER)`, or a declined resume | Ends, as above |
 
 #### 8.8.8 Attach from a shell on the server: `bssh attach`
 
@@ -1816,6 +1860,11 @@ its error message only and never acts on it beyond giving up this connection. A 
 **resuming** treats every such Close, whatever its code, as a lost connection and retries with backoff:
 anyone can write a clear Close into the stream, and it must not end a resume.
 
+**No Close after a failure to send.** When sealing a frame or making the next sending key fails (libcrypto
+returned an error, or a limit of §10 is reached), it is not certain which nonces were used or which key the peer
+expects next. The side drops that frame and all keys of the connection, sends nothing more, no Close either,
+and closes the TCP connection.
+
 A TCP end without a Close is a connection loss, not a session end.
 
 **No Close from the server during the handshake.** From `ServerHello` until it has verified
@@ -1824,6 +1873,10 @@ deadline, a wrong `ClientFinished`, an aborted resume handshake, a limit), the s
 connection and nothing else. The peer has proved nothing yet, a Close there would have to be sent
 under handshake keys, and the client treats the closed connection as it would the frame: it retries
 with backoff. Before `ServerHello` a Close is sent in clear; after `ClientFinished`, under `s_app`.
+
+The client may send a Close in that window, under `c_hs`, and does so after a header failure or a failed check,
+with two exceptions: not to a host with another key than the session's (§8.4), and not on a racing connection
+(§7.4), which it just closes. It changes nothing for the server.
 
 | Code | Name | Sent by | Session ends? | Client afterwards |
 | --- | --- | --- | --- | --- |
@@ -1863,7 +1916,8 @@ Rekey frame (PacketType `0x07`): `request u8` (1: please rekey your direction to
   and goes before the next frame (§7.3).
 - A sender MUST rekey before 2^24 frames or 1 GiB under one key, and SHOULD rekey after 1 hour. The
   frame limit follows the AES-GCM bound given in RFC 8446 §5.5 and is applied to both suites for
-  simplicity.
+  simplicity. Where no Rekey is allowed (during the handshake and before `AuthSuccess`) the same limits
+  end the connection: nothing is ever sent beyond them under one key.
 - A receiver that sees more than 2^25 frames under one key closes with PROTOCOL_ERROR.
 
 This is the TLS 1.3 `KeyUpdate` ratchet. It gives forward secrecy for past traffic but no new
@@ -2097,7 +2151,7 @@ server closes the TCP connection without a frame (§9).
 | | connection lost before the answer to a login that a CH_OPEN was sent behind (§5.2) → ended. The command may have run: the client says so and repeats it only after asking. A session it may have left behind gives way as in §8.6. | ended |
 | C4 WAIT_RESUME | `ResumeState`, `ServerFinished` valid → (in a race: close the old connection first, §7.4) send `ResumeState`, `ClientFinished`, retransmit; the server's first frame is `SessionOpened` (§8.8.1) | C6 |
 | C5 SELECT | sent CH_OPEN, `SessionOpened` received | C6 |
-| | connection lost after a CH_OPEN or `SessionAttach` was sent | C7 (resume, §8.8.1) |
+| | connection lost after a CH_OPEN or `SessionAttach` was sent, also if a racing connection was declined meanwhile (§7.4 step 5) | C7 (resume, §8.8.1) |
 | | connection lost, nothing of the two sent | C0, full login |
 | | `SessionListReply` | C5 |
 | | sent `SessionAttach` (only on user request), `SessionAttachOk` received | C6 |
@@ -2106,7 +2160,7 @@ server closes the TCP connection without a frame (§9).
 | | stall by §7.3, and a race is allowed (§7.4) → open a racing connection (C0 to C4 on it) while staying in C6 | C6 |
 | | racing connection: a frame verified on the old connection before `ClientFinished` → abandon the racing connection | C6 |
 | | racing connection: resume declined → close it, start no further race, stay on the old connection (§7.4 step 5) | C6 |
-| | old connection ends after such a decline | ended (the session cannot be resumed; attach on user request only) |
+| | old connection ends after such a decline in this state | ended (the session cannot be resumed; attach on user request only) |
 | | connection lost, BAD_MAC, 45 s silence, KEEPALIVE_TIMEOUT, SUPERSEDED without own race | C7 |
 | | sent `SessionDetach` → DETACHED, or the connection is lost | ended (session lives on), no reconnect |
 | | TAKEN_OVER | ended (session lives on), no reconnect |

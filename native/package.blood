@@ -5,7 +5,8 @@
 /// What every process that uses this package has to do itself, before it has or receives a secret:
 ///
 /// 1. Start as a program of its own (fork and exec, only the channels it needs open), not as a copy of a process
-///    that already has secrets. The build of the net process does not depend on `native.session`.
+///    that already has secrets. The program may contain `native.session` for its other roles; the net process does not
+///    call it, and no secret of a session ever reaches it.
 /// 2. Change to its user and group first, then call `crypto.harden()`: no core dumps, no other process of that
 ///    user reads its memory, libcrypto's private numbers in locked memory. Linux takes this back at exec and at
 ///    a change of user, so it is once per program and after both. A Linux process whose `undumpable` is false
