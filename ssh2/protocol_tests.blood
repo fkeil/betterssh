@@ -285,6 +285,26 @@ test "during new keys nothing else is sent, and nothing is lost" {
     }
 }
 
+test "channels: an exit status from a forwarded connection is nobody's" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        let tcp = d.c.open_tcp("example.org", 80, "127.0.0.1", 5000)?
+        talk(mut d)?
+        d.s.accept_channel(tcp)?
+        talk(mut d)?
+        let _ = heard(mut d)
+        // This engine would refuse to send it.
+        d.s.channels[tcp.to_u64()].session = true
+        d.s.send_exit(tcp, 0)?
+        d.s.send_exit_signal(tcp, "KILL", false)?
+        let _ = d.s.send_data(tcp, false, "x")?
+        talk(mut d)?
+        expect(mut d, "c Data 0 false")
+    }
+}
+
 test "channels: refusals, many at once, forwarding, and the end" {
     provide { crypto.Sys, std.sys.SystemFs } {
         let o = standard()
