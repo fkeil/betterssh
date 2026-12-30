@@ -65,7 +65,8 @@ fn Helper.find_place(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto
 }
 /// A login of the native protocol is through.
 fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
-    h.last += 1
+    // A session can live longer than it takes to use up all numbers.
+    loop { h.last = number_after(h.last, 1, 0xffff_ffff); if h.life_of(h.last) is .None { break } }
     let granted = h.grant(i)
     let l = h.links[i]
     let key: Vec<u8> = if l.method == "publickey" { l.blob.clone() } else { [] }
@@ -112,7 +113,7 @@ fn Helper.welcome_back(mut h: Helper) needs { server.os.Os, crypto.Sys, std.sys.
             let .Some(p) = from else { return server.os.Os.close(fd[0]) }
             if h.links.count({ l => l.late }) >= PLACES { return server.os.Os.close(fd[0]) }
             let now = server.os.Os.ms()
-            h.last_late -= 1
+            h.last_late = number_after(h.last_late, UPPER, 0xffff_ffff)
             h.links.push(Link { id: h.last_late, address: p.address.text(), port: p.port.to_u32(), source: server.rules.source_of(p.address), client: fd[0], net: -1, signer: -1, until: now + TURN, late: true })
             let i = h.links.len() - 1
             if !h.on_ask(i, parcel, now) { h.drop(i) }

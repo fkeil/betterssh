@@ -1,0 +1,21 @@
+/// The helper's own bookkeeping: numbers, places, and what is gone for good.
+namespace server
+
+test "numbers go round, are never 0, and none is used twice at a time" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        assert number_after(0, 1, UPPER - 1) == 1 && number_after(5, 1, UPPER - 1) == 6 && number_after(UPPER - 1, 1, UPPER - 1) == 1
+        assert number_after(0, UPPER, 0xffff_ffff) == UPPER && number_after(UPPER, UPPER, 0xffff_ffff) == UPPER + 1 && number_after(0xffff_ffff, UPPER, 0xffff_ffff) == UPPER
+        let h = empty_helper()?
+        let (a, b) = (h.begin(), h.connect(1))
+        assert h.lives[0].held.id == 1
+        h.last = 0xffff_fffe
+        for id in [0xffff_ffffu32, 2, 3] {
+            h.links[0].steady = -1
+            h.begin_life(0, [], 5)
+            assert h.lives[h.lives.len() - 1].held.id == id
+            // As if it had a session.
+            h.lives[h.lives.len() - 1].steady = 1000
+        }
+        server.os.close_all([a, b])
+    }
+}

@@ -128,7 +128,7 @@ priv fn Listener.accept(mut l: Listener, socket: i32) -> bool needs { server.os.
     if fd < 0 { return fd.to_i64() == server.os.BLOCKED }
     defer server.os.Os.close(fd)
     let .Some(from) = server.os.place(fd, false) else { return true }
-    l.last = if l.last == 0xffff_ffff { 1 } else { l.last + 1 }
+    l.last = number_after(l.last, 1, UPPER - 1)
     if l.gate.enter(l.last, server.rules.source_of(from.address), server.os.Os.ms(), dice(100)) is .Some(why) {
         let reason = match why { .Penalty => "too many failures from there", .Source => "too many connections from there without a login", .Total => "too many connections without a login" }
         log("refused ${from.address.text()} port ${from.port}: $reason")
