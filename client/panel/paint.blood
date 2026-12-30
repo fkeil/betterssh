@@ -1,0 +1,146 @@
+/// How a row of the shell's terminal is written to the real one. Every row is placed by its number and every colour is set anew, so
+/// nothing depends on what the real terminal had before, and nothing reaches the columns beside it.
+namespace bssh.panel
+
+priv const CSI: str = "\x1b["
+
+/// The colour of the text (`base` 30) or of the ground (`base` 40), behind an SGR that is already begun.
+priv fn colour(mut out: std.bytes.Bytes, c: vt.Color, base: u64) {
+    match c {
+        .Default => {}
+        .Indexed(n) if n < 8 => out.push_bytes(";${base + n.to_u64()}"),
+        .Indexed(n) if n < 16 => out.push_bytes(";${base + 60 + n.to_u64() - 8}"),
+        .Indexed(n) => out.push_bytes(";${base + 8};5;$n"),
+        .Rgb { r, g, b } => out.push_bytes(";${base + 8};2;$r;$g;$b"),
+    }
+}
+
+/// Sets the pen to `st`, from nothing. `turned`: the cell is selected, and shows that by trading text and ground.
+priv fn pen(mut out: std.bytes.Bytes, st: vt.Style, turned: bool) {
+    out.push_bytes("${CSI}0")
+    if st.has_attr(vt.ATTR_BOLD) { out.push_bytes(";1") }
+    if st.has_attr(vt.ATTR_DIM) { out.push_bytes(";2") }
+    if st.has_attr(vt.ATTR_ITALIC) { out.push_bytes(";3") }
+    match st.underline() {
+        .None => {}
+        .Single => out.push_bytes(";4"),
+        .Double => out.push_bytes(";21"),
+        .Curly => out.push_bytes(";4:3"),
+        .Dotted => out.push_bytes(";4:4"),
+        .Dashed => out.push_bytes(";4:5"),
+    }
+    if st.has_attr(vt.ATTR_BLINK) { out.push_bytes(";5") }
+    if st.has_attr(vt.ATTR_REVERSE) != turned { out.push_bytes(";7") }
+    if st.has_attr(vt.ATTR_HIDDEN) { out.push_bytes(";8") }
+    if st.has_attr(vt.ATTR_STRIKE) { out.push_bytes(";9") }
+    if st.has_attr(vt.ATTR_OVERLINE) { out.push_bytes(";53") }
+    colour(mut out, st.fg(), 30)
+    colour(mut out, st.bg(), 40)
+    // With colons: a terminal that does not know the colour of a line takes it for one unknown number, and not for three known ones.
+    match st.underline_color() {
+        .Default => {}
+        .Indexed(n) => out.push_bytes(";58:5:$n"),
+        .Rgb { r, g, b } => out.push_bytes(";58:2::$r:$g:$b"),
+    }
+    out.push_byte('m')
+}
+
+/// The first and the last column of row `row` (as the terminal counts its rows now) that are selected, if any.
+@derive(Copy)
+pub struct Chosen { pub from: vt.AbsPoint, pub to: vt.AbsPoint }
+
+priv fn Chosen.has(c: Chosen, row: u64, col: u64) -> bool {
+    if row < c.from.abs_row || row > c.to.abs_row { return false }
+    (row > c.from.abs_row || col >= c.from.col) && (row < c.to.abs_row || col <= c.to.col)
+}
+
+/// Writes the row `row` of what `t` shows to line `line` of the real terminal (both from 0), in the columns from the first on. `abs`:
+/// which row of all that `t` has this is, for `chosen`.
+pub fn paint_row(t: vt.Terminal, row: u64, line: u64, abs: u64, chosen: Option<Chosen>, mut out: std.bytes.Bytes) {
+    let cols = t.cols()
+    // Behind the last cell that shows something, one erasure does for all.
+    let end = cols
+    while end > 0 {
+        let c = t.cell(row, end - 1)
+        if c.raw() != 0 || (chosen is .Some(x) && x.has(abs, end - 1)) { break }
+        end -= 1
+    }
+    out.push_bytes("$CSI${line + 1};1H")
+    let plain = vt.Style.default()
+    let now = plain
+    let turned = false
+    let first = true
+    // After a sign that is no ASCII the real terminal may stand somewhere else than this one: it has its own table of widths.
+    let adrift = false
+    let col: u64 = 0
+    while col < end {
+        let c = t.cell(row, col)
+        if c.width() is .WideTail { col += 1; continue }
+        let st = if c.raw() == 0 { plain } else { t.style_at(row, col) }
+        let on = chosen is .Some(x) && x.has(abs, col)
+        if first || st != now || on != turned { pen(mut out, st, on); now = st; turned = on; first = false }
+        if adrift { out.push_bytes("$CSI${line + 1};${col + 1}H"); adrift = false }
+        match c.content() {
+            .Scalar(cp) if cp >= 0x20 && cp < 0x7f => out.push_byte(cp.to_u8()),
+            // What the server sent is on the screen as signs only: nothing here can be a command to the real terminal.
+            .Scalar(cp) if cp >= 0xa0 => { let _ = out.push_scalar(cp); adrift = true }
+            .Grapheme(_) => { push_signs(mut out, t.grapheme_at(row, col)); adrift = true }
+            _ => out.push_byte(' '),
+        }
+        col += 1
+    }
+    if end < cols {
+        if first || now != plain || turned { out.push_bytes("${CSI}0m") }
+        if adrift { out.push_bytes("$CSI${line + 1};${end + 1}H") }
+        out.push_bytes("$CSI${cols - end}X")
+    }
+}
+
+/// Writes the row `row` of what `t` shows where the real terminal's cursor stands, as text that the real terminal breaks into rows itself: for
+/// its own history, where a long line is one line again in a wider window.
+fn stream_row(t: vt.Terminal, row: u64, then: Then, mut out: std.bytes.Bytes) {
+    let joined = then == .GoesOn
+    let cols = t.cols()
+    let last = cols
+    // A wide sign that did not fit left its place empty, and the real terminal does the same by itself.
+    if joined && last > 0 && t.cell(row, last - 1).width() is .WideHead { last -= 1 }
+    while !joined && last > 0 && t.cell(row, last - 1).raw() == 0 { last -= 1 }
+    let plain = vt.Style.default()
+    let now = plain
+    let col: u64 = 0
+    while col < last {
+        let c = t.cell(row, col)
+        if c.width() is .WideTail { col += 1; continue }
+        let st = if c.raw() == 0 { plain } else { t.style_at(row, col) }
+        if st != now { pen(mut out, st, false); now = st }
+        match c.content() {
+            .Scalar(cp) if cp >= 0x20 && cp < 0x7f => out.push_byte(cp.to_u8()),
+            .Scalar(cp) if cp >= 0xa0 => { let _ = out.push_scalar(cp) }
+            .Grapheme(_) => push_signs(mut out, t.grapheme_at(row, col)),
+            _ => out.push_byte(' '),
+        }
+        col += 1
+    }
+    if now != plain { out.push_bytes("${CSI}0m") }
+    if then == .NewLine { out.push_bytes("\r\n") }
+}
+
+/// What follows a row: the rest of its line in the next row, a new line, or nothing more.
+@derive(Copy, Eq)
+enum Then { GoesOn, NewLine, Nothing }
+
+/// The pen as it is to be for what the program writes next.
+fn set_pen(mut out: std.bytes.Bytes, st: vt.Style) { pen(mut out, st, false) }
+
+/// The text without anything that a terminal obeys.
+priv fn push_signs(mut out: std.bytes.Bytes, text: str) {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        // C0, DEL, and C1 as UTF-8 has it.
+        if b[i] < 0x20 || b[i] == 0x7f { i += 1; continue }
+        if b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0 { i += 2; continue }
+        out.push_byte(b[i])
+        i += 1
+    }
+}

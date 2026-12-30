@@ -1,0 +1,8 @@
+/// The session beside a panel of bssh's own (docs/cli.md section 15): a terminal of the shell's width that reads what the server writes,
+/// and the picture of it for the real one. Nothing here does I/O.
+Package {
+    name: "bssh.panel"
+    caps: []
+    test_caps: [.Clock, .Stdio]
+    deps: [Dep { name: "vt", source: .Blood }]
+}

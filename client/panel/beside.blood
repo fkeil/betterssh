@@ -1,0 +1,453 @@
+/// The shell beside a panel (docs/cli.md section 15). While the panel is open the shell does not have the whole window, so what the server
+/// writes cannot go to the real terminal as it is: a terminal of the shell's size reads it here, and the real one gets the picture of that,
+/// row by row, in its left columns. The picture stands on the real terminal's other screen. Its usual screen is not touched meanwhile, and
+/// gets everything that came in between when the panel closes: the lines that scrolled away as lines of its own history, and the screen.
+///
+/// What the server writes is read by [[Scanner]] and by Blood's `vt`. Nothing of it reaches the real terminal but signs in cells, colours,
+/// and the questions and orders that [[Scanner]] knows by their kind.
+namespace bssh.panel
+
+/// The columns of the panel, with one free column between it and the shell.
+pub const PANEL: u64 = 30
+/// A window with less has no room for a shell worth the name beside it.
+priv const SMALLEST: (u64, u64) = (90, 8)
+pub fn fits(cols: u64, rows: u64) -> bool { cols >= SMALLEST.0 && rows >= SMALLEST.1 }
+
+/// So much of what scrolled away is kept, for scrolling back and for the real terminal's history afterwards.
+priv const HISTORY: u64 = 8 * 1024 * 1024
+/// The wheel moves so many rows.
+priv const WHEEL: i64 = 3
+/// Two presses within so many ms are a double click.
+priv const DOUBLE: u64 = 400
+
+/// What the program has asked of the keyboard, as the real terminal has it now.
+@derive(Copy, Eq)
+priv struct Keys { paste: bool, arrows: bool, keypad: bool, focus: bool, win32: bool, others: u8, kitty: u8, any: bool }
+
+priv fn keys_of(t: vt.Terminal) -> Keys {
+    let m = t.modes
+    Keys {
+        paste: m.bracketed_paste, arrows: m.app_cursor, keypad: m.app_keypad, focus: m.focus_events, win32: m.win32_input,
+        others: match m.modify_other_keys { .Off => 0, .Other => 1, .All => 2 }, kitty: t.kitty_flags().bits(), any: m.mouse_tracking is .Any,
+    }
+}
+
+/// What a move of the mouse asks of the session.
+pub enum Did {
+    Nothing,
+    /// This text was selected, and is to be copied.
+    Copy(str),
+    /// The right button: what the clipboard has is to be typed.
+    Paste,
+}
+
+pub struct Beside {
+    pub t: vt.Terminal
+    priv scan: Scanner
+    /// The window, and how many of its columns are the shell's.
+    pub cols: u64
+    pub rows: u64
+    pub shell: u64
+    /// What is to go to the real terminal, and to the server as if it were typed.
+    pub out: std.bytes.Bytes
+    pub back: std.bytes.Bytes
+    priv work: std.bytes.Bytes
+    /// The first row that the real terminal's history does not have, as [[Beside.base_row]] counts.
+    priv base: u64
+    /// The lines of the panel as they stand there.
+    priv shown: Vec<str> = []
+    /// Everything is to be painted, whatever stands there.
+    priv all: bool = true
+    /// The first row is somebody else's for now, and has changed meanwhile.
+    priv top_owed: bool = false
+    priv keys: Keys
+    /// The cursor's shape as the real terminal has it, and whether it shows the cursor.
+    priv shape: u64
+    priv seen: bool = true
+    /// Where the real terminal's cursor was put last.
+    priv at_row: u64 = 0
+    priv at_col: u64 = 0
+    priv events: Vec<vt.Event> = []
+    /// The newest title that a program gave the window, until somebody takes it.
+    pub title: Option<str> = .None
+    /// What is selected, in rows as the terminal counts them now, and how many rows it had thrown away then.
+    priv chosen: Option<Chosen> = .None
+    priv thrown: u64 = 0
+    /// Where the button went down, when, and how many times in a row.
+    priv anchor: Option<vt.AbsPoint> = .None
+    priv pressed: u64 = 0
+    priv presses: u64 = 0
+}
+
+priv fn point(row: u64, col: u64) -> vt.AbsPoint { vt.AbsPoint { abs_row: row, col } }
+
+/// Takes the real terminal for the picture. `past`: what the server wrote before, as far as it is known, so the picture begins with what
+/// the window shows. `elsewhere`: the real terminal is on its other screen for a program.
+///
+/// The line with the cursor becomes the first one, in the real terminal and here: what stood above it is history from now on, the real
+/// terminal's own, where it stays.
+pub fn Beside.open(cols: u64, rows: u64, past: [u8], elsewhere: bool) -> Beside {
+    let t = vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows, cols }, scrollback: .Bytes(HISTORY) })
+    t.feed(past)
+    if t.is_alt_screen() != elsewhere { t.feed(if elsewhere { "\x1b[?1049h" } else { "\x1b[?1049l" }) }
+    let keys = keys_of(t)
+    let b = Beside {
+        t: move t, scan: Scanner.new(), cols, rows, shell: cols - PANEL, out: std.bytes.Bytes.new(), back: std.bytes.Bytes.new(), work: std.bytes.Bytes.new(),
+        base: 0, keys, shape: 0,
+    }
+    b.t.drain_events(mut b.events)
+    b.events.clear()
+    b.shape = b.shape_now()
+    if elsewhere { b.out.push_bytes("\x1b[?1049l") }
+    b.out.push_bytes("\x1b[0m\x1b[4l\x1b[20l\x1b(B\x0f\x1b[?7h\x1b[?69l")
+    let own = b.t.primary
+    // A program that has divided the usual screen keeps what it shows: all of it becomes history, and is there twice in the end.
+    let divided = b.t.modes.origin || own.scroll_top != 0 || own.scroll_bottom + 1 != rows
+    if divided {
+        b.out.push_bytes("\x1b[?6l\x1b[r\x1b[$rows;1H")
+        for _ in 0..rows { b.out.push_byte('\n') }
+    } else {
+        // Without a number: bssh's own lines above the session are not counted here, and go up with the rest.
+        b.out.push_bytes("\x1b7\x1b[r\x1b8")
+        for _ in 1..rows { b.out.push_byte('\n') }
+        b.lift()
+    }
+    b.out.push_bytes("\x1b[H\x1b[?1049h\x1b[?1002h\x1b[?1006h${if b.keys.any { "\x1b[?1003h" } else { "" }}")
+    b.base = b.t.primary.scrollback_len().wrapping_add(b.t.primary.evicted_rows)
+    b.thrown = b.t.primary.evicted_rows
+    b.fit(rows, b.shell)
+    b
+}
+
+/// The line with the cursor of the usual screen becomes its first one.
+priv fn Beside.lift(mut b: Beside) {
+    let other = b.t.is_alt_screen()
+    let at = b.t.primary.cursor
+    if at.row == 0 { return }
+    if other { b.t.modes.screen = .Primary }
+    b.t.feed("\x1b[${b.rows};1H")
+    for _ in 0..at.row { b.t.feed("\n") }
+    b.t.primary.cursor.row = 0
+    b.t.primary.cursor.col = at.col
+    b.t.primary.cursor.pending_wrap = at.pending_wrap
+    b.t.primary.invalidate_row_cache()
+    if other { b.t.modes.screen = .Alternate }
+}
+
+/// Which row the real terminal's history ends before, as the terminal counts its rows now.
+priv fn Beside.base_row(b: Beside) -> u64 { b.base.wrapping_sub(b.t.primary.evicted_rows) }
+
+/// Another size for the shell's terminal. Lines are broken anew, and the place where the real terminal's history ends goes with its line.
+priv fn Beside.fit(mut b: Beside, rows: u64, cols: u64) {
+    let had = b.t.primary.evicted_rows
+    let from = b.base.wrapping_sub(had)
+    // More than was kept has scrolled away since: the history starts with what is left.
+    let row = if from > (1 << 62) { 0 } else { from }
+    b.chosen = .None
+    b.anchor = .None
+    b.t.primary.selection = .Some(vt.Selection { anchor: point(row, 0), focus: point(row, 0), kind: .Char })
+    b.t.resize(rows, cols)
+    let now = match b.t.primary.selection { .Some(s) => s.anchor.abs_row, .None => b.t.primary.scrollback_len() }
+    b.t.primary.selection = .None
+    b.base = now.wrapping_add(b.t.primary.evicted_rows)
+    b.thrown = b.t.primary.evicted_rows
+    b.all = true
+}
+
+/// The window has another size.
+pub fn Beside.resize(mut b: Beside, cols: u64, rows: u64) {
+    b.cols = cols
+    b.rows = rows
+    b.shell = cols - PANEL
+    b.fit(rows, b.shell)
+    b.shown.clear()
+    // A terminal may have forgotten them with its old size.
+    b.out.push_bytes("\x1b[?1002h\x1b[?1006h${if b.keys.any { "\x1b[?1003h" } else { "" }}")
+}
+
+/// Everything is painted again with the next picture: something else was on the screen.
+pub fn Beside.damage(mut b: Beside) {
+    b.all = true
+    b.shown.clear()
+    b.seen = true
+}
+/// bssh has the mouse while the picture stands, and gives it up for a question of its own.
+pub fn Beside.mouse_on(mut b: Beside, on: bool) {
+    let h = if on { "h" } else { "l" }
+    b.out.push_bytes("\x1b[?1002$h\x1b[?1006$h${if b.keys.any || !on { "\x1b[?1003$h" } else { "" }}")
+}
+
+/// What the server wrote.
+pub fn Beside.take(mut b: Beside, data: [u8]) {
+    b.scan.read(data)
+    for i in 0..b.scan.pieces.len() {
+        let p = b.scan.pieces[i]
+        let own = p.kind == .Own
+        if p.kind is .Asked | .Both { b.out.push_bytes(b.scan.bytes(p)) }
+        if p.kind != .Asked { b.t.feed(b.scan.bytes(p)) }
+        b.t.drain_events(mut b.events)
+        for e in b.events {
+            match e {
+                .Bell => b.out.push_byte(0x07),
+                .Title(name) => { b.title = .Some(name.clone()) }
+                // An answer that a terminal of this size owes. All the others are the real terminal's to give, or nobody's.
+                .Reply(r) if own => b.back.push_bytes(r.view_of()),
+                _ => {}
+            }
+        }
+        b.events.clear()
+    }
+    b.scan.done()
+    b.settle()
+}
+/// Text of bssh's own, which stands in the shell like what the server writes.
+pub fn Beside.say(mut b: Beside, text: [u8]) {
+    b.t.feed(text)
+    b.t.drain_events(mut b.events)
+    b.events.clear()
+    b.settle()
+}
+/// After the terminal has read something: what was selected may have moved, or may not be there any more.
+priv fn Beside.settle(mut b: Beside) {
+    let thrown = b.t.primary.evicted_rows
+    let gone = thrown.wrapping_sub(b.thrown)
+    b.thrown = thrown
+    let .Some(c) = b.chosen else { return }
+    if b.t.is_alt_screen() { return b.unchoose() }
+    if c.from.abs_row < gone { return b.unchoose() }
+    let moved = Chosen { from: point(c.from.abs_row - gone, c.from.col), to: point(c.to.abs_row - gone, c.to.col) }
+    b.chosen = .Some(moved)
+    if b.anchor is .Some(a) { b.anchor = if a.abs_row < gone { .None } else { .Some(point(a.abs_row - gone, a.col)) } }
+    // What is written over is not what was selected.
+    for row in 0..b.rows {
+        let abs = b.abs_of(row)
+        if abs >= moved.from.abs_row && abs <= moved.to.abs_row && b.t.is_dirty(row) { return b.unchoose() }
+    }
+}
+priv fn Beside.unchoose(mut b: Beside) {
+    if b.chosen is .Some(_) { b.all = true }
+    b.chosen = .None
+    b.anchor = .None
+}
+/// Which of all rows the row `row` of the picture is.
+priv fn Beside.abs_of(b: Beside, row: u64) -> u64 { if b.t.is_alt_screen() { row } else { b.t.primary.viewport_abs_row(row) } }
+
+/// How many rows the picture is above the newest one.
+pub fn Beside.scrolled(b: Beside) -> u64 { b.t.viewport_offset() }
+/// Moves the picture into what scrolled away (`by` above zero) and back.
+pub fn Beside.scroll(mut b: Beside, by: i64) { b.t.scroll(.Delta(by)) }
+pub fn Beside.scroll_page(mut b: Beside, up: bool) { b.t.scroll(.Delta(if up { b.rows.to_i64() - 1 } else { 1 - b.rows.to_i64() })) }
+pub fn Beside.scroll_end(mut b: Beside, top: bool) { b.t.scroll(if top { .Top } else { .Bottom }) }
+/// There is something above the picture to scroll to.
+pub fn Beside.has_past(b: Beside) -> bool { !b.t.is_alt_screen() && b.t.scrollback_len() > 0 }
+
+priv fn Beside.shape_now(b: Beside) -> u64 {
+    let c = b.t.cursor()
+    match c.shape { .Block => if c.blink { 1 } else { 0 }, .Underline => if c.blink { 3 } else { 4 }, .Bar => if c.blink { 5 } else { 6 } }
+}
+
+/// Adds to `out` what makes the real terminal show the shell as it is now and the lines of `panel` beside it. Nothing if nothing changed.
+/// `top_taken`: the first row has a line of bssh's own for now.
+pub fn Beside.frame(mut b: Beside, panel: [str], top_taken: bool) {
+    b.work.clear()
+    let chosen = b.chosen
+    for row in 0..b.rows {
+        if !b.all && !b.t.is_dirty(row) && !(row == 0 && b.top_owed) { continue }
+        if row == 0 && top_taken { b.top_owed = true; continue }
+        if row == 0 { b.top_owed = false }
+        paint_row(b.t, row, row, b.abs_of(row), chosen, mut b.work)
+    }
+    b.t.clear_dirty()
+    if b.shown.len() != b.rows { b.shown = ["\x00" for _ in 0..b.rows] }
+    for i in 0..b.rows {
+        let line: str = if i < panel.len() { panel[i] } else { "" }
+        if b.shown[i] == line { continue }
+        b.work.push_bytes("\x1b[${i + 1};${b.shell + 1}H\x1b[0m $line\x1b[0m\x1b[K")
+        b.shown[i] = line.clone()
+    }
+    b.all = false
+    let keys = keys_of(b.t)
+    let c = b.t.cursor()
+    let shape = b.shape_now()
+    let seen = c.visible && b.scrolled() == 0
+    let painted = b.work.len() > 0
+    // In one piece where the terminal can do that, and without a cursor that runs over the screen meanwhile.
+    if painted {
+        b.out.push_bytes("\x1b[?2026h")
+        if b.seen { b.out.push_bytes("\x1b[?25l"); b.seen = false }
+        b.out.push_bytes(b.work.view_of())
+        b.out.push_bytes("\x1b[0m")
+    }
+    b.mirror(keys)
+    if shape != b.shape { b.out.push_bytes("\x1b[$shape q"); b.shape = shape }
+    if seen && (painted || !b.seen || b.at_row != c.row || b.at_col != c.col) {
+        b.out.push_bytes("\x1b[${c.row + 1};${c.col + 1}H")
+        b.at_row = c.row
+        b.at_col = c.col
+        if !b.seen { b.out.push_bytes("\x1b[?25h"); b.seen = true }
+    } else if !seen && b.seen { b.out.push_bytes("\x1b[?25l"); b.seen = false }
+    if painted { b.out.push_bytes("\x1b[?2026l") }
+    b.work.clear()
+}
+
+/// What the program asks of the keyboard goes to the real one, which is where the keys come from.
+priv fn Beside.mirror(mut b: Beside, k: Keys) {
+    let had = b.keys
+    if k == had { return }
+    b.keys = k
+    if k.paste != had.paste { b.out.push_bytes(if k.paste { "\x1b[?2004h" } else { "\x1b[?2004l" }) }
+    if k.arrows != had.arrows { b.out.push_bytes(if k.arrows { "\x1b[?1h" } else { "\x1b[?1l" }) }
+    if k.keypad != had.keypad { b.out.push_bytes(if k.keypad { "\x1b=" } else { "\x1b>" }) }
+    if k.focus != had.focus { b.out.push_bytes(if k.focus { "\x1b[?1004h" } else { "\x1b[?1004l" }) }
+    if k.win32 != had.win32 { b.out.push_bytes(if k.win32 { "\x1b[?9001h" } else { "\x1b[?9001l" }) }
+    if k.others != had.others { b.out.push_bytes("\x1b[>4;${k.others}m") }
+    if k.kitty != had.kitty { b.out.push_bytes("\x1b[=${k.kitty};1u") }
+    if k.any != had.any { b.out.push_bytes(if k.any { "\x1b[?1003h" } else { "\x1b[?1003l" }) }
+}
+
+/// The real terminal is the program's again: its usual screen gets what came since [[Beside.open]], and the state that the program left.
+/// What it needs is added to `out`.
+pub fn Beside.close(mut b: Beside) {
+    b.out.push_bytes("\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25l\x1b[?1049l\r\x1b[J")
+    b.t.scroll(.Bottom)
+    b.fit(b.rows, b.cols)
+    let other = b.t.is_alt_screen()
+    if other { b.t.modes.screen = .Primary }
+    let length = b.t.primary.scrollback_len()
+    let from = b.base_row()
+    // Rows of before that the terminal here has pulled back onto its screen are in the real one's history, and stay there.
+    let above = from.saturating_sub(length)
+    let last = length + b.rows
+    let at = std.num.min(from, last)
+    while at < last {
+        b.t.primary.scroll_offset = length.saturating_sub(at)
+        let top = length - b.t.primary.scroll_offset
+        let row = at - top
+        stream_row(b.t, row, if b.t.row_wrapped(row) { .GoesOn } else if at + 1 == last { .Nothing } else { .NewLine }, mut b.out)
+        at += 1
+    }
+    b.t.primary.scroll_offset = 0
+    // Once more row by row: the real terminal may break a line at another place than this one, and then the screen is right all the same.
+    for row in above..b.rows { paint_row(b.t, row, row - above, 0, .None, mut b.out) }
+    let own = b.t.primary.cursor
+    if other {
+        b.out.push_bytes("\x1b[${own.row.saturating_sub(above) + 1};${own.col + 1}H\x1b[?1049h")
+        b.t.modes.screen = .Alternate
+        for row in 0..b.rows { paint_row(b.t, row, row, 0, .None, mut b.out) }
+    }
+    b.hand_over(if other { 0 } else { above })
+}
+
+/// What the program has set in its terminal, for the real one. `above`: so many rows higher than here everything stands there.
+priv fn Beside.hand_over(mut b: Beside, above: u64) {
+    let m = b.t.modes
+    let other = b.t.is_alt_screen()
+    let (top, bottom, left, right) = if other { (b.t.alt.scroll_top, b.t.alt.scroll_bottom, b.t.alt.scroll_left, b.t.alt.scroll_right) }
+        else { (b.t.primary.scroll_top, b.t.primary.scroll_bottom, b.t.primary.scroll_left, b.t.primary.scroll_right) }
+    let (g0, g1, slot, saved, style) = if other { (b.t.alt.g0, b.t.alt.g1, b.t.alt.active_charset, b.t.alt.saved, b.t.alt.style) }
+        else { (b.t.primary.g0, b.t.primary.g1, b.t.primary.active_charset, b.t.primary.saved, b.t.primary.style) }
+    if top != 0 || bottom + 1 != b.rows { b.out.push_bytes("\x1b[${top + 1};${bottom + 1}r") }
+    if m.left_right_margin { b.out.push_bytes("\x1b[?69h\x1b[${left + 1};${right + 1}s") }
+    if !m.autowrap { b.out.push_bytes("\x1b[?7l") }
+    if m.insert_mode { b.out.push_bytes("\x1b[4h") }
+    if m.newline_mode { b.out.push_bytes("\x1b[20h") }
+    if g0 is .DecSpecial { b.out.push_bytes("\x1b(0") }
+    if g1 is .DecSpecial { b.out.push_bytes("\x1b)0") }
+    if slot is .G1 { b.out.push_byte(0x0e) }
+    if saved is .Some(s) {
+        b.out.push_bytes("\x1b[${s.row.saturating_sub(above) + 1};${s.col + 1}H")
+        set_pen(mut b.out, s.style)
+        b.out.push_bytes("\x1b7")
+    }
+    if m.origin { b.out.push_bytes("\x1b[?6h") }
+    set_pen(mut b.out, style)
+    let c = b.t.cursor()
+    let row = if m.origin { c.row.saturating_sub(top) } else { c.row.saturating_sub(above) }
+    b.out.push_bytes("\x1b[${row + 1};${c.col + 1}H")
+    if b.shape_now() != b.shape { b.out.push_bytes("\x1b[${b.shape_now()} q") }
+    if c.visible { b.out.push_bytes("\x1b[?25h") }
+    let tracking: u64 = match m.mouse_tracking { .None => 0, .X10 => 9, .Normal => 1000, .Button => 1002, .Any => 1003 }
+    if tracking > 0 { b.out.push_bytes("\x1b[?${tracking}h") }
+    let encoding: u64 = match m.mouse_encoding { .X10 => 0, .Utf8 => 1005, .Sgr => 1006, .Urxvt => 1015, .SgrPixel => 1016 }
+    if encoding > 0 { b.out.push_bytes("\x1b[?${encoding}h") }
+}
+
+/// The mouse did something at column `x` and row `y`, both from 1, as the real terminal reports it in the way of `CSI < code ; x ; y M`.
+/// `down`: the report ends with `M`. `time` in ms.
+pub fn Beside.mouse(mut b: Beside, code: u64, x: u64, y: u64, down: bool, time: u64) -> Did {
+    let (col, row) = (x.saturating_sub(1), std.num.min(y.saturating_sub(1), b.rows - 1))
+    let inside = col < b.shell
+    let wheel = code & 64 != 0
+    let moved = code & 32 != 0
+    let button: vt.MouseButton = if wheel { if code & 1 == 0 { .WheelUp } else { .WheelDown } } else { match code & 3 { 0 => .Left, 1 => .Middle, 2 => .Right, _ => .None } }
+    // A program that asked for the mouse gets it, in the shell's part, where the columns are its own.
+    if !(b.t.modes.mouse_tracking is .None) && b.scrolled() == 0 {
+        if !inside { return .Nothing }
+        let mods = vt.KeyMods { shift: code & 4 != 0, alt: code & 8 != 0, ctrl: code & 16 != 0 }
+        let action: vt.MouseAction = if moved { .Move } else if down { .Press } else { .Release }
+        b.back.push_bytes(b.t.encode_mouse(vt.MouseEvent { button, action, mods, col, row }).view_of())
+        return .Nothing
+    }
+    if wheel {
+        if !inside || !down { return .Nothing }
+        // On its other screen a program has no history, and gets the arrow keys as from a terminal.
+        if b.t.is_alt_screen() { b.back.push_bytes(b.t.encode_mouse(vt.MouseEvent { button, action: .Press, col, row }).view_of()) }
+            else { b.t.scroll(.Delta(if button is .WheelUp { WHEEL } else { 0 - WHEEL })) }
+        return .Nothing
+    }
+    if button is .Right { return if down && !moved && inside { .Paste } else { .Nothing } }
+    if !(button is .Left) { return .Nothing }
+    let here = point(b.abs_of(row), std.num.min(col, b.shell - 1))
+    if down && !moved {
+        let again = time < b.pressed + DOUBLE && b.anchor == .Some(here)
+        b.unchoose()
+        if !inside { return .Nothing }
+        b.presses = if again { b.presses + 1 } else { 1 }
+        b.pressed = time
+        b.anchor = .Some(here)
+        match b.presses {
+            1 => {}
+            2 => { let (from, to) = b.word(row, here.col); b.choose(point(here.abs_row, from), point(here.abs_row, to)) }
+            _ => b.choose(point(here.abs_row, 0), point(here.abs_row, b.shell - 1)),
+        }
+        return .Nothing
+    }
+    let .Some(a) = b.anchor else { return .Nothing }
+    if moved {
+        if b.presses > 1 { return .Nothing }
+        // At the edge the picture moves on, so that more than a screen can be selected.
+        if row == 0 { b.t.scroll(.Delta(1)) } else if row + 1 == b.rows { b.t.scroll(.Delta(-1)) }
+        let to = point(b.abs_of(row), here.col)
+        if to.abs_row < a.abs_row || (to.abs_row == a.abs_row && to.col < a.col) { b.choose(to, a) } else { b.choose(a, to) }
+        return .Nothing
+    }
+    // The button came up.
+    let .Some(c) = b.chosen else { return .Nothing }
+    let other = b.t.is_alt_screen()
+    b.t.set_selection(vt.Selection { anchor: c.from, focus: c.to, kind: .Char })
+    let text = b.t.selected_text()
+    b.t.clear_selection()
+    if !other && text.len() == 0 { return .Nothing }
+    .Copy(text)
+}
+priv fn Beside.choose(mut b: Beside, from: vt.AbsPoint, to: vt.AbsPoint) {
+    b.chosen = .Some(Chosen { from, to })
+    b.all = true
+}
+/// The word at column `col` of the picture's row `row`: the first and the last column of what stands there without a space.
+priv fn Beside.word(b: Beside, row: u64, col: u64) -> (u64, u64) {
+    let (from, to) = (col, col)
+    if b.blank(row, col) { return (col, col) }
+    while from > 0 && !b.blank(row, from - 1) { from -= 1 }
+    while to + 1 < b.shell && !b.blank(row, to + 1) { to += 1 }
+    (from, to)
+}
+priv fn Beside.blank(b: Beside, row: u64, col: u64) -> bool {
+    let c = b.t.cell(row, col)
+    if c.width() is .WideTail { return false }
+    match c.content() { .Scalar(cp) => cp <= 0x20, .Grapheme(_) => false, _ => true }
+}
+/// Something is selected.
+pub fn Beside.has_chosen(b: Beside) -> bool { b.chosen is .Some(_) }
+/// A key was pressed: what is selected is not shown as that any more.
+pub fn Beside.forget_chosen(mut b: Beside) { b.unchoose() }

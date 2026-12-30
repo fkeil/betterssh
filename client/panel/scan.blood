@@ -1,0 +1,169 @@
+/// Which parts of what the server writes are questions to the terminal, or meant for the real one whatever stands between. With the panel
+/// open the shell has a terminal of bssh's (the emulator) that is narrower than the real one. A question gets the answer that it would
+/// have got without bssh: it goes to the real terminal, which answers through the keyboard as always. Only where the answer depends on
+/// the size or on what the emulator keeps, the emulator gives it.
+///
+/// Only what is whole and plain counts: an introducer, parameters, a final byte. Everything else is text for the emulator, which
+/// answers nothing then. What goes to the real terminal is such a sequence of a known kind, as the server wrote it.
+namespace bssh.panel
+
+@derive(Copy, Eq, Show)
+pub enum Part {
+    /// For the emulator only.
+    Plain,
+    /// For the real terminal only: a question.
+    Asked,
+    /// A question that the emulator answers.
+    Own,
+    /// For both: the colours of the terminal, the clipboard, a notification.
+    Both,
+}
+
+@derive(Copy)
+pub struct Piece { pub kind: Part, pub from: u64, pub to: u64 }
+
+pub struct Scanner {
+    /// What came, with a sequence in front that was not whole the last time.
+    priv b: std.bytes.Bytes
+    pub pieces: Vec<Piece>
+    /// From here on it is not whole yet.
+    priv kept: u64
+}
+
+/// A sequence that has not ended after so many bytes is the emulator's to deal with.
+priv const LONGEST_CSI: u64 = 64
+priv const LONGEST_STRING: u64 = 256 * 1024
+
+pub fn Scanner.new() -> Scanner { Scanner { b: std.bytes.Bytes.new(), pieces: [], kept: 0 } }
+pub fn Scanner.bytes(s: Scanner, p: Piece) -> [u8] from { s } { s.b.view_range(p.from, p.to) }
+/// How much waits for its end.
+pub fn Scanner.waiting(s: Scanner) -> u64 { s.b.len() }
+
+/// Takes `data` and fills `pieces`. [[Scanner.done]] ends the turn.
+pub fn Scanner.read(mut s: Scanner, data: [u8]) {
+    s.b.push_bytes(data)
+    s.pieces.clear()
+    let n = s.b.len()
+    let b: [u8] = s.b.view_of()
+    let (plain, i): (u64, u64) = (0, 0)
+    let end = n
+    while i < n {
+        let e = std.bytes.find_byte(b, i, n, 0x1b)
+        if e == n { break }
+        if e + 1 >= n { end = e; break }
+        let (kind, to) = sequence(b, e, n)
+        // Not whole: it waits, unless it is too long to be one.
+        if to == 0 { end = e; break }
+        if kind != .Plain {
+            if e > plain { s.pieces.push(Piece { kind: .Plain, from: plain, to: e }) }
+            s.pieces.push(Piece { kind, from: e, to })
+            plain = to
+        }
+        i = to
+    }
+    if end > plain { s.pieces.push(Piece { kind: .Plain, from: plain, to: end }) }
+    s.kept = end
+}
+/// The pieces are dealt with. What was not whole stays for the next time.
+pub fn Scanner.done(mut s: Scanner) {
+    s.pieces.clear()
+    if s.kept >= s.b.len() { s.b.clear() } else { s.b.consume(s.kept) }
+    s.kept = 0
+}
+
+/// What the sequence at `e` is, and where it ends. An end of 0: it is not whole. Whatever is not a whole plain sequence is `.Plain`, and
+/// ends behind its first two bytes, so that the search goes on inside it.
+priv fn sequence(b: [u8], e: u64, n: u64) -> (Part, u64) {
+    let first = b[e + 1]
+    if first == '[' {
+        let j = e + 2
+        while j < n && b[j] >= 0x30 && b[j] <= 0x3f { j += 1 }
+        let k = j
+        while k < n && b[k] >= 0x20 && b[k] <= 0x2f { k += 1 }
+        if k >= n { return if n - e > LONGEST_CSI { (.Plain, e + 2) } else { (.Plain, 0) } }
+        if b[k] < 0x40 || b[k] > 0x7e { return (.Plain, e + 2) }
+        return (control(b[e + 2..j], b[j..k], b[k]), k + 1)
+    }
+    if first == ']' || first == 'P' {
+        let j = e + 2
+        while j < n {
+            let c = b[j]
+            if c == 0x07 && first == ']' { return (string(first, b[e + 2..j]), j + 1) }
+            if c == 0x1b {
+                if j + 1 >= n { break }
+                return if b[j + 1] == '\\' { (string(first, b[e + 2..j]), j + 2) } else { (.Plain, e + 2) }
+            }
+            // CAN and SUB end it without a meaning.
+            if c == 0x18 || c == 0x1a { return (.Plain, e + 2) }
+            j += 1
+        }
+        return if n - e > LONGEST_STRING { (.Plain, e + 2) } else { (.Plain, 0) }
+    }
+    // DECID is the oldest way to ask what the terminal is.
+    if first == 'Z' { return (.Asked, e + 2) }
+    (.Plain, e + 2)
+}
+
+/// The modes that the emulator keeps for the shell, where the real terminal has those of bssh's own picture.
+priv const KEPT: [u64; 18] = [6, 7, 9, 25, 47, 69, 1000, 1002, 1003, 1005, 1006, 1007, 1015, 1016, 1047, 1048, 1049, 2048]
+
+priv fn kept_here(m: u64) -> bool {
+    for x in KEPT { if x == m { return true } }
+    false
+}
+
+priv fn number(d: [u8]) -> Option<u64> {
+    if d.len() == 0 || d.len() > 6 { return .None }
+    let n: u64 = 0
+    for c in d { if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u64() }
+    .Some(n)
+}
+
+priv fn control(params: [u8], between: [u8], last: u8) -> Part {
+    let private = params.len() > 0 && params[0] == '?'
+    let rest = if private { params[1..] } else { params }
+    match last {
+        'c' if between.len() == 0 => .Asked,
+        'n' if between.len() == 0 => match number(rest) {
+            // Whether it works, and where the cursor is: that is the shell's cursor.
+            .Some(5) | .Some(6) => .Own,
+            .Some(_) => .Asked,
+            .None => .Plain,
+        },
+        't' if between.len() == 0 && !private => {
+            let to = std.bytes.find_byte(params, 0, params.len(), ';')
+            match number(params[0..to]) {
+                // The size in pixels and in signs: the shell's, not the window's.
+                .Some(14) | .Some(18) | .Some(19) => .Own,
+                .Some(11) | .Some(13) | .Some(15) | .Some(16) | .Some(20) | .Some(21) => .Asked,
+                _ => .Plain,
+            }
+        }
+        'p' if between.len() == 1 && between[0] == '$' => match number(rest) {
+            .Some(m) if private && kept_here(m) => .Own,
+            .Some(4) | .Some(20) if !private => .Own,
+            .Some(_) => .Asked,
+            .None => .Plain,
+        },
+        'u' if private && rest.len() == 0 && between.len() == 0 => .Asked,
+        'q' if between.len() == 0 && params.len() > 0 && params[0] == '>' => .Asked,
+        'x' if between.len() == 0 && !private => .Asked,
+        _ => .Plain,
+    }
+}
+
+/// The strings that are for the real terminal too, by their number: the colours, where the shell is, the clipboard, notifications.
+priv const SHARED: [u64; 13] = [4, 7, 9, 10, 11, 12, 52, 99, 104, 110, 111, 112, 777]
+
+priv fn string(first: u8, text: [u8]) -> Part {
+    // Only what a terminal shows as it is may go on as it is.
+    for c in text { if c < 0x20 || c > 0x7e { return .Plain } }
+    if first == 'P' {
+        // The names of what the terminal can do, and the state of a setting.
+        return if text.len() >= 2 && (text[0] == '+' || text[0] == '$') && text[1] == 'q' { .Asked } else { .Plain }
+    }
+    let to = std.bytes.find_byte(text, 0, text.len(), ';')
+    let .Some(which) = number(text[0..to]) else { return .Plain }
+    for x in SHARED { if x == which { return .Both } }
+    .Plain
+}
