@@ -105,10 +105,12 @@ int32_t bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, i
 }
 
 /* Waits until one descriptor can be read (1) or written (2). 1: it can, 0: not in time. Other than bssh_os_poll it hears of no
-   child, so it does not swallow the news of one either. */
+   child, so it does not swallow the news of one either. Not `poll`: after a stop, or while the machine sleeps, the kernel goes on
+   with that as another system call, for which bssh_os_confine ends the process. */
 int32_t bssh_os_wait_for(int32_t fd, int32_t what, int64_t ms) {
     struct pollfd p = {.fd = fd, .events = what == 1 ? POLLIN : POLLOUT};
-    return poll(&p, 1, ms > INT32_MAX ? INT32_MAX : (int)ms) > 0;
+    struct timespec t = {ms / 1000, ms % 1000 * 1000000};
+    return ppoll(&p, 1, ms < 0 ? NULL : &t, NULL) > 0;
 }
 
 int32_t bssh_os_listen(const uint8_t *address, size_t an, uint32_t port) {

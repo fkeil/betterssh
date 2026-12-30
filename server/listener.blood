@@ -33,18 +33,21 @@ priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, c
     }
 
     let first = share(text, [])
-    let .Some((signer, its)) = server.os.pair() else { return 1 }
-    let .Some((teller, told)) = server.os.pair() else { return 1 }
+    let .Some((signer, its)) = server.os.pair() else { return cannot_start("the signer") }
+    let .Some((teller, told)) = server.os.pair() else { return cannot_start("the signer") }
+    if first < 0 { return cannot_start("the signer") }
     let signer_pid = server.os.Os.spawn("=sign", [its, teller, first])
+    if signer_pid < 0 { return cannot_start("the signer") }
     server.os.close_all([its, teller, first])
-    let .Some(.HostKeys { blobs }) = wait_for(signer, server.os.Os.ms() + 10000) else { log("the signer does not start"); return 1 }
+    let .Some(.HostKeys { blobs }) = wait_for(signer, server.os.Os.ms() + 10000) else { log("the signer does not start: it ended ${ending(signer_pid)}"); return 1 }
     if blobs.len() == 0 { log("there is no host key; see HostKey in $path"); return 1 }
     let shared = share(text, blobs)
-    let .Some((helper, its)) = server.os.pair() else { return 1 }
-    let .Some((asks, reserve_side)) = server.os.pair() else { return 1 }
+    let .Some((helper, its)) = server.os.pair() else { return cannot_start("the helper") }
+    let .Some((asks, reserve_side)) = server.os.pair() else { return cannot_start("the helper") }
+    if shared < 0 { return cannot_start("the helper") }
     let helper_pid = server.os.Os.spawn("=help", [its, told, shared, asks])
+    if helper_pid < 0 { return cannot_start("the helper") }
     server.os.close_all([its, told, asks])
-    if shared < 0 || helper_pid < 0 { log("the helper does not start"); return 1 }
 
     let sockets: Vec<i32> = []
     for a in settings.listen {
@@ -54,12 +57,19 @@ priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, c
         sockets.push(fd)
     }
     if sockets.len() == 0 { return 1 }
-    let .Some(key) = random_key() else { return 1 }
+    let .Some(key) = random_key() else { log("there are no random numbers"); return 1 }
     let gate = server.rules.Gate.new(settings, key)
     let l = Listener { s: Shared { settings, host_keys: blobs.clone() }, shared, gate, signer, helper, signer_pid, helper_pid, nets: [], last: 0, reserve_side }
     if l.s.settings.native { l.start_reserve() }
     l.run(sockets)
 }
+priv fn cannot_start(who: str) -> i32 needs { server.os.Os, std.sys.Stdio } { log("cannot start $who: ${server.os.reason()}"); 1 }
+/// How a child ended whose channel is closed. One that is there all the same is not wanted any more.
+priv fn ending(pid: i32) -> str needs { server.os.Os } {
+    server.os.Os.kill(pid, KILL)
+    how_it_ended(server.os.Os.wait(pid))
+}
+priv fn how_it_ended(how: i32) -> str { if how > 256 { "by signal ${how - 256}" } else { "with status $how" } }
 priv fn read_config(path: str) -> Option<str> needs { server.os.Os, std.sys.Stdio } {
     let .Ok(b) = try server.os.read_file(path, 262144) else { log("$path cannot be read"); return .None }
     let .Ok(text) = try std.text.from_utf8_slice(b) else { log("$path is not UTF-8"); return .None }
@@ -100,20 +110,20 @@ priv fn Listener.run(mut l: Listener, sockets: Vec<i32>) -> i32 needs { server.o
         let next = now + 3600000
         if now < paused { next = paused }
         for n in l.nets { if n.until is .Some(t) { next = std.num.min(next, t) } }
-        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
+        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { log("the listener cannot wait: ${server.os.reason()}"); return 1 }
         l.end_late(server.os.Os.ms())
         let how: i32 = 0
         loop {
             let pid = server.os.Os.reap(-1, mut how)
             if pid <= 0 { break }
             // Without these two nobody can log in. Whoever watches over the server starts it again; sessions go on.
-            if pid == l.signer_pid || pid == l.helper_pid { log("the ${if pid == l.helper_pid { "helper" } else { "signer" }} has ended"); return 1 }
+            if pid == l.signer_pid || pid == l.helper_pid { log("the ${if pid == l.helper_pid { "helper" } else { "signer" }} has ended ${how_it_ended(how)}"); return 1 }
             if pid == l.reserve_pid { l.reserve_ended(how) } else { l.ended(pid, how) }
         }
         if ready[1] != 0 {
-            loop { match move hear(l.helper, mut none) { .Msg(.Ended { id, how }) => l.over(id, how), .Nothing => break, _ => { log("the helper has ended"); return 1 } } }
+            loop { match move hear(l.helper, mut none) { .Msg(.Ended { id, how }) => l.over(id, how), .Nothing => break, _ => { log("the helper has ended ${ending(l.helper_pid)}"); return 1 } } }
         }
-        if ready[0] != 0 { log("the signer has ended"); return 1 }
+        if ready[0] != 0 { log("the signer has ended ${ending(l.signer_pid)}"); return 1 }
         for i in 2u64..fds.len() {
             if ready[i] == 0 || l.accept(fds[i]) { continue }
             // Whoever waits would wake this process at once again. sshd takes the same 100 ms.

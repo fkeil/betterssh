@@ -47,17 +47,19 @@ void bssh_plain_signals(void) {
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
 }
-void bssh_place(const int32_t *fds, size_t n) {
+/* `fds` from descriptor 3 up, and no others. 0 if that fails. */
+int bssh_place(const int32_t *fds, size_t n) {
     int up[16];
-    if (n > 16) _exit(126);
+    if (n > 16) return 0;
     /* First out of the way, so that none is overwritten before it has moved. */
     for (size_t i = 0; i < n; i++)
-        if ((up[i] = fcntl(fds[i], F_DUPFD, 32)) < 0) _exit(126);
+        if ((up[i] = fcntl(fds[i], F_DUPFD, 32)) < 0) return 0;
     for (size_t i = 0; i < n; i++)
-        if (dup2(up[i], 3 + (int)i) < 0) _exit(126);
-    if (close_range(3 + (unsigned)n, ~0u, 0) != 0) _exit(126);
+        if (dup2(up[i], 3 + (int)i) < 0) return 0;
+    return close_range(3 + (unsigned)n, ~0u, 0) == 0;
 }
-/* This program once more, as `bssh-server ROLE`, with `fds` from descriptor 3 up and nothing else of this process. */
+/* This program once more, as `bssh-server ROLE`, with `fds` from descriptor 3 up and nothing else of this process. If that fails, the
+   log says why, because its parent sees only that it has ended. */
 int32_t bssh_os_spawn(const uint8_t *role, size_t rn, const int32_t *fds, size_t n) {
     char name[32];
     char *argv[] = {"bssh-server", name, NULL};
@@ -67,11 +69,12 @@ int32_t bssh_os_spawn(const uint8_t *role, size_t rn, const int32_t *fds, size_t
     if (pid != 0) return pid < 0 ? GONE : pid;
     bssh_plain_signals();
     bssh_old_limits();
-    bssh_place(fds, n);
-    int null = open("/dev/null", O_RDWR);
-    if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0) _exit(126);
-    close(null);
-    execve("/proc/self/exe", argv, envp);
+    int null = bssh_place(fds, n) ? open("/dev/null", O_RDWR) : -1;
+    if (null >= 0 && dup2(null, 0) == 0 && dup2(null, 1) == 1) {
+        close(null);
+        execve("/proc/self/exe", argv, envp);
+    }
+    dprintf(2, "bssh-server %s cannot start: %s\n", name, strerror(errno));
     _exit(127);
 }
 /* What it writes to stderr from now on is lost: nobody who controls a process may write into the log. */
@@ -234,7 +237,8 @@ int32_t bssh_os_store(const uint8_t *b, size_t n) {
 /* The whole content. -2 if it is longer than `out`. */
 int64_t bssh_os_load(int32_t fd, uint8_t *out, size_t n) {
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > n) return GONE;
+    if (fstat(fd, &st) != 0) return GONE;
+    if (!S_ISREG(st.st_mode) || (uint64_t)st.st_size > n) { errno = EFBIG; return GONE; }
     size_t at = 0;
     while (at < n) {
         ssize_t r = pread(fd, out + at, n - at, (off_t)at);

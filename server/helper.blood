@@ -112,10 +112,10 @@ struct Over { id: u32, how: server.rules.How }
 priv const FIRST_LINK: u64 = 4
 
 priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
+    let .Some(s) = read_shared(FIRST + 2) else { log("the helper cannot read the settings: ${server.os.reason()}"); return 1 }
     let files = server.os.Os.raise_files().to_u64()
     let _ = crypto.harden()
-    let .Some(key) = random_key() else { return 1 }
+    let .Some(key) = random_key() else { log("the helper gets no random numbers"); return 1 }
     let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key), over: [], most: lives_for(files, s.settings.startups.full), binders: server.rules.Binders.new(), counters: server.rules.Counters.new(), reserve: FIRST + 3 }
     let fds: Vec<i32> = []
     let ready: Vec<i32> = []
@@ -148,7 +148,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
             next = std.num.min(next, v.is_due())
         }
         for p in h.lates { next = std.num.min(next, p.1) }
-        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
+        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { log("the helper cannot wait: ${server.os.reason()}"); return 1 }
         let how: i32 = 0
         loop {
             let pid = server.os.Os.reap(-1, mut how)

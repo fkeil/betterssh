@@ -360,6 +360,8 @@ def kills():
         os.kill(s.role(role)[0], signal.SIGKILL)
         code = s.process.wait(5)
         check("the server ends without " + role, code == (1 if role != "listener" else -9), code)
+        if role != "listener":
+            check("the log says how it ended, without " + role, "the %s has ended by signal 9" % {"=help": "helper", "=sign": "signer"}[role] in s.log(), s.log()[-500:])
         check("whoever was not in is out, without " + role, is_closed(c, 5))
         check("whoever was in stays in, without " + role, says(p, b"still here"))
         if role != "=sign":

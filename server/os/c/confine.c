@@ -49,6 +49,8 @@ static const struct sock_filter rules[] = {
 int32_t bssh_os_confine(uint32_t fds) {
     struct rlimit none = {0, 0}, files = {fds, fds};
     struct sock_fprog all = {.len = sizeof rules / sizeof rules[0], .filter = (struct sock_filter *)rules};
+    /* If the log is a file, it gets no more lines from here on. That must not end the process. */
+    signal(SIGXFSZ, SIG_IGN);
     if (setrlimit(RLIMIT_FSIZE, &none) != 0 || setrlimit(RLIMIT_NPROC, &none) != 0) return 0;
     if (fds > 0 && setrlimit(RLIMIT_NOFILE, &files) != 0) return 0;
     return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &all) == 0;
