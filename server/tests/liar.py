@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A net process that lies. This script takes the place of the listener and of net processes, and tells the real helper, signer and
 session whatever it likes. `liar.py PROGRAM`, as an ordinary user."""
-import base64, fcntl, os, random, resource, signal, socket, struct, subprocess, sys, time
+import base64, fcntl, hashlib, os, random, resource, signal, socket, struct, subprocess, sys, time
 from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
- READY, REFUSED, START, SIGNED, BECOME) = range(1, 24)
+ READY, REFUSED, START, SIGNED, BECOME, FIND, FOUND, RANDOM, FIRST_SSH2, FIRST_NATIVE) = range(1, 29)
 LOGGED_IN, FAILED, NO_TRY, TOO_LATE = range(4)
 
 
@@ -61,6 +61,8 @@ class Roles:
         self.log = open(self.x.dir + "/log", "ab")
         text = open(self.x.dir + "/conf", "rb").read()
         self.host = base64.b64decode(self.x.host.split()[1])
+        # The 32 bytes behind the fixed start of a public key (RFC 8410).
+        open(self.x.dir + "/host.pem", "w").write("-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n" % base64.b64encode(bytes.fromhex("302a300506032b6570032100") + self.host[-32:]).decode())
         self.shared = self.memory(s(text) + s(message(HOSTKEYS, lists([self.host]))))
         teller, told = pair()
         teller.setblocking(False)
@@ -111,14 +113,15 @@ class Roles:
         return [Server.descriptors(p.pid) for p in (self.signer_process, self.helper_process)]
 
     def asker(self, id=0):
+        """Somebody who may ask the signer. Without an id he has had his first signature already."""
         mine, its = pair()
         tell(self.signer, message(ASKER, u(id)), [its.fileno()])
         its.close()
         return mine
 
-    def link(self, session=bytes(range(32))):
+    def link(self, first="ssh2"):
         """A connection as the helper sees it: the client's end, and the net process's end of the channel. The signer has signed
-        `session` for it."""
+        a session id of the kind `first` for it."""
         self.last += 1
         listener = socket.create_server(("127.0.0.1", 0))
         client = socket.create_connection(listener.getsockname())
@@ -126,12 +129,12 @@ class Roles:
         listener.close()
         net, its = pair()
         ask = self.asker(self.last)
-        l = Link(self.last, client, net, ask.dup())
+        l = Link(self, client, net, ask.dup())
         tell(self.helper, message(CLIENT, u(self.last), s("127.0.0.1"), u(client.getsockname()[1])), [server.fileno(), its.fileno(), ask.fileno()])
         for x in (server, its, ask):
             x.close()
-        if session:
-            l.sign(session)
+        if first:
+            check("the first signature", l.first(first))
         return l
 
     def ended(self, link):
@@ -144,7 +147,7 @@ class Roles:
             self.seen[struct.unpack(">I", m[1:5])[0]] = m[5]
         return self.seen.get(link.id)
 
-    def request(self, user=ME, alg="rsa-sha2-256", blob=None, session=bytes(range(32)), kind=50, method="publickey", service="ssh-connection", bound=None, flag=1):
+    def request(self, session, user=ME, alg="rsa-sha2-256", blob=None, kind=50, method="publickey", service="ssh-connection", bound=None, flag=1):
         blob = blob or self.blob
         return s(session) + bytes([kind]) + s(user) + s(service) + s(method) + bytes([flag]) + s(alg) + s(blob) + (s(bound) if bound is not None else b"")
 
@@ -154,15 +157,55 @@ class Roles:
     def key(self, m=b"", signature=b"", user=ME, alg="rsa-sha2-256", blob=None):
         return message(KEY, s(user), s(alg), s(blob or self.blob), s(m), s(signature))
 
+    def ssh2(self, cookie, host=None, hash="sha256", client=b"\x14" + bytes(60), k=b"\1\2\3", server=None):
+        """The first question to the signer, and the session id that has to come of it."""
+        server = server or b"\x14" + cookie + bytes(44)
+        before, after = [b"SSH-2.0-client", b"SSH-2.0-server", client, server], [bytes(32), bytes(range(32)), k]
+        inputs = bytes([hashlib.new(hash).digest_size]) + b"".join(s(x) for x in before + after)
+        id = hashlib.new(hash, b"".join(s(x) for x in before + [host or self.host] + after)).digest()
+        return message(FIRST_SSH2, s("ssh-ed25519"), s(inputs)), id
+
+    def native(self, random, host=None, client=None, alg=1):
+        banner = b"SSH-2.0-bssh_0.1 native=1\r\n"
+        client = client or frame(b"\x01BSSH" + bytes(100))
+        server = frame(b"\x02\0\x01" + random + struct.pack(">HBHH", 1, alg, 0x1D, 32) + bytes(32) + b"\xff\0\0")
+        blob = host or self.host
+        key = b"\x03" + struct.pack(">H", len(blob)) + blob
+        all = b"bssh-v1 transcript\0" + bytes([len(banner)]) + banner + client + server + b"\1\1" + u(len(key) + 16) + key
+        return message(FIRST_NATIVE, s("ssh-ed25519"), s(banner), s(client), s(server)), b"bssh-v1\0" + hashlib.sha256(all).digest()
+
+
+def frame(body):
+    return b"\1\0" + u(len(body)) + body
 
 
 class Link:
-    def __init__(self, id, client, net, signer):
-        self.id, self.client, self.net, self.signer = id, client, net, signer
+    def __init__(self, roles, client, net, signer):
+        self.roles, self.id, self.client, self.net, self.signer = roles, roles.last, client, net, signer
+        self.session = None
 
-    def sign(self, session):
-        tell(self.signer, message(SIGN, s("ssh-ed25519"), s(session)))
-        return hear(self.signer)[0] == SIGNATURE
+    def random(self):
+        m = hear(self.signer)
+        return m[5:] if m and m[0] == RANDOM and len(m) == 37 else b""
+
+    def first(self, kind):
+        random = self.random()
+        m, self.session = self.roles.ssh2(random[:16]) if kind == "ssh2" else self.roles.native(random)
+        tell(self.signer, m)
+        return self.is_signature(hear(self.signer), self.session)
+
+    def is_signature(self, m, over):
+        """Python has no Ed25519, and `openssl` has."""
+        if not m or m[0] != SIGNATURE or len(m) != 5 + 4 + 11 + 4 + 64:
+            return False
+        path = "%s/signed.%d" % (self.roles.x.dir, self.id)
+        for end, b in ((".m", over), (".s", m[-64:])):
+            open(path + end, "wb").write(b)
+        return run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", self.roles.x.dir + "/host.pem", "-rawin", "-in", path + ".m", "-sigfile", path + ".s"])[0] == 0
+
+    def sign(self, hash):
+        tell(self.signer, message(SIGN, s("ssh-ed25519"), s(hash)))
+        return (hear(self.signer) or b"\0")[0] == SIGNATURE
 
     def ask(self, m):
         tell(self.net, m)
@@ -180,6 +223,81 @@ class Link:
 h32 = bytes(range(32))
 
 
+def first_signatures(r):
+    """What the signer takes as the first exchange of a connection, and that the helper hears of nothing else."""
+    evil = base64.b64decode(r.x.key.split()[1])
+    for kind in ("ssh2", "native"):
+        l = r.link(kind)
+        m = r.request(l.session, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+        check("a login on the session id of " + kind, l.ask(r.key(m, r.sign(m)))[0] == YES and r.ended(l) == LOGGED_IN)
+        l.net.close()
+    for name in ("sha384", "sha512"):
+        l = r.link(None)
+        m, id = r.ssh2(l.random()[:16], hash=name)
+        tell(l.signer, m)
+        check("a session id of " + name, l.is_signature(hear(l.signer), id))
+        l.net.close()
+    old = r.link()
+    fixed = r.link("native")
+    huge = b"\x14" + bytes(35000 - 1)
+    l = r.link(None)
+    cookie = l.random()[:16]
+    m, id = r.ssh2(cookie, client=huge, server=b"\x14" + cookie + bytes(35000 - 17))
+    tell(l.signer, m)
+    check("the largest messages that a client can send", l.is_signature(hear(l.signer), id))
+    l.net.close()
+
+    def refused(name, question):
+        l = r.link(None)
+        random = l.random()
+        try:
+            tell(l.signer, question(random))
+        except OSError:
+            pass
+        check("no first signature for " + name, hear(l.signer) == b"")
+        # The helper knows of no session id, so no signature lets anybody in.
+        for session in (old.session, fixed.session, h32):
+            m = r.request(session, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+            if session == old.session:
+                got = l.ask(r.key(m, r.sign(m)))
+                check("and no login after " + name, got == b"" and l.is_closed())
+        l.net.close()
+
+    refused("an old session id", lambda x: message(SIGN, s("ssh-ed25519"), s(old.session)))
+    refused("an old native session id", lambda x: message(SIGN, s("ssh-ed25519"), s(fixed.session)))
+    refused("the inputs of an old exchange", lambda x: r.ssh2(h32[:16])[0])
+    refused("the inputs of an old native exchange", lambda x: r.native(h32)[0])
+    refused("half of the random part", lambda x: r.ssh2(x[:8] + bytes(8))[0])
+    refused("its second half", lambda x: r.ssh2(x[16:])[0])
+    refused("the random part in the client's KEXINIT", lambda x: r.ssh2(x[:16], client=b"\x14" + x[:16] + bytes(44), server=b"\x14" + bytes(60))[0])
+    refused("a server's KEXINIT that is none", lambda x: r.ssh2(x[:16], server=b"\x15" + x[:16] + bytes(44))[0])
+    refused("a field too few", lambda x: message(FIRST_SSH2, s("ssh-ed25519"), s(b"\x20" + s("a") + s("b") + s("c") + s(b"\x14" + x[:16]) + s("") + s(""))))
+    refused("an unknown hash", lambda x: r.ssh2(x[:16], hash="sha1")[0])
+    refused("a key that it has not", lambda x: r.ssh2(x[:16])[0].replace(b"ssh-ed25519", b"ssh-ed25518"))
+    refused("a hello that is longer than it says", lambda x: r.native(x, client=frame(b"\x01BSSH" + bytes(100)) + b"\1")[0])
+    refused("a hello for another algorithm", lambda x: r.native(x, alg=2)[0])
+    refused("a descriptor and nothing", lambda x: message(ASKER, u(1)))
+    # Both hold a random part, but the wrong one's: the signer puts in its own key and signs something else.
+    for kind, f in (("ssh2", lambda x: r.ssh2(x[:16], host=evil)), ("native", lambda x: r.native(x, host=evil))):
+        l = r.link(None)
+        m, id = f(l.random())
+        tell(l.signer, m)
+        got = hear(l.signer)
+        check("another server's session id is not signed: " + kind, got[0] == SIGNATURE and not l.is_signature(got, id))
+        m = r.request(id, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+        check("and lets nobody in: " + kind, l.ask(r.key(m, r.sign(m))) == b"" and l.is_closed())
+    for kind in ("ssh2", "native"):
+        l = r.link(kind)
+        tell(l.signer, r.ssh2(bytes(16))[0])
+        check("no second first signature after " + kind, hear(l.signer) == b"")
+        l.net.close()
+    a, b = r.link(None), r.link(None)
+    check("every connection has its own random part", len({a.random(), b.random()}) == 2)
+    for x in (a, b, old, fixed):
+        x.net.close()
+        x.signer.close()
+
+
 def signer(r):
     other = r.asker()
     good = message(SIGN, s("ssh-ed25519"), s(bytes(range(32))))
@@ -187,13 +305,12 @@ def signer(r):
     tell(a, good)
     m = hear(a)
     check("a signature", m[0] == SIGNATURE and len(m) == 5 + 4 + 11 + 4 + 64, m)
-    tell(a, message(SIGN, s("ssh-ed25519"), s(b"bssh-v1\0" + bytes(32))))
-    check("a signature for the native protocol", hear(a)[0] == SIGNATURE)
     h = bytes(range(32))
     for name, m, fds in [
         ("an SSHSIG", message(SIGN, s("ssh-ed25519"), s(b"SSHSIG" + h[:26])), []), ("no hash", message(SIGN, s("ssh-ed25519"), s(b"")), []),
-        ("a login request", message(SIGN, s("ssh-ed25519"), s(r.request())), []), ("31 bytes", message(SIGN, s("ssh-ed25519"), s(h[:31])), []),
-        ("40 other bytes", message(SIGN, s("ssh-ed25519"), s(h + h[:8])), []), ("an unknown algorithm", message(SIGN, s("ssh-dss"), s(h)), []),
+        ("a login request", message(SIGN, s("ssh-ed25519"), s(r.request(h))), []), ("31 bytes", message(SIGN, s("ssh-ed25519"), s(h[:31])), []),
+        ("40 other bytes", message(SIGN, s("ssh-ed25519"), s(h + h[:8])), []), ("a native session id", message(SIGN, s("ssh-ed25519"), s(b"bssh-v1\0" + h)), []),
+        ("a first exchange without a random part", r.ssh2(bytes(16))[0], []), ("a native one", r.native(bytes(32))[0], []), ("an unknown algorithm", message(SIGN, s("ssh-dss"), s(h)), []),
         ("a key that it has not", message(SIGN, s("ecdsa-sha2-nistp256"), s(h)), []), ("another kind of message", message(ASKER, u(7)), []),
         ("a new asker", message(ASKER, u(7)), [1]), ("descriptors", good, [1, 1, 1]), ("something behind it", good + b"x", []), ("too short", good[:-1], []),
         ("a length beyond the end", message(SIGN, s("ssh-ed25519"), u(0xffffffff), h), []), ("a very long message", good + bytes(120000), []),
@@ -229,43 +346,41 @@ def helper(r):
     check("the key would do", l.ask(r.key()) == message(YES, b"\0\0"))
     check("an unknown account", l.ask(r.key(user="nobody-here")) == message(NO, s("")))
     check("another account", l.ask(r.key(user="root")) == message(NO, s("")))
-    m = r.request()
+    m = r.request(l.session)
     for name, what in {
         "somebody else's signature": r.key(m, r.sign(m)[:-1] + b"x"), "a message without a signature": r.key(m),
     }.items():
         check(name, l.ask(what) == message(NO, s("")))
     l.net.close()
     check("a connection on which tries failed", r.ended(l) == FAILED and l.is_closed())
-    for name, m in {
-        "for another account": r.request("root"), "with another algorithm": r.request(alg="rsa-sha2-512"), "of another kind": r.request(kind=80),
-        "for another service": r.request(service="ssh-userauth"), "for another method": r.request(method="hostbased"), "with a flag of 0": r.request(flag=0), "for another host": r.request(method="publickey-hostbound-v00@openssh.com", bound=b"x"),
-        "with something behind it": r.request() + b"x",
+    for name, change in {
+        "for another account": dict(user="root"), "with another algorithm": dict(alg="rsa-sha2-512"), "of another kind": dict(kind=80),
+        "for another service": dict(service="ssh-userauth"), "for another method": dict(method="hostbased"), "with a flag of 0": dict(flag=0),
+        "for another host": dict(method="publickey-hostbound-v00@openssh.com", bound=b"x"), "with something behind it": None,
     }.items():
         l = r.link()
+        m = r.request(l.session, **change) if change else r.request(l.session) + b"x"
         check("a good signature over a request " + name, l.ask(r.key(m, r.sign(m))) == message(NO, s("")))
         l.net.close()
         r.ended(l)
-    other = bytes(range(1, 33))
-    theirs = r.link(other)
-    for name, session, said in [("another connection", h32, other), ("no connection", None, h32), ("an odd one", h32, b"x" * 33), ("its first half", h32, h32[:16])]:
-        l = r.link(session)
-        m = r.request(session=said)
+    theirs = r.link()
+    for name, first, said in [("another connection", "ssh2", lambda l: theirs.session), ("no connection", None, lambda l: h32), ("an odd one", "ssh2", lambda l: b"x" * 33), ("its first half", "ssh2", lambda l: l.session[:16])]:
+        l = r.link(first)
+        m = r.request(said(l))
         check("a login request for %s ends this one" % name, l.ask(r.key(m, r.sign(m))) == b"" and l.is_closed() and r.ended(l) is not None)
     for name, m in {"nothing": b"", "a git commit": b"SSHSIG" + s("git")}.items():
         l = r.link()
         check("a signature over %s ends the connection" % name, l.ask(r.key(m, r.sign(m))) == b"" and l.is_closed())
     l = r.link()
-    check("a second signature for new keys", l.sign(other))
-    m = r.request(session=other)
+    check("a second signature for new keys", l.sign(theirs.session))
+    m = r.request(theirs.session)
     check("only the first hash is the session id", l.ask(r.key(m, r.sign(m))) == b"")
-    m = r.request(session=other)
     check("the other connection is still there, and its own request counts", theirs.ask(r.key(m, r.sign(m)))[0] == YES and r.ended(theirs) == LOGGED_IN)
     theirs.net.close()
-    native = b"bssh-v1\0" + h32
-    l = r.link(native)
-    m = r.request(session=native)
+    l = r.link("native")
+    m = r.request(l.session)
     check("a native session needs the host key in the request", l.ask(r.key(m, r.sign(m))) == message(NO, s("")))
-    m = r.request(session=native, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+    m = r.request(l.session, method="publickey-hostbound-v00@openssh.com", bound=r.host)
     check("a native session", l.ask(r.key(m, r.sign(m)))[0] == YES)
     l.net.close()
     for name, m in hostile_messages(r).items():
@@ -275,7 +390,7 @@ def helper(r):
     got = [l.ask(r.key()) for _ in range(64)]
     check("64 questions", all(g and g[0] == YES for g in got) and l.ask(r.key()) == b"" and r.ended(l) == FAILED)
     l = r.link()
-    got = [l.ask(r.key(user="nobody-here", m=r.request())) for _ in range(6)]
+    got = [l.ask(r.key(user="nobody-here", m=r.request(l.session))) for _ in range(6)]
     check("six wrong tries", all(g and g[0] == NO for g in got) and l.ask(r.key()) == b"" and r.ended(l) == FAILED)
     l = r.link()
     l.net.settimeout(0)
@@ -316,10 +431,10 @@ def hostile_messages(r):
 def noise(r):
     """Good messages with something wrong in them, and plain noise."""
     luck = random.Random(4)
-    m = r.request()
+    m = r.request(h32)
     originals = [r.key(), r.key(m, r.sign(m)[:-9]), *hostile_messages(r).values()]
     for n in range(300):
-        l = r.link()
+        l = r.link(None)
         for _ in range(3):
             b = bytearray(luck.choice(originals)[:5000])
             for _ in range(luck.randrange(1, 4)):
@@ -338,14 +453,13 @@ def noise(r):
 
 def sessions(r):
     """A true login, and then lies to the session."""
-    m = r.request()
-    good = r.key(m, r.sign(m))
     for name, lies in {
         "nothing": [], "no parcel": [message(YES, b"\0\0")], "an empty parcel": [message(PARCEL, u(0))], "a huge parcel": [message(PARCEL, u(0xffffffff))], "a parcel that ends early": [message(PARCEL, u(1000)), b"x" * 10],
         "noise": [message(PARCEL, u(30000)), os.urandom(30000)], "a long piece": [message(PARCEL, u(100)), b"x" * 5000], "zeros": [message(PARCEL, u(3000)), bytes(3000)],
     }.items():
         l = r.link()
-        yes = l.ask(good)
+        m = r.request(l.session)
+        yes = l.ask(r.key(m, r.sign(m)))
         check("a good login, then " + name, yes and yes[0] == YES and r.ended(l) == LOGGED_IN, yes)
         for x in lies:
             try:
@@ -427,7 +541,7 @@ def deaf(exe):
 
 def main():
     r = Roles(sys.argv[1])
-    for f in (signer, helper, noise, sessions):
+    for f in (first_signatures, signer, helper, noise, sessions):
         f(r)
     check("no descriptor and no process is left behind", eventually(lambda: r.descriptors() == r.rest and not children(r.helper_process.pid)), (r.rest, r.descriptors()))
     lines = open(r.x.dir + "/log", errors="replace").read()

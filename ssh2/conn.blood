@@ -39,6 +39,8 @@ pub struct ServerOptions {
     /// The same for every user name (section 13).
     pub methods: Methods
     pub limits: Limits = Limits {}
+    /// For the first KEXINIT, from the process that signs: see [[session_id]].
+    pub cookie: Option<[u8; 16]> = .None
 }
 
 /// Output waiting for the network above which the peer's messages wait too, so that nobody can make this side
@@ -87,12 +89,13 @@ pub fn Conn.client(move o: ClientOptions, now: u64) -> Conn needs { crypto.Sys }
     c
 }
 pub fn Conn.server(move o: ServerOptions, now: u64) -> Conn needs { crypto.Sys } fails { Error } {
-    let ServerOptions { version, version_sent, host_keys, algorithms, methods, limits } = move o
+    let ServerOptions { version, version_sent, host_keys, algorithms, methods, limits, cookie } = move o
     let usable = [a for a in algorithms.host_keys if host_keys.any { k => k.kind() == a.kind() }]
     algorithms.host_keys = move usable
     let c = fresh(true, version, move algorithms, limits, now)?
     c.kex.host_keys = move host_keys
     c.kex.movable = true
+    c.kex.cookie = cookie
     c.login.methods = methods
     if !version_sent { send_line(mut c) }
     c

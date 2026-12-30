@@ -4,5 +4,5 @@ Package {
     name: "server"
     caps: [.Stdio, .Env, .Clock]
     deps: [Dep { name: "server.os", allow_ffi: true }, Dep { name: "server.rules", allow_ffi: true }, Dep { name: "ssh2", allow_ffi: true },
-        Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", allow_ffi: true, caps: [.Clock] }, Dep { name: "crypto", allow_ffi: true }]
+        Dep { name: "native", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", allow_ffi: true, caps: [.Clock] }, Dep { name: "crypto", allow_ffi: true }]
 }

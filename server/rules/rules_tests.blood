@@ -14,7 +14,8 @@ priv fn every_message() -> Vec<Msg> {
         .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true }, .Denied { why: "wrong key", known: true },
         .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77 }, .Ready, .Refused { text: "t\n", why: "w" },
         .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
-        .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] },
+        .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] }, .Random { bytes: b"random" },
+        .FirstSsh2 { alg: "ssh-ed25519", inputs: b"inputs" }, .FirstNative { alg: "ssh-ed25519", banner: b"banner", client: b"hello", server: b"server" },
     ]
 }
 
@@ -29,9 +30,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 25
-    for i in 0u64..25 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([26u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 28
+    for i in 0u64..28 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([29u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 
@@ -64,18 +65,18 @@ test "damaged messages never trap, and names and texts cannot steer a terminal" 
     assert printable(b"a\x1b[2J\r\nb\xff\t", true) == "a[2J\nb\u{fffd}\t" && printable(b"a\nb", false) == "ab"
 }
 
-test "the signer signs exchange hashes and session ids and nothing else" {
+test "the signer signs exchange hashes and nothing else that it has not made itself" {
     for n in 0u64..200 { assert may_sign(Vec.filled<u8>(n, 'x')) == (n == 32 || n == 48 || n == 64) }
     let file = Vec.filled<u8>(64, 'x')
     for i in 0u64..6 { file[i] = std.text.byte("SSHSIG", i) }
     assert !may_sign(file)
     let native = Vec.filled<u8>(40, 'x')
     for i in 0u64..7 { native[i] = std.text.byte("bssh-v1", i) }
-    assert !may_sign(native)
+    assert !may_sign(native) && !is_session_id(native)
     native[7] = 0
-    assert may_sign(native)
+    assert !may_sign(native) && is_session_id(native)
     native.push(0)
-    assert !may_sign(native)
+    assert !may_sign(native) && !is_session_id(native)
 }
 
 priv fn request(user: str, service: str, method: str, signed: u8, alg: str, blob: [u8], host: [u8]) -> Vec<u8> {

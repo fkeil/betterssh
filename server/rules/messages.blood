@@ -26,15 +26,21 @@ pub enum Msg {
     No { text: str },
     Ask { name: str, instruction: str, questions: Vec<Question> },
 
-    /// To the signer, and back; the signature is empty if it refuses.
+    /// Signer to net process, at the start: what it has drawn for this connection, 32 bytes.
+    Random { bytes: Vec<u8> },
+    /// To the signer: what the session id of this connection is made of (auth.md A4.1), as [[ssh2.Conn.first_inputs]] and
+    /// [[native.ServerConn.hellos]] say it. The first has the shared secret in it.
+    FirstSsh2 { alg: str, inputs: Vec<u8> },
+    FirstNative { alg: str, banner: Vec<u8>, client: Vec<u8>, server: Vec<u8> },
+    /// To the signer, for new keys, and its answer to all three. The signature is empty if it refuses.
     Sign { alg: str, hash: Vec<u8> },
     Signature { bytes: Vec<u8> },
     /// The signer's first message, to the listener.
     HostKeys { blobs: Vec<Vec<u8>> },
     /// Listener to signer: with one descriptor, over which the processes of connection `id` ask for signatures.
     Asker { id: u32 },
-    /// Signer to helper, before the signature goes out: the first thing it signs for connection `id`. That is the session
-    /// id of SSH-2 or of the native protocol, which every login request on this connection has to begin with.
+    /// Signer to helper, before the first signature goes out: the session id of connection `id`, which the signer has computed.
+    /// Every login request on this connection has to begin with it.
     Signed { id: u32, input: Vec<u8> },
 
     /// Listener to helper, with the connection's socket, the net process's channel and its channel to the signer.
@@ -78,7 +84,7 @@ pub const ANSWERS: u8 = 4
 /// The receiver wipes what it unpacks, the sender what it packs, where that may hold a password.
 pub fn Msg.pack(m: Msg) -> Vec<u8> {
     // Room for everything: a buffer that grows leaves copies behind.
-    let b = Vec.with_capacity<u8>(match m { .Password { .. } | .Answers { .. } | .Login { .. } => MAX_MESSAGE, _ => 256 })
+    let b = Vec.with_capacity<u8>(match m { .Password { .. } | .Answers { .. } | .Login { .. } | .FirstSsh2 { .. } => MAX_MESSAGE, _ => 256 })
     match m {
         .Key { user, alg, blob, message, signature } => {
             b.push(1)
@@ -133,6 +139,15 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Become { user } => { b.push(23); keys.push_string(mut b, user) }
         .Find { host } => { b.push(24); keys.push_string(mut b, host) }
         .Found { addresses } => { b.push(25); b.push_u32_be(addresses.len().to_u32()); for a in addresses { keys.push_string(mut b, a) } }
+        .Random { bytes } => { b.push(26); keys.push_string(mut b, bytes) }
+        .FirstSsh2 { alg, inputs } => { b.push(27); keys.push_string(mut b, alg); keys.push_string(mut b, inputs) }
+        .FirstNative { alg, banner, client, server } => {
+            b.push(28)
+            keys.push_string(mut b, alg)
+            keys.push_string(mut b, banner)
+            keys.push_string(mut b, client)
+            keys.push_string(mut b, server)
+        }
     }
     b
 }
@@ -224,6 +239,9 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
             for i in 0u32..n { addresses.push(text_at(b, mut at, false)?) }
             .Found { addresses }
         }
+        26 => .Random { bytes: bytes_at(b, mut at)? },
+        27 => .FirstSsh2 { alg: text_at(b, mut at, false)?, inputs: bytes_at(b, mut at)? },
+        28 => .FirstNative { alg: text_at(b, mut at, false)?, banner: bytes_at(b, mut at)?, client: bytes_at(b, mut at)?, server: bytes_at(b, mut at)? },
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

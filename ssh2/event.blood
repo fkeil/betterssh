@@ -10,7 +10,7 @@ pub enum Event {
     /// host, else [[Conn.disconnect]]. Asked once per connection.
     HostKey { alg: keys.SigAlg, key: keys.PublicKey },
     /// Server: sign `hash` (it is the message, not a digest to sign as such) with the host key of this kind and call
-    /// [[Conn.host_signature]].
+    /// [[Conn.host_signature]]. In the first exchange [[Conn.first_inputs]] says what it is made of.
     SignHost { alg: keys.SigAlg, hash: Vec<u8> },
 
     /// Client: the server is ready for a login. The next step is one of the `login_*` calls.

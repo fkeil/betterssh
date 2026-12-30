@@ -1238,3 +1238,64 @@ test "client: after the end not another word, also not new keys" {
         assert words > 0 && d.c.output(1).len() == words
     }
 }
+
+test "the signer gets the same session id from the hellos, and nothing from bytes that were cut up in another way" {
+    provide { crypto.Sys } {
+        let random: [u8; 32] = [0xC5u8; 32]
+        let d = Duo.new(.Native)?
+        defer d.close()
+        d.s.set_random(random)
+        assert d.serve() == .Some(.Sign { alg: 1 })
+        let (c, s) = d.s.hellos()
+        let (client, server) = (c.to_vec(), s.to_vec())
+        let host = d.config.host_keys[0].blob.clone()
+        let line = d.config.banner.clone()
+        let id = signer_session_id(line, client, server, random, 1, host)
+        assert id == .Some(d.s.session_id())
+        assert signer_session_id(line, client, server, [0xC4u8; 32], 1, host) is .None && signer_session_id(line, client, server, random, 2, host) is .None
+        assert signer_session_id(line, client, server, random, 1, "another key") != id
+        assert signer_session_id("", client, server, random, 1, host) is .None && signer_session_id(Vec.filled<u8>(256, 'a'), client, server, random, 1, host) is .None
+        for n in 0u64..client.len() { assert signer_session_id(line, client.view_of()[0..n], server, random, 1, host) is .None }
+        for n in 0u64..server.len() { assert signer_session_id(line, client, server.view_of()[0..n], random, 1, host) is .None }
+        // One byte more in one hello and one less in the other: the hash would be the same.
+        let all = client.clone()
+        all.push_bytes(server)
+        for cut in 0u64..all.len() { if cut != client.len() { assert signer_session_id(line, all.view_of()[0..cut], all.view_of()[cut..], random, 1, host) is .None } }
+        // The start of a foreign HostKey frame behind the ServerHello, whose key would end with the bytes of our frame.
+        let foreign = server.clone()
+        foreign.push_bytes(handshake_header(true, 300))
+        foreign.push_bytes([MSG_HOST_KEY, 1, 41])
+        assert signer_session_id(line, client, foreign, random, 1, host) is .None
+        let total = foreign.len() - HEADER_LEN
+        foreign[4] = (total >> 8).to_u8()
+        foreign[5] = total.to_u8()
+        assert signer_session_id(line, client, foreign, random, 1, host) is .None
+        for n in 0u64..server.len() {
+            let b = server.clone()
+            b[n] = b[n] ^ 0x81
+            assert signer_session_id(line, client, b, random, 1, host) != id
+        }
+    }
+}
+
+test "the random part of the signer is for a full handshake only" {
+    provide { crypto.Sys } {
+        let random: [u8; 32] = [0xC5u8; 32]
+        for declined in [true, false] {
+            let d = Duo.new(.Native)?
+            defer d.close()
+            d.s.set_random(random)
+            let l = Link.new(.Client)
+            defer l.close()
+            let hello = hello_bytes()
+            // The base point: with a share of zeros there is no full handshake.
+            hello[59] = 9
+            l.put(0, .Handshake, 0, hello)?
+            assert hand_over(mut d.s, d.config, mut l) == .Some(.Resume)
+            if declined { d.s.resume_declined(0, d.config) } else { assert d.s.resume_accepted(0, 0, NO_PSK) is .Some(_) }
+            let (_, server) = d.s.hellos()
+            let .Some(h) = ServerHello.decode(server[HEADER_LEN..]) else { assert false; return }
+            assert std.bytes.eq(h.random, random) == declined
+        }
+    }
+}

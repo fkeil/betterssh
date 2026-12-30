@@ -21,7 +21,14 @@ priv fn net_main() -> i32 needs { server.os.Os, crypto.Sys } {
     if server.os.Os.confine(3) == 0 { return 1 }
 
     let started = server.os.Os.ms()
-    let .Ok(c) = try ssh2.Conn.server(engine_options(s), started) else { return 1 }
+    // It is there already, unless the signer has much to do.
+    let .Some(.Random { bytes }) = wait_for(signer, started + FIRST_BYTE) else { return 1 }
+    if bytes.len() != 32 { return 1 }
+    let cookie: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { cookie[i] = bytes[i] }
+    let options = engine_options(s)
+    options.cookie = .Some(cookie)
+    let .Ok(c) = try ssh2.Conn.server(options, started) else { return 1 }
     match move login(move c, new_wire(FIRST), helper, signer, started) {
         .Some(parcel) => { let p = move parcel; if hand_over(mut p, helper) { 0 } else { 1 } }
         .None => 0,
@@ -80,7 +87,14 @@ priv fn talk(mut c: ssh2.Conn, mut w: Wire, helper: i32, signer: i32, started: u
 /// What the client wants, to whoever decides on it.
 priv fn pass_on(move e: ssh2.Event, c: ssh2.Conn, helper: i32, signer: i32) -> bool needs { server.os.Os, crypto.Sys } {
     match move e {
-        .SignHost { alg, hash } => tell(signer, .Sign { alg: alg.name(), hash }),
+        .SignHost { alg, hash } => {
+            let inputs = c.first_inputs()
+            if inputs.len() == 0 { return tell(signer, .Sign { alg: alg.name(), hash }) }
+            let m: server.rules.Msg = .FirstSsh2 { alg: alg.name(), inputs: inputs.to_vec() }
+            let sent = tell(signer, m)
+            wipe(move m)
+            sent
+        }
         .Key { user, alg, key, proof } => {
             let m: Vec<u8> = []
             let signature: Vec<u8> = []
@@ -122,6 +136,7 @@ priv fn wipe(move m: server.rules.Msg) needs { crypto.Sys } {
     match move m {
         .Password { password, .. } | .Login { password, .. } => { let p = move password; crypto.cleanse(mut p) }
         .Answers { all } => { let a = move all; wipe_all(mut a) }
+        .FirstSsh2 { inputs, .. } => { let x = move inputs; crypto.cleanse(mut x) }
         _ => {}
     }
 }

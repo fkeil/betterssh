@@ -49,6 +49,10 @@ priv linear struct Exchange {
     private: Option<crypto.Ephemeral> = .None
     /// The own share.
     share: Vec<u8> = []
+    /// Of the own first KEXINIT, if the caller chose it.
+    cookie: Option<[u8; 16]> = .None
+    /// Server: what the hash of the first exchange is made of, until its signature is there. The shared secret is in it.
+    inputs: Vec<u8> = []
     hash: Vec<u8> = []
     session: Vec<u8> = []
     /// Server: the keys it has.
@@ -61,7 +65,8 @@ priv linear struct Exchange {
     next_out: Option<Guard> = .None
 }
 priv fn close_exchange(move x: Exchange) needs { crypto.Sys } {
-    let Exchange { private, next_in, next_out, .. } = move x
+    let Exchange { private, next_in, next_out, inputs, .. } = move x
+    crypto.cleanse(mut inputs)
     if move private is .Some(p) { p.close() }
     if move next_in is .Some(g) { close_guard(move g) }
     if move next_out is .Some(g) { close_guard(move g) }
@@ -112,7 +117,7 @@ priv fn begin_exchange(mut c: Conn) needs { crypto.Sys } fails { Error } {
     let macs: Vec<u8> = []
     for m in algs.macs { add_name(mut macs, m.name()) }
     let cookie: [u8; 16] = [0u8; 16]
-    crypto.random(mut cookie) catch { _ => fail Error.Backend }
+    if c.kex.cookie is .Some(x) { cookie = x; c.kex.cookie = .None } else { crypto.random(mut cookie) catch { _ => fail Error.Backend } }
     let m = message(KEXINIT, 1200)
     m.push_bytes(cookie)
     let none: Vec<u8> = std.bytes.of_str("none")
@@ -268,8 +273,11 @@ priv fn on_share(mut c: Conn, p: [u8], picked: Picked) -> Event needs { crypto.S
     if host.kind() != picked.host.kind() { fail Error.NoCommon(.HostKey) }
     let k = shared(picked.kex, secret)?
     defer crypto.cleanse(mut k)
-    let hash = exchange_hash(c, picked.kex, host.blob(), theirs, share, k)?
+    let inputs = hash_inputs(c, picked.kex, theirs, share, k)
+    defer crypto.cleanse(mut inputs)
+    let hash = exchange_hash(inputs, host.blob())?
     make_keys(mut c, picked, move hash, k)?
+    if c.kex.first { c.kex.inputs = std.mem.take(mut inputs) }
     c.kex.share = move share
     c.kex.step = .Caller
     Event.SignHost { alg: picked.host, hash: c.kex.hash.clone() }
@@ -286,6 +294,8 @@ priv fn send_reply(mut c: Conn, signature: [u8]) needs { crypto.Sys } fails { Er
     keys.push_string(mut m, host.blob())
     push_share(mut m, picked.kex, c.kex.share)
     keys.push_string(mut m, signature)
+    crypto.cleanse(mut c.kex.inputs)
+    c.kex.inputs.clear()
     push_packet(mut c.tx, m, "", 0)?
     keys_out(mut c)?
 }
@@ -312,7 +322,9 @@ priv fn on_reply(mut c: Conn, p: [u8], picked: Picked) -> Option<Event> needs { 
     if agreed is .Err(_) { fail Error.Protocol }
     let k = shared(picked.kex, secret)?
     defer crypto.cleanse(mut k)
-    let hash = exchange_hash(c, picked.kex, blob, c.kex.share, theirs, k)?
+    let inputs = hash_inputs(c, picked.kex, c.kex.share, theirs, k)
+    defer crypto.cleanse(mut inputs)
+    let hash = exchange_hash(inputs, blob)?
     host.verify(picked.host, hash, signature) catch { _ => fail Error.HostKey }
     make_keys(mut c, picked, move hash, k)?
     c.kex.step = .Caller
@@ -340,19 +352,49 @@ priv fn shared(kex: Kex, secret: [u8]) -> Vec<u8> needs { crypto.Sys } fails { E
     k
 }
 
-priv fn exchange_hash(c: Conn, kex: Kex, host: [u8], client_share: [u8], server_share: [u8], k: [u8]) -> Vec<u8> needs { crypto.Sys } fails { Error } {
-    // All of it is public but `k`, which goes into the hash on its own.
-    let m = Vec.with_capacity<u8>(4096)
+/// What the exchange hash is made of, but the host key: the length of the hash in one byte, then the four fields before the
+/// host key and the three behind it, each behind its length. The last is the shared secret, so the caller wipes all of it.
+priv fn hash_inputs(c: Conn, kex: Kex, client_share: [u8], server_share: [u8], k: [u8]) -> Vec<u8> {
+    // Room for everything: a buffer that grows leaves copies behind.
+    let m = Vec.with_capacity<u8>(64 + c.line.len() + c.peer_line.len() + c.kex.own_init.len() + c.kex.peer_init.len() + client_share.len() + server_share.len() + k.len())
+    m.push(kex_hash(kex).len().to_u8())
     keys.push_string(mut m, if c.server { c.peer_line } else { c.line })
     keys.push_string(mut m, if c.server { c.line } else { c.peer_line })
     keys.push_string(mut m, if c.server { c.kex.peer_init } else { c.kex.own_init })
     keys.push_string(mut m, if c.server { c.kex.own_init } else { c.kex.peer_init })
-    keys.push_string(mut m, host)
     push_share(mut m, kex, client_share)
     push_share(mut m, kex, server_share)
-    let out = Vec.filled<u8>(kex_hash(kex).len(), 0)
-    hash_of(kex_hash(kex), m, k, "", mut out)?
+    m.push_bytes(k)
+    m
+}
+/// `inputs` may come from another process, so all of it is checked.
+priv fn exchange_hash(inputs: [u8], host: [u8]) -> Vec<u8> needs { crypto.Sys } fails { Error } {
+    if inputs.len() == 0 { fail Error.Protocol }
+    let h: crypto.Hash = match inputs[0] { 32 => .Sha256, 48 => .Sha384, 64 => .Sha512, _ => fail Error.Protocol }
+    let at: u64 = 1
+    for i in 0u64..4 { let _ = take_string(inputs, mut at)? }
+    let middle = at
+    for i in 0u64..3 { let _ = take_string(inputs, mut at)? }
+    finish(inputs, at)?
+    let blob = Vec.with_capacity<u8>(host.len() + 4)
+    keys.push_string(mut blob, host)
+    let out = Vec.filled<u8>(h.len(), 0)
+    hash_of(h, inputs[1..middle], blob, inputs[middle..], mut out)?
     out
+}
+/// Server: what the hash of [[Event.SignHost]] is made of, if it is that of the first exchange, else empty. For
+/// [[session_id]] in the process that signs. The shared secret is in it.
+pub fn Conn.first_inputs(c: Conn) -> [u8] from { c } { c.kex.inputs }
+/// The session id of [[Conn.first_inputs]], for a process that does not trust whoever gave them (auth.md section A4.1). `host`
+/// is its own key, and `cookie` is what it drew for this connection, for [[ServerOptions]]. `.None` if the server's KEXINIT
+/// has another cookie, or the inputs are none.
+pub fn session_id(inputs: [u8], host: [u8], cookie: [u8; 16]) -> Option<Vec<u8>> needs { crypto.Sys } {
+    let at: u64 = 1
+    let init: [u8] = ""
+    for i in 0u64..4 { init = keys.read_string(inputs, mut at)? }
+    if init.len() < 17 || init[0] != KEXINIT || !std.bytes.eq(init[1..17], cookie) { return .None }
+    let hash: Option<Vec<u8>> = try exchange_hash(inputs, host)
+    hash
 }
 priv fn hash_of(h: crypto.Hash, a: [u8], b: [u8], d: [u8], mut out: [u8]) needs { crypto.Sys } fails { Error } {
     try {
