@@ -2238,8 +2238,9 @@ likes ChaCha20 best, so with the full lists the table would refuse it by default
 - **Server:** it sends its own `KEXINIT` only after the client's has arrived. If that lacks the strict marker, the
   server leaves `chacha20-poly1305@openssh.com` and the EtM MACs out of its lists, also at later re-keys. Both
   `KEXINIT` messages are in the signed exchange hash, so removing the marker on the way fails the
-  host key check. If the client's `KEXINIT` has not come 1 s after its version line, the server sends the full
-  lists; the table above still applies.
+  host key check. If the client's `KEXINIT` has not come 1 s after its version line, the server sends the
+  reduced lists as well: a modern client can use AES-GCM. Only if nothing is left in them it sends the full ones; the
+  table above still applies.
   A client whose version line says OpenSSH 9.6 or later gets the full lists at once, because those versions always send
   the marker and waiting costs a round trip. The version line is in the signed hash too, and a false claim only leads
   to the refusal of the table.

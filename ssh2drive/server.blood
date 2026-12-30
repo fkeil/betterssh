@@ -43,6 +43,7 @@ priv fn decide(mut c: ssh2.Conn, mut l: Login, e: ssh2.Event) needs { crypto.Sys
             let .Ok(g) = move grant else { return c.refuse_login()? }
             if proof is .Some(p) { if !g.accepts(p.presence) { return c.refuse_login()? } }
             if !g.touch_required { c.waive_touch()? }
+            if g.verify_required { c.need_verified()? }
             if l.second && proof is .Some(_) { return c.partial_login(ssh2.Methods { interactive: true })? }
             c.accept_login()?
         }

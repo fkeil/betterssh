@@ -28,7 +28,8 @@ pub enum Event {
     LoggedIn,
 
     /// Server: may `user` log in with this key? Answer with [[Conn.accept_login]], [[Conn.partial_login]] or
-    /// [[Conn.refuse_login]]; for a key whose line has `no-touch-required`, [[Conn.waive_touch]] comes first. Without `proof`
+    /// [[Conn.refuse_login]]; for a key whose line has `no-touch-required` or
+    /// `verify-required`, [[Conn.waive_touch]] or [[Conn.need_verified]] comes first. Without `proof`
     /// the client only asks whether it is worth signing. A server that wants two steps asks [[Conn.passed]], here and at
     /// the events below, which steps are behind the client.
     Key { user: str, alg: keys.UserAlg, key: keys.UserKey, proof: Option<Proof> },
@@ -87,9 +88,8 @@ pub struct Prompt { pub text: Vec<u8>, pub echo: bool }
 pub struct Proof {
     /// It is right. The engine never logs in anyone without this.
     pub valid: bool
-    /// What it says about the person. The engine looks at `touched` only, because it does not know the key's line. `verified`
-    /// is the caller's duty: before it accepts, it checks this against the line with `hostfiles.Grant.accepts`, or a line
-    /// with `verify-required` has no effect.
+    /// What it says about the person. The engine asks for `touched` by itself and does not know the key's line: the caller
+    /// calls [[Conn.waive_touch]] for `no-touch-required` and [[Conn.need_verified]] for `verify-required`.
     pub presence: keys.Presence
     pub message: Vec<u8>
     pub signature: Vec<u8>
