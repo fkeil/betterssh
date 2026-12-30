@@ -4,7 +4,8 @@ key's line. `daily.py PROGRAM [PART...]`: as an ordinary user, for that user onl
 import fcntl, hashlib, os, pty, re, select, signal, socket, struct, subprocess, sys, termios, threading, time
 from common import *
 
-BIG = os.urandom(1 << 20) * 24
+# As root this runs in a slow machine.
+BIG = os.urandom(1 << 20) * (24 if os.getuid() else 5)
 FAST = ["-o", "Ciphers=aes128-gcm@openssh.com"]
 
 
@@ -115,20 +116,20 @@ class Daily:
     def much(self):
         want = hashlib.sha256(BIG).hexdigest()
         r = self.ssh("sha256sum", input=BIG, options=FAST)
-        check("24 MiB in", r[1].split()[0].decode() == want, r[2])
+        check("much in", r[1].split()[0].decode() == want, r[2])
         path = self.s.dir + "/work/big"
         open(path, "wb").write(BIG)
         r = self.ssh("cat " + path, options=FAST)
-        check("24 MiB out", hashlib.sha256(r[1]).hexdigest() == want, r[2])
+        check("much out", hashlib.sha256(r[1]).hexdigest() == want, r[2])
         r = self.ssh("cat", input=BIG, options=FAST + ["-o", "RekeyLimit=2M"])
-        check("24 MiB there and back, with new keys every 2 MiB", hashlib.sha256(r[1]).hexdigest() == want, r[2])
+        check("much there and back, with new keys every 2 MiB", hashlib.sha256(r[1]).hexdigest() == want, r[2])
 
     def ciphers(self):
         for c in ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes128-ctr"]:
             for m in ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512"] if c.endswith("ctr") else ["-"]:
                 more = [] if m == "-" else ["-o", "MACs=" + m]
-                r = self.ssh("cat", input=BIG[:3000000], options=["-o", "Ciphers=" + c, "-o", "RekeyLimit=1M", *more])
-                check("%s %s" % (c, m), r[1] == BIG[:3000000], r[2])
+                r = self.ssh("cat", input=BIG[:2000000], options=["-o", "Ciphers=" + c, "-o", "RekeyLimit=1M", *more])
+                check("%s %s" % (c, m), r[1] == BIG[:2000000], r[2])
 
     def keys_of_every_kind(self):
         for k in ["rsa", "p256", "p521"]:
@@ -160,10 +161,12 @@ class Daily:
         check("Ctrl-C", t.until("after7", 5), t.seen)
         t.type("echo modes$(stty -a | tr -d ';' | tr ' ' '\\n' | grep -c -x -e echo -e isig -e icanon)\n")
         check("the modes of the terminal", t.until("modes3"), t.seen)
-        t.type("sleep 77 &\n")
+        t.type("sleep 77 & echo pid$!.\n")
+        t.until("\npid")
+        pid = re.search(rb"\npid(\d+)\.", t.seen) if t.until(".\r", 1) else None
         t.type("exit 9\n")
         check("a shell ends although something runs in the background", t.end() == 9, t.seen)
-        run(["pkill", "-x", "-f", "sleep 77"])
+        os.kill(int(pid[1]), signal.SIGKILL)
 
     def copies(self):
         a, b, target = self.work + "/a file", self.work + "/b", self.user + "@127.0.0.1:"

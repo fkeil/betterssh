@@ -1,0 +1,288 @@
+"""The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
+import grp, os, pwd, re, signal, socket, subprocess, sys, time
+import common
+from common import *
+import daily
+
+# Throwaway passwords of a machine that lives for a minute.
+OLD, NEW = "correct horse 7", "battery staple 8"
+PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate"]
+
+
+def write(path, text, owner=0, mode=0o644):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chown(path, owner, owner)
+    os.chmod(path, mode)
+
+
+def accounts():
+    crypted = run(["openssl", "passwd", "-6", OLD])[1].decode().strip()
+    today = int(time.time()) // 86400
+    users, shadow, groups = ["root:x:0:0:root:/root:/bin/bash", "bssh:x:900:900::/nonexistent:/bin/false"], ["root:%s:%d:0:99999:7:::" % (crypted, today), "bssh:!:%d::::::" % today], ["root:x:0:", "bssh:x:900:", "extra:x:2000:ben,anna", "tty:x:5:", "shadow:x:42:"]
+    for i, name in enumerate(PEOPLE):
+        uid = 1001 + i
+        users.append("%s:x:%d:%d::/home/%s:%s" % (name, uid, uid, name, "/bin/none" if name == "frank" else "/bin/bash"))
+        groups.append("%s:x:%d:" % (name, uid))
+        changed, ends = (0 if name in ("carl", "jack") else today), (str(today - 5) if name in ("dora", "kate") else "")
+        shadow.append("%s:%s%s:%d:0:99999:7::%s:" % (name, "!" if name == "eve" else "", crypted, changed, ends))
+        os.mkdir("/home/" + name, 0o700)
+        os.chown("/home/" + name, uid, uid)
+    write("/etc/passwd", "\n".join(users) + "\n")
+    write("/etc/group", "\n".join(groups) + "\n")
+    write("/etc/shadow", "\n".join(shadow) + "\n", mode=0o640)
+    write("/etc/hosts", "127.0.0.1 localhost\n")
+    write("/etc/nsswitch.conf", "passwd: files\ngroup: files\nshadow: files\nhosts: files\n")
+    write("/etc/shells", "/bin/bash\n")
+    write("/etc/profile", "PS1='$ '\n")
+    write("/etc/environment", "FROM_PAM=yes\nSSH_CONNECTION=lies\n")
+    write("/etc/motd", "Welcome to the machine\n")
+    os.makedirs("/etc/security", exist_ok=True)
+    write("/etc/security/limits.conf", "ben hard nofile 777\nben soft nofile 777\n")
+    write("/etc/record", "#!/bin/bash\necho $PAM_TYPE $PAM_USER $PAM_RHOST >> /var/log/pam\n", mode=0o755)
+    write("/etc/pam.d/bssh", """auth required pam_unix.so
+account required pam_nologin.so
+account required pam_unix.so
+password required pam_unix.so sha512
+session required pam_limits.so
+session required pam_env.so readenv=1
+session optional pam_motd.so motd=/etc/motd
+session required pam_unix.so
+session required pam_exec.so quiet /etc/record
+""")
+    write("/etc/pam.d/other", "auth required pam_deny.so\naccount required pam_deny.so\nsession required pam_deny.so\npassword required pam_deny.so\n")
+    write("/test/askpass", """#!/usr/bin/python3 -I
+import os, sys
+# The answers, one after the other; the questions go into a file.
+d = os.environ["ANSWERS"]
+open(d + ".asked", "a").write(sys.argv[1] + "\\n")
+lines = open(d).read().split("\\n")
+print(lines[0])
+open(d, "w").write("\\n".join(lines[1:]))
+""", mode=0o755)
+    write("/etc/security/pam_env.conf", "")
+    os.chmod("/root", 0o700)
+    os.chmod("/", 0o755)
+    subprocess.run(["cp", "/usr/bin/id", "/usr/bin/suid-id"], check=True)
+    os.chmod("/usr/bin/suid-id", 0o4755)
+
+
+def give_key(user, line, name=".ssh/authorized_keys", mode=0o600, owner=None):
+    uid = pwd.getpwnam(user).pw_uid
+    home = pwd.getpwnam(user).pw_dir
+    os.makedirs(home + "/.ssh", mode=0o700, exist_ok=True)
+    os.chown(home + "/.ssh", uid, uid)
+    write("%s/%s" % (home, name), line + "\n", uid if owner is None else owner, mode)
+
+
+count = 0
+
+
+def with_password(s, user, *answers, method="password", words=("id",), options=(), seconds=30, source=None):
+    """Status, stdout, stderr, the questions, the time."""
+    global count
+    with lock:
+        count += 1
+        path = "/tmp/answers%d" % count
+        # Each from an address of its own, because the server counts wrong ones for each.
+        source = source or "127.0.3.%d" % count
+    open(path, "w").write("\n".join(answers) + "\n")
+    env = {**os.environ, "SSH_ASKPASS": "/test/askpass", "SSH_ASKPASS_REQUIRE": "force", "ANSWERS": path}
+    more = ["-o", "PreferredAuthentications=" + method, "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=%d" % (1 if method == "password" else 3), "-o", "BindAddress=" + source, *options]
+    base = [x for x in s.options("key", *more)]
+    base[base.index("BatchMode=yes")] = "BatchMode=no"
+    began = time.monotonic()
+    r = run(["ssh", *base, "-p", str(s.port), user + "@127.0.0.1", *words], timeout=seconds, env=env)
+    asked = open(path + ".asked").read() if os.path.exists(path + ".asked") else ""
+    return (*r, asked, time.monotonic() - began)
+
+
+def is_in(r, user):
+    return r[0] == 0 and b"(%s)" % user.encode() in r[1]
+
+
+def is_out(r):
+    return r[0] == 255 and b"uid=" not in r[1]
+
+
+QUIET = "PerSourcePenalties no\nPerSourceMaxStartups none\nMaxStartups 200\nAuthorizedKeysFile .ssh/authorized_keys\n"
+
+
+def passwords(s):
+    def ben():
+        r = with_password(s, "ben", OLD, words=("id; ulimit -n; ulimit -c; ulimit -l; echo $FROM_PAM; echo $SSH_CONNECTION; grep -E 'NoNewPrivs|Seccomp:|CapEff|CapPrm' /proc/self/status; suid-id",))
+        text = r[1].decode()
+        check("a password", is_in(r, "ben") and "groups=1002(ben),2000(extra)\n777\n" in text, r)
+        check("PAM's environment", "\nyes\n127.0.3." in text, r)
+        check("a command may gain privileges as usual", "euid=0" in text and re.search(r"NoNewPrivs:\s0\n", text) and re.search(r"Seccomp:\s0\n", text) and re.search(r"CapEff:\s0+\n", text), text)
+    def wrong():
+        r = with_password(s, "ben", "wrong")
+        check("a wrong password", is_out(r) and r[4] >= 2, r)
+    def dialog():
+        r = with_password(s, "ben", "wrong", OLD, method="keyboard-interactive")
+        check("a dialog, right the second time", is_in(r, "ben") and r[3].count("Password: ") == 2, r)
+    def nobody():
+        a = with_password(s, "nobody-here", OLD)
+        b = with_password(s, "nobody-here", OLD, OLD, OLD, method="keyboard-interactive")
+        c = with_password(s, "ben", "wrong", "wrong", "wrong", method="keyboard-interactive")
+        check("an unknown account looks like a wrong password", is_out(a) and a[4] >= 2 and is_out(b) and b[3].replace("nobody-here", "ben") == c[3] and b[2].replace(b"nobody-here", b"ben") == c[2] and abs(b[4] - c[4]) < 2.5, (a, b, c))
+    def keyed():
+        r = with_password(s, "anna", OLD)
+        check("no passwords once there is a key", is_out(r) and r[4] >= 2, r)
+        r = with_password(s, "gina", OLD)
+        check("a line that lets nobody in closes nothing", is_in(r, "gina"), r)
+        r = with_password(s, "hugo", OLD)
+        check("a file that cannot be examined closes", is_out(r), r)
+    def root():
+        r = with_password(s, "root", OLD)
+        check("no passwords for root", is_out(r) and r[4] >= 2, r)
+    def others():
+        for user in ("eve", "frank"):
+            r = with_password(s, user, OLD)
+            check("no password for " + user, is_out(r) and b"xpired" not in r[2], r)
+        r = with_password(s, "kate", OLD)
+        check("an account that has expired says so to its owner", is_out(r) and b"account has expired" in r[2], r)
+        r = with_password(s, "kate", "wrong")
+        check("but not to others", is_out(r) and b"expired" not in r[2], r)
+        r = with_password(s, "ben", "")
+        check("an empty password", is_out(r), r)
+    def carl():
+        r = with_password(s, "carl", OLD)
+        check("an expired password with the password method", is_out(r) and b"Your password has expired. Log in with keyboard-interactive" in r[2], r)
+        r = s.ssh("id", user="jack")
+        check("an expired password with a key", is_out(r) and b"expired" in r[2], r)
+        r = with_password(s, "carl", OLD, OLD, NEW, "something else", method="keyboard-interactive", options=["-o", "NumberOfPasswordPrompts=1"])
+        check("a new password that is not the same twice", is_out(r), r)
+        r = with_password(s, "carl", OLD, OLD, NEW, NEW, method="keyboard-interactive")
+        check("a new password for an expired one", is_in(r, "carl") and "New password" in r[3], r)
+        r = with_password(s, "carl", NEW)
+        check("and it is the password now", is_in(r, "carl"), r)
+    all_at_once([ben, wrong, dialog, nobody, keyed, root, others, carl])
+
+
+def keys_of_accounts(s):
+    r = s.ssh("id; echo $HOME; umask", user="root")
+    check("root with a key", b"uid=0(root)" in r[1] and b"\n/root\n" in r[1], r)
+    r = s.ssh("cat /etc/shadow", user="anna")
+    check("a session is only the account", b"Permission denied" in r[2] and not r[1], r)
+    r = s.ssh("id", user="eve", key="key")
+    check("a key for an account without a password", b"(eve)" in r[1], r)
+    for user, why in {"frank": "/bin/none is not a program", "dora": "expired", "hugo": "hugo"}.items():
+        r = s.ssh("id", user=user)
+        check("no key login for " + user, is_out(r) and why in s.log(), (r, s.log()[-600:]))
+    # ivan's file leads to a file that only root may read.
+    r = s.ssh("id", user="ivan")
+    check("the account's files are read as the account", is_out(r) and "ivan/.ssh/authorized_keys" in s.log(), r)
+
+
+def owners(s):
+    c = s.connect()
+    p = subprocess.Popen(["ssh", *s.options("key"), "-tt", "-p", str(s.port), "anna@127.0.0.1", "echo ready; read x"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.readline()
+    eventually(lambda: s.role("=net"))
+    def of(role):
+        text = open("/proc/%d/status" % s.role(role)[0]).read()
+        return {l.split(":")[0]: l.split(":")[1].split() for l in text.splitlines()}
+    for role, uid, groups in [("listener", 0, None), ("=help", 0, None), ("=sign", 900, []), ("=net", 900, []), ("=login", 0, None), ("=session", 1001, ["1001", "2000"])]:
+        x = of(role)
+        check("who %s is" % role, set(x["Uid"]) == {str(uid)} and (groups is None or x["Groups"] == groups), x)
+        if role in ("=sign", "=net"):
+            check(role + " is confined", x["NoNewPrivs"] == ["1"] and x["Seccomp"] == ["2"] and int(x["CapEff"][0], 16) == 0, x)
+        if role in ("=sign", "=net", "=session"):
+            check(role + " is locked in memory", int(x["VmLck"][0]) > 1000, x["VmLck"])
+        if role == "=session":
+            check("nobody but root looks into a session", os.stat("/proc/%d/fd" % s.role(role)[0]).st_uid == 0)
+    tty = [x for x in os.listdir("/dev/pts") if x != "ptmx"]
+    check("the terminal belongs to the account", tty and all(os.stat("/dev/pts/" + x).st_uid == 1001 for x in tty), tty)
+    p.communicate(b"\n", timeout=10)
+    c.close()
+
+
+def pam_sessions(s):
+    # Who has a dialog only gets in; the text of the day is for shells.
+    p = daily.Terminal(["ssh", *s.options("key"), "-p", str(s.port), "eve@127.0.0.1"])
+    check("a greeting", p.until("Welcome to the machine"), p.seen)
+    p.type("exit\n")
+    p.end()
+    check("a session is opened and closed", eventually(lambda: "close_session eve 127.0.0.1" in open("/var/log/pam").read()), open("/var/log/pam").read())
+    write("/etc/nologin", "Closed for today\n")
+    r = s.ssh("id", user="eve")
+    check("/etc/nologin", is_out(r) and b"Closed for today" in r[2], r)
+    os.unlink("/etc/nologin")
+    log = open("/var/log/pam").read()
+    check("every session is closed", eventually(lambda: open("/var/log/pam").read().count("open_session") == open("/var/log/pam").read().count("close_session"), 10), log)
+
+
+def other_settings():
+    s = Server("/usr/sbin/bssh-server", QUIET + "PermitRootLogin forced-commands-only\nPasswordLogin always\nPasswordChange no\n", "/srv")
+    prepare(s, "root", "anna")
+    s.start()
+    check("root only with a command of its own", is_out(s.ssh("id", user="root")))
+    give_key("root", 'command="echo only this" ' + s.key)
+    check("root with a command of its own", s.ssh("id", user="root")[1] == b"only this\n")
+    check("passwords always", is_in(with_password(s, "anna", OLD), "anna"))
+    os.chown("/home/anna/.ssh/authorized_keys", 1002, 1002)
+    check("a file that somebody else owns", is_out(s.ssh("id", user="anna")))
+    s.stop()
+
+    s = Server("/usr/sbin/bssh-server", QUIET.replace("PerSourcePenalties no\n", "") + "PermitRootLogin no\nPasswordLoginPrivileged yes\n", "/srv")
+    prepare(s, "root", "anna")
+    s.start()
+    check("PermitRootLogin no", is_out(s.ssh("id", user="root")) and is_out(with_password(s, "root", OLD)))
+    s.stop()
+
+    s = Server("/usr/sbin/bssh-server", QUIET + "PasswordLogin always\nPasswordLoginPrivileged yes\nUsePAM yes\n", "/srv").start()
+    check("root with a password, if one says so twice", is_in(with_password(s, "root", OLD), "root"))
+    # A5.1: a source has 20 wrong ones, and then only one now and then.
+    all_at_once([lambda: with_password(s, "ben", "x", "x", "x", method="keyboard-interactive", source="127.0.4.1") for _ in range(8)])
+    log = s.log()
+    check("guessing ends", "not checked: too many tries" in log, log[-3000:])
+    s.stop()
+
+    s = Server("/usr/sbin/bssh-server", QUIET + "UsePAM no\n", "/srv")
+    prepare(s, "anna", "eve")
+    s.start()
+    r = with_password(s, "ben", OLD)
+    check("without PAM there are no passwords", is_out(r) and r[4] < 2 and b"publickey)" in r[2], r)
+    check("without PAM keys work", b"uid=1001(anna)" in s.ssh("id", user="anna")[1])
+    check("without PAM a locked account is closed", is_out(s.ssh("id", user="eve")))
+    s.stop()
+
+
+def prepare(s, *users):
+    for user in users:
+        give_key(user, s.key)
+
+
+def main():
+    parts = sys.argv[2:]
+    accounts()
+    s = Server("/usr/sbin/bssh-server", QUIET, "/srv")
+    d = daily.Daily(s, "anna", "/home/anna")
+    d.lines()
+    give_key("anna", "\n".join(s.lines))
+    prepare(s, "root", "eve", "frank", "dora", "jack")
+    give_key("gina", "ssh-ed25519 broken\ncert-authority " + s.key)
+    give_key("hugo", s.key)
+    os.chmod("/home/hugo/.ssh/authorized_keys", 0o666)
+    give_key("ivan", "")
+    os.unlink("/home/ivan/.ssh/authorized_keys")
+    os.symlink("/etc/shadow", "/home/ivan/.ssh/authorized_keys")
+    s.start()
+    for f in (passwords, keys_of_accounts, owners, pam_sessions):
+        if not parts or f.__name__ in parts:
+            began = time.monotonic()
+            f(s)
+            print("ok?  %s: %.1f s" % (f.__name__, time.monotonic() - began))
+    if not parts or "daily" in parts:
+        began = time.monotonic()
+        all_at_once(d.all(), 4)
+        print("ok?  daily: %.1f s" % (time.monotonic() - began))
+    check("everything is gone afterwards", eventually(s.is_at_rest, 10), (s.at_rest, s.processes()))
+    s.stop()
+    check("no process is left", eventually(lambda: not s.processes()), s.processes())
+    if common.failures:
+        print(s.log())
+    if not parts or "other" in parts:
+        other_settings()
+    finish("the server as root")
