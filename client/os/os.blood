@@ -25,6 +25,8 @@ pub extern service Os {
     fn uid() -> u32 = "bssh_os_uid"
     /// The user's name (`what` 0) or home directory (1), from the system's list of users.
     fn account(what: i32, mut out: [u8]) -> i64 = "bssh_os_account"
+    /// The path without links of a directory that belongs to this user and that nobody else may write to.
+    fn own_directory(path: [u8], mut out: [u8]) -> i64 = "bssh_os_own_directory"
     /// Reads a file up to the length of `out`. `checked`: only if nobody but this user and root can write to it.
     fn read_file(path: [u8], checked: i32, mut out: [u8]) -> i64 = "bssh_os_read_file"
     /// Adds a line to the end of a text file, and a line end before it if one is missing.
@@ -59,9 +61,19 @@ pub extern service Os {
     fn close(fd: i32) = "bssh_os_close"
     /// Closes a socket so that the other end sees an error instead of the end.
     fn cut(fd: i32) = "bssh_os_cut"
+    /// Milliseconds that also go on while the computer sleeps, and never go back.
+    fn now() -> u64 = "bssh_os_now"
     /// Waits until a descriptor is ready, a signal came, or the time is over; `ms` below 0 waits for ever. `events` is replaced by
-    /// what is ready. A descriptor whose events are 0 is left out.
+    /// what is ready. A descriptor whose events are 0 is left out. The time goes on while the computer sleeps.
     fn poll(fds: [i32], mut events: [i32], ms: i32) = "bssh_os_poll"
-    /// The system asks now and then whether the other computer is still there.
-    fn keep_alive(fd: i32) = "bssh_os_keep_alive"
+    /// For a socket that carries a connection: small pieces go out at once, and the system asks now and then whether the other
+    /// computer is still there.
+    fn tune(fd: i32) = "bssh_os_tune"
+
+    /// Looks a name up without making anybody wait. The descriptor gives an address per line, or a `!` and why there is none.
+    fn look_up(host: [u8]) -> i32 = "bssh_os_look_up"
+    /// A descriptor that can be read when this computer's addresses may have changed, or -1.
+    fn watch_network() -> i32 = "bssh_os_watch_network"
+    /// Reads it. 0: the addresses are what they were at the last call. 1: they changed. 2: and that of `socket` is gone.
+    fn network_changed(fd: i32, socket: i32) -> i32 = "bssh_os_network_changed"
 }

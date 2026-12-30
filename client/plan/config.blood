@@ -170,7 +170,7 @@ priv fn read_line(mut o: Options, whole_line: str, mut spot: Spot, local: Local)
         .Choice => { let .Some(c) = choice(r.key, first) else { fail wrong(bad) }; c }
         .Number => { let .Some(n) = whole(first, 2147483647) else { fail wrong(bad) }; "$n" }
         .Time => if first == "none" { "none" } else { let .Some(n) = seconds(first) else { fail wrong(bad) }; "$n" },
-        .Names => { check_names(r.key, first) catch { Wrong { text } => fail wrong("$at: $text") }; first.clone() }
+        .Names => { check_names(r.key, first) catch { Wrong { text, .. } => fail wrong("$at: $text") }; first.clone() }
         _ => first.clone()
     }
     if !active { return }
@@ -206,7 +206,7 @@ priv fn read_special(mut o: Options, key: str, rest: str, args: Vec<str>, mut sp
             if args.len() > 2 { fail wrong("$at: keyword $key extra arguments at end of line") }
             if args.len() < 2 { fail wrong("$at: Missing target argument.") }
             let text = std.text.join(args, ":")
-            let _ = parse_forward(text) catch { Wrong { text: why } => fail wrong("$at: $why") }
+            let _ = parse_forward(text) catch { Wrong { text: why, .. } => fail wrong("$at: $why") }
             if active { o.add(key, [text], at) }
         }
         "sendenv" => for name in args {
@@ -314,7 +314,7 @@ priv fn match_fits(o: Options, args: Vec<str>, spot: Spot, local: Local) -> bool
 /// The name to connect to, as far as it is known.
 priv fn host_so_far(o: Options, host: str) -> str fails { Wrong } {
     let .Some(e) = o.entry("hostname") else { return host.clone() }
-    fill(e.args[0], [("h", host.clone())]) catch { Wrong { text } => fail wrong("${e.at}: $text") }
+    fill(e.args[0], [("h", host.clone())]) catch { Wrong { text, .. } => fail wrong("${e.at}: $text") }
 }
 
 priv fn include(mut o: Options, args: Vec<str>, mut spot: Spot, local: Local) needs { Place } fails { Wrong } {
@@ -322,7 +322,7 @@ priv fn include(mut o: Options, args: Vec<str>, mut spot: Spot, local: Local) ne
     for word in args {
         if word.len() == 0 { fail wrong("$at: keyword include empty argument") }
         if word.starts_with("~") && !spot.personal { fail wrong("$at: bad include path $word.") }
-        let path = expand(word, tokens(o, spot.host, local)?, local) catch { Wrong { text } => fail wrong("$at: $text") }
+        let path = expand(word, tokens(o, spot.host, local)?, local) catch { Wrong { text, .. } => fail wrong("$at: $text") }
         if !path.starts_with("/") && !(std.os.windows() && path.contains(":")) {
             path = if spot.personal { "${local.home}/.ssh/$path" } else { "${local.system}/$path" }
         }

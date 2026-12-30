@@ -43,16 +43,22 @@ priv fn here() -> bssh.plan.Local needs { bssh.os.Os, std.sys.Env } fails { bssh
     let known = if windows { std.sys.Env.var("USERNAME") } else { account(0) }
     let place = if windows { std.sys.Env.var("USERPROFILE") } else { account(1) }
     let (.Some(user), .Some(home)) = (known, place) else { fail wrong("this system does not know the user ${bssh.os.Os.uid()}") }
-    if test_home() is .Some(h) { home = h }
+    if has_test_home() { home = test_home()? }
     bssh.plan.Local {
         user, home, uid: "${bssh.os.Os.uid()}", computer: std.sys.Env.hostname() ?? "localhost",
         system: if std.os.windows() { "${std.sys.Env.var("ProgramData") ?? "C:/ProgramData"}/ssh" } else { "/etc/ssh" },
     }
 }
-/// Where bssh's own tests keep their files, away from those of whoever runs them.
-priv fn test_home() -> Option<str> needs { bssh.os.Os, std.sys.Env } {
-    let .Some(h) = std.sys.Env.var("BSSH_TEST_HOME") else { return .None }
-    if h.starts_with("/") && bssh.os.Os.uid() != 0 { .Some(h) } else { .None }
+/// Whether [[test_home]] counts instead of the account's home.
+priv fn has_test_home() -> bool needs { bssh.os.Os, std.sys.Env } { bssh.os.Os.uid() != 0 && (std.sys.Env.var("BSSH_TEST_HOME") ?? "").starts_with("/") }
+/// Where bssh's own tests keep their files, away from those of whoever runs them. Whoever can set variables and nothing else must not be
+/// able to bring a known_hosts of their own.
+priv fn test_home() -> str needs { bssh.os.Os, std.sys.Env } fails { bssh.plan.Wrong } {
+    let h = std.sys.Env.var("BSSH_TEST_HOME") ?? ""
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = bssh.os.Os.own_directory(h, mut buf)
+    if n <= 0 { fail wrong("BSSH_TEST_HOME: $h is not a directory that belongs to you and that nobody else may write to") }
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
 }
 priv fn account(what: i32) -> Option<str> needs { bssh.os.Os } {
     let buf: [u8; 1024] = [0u8; 1024]

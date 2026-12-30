@@ -14,7 +14,7 @@ run() { local name=$1; shift; "$@" >"out/$name.log" 2>&1 & job[$name]=$!; }
 c_warnings() { # COMPILER
     local flags=(-std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only)
     "$1" "${flags[@]}" -Icrypto/c -Icrypto/vendor/compat -Icrypto/vendor/openssh crypto/c/*.c crypto/vendor/openssh/*.c &&
-        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c ssh2drive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/os.c
+        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c ssh2drive/os/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/os.c
 }
 memory() { # NAME MODE: looks for key material left in memory
     blood build memtest.main "$2" -o "out/memtest-$1" && wait_for_fixtures && MEMTEST_DIR=$keys "out/memtest-$1" &&
@@ -43,7 +43,17 @@ windows() { # ARCH: compiles, but does not link or run
     rm -rf "out/windows-$1" && mkdir "out/windows-$1" && blood build smoke.main --target "windows-$1" --emit ir -o "out/windows-$1/smoke.ll" &&
         blood build bssh.main --target "windows-$1" --emit ir -o "out/windows-$1/bssh.ll"
 }
-client() { client/against_openssh.py && client/compare_config.py out/bssh; } # the first one builds out/bssh
+client() { # against sshd, against a small server with bssh's own protocol, and `-G` against that of `ssh`
+    blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver &&
+        blood build ssh2drive.main --release -o out/ssh2drive || return 1
+    local all=() bad=0 p
+    export BUILT=yes
+    client/against_openssh.py & all+=($!)
+    client/native.py & all+=($!)
+    client/compare_config.py out/bssh & all+=($!)
+    for p in "${all[@]}"; do wait "$p" || bad=1; done
+    [ "$bad" = 0 ] && echo "the client: all good"
+}
 
 run fixtures fixtures
 run lint blood lint

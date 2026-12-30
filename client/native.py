@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""The client with bssh's own protocol, against the native mode of client/testserver and a network that misbehaves: client/native.py [PATTERN]
+
+See rig.py."""
+from rig import *
+
+
+numbers = itertools.count()
+
+
+def server(*more):
+    """Settings are those of testserver/native.blood."""
+    return with_port_file(f"native{next(numbers)}", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized", *more])
+
+
+def home_for(*ports, **more):
+    return new_home(ports or None, **more)
+
+
+def begin(home, *args, input=None):
+    """A command that goes on while the test does something to the network."""
+    file = None if input is None else open(input, "rb")
+    p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True)
+    started.append(p)
+    if file is None:
+        p.stdin.close()
+        p.stdin = None
+    return p
+
+
+def finish(p, seconds=40):
+    try:
+        out, err = p.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        raise Wrong(f"it did not end:\n{shorter(p.communicate()[1].decode())}") from None
+    return out, err.decode(errors="replace"), p.returncode
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# --- the choice of the protocol, the host key, the login ---
+
+
+@case
+def command():
+    home = home_for(good)
+    for _ in range(2):  # The second time the client knows what the server speaks.
+        equal(run(home, "-p", good, "127.0.0.1", "cat; echo err >&2; exit 3", input=b"in\n"), ("in\n", "err\n", 3))
+    equal(run(home, "-p", good, "127.0.0.1", "kill -9 $$")[2], 255)
+    equal(run(home, "-p", good, "-oSetEnv=A=\"it's x\"", "127.0.0.1", "echo $A")[0], "it's x\n")
+    equal(run(home, "-p", good, "-s", "127.0.0.1", "echo sub")[0], "sub\n")
+    equal(run(home, "-n", "-p", good, "127.0.0.1", "cat", input=b"in")[0], "")
+
+
+def natives(home):
+    f = home / ".cache/bssh/native_hosts"
+    return f.read_text() if f.exists() else ""
+
+
+@case
+def which_protocol_a_host_speaks():
+    """protocol.md section 3.3."""
+    where = [good]
+    seen = []
+
+    def go(c, n):
+        with socket.create_connection(("127.0.0.1", where[0])) as d:
+            seen.append(b"")
+            for a, b in ((c, d), (d, c)):
+                threading.Thread(target=pass_on, args=(a, b, a is c), daemon=True).start()
+            while True:
+                time.sleep(1)
+
+    def pass_on(a, b, up):
+        with contextlib.suppress(OSError):
+            while data := a.recv(65536):
+                if up:
+                    seen[-1] += data
+                b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+
+    port, count = raw_server(go)
+    home = home_for(port)
+    ask = lambda *o: run(home, *o, "-p", port, "127.0.0.1", "echo in")
+    equal(ask(), ("in\n", "", 0))
+    equal((len(count), natives(home)), (1, line_for(port)), "the first time")
+    equal(ask(), ("in\n", "", 0))
+    equal((len(count), natives(home)), (2, line_for(port)), "the second time")
+    # The host is an ordinary one now. That costs one connection, is said once, and is forgotten.
+    where[0] = plain
+    out, err, code = ask()
+    equal((out, code, len(count), natives(home)), ("in\n", 0, 4, ""), err)
+    has(err, "now it speaks ordinary SSH only")
+    equal(ask(), ("in\n", "", 0))
+    equal(len(count), 5)
+    # Whoever wants no list of hosts gets none of this kind either.
+    where[0] = good
+    equal(ask("-oUserKnownHostsFile=/dev/null", "-oStrictHostKeyChecking=no")[0], "in\n")
+    equal(natives(home), "")
+    equal(ask("-oHashKnownHosts=yes")[0], "in\n")
+    equal((natives(home)[:3], stat.S_IMODE((home / ".cache/bssh").stat().st_mode)), ("|1|", 0o700))
+
+
+@case
+def no_way_back_to_ordinary_ssh():
+    """Once a server has offered the native protocol, nothing but that will do in this run."""
+
+    def once(what):
+        def go(c, n):
+            c.sendall(b"SSH-2.0-bssh_0.1 native=1\r\n")
+            what(c)
+            c.close()
+
+        return raw_server(go)
+
+    def swallow(c):
+        c.recv(65536)
+
+    for what in (swallow, lambda c: (swallow(c), c.sendall(b"\0" * 5000)), lambda c: (swallow(c), c.sendall(os.urandom(5000)))):
+        port, count = once(what)
+        out, err, code = run(home_for(port), "-p", port, "127.0.0.1", "echo in")
+        equal((out, code, len(count)), ("", 255, 1), err)
+        has(err, f"[127.0.0.1]:{port}")
+    # An attacker takes the offer away. The server's signature covers what it really sent.
+    both = with_port_file("both", [drive, "server", f"hostkey={dir}/host-ed25519", f"authorized={dir}/authorized", "port=PORT"])
+    equal(run(home_for(both), "-p", middleman(lambda up, data: data, plain), "-oStrictHostKeyChecking=no", "127.0.0.1", "echo in")[0], "in\n")
+    port = middleman(lambda up, data: data if up else data.replace(b" native=1", b""), both)
+    out, err, code = run(home_for(port), "-p", port, "127.0.0.1", "echo in")
+    equal((out, code), ("", 255), err)
+    has(err, "did not prove that it has its host key")
+    # Or adds it to an ordinary server.
+    port = middleman(lambda up, data: data if up else re.sub(rb"^(SSH-2.0-[^\r]*)", rb"\1 native=1", data, count=1), plain)
+    out, err, code = run(home_for(port), "-p", port, "127.0.0.1", "echo in")
+    equal((out, code), ("", 255), err)
+
+
+def middleman(change, target=None):
+    """Sees and changes everything."""
+
+    def go(c, n):
+        d = socket.create_connection(("127.0.0.1", target or good))
+
+        def pass_on(a, b, up):
+            with contextlib.suppress(OSError):
+                while data := a.recv(65536):
+                    b.sendall(change(up, data))
+                b.shutdown(socket.SHUT_WR)
+
+        threading.Thread(target=pass_on, args=(c, d, True), daemon=True).start()
+        pass_on(d, c, False)
+
+    return raw_server(go)[0]
+
+
+@case
+def unknown_and_changed_hosts():
+    port, count = relay(lambda n: good)
+    home = home_for()
+    t = Terminal(home, "-p", port, "127.0.0.1", "echo in")
+    t.expect("can't be established").expect(prints["ed25519"]).expect("(yes/no/[fingerprint])? ").send("yes\r").expect("Permanently added").expect("in").end(0)
+    equal((len(count), (home / ".ssh/known_hosts").read_text()), (2, line_for(port)))
+    equal(run(home, "-p", port, "127.0.0.1", "echo in"), ("in\n", "", 0))
+    home = home_for()
+    has(Terminal(home, "-p", good, "127.0.0.1", "echo in").expect("])? ").send("no\r").end(255), "Host key verification failed.")
+    equal((home / ".ssh/known_hosts").exists() or natives(home) != "", False)
+    has(run(home, "-p", good, "127.0.0.1", "echo in")[1], "nobody to ask")
+    equal(run(home, "-oStrictHostKeyChecking=accept-new", "-p", good, "127.0.0.1", "echo in")[0], "in\n")
+    # Another key than the recorded one, of the same kind and of another kind.
+    for kind in ("other", "ecdsa"):
+        home = new_home()
+        (home / ".ssh/known_hosts").write_text(line_for(good, kind))
+        out, err, code = run(home, "-p", good, "127.0.0.1", "echo in")
+        equal((out, code), ("", 255))
+        has(err, "IDENTIFICATION HAS CHANGED" if kind == "other" else "no common algorithm")
+    # Another key after the question than before it.
+    port, _ = relay(lambda n: good if n == 1 else stranger)
+    has(Terminal(home_for(), "-p", port, "127.0.0.1", "echo in").expect("])? ").send("yes\r").end(255), "another host key than the one you accepted")
+    # A host that cannot prove its key is not worth a question.
+    bad = server("bad=sign")
+    out = Terminal(home_for(), "-p", bad, "127.0.0.1", "echo in").end(255)
+    equal("(yes/no" in out, False, out)
+    equal(run(home_for(bad), "-p", bad, "127.0.0.1", "echo in")[2], 255)
+
+
+@case
+def logins():
+    for kind in ("ecdsa", "rsa"):
+        equal(run(home_for(good, key=kind), "-p", good, "127.0.0.1", "echo in")[0], "in\n", kind)
+    home = home_for(good, key="stranger")
+    (home / ".ssh/id_stranger").rename(home / ".ssh/id_ed25519")
+    out, err, code = run(home, "-p", good, "127.0.0.1", "echo in")
+    equal((out, code), ("", 255))
+    has(err, "Permission denied (publickey).")
+    # With an agent, behind a passphrase, and with a password and a code.
+    agent = sh("ssh-agent", "-a", dir / "agent-n", env={**home_env(dir / "home")})
+    started.append(Pid(int(re.search(r"PID=(\d+)", agent)[1])))
+    sh("ssh-add", dir / "user-ed25519", env={**home_env(dir / "home"), "SSH_AUTH_SOCK": str(dir / "agent-n")})
+    equal(run(home_for(good, key=None), "-p", good, "127.0.0.1", "echo in", env={"SSH_AUTH_SOCK": str(dir / "agent-n")})[0], "in\n")
+    Terminal(home_for(good, key=None), "-i", dir / "user-ed25519-locked", "-p", good, "127.0.0.1", "echo in").expect("passphrase").send("secret words\r").expect("in").end(0)
+    port = server("password=right answer", "code=123456789012", "failed=2")
+    home = home_for(port, key=None)
+    t = Terminal(home, "-p", port, "127.0.0.1", "echo in").expect("password: ").send("wrong\r").expect("try again").expect("password: ").send("right answer\r")
+    has(t.expect("Verification code: ").send("123456789012\r").expect("in").end(0), "One more thing")
+    clean(t.out.decode())
+    t = Terminal(home, "-p", port, "127.0.0.1", "echo in")
+    for _ in range(3):
+        t.expect("password: ").send("wrong\r")
+    has(t.end(255), "Permission denied (")
+    out, err, code = run(home, "-oBatchMode=yes", "-p", port, "127.0.0.1", "echo in")
+    equal((out, code), ("", 255))
+    has(err, "Permission denied (")
+
+
+class Pid:
+    """So that the run ends a process that is not its child's."""
+
+    def __init__(self, pid):
+        self.pid = pid
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        os.kill(self.pid, signal.SIGTERM)
+
+
+# --- sessions ---
+
+
+@case
+def terminal():
+    home = home_for(good)
+    t = Terminal(home, "-p", good, "127.0.0.1").expect("$ ").send("stty size; echo $TERM\r").expect("30 100").expect("xterm-test").expect("$ ")
+    t.resize(40, 120)
+    time.sleep(0.2)
+    t.send("stty size\r").expect("40 120").expect("$ ").send("sleep 9\r")
+    time.sleep(0.2)
+    t.send("\x03").expect("$ ").send("exit 4\r").expect("Connection to 127.0.0.1 closed.").end(4)
+    t = Terminal(home, "-p", good, "127.0.0.1").expect("$ ").send("~?").expect("terminate connection").send("\r~.")
+    begun = time.time()
+    t.end(255)
+    equal(time.time() - begun < 1.5, True, "a goodbye takes long")
+    equal(run(home, "-tt", "-p", good, "127.0.0.1", "test -t 0 && echo yes", input=b"")[0], "yes\r\n")
+
+
+@case
+def forwards():
+    home = home_for(good)
+    data = os.urandom(3000000)
+    port, _ = raw_server(lambda c, n: (c.sendall(data), c.shutdown(socket.SHUT_WR), [None for _ in iter(lambda: c.recv(65536), b"")], c.close()))
+    own = free_port()
+    nobody = free_port()
+    p = begin(home, "-N", "-L", f"{own}:127.0.0.1:{port}", "-L", f"{nobody}:127.0.0.1:1", "-p", good, "127.0.0.1")
+    wait_for(lambda: listens(own), "the listener")
+
+    def fetch(_):
+        with socket.create_connection(("127.0.0.1", own)) as s:
+            s.shutdown(socket.SHUT_WR)
+            return b"".join(iter(lambda: s.recv(65536), b""))
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        got = [digest(x) == digest(data) for x in pool.map(fetch, range(8))]
+    if got != [True] * 8:
+        p.terminate()
+        raise Wrong(f"{got}\n{finish(p)[1]}")
+    with socket.create_connection(("127.0.0.1", nobody)) as s, contextlib.suppress(OSError):
+        equal(s.recv(10), b"")
+    p.terminate()
+    _, err, _ = finish(p)
+    has(err, "a forwarded connection was refused: connect failed")
+    clean(err)
+    equal(run(home, "-W", f"127.0.0.1:{port}", "-p", good, "127.0.0.1", text=False)[0], data)
+
+
+# --- lost connections ---
+
+
+@case
+def every_byte_once_through_many_cuts():
+    """Few cuts for each, because the client waits longer from time to time, but many clients."""
+    sent = dir / "sent"
+    sent.write_bytes(os.urandom(12000000))
+    slow = "import sys,time\nwhile d:=sys.stdin.buffer.read(60000): sys.stdout.buffer.write(d); sys.stdout.buffer.flush(); time.sleep(0.01)"
+
+    def one(n):
+        net = Net(server())
+        p = begin(home_for(net.port), "-p", net.port, "127.0.0.1", f"python3 -c '{slow}'; echo end >&2; exit 5", input=sent)
+        cuts = 0
+        for wait in (0.3, 0.5, 0.2, 0.4):
+            time.sleep(wait + 0.037 * n)
+            wait_for(lambda: net.links or p.poll() is not None, "a new connection", 20)
+            if p.poll() is None:
+                net.cut()
+                cuts += 1
+        out, err, code = finish(p)
+        return cuts, (digest(out), err, code)
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for cuts, got in pool.map(one, range(4)):
+            equal((got, cuts), ((digest(sent.read_bytes()), "end\n", 5), 4))
+
+
+@case
+def a_cut_at_any_moment():
+    """The exit status, the end of the output and a short command are not lost when they fall into a cut."""
+    net = Net(good)
+    home = home_for(net.port)
+
+    def one(ms):
+        net = Net(good)
+        (home / ".ssh/known_hosts").open("a").write(line_for(net.port))
+        p = begin(home, "-p", net.port, "127.0.0.1", "echo first; sleep 0.3; echo last; exit 6")
+        equal(p.stdout.read(6), b"first\n")
+        time.sleep(ms / 1000)
+        net.cut()
+        out, err, code = finish(p)
+        return ms, (b"first\n" + out, err, code)
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for ms, got in pool.map(one, range(0, 400, 20)):
+            equal(got, (b"first\nlast\n", "", 6), f"cut after {ms} ms")
+
+
+@case
+def a_stalled_connection():
+    """Nothing says that the connection is dead: a second one races it. One direction or both."""
+
+    def script(ways):
+        net = Net(good)
+        p = begin(home_for(net.port), "-v", "-p", net.port, "127.0.0.1", "for i in $(seq 100); do echo $i; sleep 0.05; done; exit 7")
+        wait_for(lambda: net.links, "the connection")
+        time.sleep(1)
+        net.stall(*ways)
+        begun = time.time()
+        out, err, code = finish(p)
+        equal((out.split(), code), ([b"%d" % i for i in range(1, 101)], 7), f"{ways}\n{err}")
+        # Nothing is missing if only the way up is dead. Whoever only listens finds out with the next idle ping, which comes every 15 seconds.
+        equal((len(net.count), time.time() - begun < 22), (1 if ways == ("up",) else 2, True), f"{ways}: {time.time() - begun:.1f} s\n{err}")
+
+    def person(ways):
+        net = Net(good)
+        t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ").send("echo o''ne\r").expect("one").expect("$ ")
+        net.stall(*ways)
+        begun = time.time()
+        t.send("echo tw''o\r").expect("two").send("exit 3\r").end(3)
+        equal((len(net.count), time.time() - begun < 5), (2, True), f"{ways}: {time.time() - begun:.1f} s")
+        equal("no answer" in t.out.decode(), False)
+
+    ways = (("up", "down"), ("up",), ("down",))
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for f in [pool.submit(what, w) for what in (person, script) for w in ways]:
+            f.result()
+
+
+@case
+def a_long_pause():
+    """A terminal says what is going on, keeps what is typed, and takes its words back. A script is told nothing."""
+    net = Net(good)
+    home = home_for(net.port)
+    p = begin(home, "-p", net.port, "127.0.0.1", "for i in $(seq 40); do echo $i; sleep 0.05; done; exit 3")
+    t = Terminal(home, "-p", net.port, "127.0.0.1").expect("$ ")
+    quick = Terminal(home, "-p", net.port, "127.0.0.1").expect("$ ")
+    net.cut(closed=True)
+    t.send("echo ty''ped\r")
+    t.expect("no answer from 127.0.0.1 for 3 s").expect("for 4 s").expect("for 5 s")
+    quick.expect("no answer").send("\r~.").expect("cannot be told").end(255)
+    net.open()
+    t.expect("\x1b[2K\x1b8", 20).expect("echo ty''ped\r\n").expect("typed\r\n").expect("$ ")
+    equal(t.out.count(b"for 4 s"), 1, "how often one second is told")
+    t.send("stty size\r").expect("30 100").expect("$ ").send("exit 8\r").end(8)
+    equal(finish(p), ("".join(f"{i}\n" for i in range(1, 41)).encode(), "", 3))
+    # A pause that nobody notices is not worth a word.
+    t = Terminal(home, "-p", net.port, "127.0.0.1").expect("$ ")
+    net.cut()
+    t.send("echo ty''ped\r").expect("typed").send("exit\r")
+    equal("no answer" in t.end(0), False)
+
+
+@case
+def giving_up_and_idle_waiting():
+    """Without a server the client waits without work, can be stopped, and ends when the server has given the session up."""
+    port = server("resume=4")
+    net = Net(port)
+    home = home_for(net.port)
+    waiting = begin(home, "-p", net.port, "127.0.0.1", "sleep 60")
+    t = Terminal(home, "-p", net.port, "127.0.0.1").expect("$ ")
+    stopped = begin(home, "-p", net.port, "127.0.0.1", "sleep 60")
+    wait_for(lambda: len(net.links) == 3, "the connections")
+    time.sleep(0.5)
+    net.cut(closed=True)
+    ticks = lambda p: sum(map(int, pathlib.Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+    time.sleep(0.5)
+    before = ticks(waiting)
+    time.sleep(2.5)
+    equal(ticks(waiting) - before <= 2, True, "processor time while nothing happens")
+    begun = time.time()
+    stopped.send_signal(signal.SIGTERM)
+    finish(stopped)
+    equal(time.time() - begun < 1, True, "a signal while there is no connection")
+    out, err, code = finish(waiting)
+    equal((out, code), (b"", 255), err)
+    has(err, "was lost for so long that the server has ended the session")
+    has(t.end(255), "ended the session")
+    # The server is back, but it has forgotten everything.
+    port = server("bad=forget")
+    net = Net(port)
+    home = home_for(net.port)
+    p = begin(home, "-p", net.port, "127.0.0.1", "echo up; sleep 60")
+    equal(p.stdout.readline(), b"up\n")
+    net.cut()
+    out, err, code = finish(p)
+    equal((out, code), (b"", 255), err)
+    has(err, "the server does not have the session any more")
+    # It did not even say that the command runs.
+    net = Net(server("bad=silent"))
+    p = begin(home_for(net.port), "-v", "-p", net.port, "127.0.0.1", "echo up")
+    while b"Authenticated" not in (line := p.stderr.readline()):
+        equal(line != b"", True, "the login")
+    time.sleep(0.5)
+    net.cut()
+    out, err, code = finish(p)
+    equal((out, code), (b"", 255), err)
+    has(err, "nobody can tell whether the command was started")
+
+
+@case
+def another_host_at_the_reconnect():
+    """It gets nothing, and the session goes on once the right one is back."""
+    where = [good]
+    ends = []
+
+    def go(c, n):
+        d = socket.create_connection(("127.0.0.1", where[0]))
+        ends.append((c, d))
+
+        def pass_on(a, b):
+            with contextlib.suppress(OSError):
+                while data := a.recv(65536):
+                    b.sendall(data)
+            for s in (a, b):
+                with contextlib.suppress(OSError):
+                    s.shutdown(socket.SHUT_RDWR)
+
+        threading.Thread(target=pass_on, args=(c, d), daemon=True).start()
+        pass_on(d, c)
+
+    port, count = raw_server(go)
+    home = home_for(port)
+    p = begin(home, "-v", "-p", port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
+    equal(p.stdout.readline(), b"1\n")
+    where[0] = stranger
+    for s in ends[0]:
+        with contextlib.suppress(OSError):
+            s.shutdown(socket.SHUT_RDWR)
+    try:
+        wait_for(lambda: len(count) >= 4, "some tries", 20)
+    except Wrong as e:
+        raise Wrong(f"{e}: {len(count)}, {len(ends)}\n{finish(p)}") from None
+    where[0] = good
+    out, err, code = finish(p)
+    equal((out.split(), code), ([b"%d" % i for i in range(2, 61)], 9), err)
+    equal(err.count("another host key answers"), 1, err)
+
+
+@case
+def sleep_and_wake():
+    """A stopped client is what a sleeping computer is for the server."""
+    net = Net(good)
+    home = home_for(net.port)
+    p = begin(home, "-p", net.port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
+    wait_for(lambda: net.links, "the connection")
+    time.sleep(0.7)
+    p.send_signal(signal.SIGSTOP)
+    time.sleep(1)
+    net.cut()
+    time.sleep(1)
+    p.send_signal(signal.SIGCONT)
+    out, err, code = finish(p)
+    equal((out.split(), err, code), ([b"%d" % i for i in range(1, 61)], "", 9))
+
+
+@case
+def forwards_through_cuts():
+    net = Net(good)
+    home = home_for(net.port)
+    data = os.urandom(10000000)
+
+    def slowly(c, n):
+        for i in range(0, len(data), 500000):
+            c.sendall(data[i:i + 500000])
+            time.sleep(0.05)
+        c.shutdown(socket.SHUT_WR)
+        while c.recv(65536):
+            pass
+        c.close()
+
+    port, _ = raw_server(slowly)
+    own = free_port()
+    p = begin(home, "-L", f"{own}:127.0.0.1:{port}", "-p", net.port, "127.0.0.1", "sleep 30")
+    wait_for(lambda: listens(own), "the listener")
+    with socket.create_connection(("127.0.0.1", own)) as s:
+        got, begun, cuts = b"", time.time(), 0
+        while piece := s.recv(65536):
+            got += piece
+            if cuts < 3 and time.time() - begun > 0.5 * (cuts + 1) and net.links:
+                net.cut()
+                cuts += 1
+    equal((digest(got), cuts), (digest(data), 3), f"{len(got)} bytes")
+    p.terminate()
+    finish(p)
+
+
+@case
+def only_forwards_and_a_cut():
+    """With -N there is a session only as long as something is open."""
+    for busy in (True, False):
+        net, own = Net(good), free_port()
+        p = begin(home_for(net.port), "-N", "-L", f"{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1")
+        wait_for(lambda: listens(own), "the listener")
+        if busy:
+            with socket.create_connection(("127.0.0.1", own)) as s:
+                time.sleep(0.3)
+                net.cut()
+                s.sendall(b"SSH-2.0-somebody\r\n")
+                has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
+            p.terminate()
+            equal(finish(p), (b"", "", 255))
+        else:
+            # The look whether it listens was a forwarded connection, too.
+            time.sleep(0.5)
+            net.cut()
+            out, err, code = finish(p)
+            equal((out, code), (b"", 255), err)
+            has(err, "was lost")
+
+
+# --- servers that break the rules ---
+
+
+@case
+def hostile_servers():
+    def one(bad):
+        port = server(f"bad={bad}")
+        p = begin(home_for(port), "-p", port, "127.0.0.1", "echo in")
+        try:
+            out, err, code = finish(p, 15)
+        except Wrong as e:
+            raise Wrong(f"{bad}: {e}") from None
+        out = out.decode()
+        clean(err)
+        return bad, out, err, code
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        got = {r[0]: r[1:] for r in pool.map(one, ("refuse", "early", "other", "window", "after", "twice", "signal", "gap", "kill"))}
+    for bad in ("early", "other", "window", "after", "twice"):
+        equal(got[bad][2], 255, f"{bad}\n{got[bad]}")
+        has(got[bad][1], "broke the rules of the protocol")
+    has(got["refuse"][1], "refused a session: administratively prohibited: no")
+    equal(got["signal"][2], 255)
+    equal((got["gap"][0], got["gap"][2]), ("one\nthree\n", 4))
+    has(got["gap"][1], "12345 bytes of output were lost")
+    equal(got["kill"][2], 255)
+    has(got["kill"][1], "the administrator ended the session")
+    port = server("bad=mute")
+    begun = time.time()
+    p = begin(home_for(port), "-p", port, "127.0.0.1", "echo in")
+    time.sleep(1)
+    p.terminate()
+    finish(p)
+    equal(time.time() - begun < 3, True)
+
+
+@case
+def damaged_bytes():
+    """A flipped bit ends the connection and not the session: the next connection brings what is missing."""
+    n, hit = [0], []
+
+    def change(up, data):
+        n[0] += 1
+        if n[0] < (25, 40, 1000000)[len(hit)] or len(data) <= 20:
+            return data
+        hit.append(n[0])
+        return data[:-5] + bytes([data[-5] ^ 64]) + data[-4:]
+
+    port = middleman(change)
+    out, err, code = finish(begin(home_for(port), "-p", port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.02; done; exit 9"))
+    equal((out.split(), code), ([b"%d" % i for i in range(1, 61)], 9), err)
+    equal(len(hit), 2, f"{n[0]} pieces")
+
+
+# --- how fast ---
+
+
+@case
+def speed():
+    """Against ordinary SSH with the same client. Not a measurement, but it would show a mistake."""
+
+    def bulk(home, port):
+        begun = time.time()
+        equal(len(run(home, "-p", port, "127.0.0.1", "head -c 200000000 /dev/zero", text=False, timeout=60)[0]), 200000000)
+        return time.time() - begun
+
+    # Its own server, because the other cases keep the common one busy.
+    alone = server()
+    home = home_for(alone, plain)
+    ordinary, own = min(bulk(home, plain) for _ in range(2)), min(bulk(home, alone) for _ in range(2))
+    took = {}
+    for name, port in (("ordinary", plain), ("native", alone)):
+        t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty raw -echo; echo go; exec cat").expect("go")
+        all_ = []
+        for i in range(200):
+            begun = time.time()
+            t.send("x").expect("x")
+            all_.append(time.time() - begun)
+        t.send("\r~.").end(255)
+        took[name] = sorted(all_)[100] * 1000
+    print(f"     200 MB: ordinary {200 / ordinary:.0f} MB/s, native {200 / own:.0f} MB/s; a key and back: {took['ordinary']:.2f} and {took['native']:.2f} ms")
+    equal((own < 3 * ordinary + 1, took["native"] < 3 * took["ordinary"] + 1), (True, True), f"{ordinary} {own} {took}")
+
+
+def setup():
+    global good, plain, stranger
+    good, plain = server(), sshd("plain")
+    stranger = with_port_file("stranger", [hostile, dir / "host-other", "PORT", "native", dir / "authorized"])
+
+
+main(setup)

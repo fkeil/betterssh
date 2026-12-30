@@ -47,3 +47,11 @@ pub fn terminal_name(s: Settings, own: Option<str>) -> str {
     for word in s.set_env { if word.starts_with("TERM=") { return word[5..word.len()].clone() } }
     match own { .Some(t) => t.clone(), .None => "" }
 }
+
+/// What a terminal shows while the server does not answer. It fits into `width` columns, or the end of it is missing.
+pub fn silence_line(host: str, seconds: u64, escape: Option<u8>, width: u64) -> str {
+    let since = if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }
+    let way_out = match escape { .Some(k) => " (Enter ${shown_key(k)}. gives up)", .None => "" }
+    let all = "bssh: no answer from $host for $since. Reconnecting; what you type is kept.$way_out"
+    std.text.from_utf8_lossy(std.bytes.of_str(all)[0..std.num.min(all.len(), width)])
+}

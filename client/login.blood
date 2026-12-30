@@ -3,30 +3,32 @@ namespace bssh
 
 /// Connects to the servers one after the other, each through the one before.
 priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     for s in route {
         meet(mut w, s, home)?
         log_in(mut w, s)?
     }
+    if w.hops[0].engine.is_native() { w.watch_network() }
 }
 
 /// Connects to a server and makes sure that it is the right one. No connection stays open while a person thinks about its key;
 /// the next one must show the same key.
 priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
-    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     let known = read_known(s)?
     let algorithms = s.algorithms.clone()
     algorithms.host_keys = bssh.plan.host_algorithms(algorithms.host_keys, known.kinds()?)
+    let mode: native.Mode = .Auto { cached: is_native_host(s, home) }
     let accepted: Option<keys.PublicKey> = .None
     let reduced = false
     while true {
-        let address = connect(mut w, s, algorithms)?
+        let address = connect(mut w, s, algorithms, mode)?
         let end: Option<u64> = match s.connect_timeout { .Some(t) => .Some(now() + t), .None => .None }
         let first = w.event(end) catch {
             e => {
-                if !w.hops[w.last()].engine.terrapin || reduced { fail e }
+                if !w.hops[w.last()].engine.is_terrapin() || reduced { fail e }
                 // Safe, and once is enough: see `ssh2.Error.Terrapin`.
                 reduced = true
                 algorithms = algorithms.without_strict_kex()
@@ -35,6 +37,9 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
             }
         }
         let .HostKey(key) = first else { fail wrong("internal error (no host key)") }
+        // From here on nothing else is good enough (protocol.md section 3.3).
+        let i = w.last()
+        if w.hops[i].engine.is_native() { mode = .Native }
         let record = false
         if accepted is .Some(a) {
             if a != key { fail wrong("The server showed another host key than the one you accepted.\nHost key verification failed.") }
@@ -43,8 +48,11 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
             match known.judge(s, key, address)? {
                 .Go => {}
                 .Add => { record = true }
-                .Stop(why) => fail wrong(why),
+                .Stop(why) => { w.hops[i].engine.host_answer(.No)?; fail wrong(why) }
                 .Ask(question) => {
+                    // A person is asked only about a key that the server really has.
+                    w.hops[i].engine.host_answer(.Unknown)?
+                    if w.hops[i].engine.is_native() { let .HostProven = w.event(end)? else { fail wrong("internal error (no proof)") } }
                     w.hang_up()
                     if !ask_about(mut w, question, key)? { fail wrong("Host key verification failed.") }
                     algorithms.host_keys.retain { a => a.kind() == key.kind() }
@@ -53,27 +61,29 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
                 }
             }
         }
-        w.hops[w.last()].engine.accept_host_key()?
+        w.hops[i].engine.host_answer(.Yes)?
         let .LoginReady = w.event(end)? else { fail wrong("internal error (no login)") }
         if record { known.record(s, key, home) }
+        note_protocol(s, key, mode is .Native, home)
         return
     }
 }
 /// Starts a connection behind the last one, and returns the address if this computer knows it.
-priv fn connect(mut w: Way, s: bssh.plan.Settings, algorithms: ssh2.Algorithms) -> Option<str>
-    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+priv fn connect(mut w: Way, s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Option<str>
+    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let address: Option<str> = .None
-    let ch: u32 = 0
+    let line = Line { id: 1, up: true, inbox: new_queue() }
     let n = w.hops.len_linear()
     if n == 0 {
-        let (socket, there) = dial(s)?
-        w.socket = socket
+        let (socket, there) = dial(mut w, s)?
+        line.fd = socket
         address = .Some(there)
     } else {
         let jump = w.hops[n - 1].name.clone()
         debug("connecting to ${s.host} port ${s.port} through $jump")
-        ch = w.hops[n - 1].engine.open_tcp(s.host, s.port, "127.0.0.1", 65535)?
+        let ch = w.hops[n - 1].engine.open_tcp(s.host, s.port, "127.0.0.1", 65535)?
+        line.ch = .Some(ch)
         while true {
             match w.event(.None)? {
                 .Opened(c) if c == ch => { break }
@@ -82,20 +92,19 @@ priv fn connect(mut w: Way, s: bssh.plan.Settings, algorithms: ssh2.Algorithms) 
             }
         }
     }
-    let engine = new_engine(s, algorithms)?
-    w.hops.push_linear(Hop { engine: move engine, name: place_name(s.host, s.port), inbox: new_queue(), ch, ended: false, over: .None })
+    w.hops.push_linear(Hop { engine: new_engine(s, algorithms, mode), name: place_name(s.host, s.port), lines: [move line] })
     address
 }
 
 /// Shows what the server has to say meanwhile, and lets everything else go on.
-fn Way.idle(mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+fn Way.idle(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
     while w.hops.len_linear() > 0 {
         let .Some(e) = w.next()? else { return }
         if e is .Banner(text) { show_banner(text) }
     }
 }
 /// The answer to the last step of the login.
-fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     while true {
         let e = w.event(.None)?
         if e is .Banner(text) { show_banner(text); continue }
@@ -105,31 +114,35 @@ fn Way.reply(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Clock,
 }
 
 priv fn log_in(mut w: Way, s: bssh.plan.Settings)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Clock, std.sys.Unix, std.sys.Net, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Unix, std.sys.Net, std.sys.Dns, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let who = "${s.user}@${match s.alias { .Some(a) => a.clone(), .None => s.host.clone() }}"
-    w.hops[i].engine.login_none()?
-    let e = w.reply()?
-    if e is .LoggedIn { return }
     let ring = new_keyring(mut w, s)?
     defer ring.close()
     let methods = s.methods.clone()
     if !can_ask(s) { methods.retain { m => m == .Key } }
     let login = bssh.plan.Login.new(methods, ring.offers.len(), s.prompts)
+    let offered = ssh2.Methods {}
+    w.hops[i].engine.login_start(ring.offers.len() > 0 && methods.contains(.Key))?
+    let e = w.reply()?
     while true {
-        let (partial, offered) = match e {
+        e = match move e {
             .LoggedIn => { info_verbose("Authenticated to ${w.hops[i].name}."); return }
-            .LoginFailed { partial, methods } => (partial, methods),
+            .LoginFailed { partial, methods, why } => {
+                if why.len() > 0 { info(why) }
+                offered = methods
+                try_next(mut w, mut ring, mut login, s, who, offered, partial)?
+            }
+            .Questions(d) => { login.was_asked(); answer(mut w, who, d, offered)? }
             .PasswordExpired => fail wrong("$who: the password has expired. bssh cannot change it: log in with a key, or change it with another program."),
             _ => fail wrong("internal error (login)"),
         }
-        e = try_next(mut w, mut ring, mut login, s, who, offered, partial)?
     }
 }
 /// Takes the next step that sends anything, and returns what the server says to it.
 priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, s: bssh.plan.Settings, who: str, offered: ssh2.Methods, partial: bool) -> Event
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Clock, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let step = login.next(offered, partial)
     while step is .Key(k) {
@@ -143,33 +156,26 @@ priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, s: b
             let .Some(p) = ask(mut w, "$who's password: ", true)? else { fail denied(who, offered) }
             w.hops[w.last()].engine.login_password(p.bytes()) catch { x => { p.close(); fail x } }
             p.close()
-            w.reply()?
         }
-        .Dialog => dialog(mut w, mut login, who, offered)?,
+        .Dialog => w.hops[w.last()].engine.login_dialog()?,
         _ => fail denied(who, offered),
     }
+    w.reply()?
 }
 priv fn denied(who: str, offered: ssh2.Methods) -> bssh.plan.Wrong { wrong("$who: Permission denied (${bssh.plan.method_names(offered)}).") }
 
-/// Questions of the server, until it has decided.
-priv fn dialog(mut w: Way, mut login: bssh.plan.Login, who: str, offered: ssh2.Methods) -> Event
-    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong }
+/// Questions of the server.
+priv fn answer(mut w: Way, who: str, d: Dialog, offered: ssh2.Methods) -> Event
+    needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
-    let i = w.last()
-    w.hops[i].engine.login_dialog()?
-    while true {
-        let e = w.reply()?
-        let .Questions(d) = e else { return move e }
-        login.was_asked()
-        for text in [std.text.trim_end(d.name), std.text.trim_end(d.instruction)] { if text.len() > 0 { info(bssh.plan.signed(who, text)) } }
-        let answers: Vec<Vec<u8>> = []
-        defer for n in 0..answers.len() { crypto.cleanse(mut answers[n]) }
-        for p in d.prompts {
-            let .Some(typed) = ask(mut w, bssh.plan.signed(who, p.text), !p.echo)? else { fail denied(who, offered) }
-            answers.push(typed.bytes().to_vec())
-            typed.close()
-        }
-        w.hops[i].engine.answer(answers)?
+    for text in [std.text.trim_end(d.name), std.text.trim_end(d.instruction)] { if text.len() > 0 { info(bssh.plan.signed(who, text)) } }
+    let answers: Vec<Vec<u8>> = []
+    defer for n in 0..answers.len() { crypto.cleanse(mut answers[n]) }
+    for p in d.prompts {
+        let .Some(typed) = ask(mut w, bssh.plan.signed(who, p.text), !p.echo)? else { fail denied(who, offered) }
+        answers.push(typed.bytes().to_vec())
+        typed.close()
     }
-    fail wrong("unreachable")
+    w.hops[w.last()].engine.answer(answers)?
+    w.reply()?
 }

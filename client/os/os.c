@@ -10,6 +10,7 @@
 #define GONE (-5)
 
 #ifdef _WIN32
+#include <windows.h>
 void bssh_os_start(void) {}
 void bssh_os_catch(void) {}
 int32_t bssh_os_ended(void) { return 0; }
@@ -19,6 +20,7 @@ int64_t bssh_os_account(int32_t what, uint8_t *out, size_t n) { (void)what; (voi
 int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8_t *out, size_t n) {
     (void)path; (void)pn; (void)checked; (void)out; (void)n; return FAILED;
 }
+int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) { (void)path; (void)pn; (void)out; (void)n; return FAILED; }
 int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) { (void)path; (void)pn; (void)line; (void)n; return FAILED; }
 int32_t bssh_os_is_terminal(int32_t fd) { (void)fd; return 0; }
 int32_t bssh_os_open_terminal(void) { return -1; }
@@ -36,14 +38,24 @@ void bssh_os_end_output(int32_t fd) { (void)fd; }
 void bssh_os_close(int32_t fd) { (void)fd; }
 void bssh_os_cut(int32_t fd) { (void)fd; }
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) { (void)fds; (void)n; (void)events; (void)ne; (void)ms; }
-void bssh_os_keep_alive(int32_t fd) { (void)fd; }
+uint64_t bssh_os_now(void) { return GetTickCount64(); }
+void bssh_os_tune(int32_t fd) { (void)fd; }
+int32_t bssh_os_look_up(const uint8_t *host, size_t n) { (void)host; (void)n; return FAILED; }
+int32_t bssh_os_watch_network(void) { return -1; }
+int32_t bssh_os_network_changed(int32_t fd, int32_t s) { (void)fd; (void)s; return 0; }
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -51,7 +63,17 @@ void bssh_os_keep_alive(int32_t fd) { (void)fd; }
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <sys/timerfd.h>
+#define CLOCK CLOCK_BOOTTIME
+#else
+#include <net/route.h>
+#define CLOCK CLOCK_MONOTONIC /* On macOS it goes on during sleep. */
+#endif
 
 /* The one terminal whose settings are changed at a time. Signal handlers use this too, so it changes only while they cannot run. */
 static struct termios before, during;
@@ -188,6 +210,17 @@ int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8
     }
     close(fd);
     return (int64_t)at;
+}
+int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
+    char p[PATH_MAX], real[PATH_MAX];
+    struct stat st;
+    if (!c_path(p, path, pn) || !realpath(p, real) || lstat(real, &st) != 0) return MISSING;
+    if (!S_ISDIR(st.st_mode)) return FAILED;
+    if (st.st_uid != getuid() || (st.st_mode & 022) != 0) return INSECURE;
+    size_t len = strlen(real);
+    if (len > n) return FAILED;
+    memcpy(out, real, len);
+    return (int64_t)len;
 }
 int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) {
     char p[PATH_MAX], last = '\n';
@@ -393,23 +426,40 @@ void bssh_os_cut(int32_t fd) {
     close(fd);
 }
 
+uint64_t bssh_os_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) {
     static struct pollfd *p;
     static size_t room;
     char bin[64];
-    if (n >= room) {
-        /* A few hundred with many -L options. */
+    /* Two more than the caller's. There are a few hundred with many -L options. */
+    if (n + 2 > room) {
         struct pollfd *more = realloc(p, (n + 64) * sizeof *p);
         if (more) { p = more; room = n + 64; }
     }
-    if (n >= room || ne != n) { put_back(); abort(); }
+    if (n + 2 > room || ne != n) { put_back(); abort(); }
     for (size_t i = 0; i < n; i++) {
         p[i].fd = events[i] ? fds[i] : -1;
         p[i].events = (short)((events[i] & 1 ? POLLIN : 0) | (events[i] & 2 ? POLLOUT : 0));
         p[i].revents = 0;
     }
     p[n] = (struct pollfd){.fd = wake[0], .events = POLLIN};
-    int got = poll(p, (nfds_t)n + 1, ms);
+    /* The time of poll() stands still while the computer sleeps. */
+    p[n + 1] = (struct pollfd){.fd = -1};
+#ifdef __linux__
+    static int timer = -1;
+    if (ms >= 1000) {
+        struct itimerspec at = {.it_value = {.tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000}};
+        if (timer < 0) timer = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+        if (timer >= 0 && timerfd_settime(timer, 0, &at, NULL) == 0) p[n + 1] = (struct pollfd){.fd = timer, .events = POLLIN};
+    }
+#else
+    if (ms > 5000) ms = 5000;
+#endif
+    int got = poll(p, (nfds_t)n + 2, ms);
     while (read(wake[0], bin, sizeof bin) > 0) {}
     for (size_t i = 0; i < n; i++) {
         short r = got > 0 ? p[i].revents : 0;
@@ -418,8 +468,104 @@ void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int3
         events[i] = ready & events[i];
     }
 }
-void bssh_os_keep_alive(int32_t fd) {
+void bssh_os_tune(int32_t fd) {
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+}
+
+struct question { int to; char host[1]; };
+static void *answer(void *arg) {
+    struct question *q = arg;
+    struct addrinfo want = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, *all = NULL;
+    char text[4096], one[NI_MAXHOST];
+    size_t at = 0;
+    int e = getaddrinfo(q->host, NULL, &want, &all);
+    if (e) at = (size_t)snprintf(text, sizeof text, "!%s\n", gai_strerror(e));
+    for (struct addrinfo *a = all; a && at + sizeof one + 1 < sizeof text; a = a->ai_next) {
+        if (getnameinfo(a->ai_addr, a->ai_addrlen, one, sizeof one, NULL, 0, NI_NUMERICHOST) == 0) at += (size_t)snprintf(text + at, sizeof text - at, "%s\n", one);
+    }
+    if (all) freeaddrinfo(all);
+    /* It fits into the pipe. */
+    if (write(q->to, text, at) < 0) {}
+    close(q->to);
+    free(q);
+    return NULL;
+}
+int32_t bssh_os_look_up(const uint8_t *host, size_t n) {
+    int ends[2];
+    pthread_t t;
+    sigset_t all, was;
+    struct question *q = malloc(sizeof *q + n);
+    if (!q || memchr(host, 0, n) || pipe(ends) != 0) { free(q); return FAILED; }
+    for (int i = 0; i < 2; i++) fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    q->to = ends[1];
+    memcpy(q->host, host, n);
+    q->host[n] = 0;
+    /* Signals are for the main thread. */
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &was);
+    int e = pthread_create(&t, NULL, answer, q);
+    pthread_sigmask(SIG_SETMASK, &was, NULL);
+    if (e) { close(ends[0]); close(ends[1]); free(q); return FAILED; }
+    pthread_detach(t);
+    return ends[0];
+}
+
+/* A sum over all addresses of this computer, in any order. `has`: whether `own` is among them. */
+static uint64_t addresses(const struct sockaddr_storage *own, int *has) {
+    struct ifaddrs *all;
+    uint64_t sum = 0;
+    *has = 1;
+    if (getifaddrs(&all) != 0) return 0;
+    *has = 0;
+    for (struct ifaddrs *a = all; a; a = a->ifa_next) {
+        if (!a->ifa_addr) continue;
+        const uint8_t *b, *o;
+        size_t n;
+        if (a->ifa_addr->sa_family == AF_INET) {
+            b = (const uint8_t *)&((struct sockaddr_in *)a->ifa_addr)->sin_addr; n = 4;
+            o = (const uint8_t *)&((const struct sockaddr_in *)own)->sin_addr;
+        } else if (a->ifa_addr->sa_family == AF_INET6) {
+            b = (const uint8_t *)&((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr; n = 16;
+            o = (const uint8_t *)&((const struct sockaddr_in6 *)own)->sin6_addr;
+        } else continue;
+        uint64_t h = 1469598103934665603u;
+        for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211u;
+        sum += h;
+        /* An IPv4 connection of a socket for IPv6 has the address behind twelve other bytes. */
+        const uint8_t *o6 = (const uint8_t *)&((const struct sockaddr_in6 *)own)->sin6_addr;
+        if (own->ss_family == a->ifa_addr->sa_family ? memcmp(b, o, n) == 0 : own->ss_family == AF_INET6 && n == 4 && memcmp(b, o6 + 12, 4) == 0) *has = 1;
+    }
+    freeifaddrs(all);
+    return sum;
+}
+static uint64_t network;
+int32_t bssh_os_watch_network(void) {
+    struct sockaddr_storage none = {0};
+    int has;
+    network = addresses(&none, &has);
+#ifdef __linux__
+    struct sockaddr_nl a = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR};
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
+    if (fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); fd = -1; }
+#else
+    int fd = socket(PF_ROUTE, SOCK_RAW, 0);
+    if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); fcntl(fd, F_SETFL, O_NONBLOCK); }
+#endif
+    return fd;
+}
+int32_t bssh_os_network_changed(int32_t fd, int32_t s) {
+    char bin[4096];
+    struct sockaddr_storage own = {0};
+    socklen_t n = sizeof own;
+    int has = 1;
+    while (recv(fd, bin, sizeof bin, 0) > 0) {}
+    int known = s >= 0 && getsockname(s, (struct sockaddr *)&own, &n) == 0;
+    uint64_t now = addresses(&own, &has);
+    if (now == network) return 0;
+    network = now;
+    return known && !has ? 2 : 1;
 }
 #endif

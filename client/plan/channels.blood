@@ -1,0 +1,159 @@
+/// The channels of bssh's own protocol as the client sees them (protocol.md section 6). The engine brings every message once and in
+/// order; whether it makes sense is decided here, because the server may be a hostile one.
+namespace bssh.plan
+
+/// What a server may send on one channel before it has to wait.
+pub const WINDOW: u32 = 2097152
+
+/// What a message of the server comes to. The bytes of `Data` stay in the engine.
+pub enum News {
+    Opened(u32),
+    Refused { ch: u32, reason: u16, text: Vec<u8> },
+    Data { ch: u32, stderr: bool },
+    /// So many bytes of output got lost on the server, because nobody was there to take them.
+    Gap(u64),
+    Exited(u32),
+    Killed(Vec<u8>),
+    Eof(u32),
+    /// The channel is gone.
+    Closed(u32),
+}
+
+/// What the client has to say about its channels, in this order.
+pub enum Notice {
+    Tcp { host: str, port: u16, from: str, from_port: u16 },
+    Window(u32),
+    Eof,
+    Close,
+    Resize(ssh2.Size),
+}
+
+/// The server broke the rules.
+@derive(Copy, Eq, Show)
+pub struct Foul {}
+
+@derive(Copy)
+priv struct Channel {
+    id: u32
+    /// A program runs in it, not just a connection.
+    session: bool
+    open: bool = false
+    /// Close it as soon as the server has answered: before that nothing may be sent.
+    unwanted: bool = false
+    /// What the server takes now, what it may send, and what of that was dealt with but not given back yet.
+    credit: u32 = 0
+    grant: u32 = 0
+    used: u32 = 0
+    ended: bool = false
+    closed: bool = false
+    their_end: bool = false
+}
+
+pub struct Channels {
+    priv all: Vec<Channel>
+    priv last: u32
+    priv notices: std.VecDeque<(u32, Notice)>
+}
+
+pub fn Channels.new() -> Channels { Channels { all: [], last: 0, notices: std.VecDeque.new<(u32, Notice)>() } }
+priv fn Channels.at(c: Channels, id: u32) -> Option<u64> { c.all.find_index({ x => x.id == id }) }
+pub fn Channels.len(c: Channels) -> u64 { c.all.len() }
+
+/// A channel that the caller asks the server for. Numbers are never used again.
+pub fn Channels.add(mut c: Channels, session: bool) -> u32 {
+    c.last += 1
+    c.all.push(Channel { id: c.last, session, grant: WINDOW })
+    c.last
+}
+/// Asks the server to connect to a place.
+pub fn Channels.add_tcp(mut c: Channels, host: str, port: u16, from: str, from_port: u16) -> u32 {
+    let id = c.add(false)
+    c.notices.push_back((id, .Tcp { host: host.clone(), port, from: from.clone(), from_port }))
+    id
+}
+
+/// The next thing to say. The caller gives it back with [[Channels.unsaid]] if it cannot be sent yet.
+pub fn Channels.notice(mut c: Channels) -> Option<(u32, Notice)> { c.notices.pop_front() }
+pub fn Channels.unsaid(mut c: Channels, move n: (u32, Notice)) { c.notices.push_front(move n) }
+
+/// How much data the server takes now. It must not overtake what still has to be said.
+pub fn Channels.room(c: Channels, id: u32) -> u64 {
+    let .Some(i) = c.at(id) else { return 0 }
+    if !c.all[i].open || c.all[i].ended || c.all[i].closed || c.notices.len() > 0 { return 0 }
+    c.all[i].credit.to_u64()
+}
+/// `n` bytes went out, at most what there was room for.
+pub fn Channels.sent(mut c: Channels, id: u32, n: u64) { if c.at(id) is .Some(i) { c.all[i].credit -= n.to_u32() } }
+
+/// `n` bytes of the server's are dealt with.
+pub fn Channels.consumed(mut c: Channels, id: u32, n: u64) {
+    let .Some(i) = c.at(id) else { return }
+    if n == 0 || c.all[i].closed { return }
+    c.all[i].used += n.to_u32()
+    if c.all[i].used < WINDOW / 2 || c.all[i].their_end { return }
+    c.notices.push_back((id, .Window(c.all[i].used)))
+    c.all[i].grant += c.all[i].used
+    c.all[i].used = 0
+}
+/// No more data comes from here.
+pub fn Channels.end(mut c: Channels, id: u32) {
+    let .Some(i) = c.at(id) else { return }
+    if !c.all[i].open || c.all[i].ended || c.all[i].closed { return }
+    c.all[i].ended = true
+    c.notices.push_back((id, .Eof))
+}
+pub fn Channels.close(mut c: Channels, id: u32) {
+    let .Some(i) = c.at(id) else { return }
+    if !c.all[i].open { c.all[i].unwanted = true; return }
+    if c.all[i].closed { return }
+    c.all[i].closed = true
+    c.notices.push_back((id, .Close))
+}
+pub fn Channels.resize(mut c: Channels, id: u32, size: ssh2.Size) {
+    let .Some(i) = c.at(id) else { return }
+    if c.all[i].open && !c.all[i].closed { c.notices.push_back((id, .Resize(size))) }
+}
+
+/// A message of the server. `.None`: nothing to do.
+pub fn Channels.take(mut c: Channels, id: u32, m: native.ChannelMsg) -> Option<News> fails { Foul } {
+    let .Some(i) = c.at(id) else { fail Foul {} }
+    if !c.all[i].open {
+        match m {
+            .OpenOk { window } => {
+                c.all[i].open = true
+                c.all[i].credit = window
+                if c.all[i].unwanted { c.close(id); return .None }
+                return .Some(.Opened(id))
+            }
+            .OpenFail { reason, text } => { c.forget(id); return .Some(.Refused { ch: id, reason, text: text.to_vec() }) }
+            _ => fail Foul {}
+        }
+    }
+    if m is .Close {
+        // Ours answers it, unless it was the first.
+        c.close(id)
+        c.forget(id)
+        return .Some(.Closed(id))
+    }
+    // It crossed our Close on the way.
+    if c.all[i].closed { return .None }
+    let session = c.all[i].session
+    match m {
+        .Data { stderr, bytes } => {
+            let n = bytes.len()
+            if c.all[i].their_end || n > c.all[i].grant.to_u64() || (stderr && !session) { fail Foul {} }
+            c.all[i].grant -= n.to_u32()
+            .Some(.Data { ch: id, stderr })
+        }
+        .Window { add } => {
+            let sum = c.all[i].credit.checked_add(add) catch { std.Overflow { .. } => fail Foul {} }
+            c.all[i].credit = sum
+            .None
+        }
+        .Eof if !c.all[i].their_end => { c.all[i].their_end = true; .Some(.Eof(id)) }
+        .Exit { signalled, status, signal, .. } if session => .Some(if signalled { News.Killed(signal.to_vec()) } else { News.Exited(status) }),
+        .Gap { lost } if session => .Some(.Gap(lost)),
+        _ => fail Foul {}
+    }
+}
+priv fn Channels.forget(mut c: Channels, id: u32) { c.all.retain { x => x.id != id } }

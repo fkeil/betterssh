@@ -1,0 +1,32 @@
+/// What the user's settings mean for bssh's own protocol, and its reasons in words.
+namespace bssh.plan
+
+/// The same lists as for ordinary SSH (docs/cli.md section 4). `algorithms.host_keys` may be shortened to what is recorded for the
+/// host; if this protocol has none of that, it takes `allowed`, and the server's key is then a changed one.
+pub fn native_offers(algorithms: ssh2.Algorithms, allowed: Vec<keys.SigAlg>) -> native.Offers {
+    let suites: Vec<crypto.Alg> = []
+    for x in algorithms.ciphers { match x { .ChaCha20Poly1305 => suites.push(.ChaCha20Poly1305), .Aes256Gcm => suites.push(.Aes256Gcm), _ => {} } }
+    let groups: Vec<crypto.Group> = []
+    for x in algorithms.kex {
+        let g: crypto.Group = match x { .MlKem768X25519 => .X25519MlKem768, .Curve25519 | .Curve25519Libssh => .X25519, _ => { continue } }
+        if !groups.contains(g) { groups.push(g) }
+    }
+    let ids = host_ids(algorithms.host_keys)
+    native.Offers { suites, groups, hostkey_algs: if ids.len() > 0 { ids } else { host_ids(allowed) } }
+}
+priv fn host_ids(algs: Vec<keys.SigAlg>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in algs { if native.hostkey_id(a) is .Some(id) { out.push(id) } }
+    out
+}
+
+pub fn reason_of(code: native.Code) -> str {
+    match code {
+        .Normal => "the server ended it", .Detached => "the session was left running", .ProtocolError => "one side broke the rules of the protocol",
+        .BadMac => "a packet was damaged or forged", .UnsupportedVersion => "no common version of bssh's own protocol", .NoCommonAlgorithm => "no common algorithm",
+        .HandshakeFailed => "the secure connection could not be made", .Deadline => "it took too long", .Busy => "the server is busy", .AuthLimit => "too many authentication failures",
+        .AccessRevoked => "the access was revoked", .Superseded => "another connection took its place", .ResumeStateLost => "client and server disagree about the session",
+        .KeepAliveTimeout => "one side heard nothing any more from the other", .TakenOver => "another client has the session", .ServerShutdown => "the server was shut down",
+        .AdminKill => "the administrator ended the session", .InternalError => "an internal error of the server",
+    }
+}

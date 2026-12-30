@@ -56,7 +56,7 @@ priv fn user_name(o: Options, tokens: Vec<(str, str)>, local: Local) -> str need
     let .Some(e) = o.entry("user") else { return local.user.clone() }
     let written = e.args[0].clone()
     if e.at == LINE || e.at == JUMP { return written }
-    let name = fill(fill_env(written)?, tokens) catch { Wrong { text } => fail wrong("${e.at}: $text") }
+    let name = fill(fill_env(written)?, tokens) catch { Wrong { text, .. } => fail wrong("${e.at}: $text") }
     if name != written && !is_user_name(name) { fail wrong("remote username contains invalid characters") }
     name
 }

@@ -1,0 +1,8 @@
+/// The operating system for test servers. Linux only.
+Package {
+    name: "ssh2drive.os"
+    ffi: Ffi {
+        symbols: ["drive_*"]
+        linux: Link { c_sources: ["drive.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"], libs: ["util"] }
+    }
+}

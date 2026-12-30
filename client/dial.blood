@@ -1,54 +1,71 @@
-/// The first connection, to the first server on the way.
+/// Connections to the first server on the way.
 namespace bssh
 
-/// The socket, and the address it is connected to.
-priv fn dial(s: bssh.plan.Settings) -> (i32, str) needs { bssh.os.Os, std.sys.Net, std.sys.Dns, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
-    let places = addresses(s.host, s.port, s.family)?
+/// Where to connect to, and the address of this computer to do it from, if that matters.
+struct Spot { to: std.sys.SocketAddr, from: Option<std.sys.SocketAddr> }
+
+/// `BindAddress` allows only places of its own family.
+priv fn spots_of(places: Vec<std.sys.SocketAddr>, s: bssh.plan.Settings) -> Vec<Spot> needs { std.sys.Dns } fails { bssh.plan.Wrong } {
     let from: Vec<std.sys.SocketAddr> = match s.bind { .Some(b) => addresses(b, 0, s.family)?, .None => [] }
-    let last = ""
+    let out: Vec<Spot> = []
+    for to in places {
+        if s.family != .Any && (to.family() == .V4) != (s.family == .V4) { continue }
+        let own = from.find({ f => f.family() == to.family() })
+        if s.bind is .None || own is .Some(_) { out.push(Spot { to, from: own }) }
+    }
+    out
+}
+
+/// The first connection, which everything has to wait for. Returns the socket and the address it is connected to.
+priv fn dial(mut w: Way, s: bssh.plan.Settings) -> (i32, str) needs { bssh.os.Os, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    w.spots = spots_of(addresses(s.host, s.port, s.family)?, s)?
+    let last = "no address of the family of BindAddress"
     for attempt in 0..s.attempts {
-        if attempt > 0 { std.sys.Clock.sleep(std.time.seconds(1)) }
-        for to in places {
-            let source: Option<std.sys.SocketAddr> = .None
-            if s.bind is .Some(_) {
-                let .Some(f) = from.find({ f => f.family() == to.family() }) else { continue }
-                source = .Some(f)
-            }
-            debug("connecting to ${s.host} [${to.ip()}] port ${s.port}")
-            match try dial_one(to, source, s.connect_timeout) {
+        if attempt > 0 { let none: Vec<i32> = []; bssh.os.Os.poll([], mut none, 1000) }
+        for i in 0..w.spots.len() {
+            let spot = w.spots[i].clone()
+            debug("connecting to ${s.host} [${spot.to.ip()}] port ${s.port}")
+            match try begin_and_wait(spot, s.connect_timeout) {
                 .Ok(fd) => {
                     let raw = std.os.into_raw(move fd)
-                    bssh.os.Os.keep_alive(raw)
-                    return (raw, place_name("${to.ip()}", s.port))
+                    bssh.os.Os.tune(raw)
+                    w.prefer(spot)
+                    return (raw, place_name("${spot.to.ip()}", s.port))
                 }
                 .Err(e) => {
                     last = e.kind.message()
-                    if places.len() > 1 { debug("connect to address ${to.ip()} port ${s.port}: $last") }
+                    if w.spots.len() > 1 { debug("connect to address ${spot.to.ip()} port ${s.port}: $last") }
                 }
             }
         }
     }
-    fail wrong("bssh: connect to host ${s.host} port ${s.port}: ${if last.len() > 0 { last } else { "no address of the family of BindAddress" }}")
+    fail wrong("bssh: connect to host ${s.host} port ${s.port}: $last")
 }
 priv fn place_name(host: str, port: u16) -> str { if port == 22 { host.clone() } else { "[$host]:$port" } }
 
-priv fn dial_one(to: std.sys.SocketAddr, from: Option<std.sys.SocketAddr>, timeout: Option<u64>) -> std.os.Fd
-    needs { bssh.os.Os, std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
-{
-    let fd = std.sys.Net.socket(to.family(), .Stream)?
-    match try connect_it(fd, to, from, timeout) {
+/// Starts to connect. The socket can be written to when that is over.
+priv fn begin(spot: Spot) -> std.os.Fd needs { bssh.os.Os, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(spot.to.family(), .Stream)?
+    match try start_on(fd, spot) {
         .Ok(_) => move fd,
         .Err(e) => { bssh.os.Os.close(std.os.into_raw(move fd)); fail e }
     }
 }
-priv fn connect_it(fd: std.os.Fd, to: std.sys.SocketAddr, from: Option<std.sys.SocketAddr>, timeout: Option<u64>) needs { bssh.os.Os, std.sys.Net, std.sys.Clock }
-    fails { std.sys.IoError }
-{
-    if from is .Some(f) { std.sys.Net.bind(fd, f)? }
+priv fn start_on(fd: std.os.Fd, spot: Spot) needs { std.sys.Net } fails { std.sys.IoError } {
+    if spot.from is .Some(f) { std.sys.Net.bind(fd, f)? }
     std.sys.Net.set_nonblocking(fd, true)?
-    try { std.sys.Net.connect_fd(fd, to)? } catch {
+    try { std.sys.Net.connect_fd(fd, spot.to)? } catch {
         std.sys.IoError { kind, path } => if kind != .WouldBlock && kind != (.Other { code: std.os.EINPROGRESS }) { fail std.sys.IoError { kind, path } }
     }
+}
+priv fn begin_and_wait(spot: Spot, timeout: Option<u64>) -> std.os.Fd needs { bssh.os.Os, std.sys.Net } fails { std.sys.IoError } {
+    let fd = begin(spot)?
+    match try wait_for(fd, timeout) {
+        .Ok(_) => move fd,
+        .Err(e) => { bssh.os.Os.close(std.os.into_raw(move fd)); fail e }
+    }
+}
+priv fn wait_for(fd: std.os.Fd, timeout: Option<u64>) needs { bssh.os.Os, std.sys.Net } fails { std.sys.IoError } {
     let end: Option<u64> = match timeout { .Some(t) => .Some(now() + t), .None => .None }
     while true {
         let events: Vec<i32> = [bssh.os.WRITE]

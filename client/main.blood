@@ -3,17 +3,17 @@ namespace bssh
 
 priv const NUMBER: str = "0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns } {
     provide { crypto.Sys, keys.Files, bssh.os.Os } {
         let _ = crypto.harden()
         bssh.os.Os.start()
         provide { HerePlace } {
-            try { run()? } catch { bssh.plan.Wrong { text } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
+            try { run()? } catch { bssh.plan.Wrong { text, .. } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
         }
     }
 }
 
-priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns } fails { bssh.plan.Wrong } {
+priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Unix, std.sys.Net, std.sys.Dns } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
     let me = here()?
@@ -40,11 +40,11 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
             let s = o.settle(c.host, me)?
             let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
             provide { Say.To(s.level, log, if bssh.os.Os.is_terminal(log) != 0 { "\r\n" } else { "\n" }) } {
-                if test_home() is .Some(h) { debug("BSSH_TEST_HOME is set, so the home directory is $h") }
+                if has_test_home() { debug("BSSH_TEST_HOME is set, so the home directory is ${me.home}") }
                 for w in c.warnings { info(w) }
                 for w in s.warnings { info("bssh: $w") }
                 for r in s.remarks { debug(r) }
-                if c.print { put(1, s.dump(o)); 0 } else { connect_to(c, move s, me) catch { bssh.plan.Wrong { text } => { error(text); 255 } } }
+                if c.print { put(1, s.dump(o)); 0 } else { connect_to(c, move s, me) catch { bssh.plan.Wrong { text, .. } => { error(text); 255 } } }
             }
         }
     }
@@ -72,7 +72,7 @@ priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh
     back
 }
 priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let program = bssh.plan.program(s, c.command, c.through)?
     let terminal = false

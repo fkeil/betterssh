@@ -81,6 +81,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     provide { bssh.os.Os, crypto.Sys, keys.Files } {
         bssh.os.Os.start()
         let host = keys.PrivateKey.load(key, .None) catch { _ => { std.sys.Stdio.eprintln("no host key"); return 2 } }
+        if mode == "native" {
+            let setup = setup_from([std.sys.Env.arg(i) ?? "" for i in 3u64..12])
+            provide { ssh2drive.os.Os } {
+                let l = ssh2drive.os.Os.listen()
+                std.sys.write_text(port, "${ssh2drive.os.Os.port(l)}\n") catch { _ => std.sys.Stdio.eprintln("cannot write $port") }
+                run_native(l, move setup, move host)
+            }
+            return 0
+        }
         defer host.close()
         try {
             let l = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
