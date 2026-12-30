@@ -43,6 +43,16 @@ priv fn account(s: Shared, name: str) -> Option<server.os.Account> needs { serve
     .Some(a)
 }
 
+/// The process belongs to the account from here on. Still the account cannot attach to it, nor write through it into the server's
+/// log, which is the stderr of every process at its start.
+priv fn turn_into(a: server.os.Account, groups: server.os.Groups) -> bool needs { server.os.Os, crypto.Sys } {
+    if !server.os.become(a, groups) { return false }
+    server.os.Os.be_silent()
+    // Now, because a change of the user takes it back.
+    let _ = crypto.harden()
+    true
+}
+
 priv enum Heard { Msg(server.rules.Msg), Nothing, Gone }
 
 /// The next message, with the descriptors that came along. Nonsense ends the channel like the other side's end.

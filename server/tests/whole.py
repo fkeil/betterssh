@@ -198,11 +198,17 @@ def owners(s):
         if role in ("=sign", "=net", "=session"):
             check(role + " is locked in memory", int(x["VmLck"][0]) > 1000, x["VmLck"])
         if role == "=session":
-            check("nobody but root looks into a session", os.stat("/proc/%d/fd" % s.role(role)[0]).st_uid == 0)
+            closed_to_the_account(s, role)
     tty = [x for x in os.listdir("/dev/pts") if x != "ptmx"]
     check("the terminal belongs to the account", tty and all(os.stat("/dev/pts/" + x).st_uid == 1001 for x in tty), tty)
     p.communicate(b"\n", timeout=10)
     c.close()
+
+
+def closed_to_the_account(s, role):
+    pid = s.role(role)[0]
+    check("nobody but root looks into " + role, os.stat("/proc/%d/fd" % pid).st_uid == 0)
+    check("no way from %s into the log" % role, os.readlink("/proc/%d/fd/2" % pid) == "/dev/null", os.readlink("/proc/%d/fd/2" % pid))
 
 
 def pam_sessions(s):
@@ -233,6 +239,7 @@ def names(s):
     c = socket.create_connection(("127.0.0.1", 7001))
     check("the name server is asked", deaf.recv(512) != b"")
     time.sleep(0.5)
+    closed_to_the_account(s, "=find")
     p.stdin.write(b"x\n")
     p.stdin.flush()
     good = p.stdout.readline() == b"x\n"
