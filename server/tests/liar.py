@@ -765,8 +765,9 @@ def children(pid):
 
 def late(exe):
     r = Roles(exe, "LoginGraceTime 1\n")
-    l = r.link()
+    # Before the link: its first signature takes a part of that second on a busy computer.
     began = time.monotonic()
+    l = r.link()
     # The usual time is 120 s, so whatever `is_closed` waits for is soon enough on a busy computer.
     check("too late", l.is_closed() and time.monotonic() - began > 0.8 and r.ended(l) == TOO_LATE)
     # As if there had been no room for them.
