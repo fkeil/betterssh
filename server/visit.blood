@@ -112,7 +112,7 @@ fn Stay.on_welcome(mut h: Stay, mut c: Channels, reason: u8, door: i32) -> bool 
     if reason == 0 && door >= 0 { h.door = door; return false }
     server.os.Os.close(door)
     let now = server.os.Os.ms()
-    if !c.s.reply(now, .AttachFail { reason: if reason == 0 { NOT_FOUND } else { reason } }) { c.s.end(now, .ProtocolError) }
+    c.answer(now, .AttachFail { reason: if reason == 0 { NOT_FOUND } else { reason } })
     true
 }
 /// The connection with all its keys goes to the other session's process. False if it does not get there; then it is over.

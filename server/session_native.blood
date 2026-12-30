@@ -293,12 +293,11 @@ fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64
             }
             let said = h.ask_factor(what, text)
             crypto.cleanse(mut text)
-            if said is .Some(no) { if !say_result(mut c, what, no, now) { c.s.end(now, .ProtocolError) } }
+            if said is .Some(no) { say_result(mut c, what, no, now) }
             return
         }
     }
-    // Without room for the answer the client has asked too much ahead.
-    if !c.s.reply(now, answer) { c.s.end(now, .ProtocolError) }
+    c.answer(now, answer)
 }
 
 // The helper, and other connections.

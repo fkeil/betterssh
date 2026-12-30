@@ -117,22 +117,22 @@ fn Stay.on_factor_result(mut h: Stay, mut c: Channels, m: server.rules.Msg, now:
     if serial != h.serial { return }
     h.papers = .None
     if what == .Confirm && status == DONE { if h.desk is .Some(d) { h.desk = .Some(Desk { until: now + FRESH.to_u64(), ..d }) } }
-    if !say_result(mut c, what, m, now) { c.s.end(now, .ProtocolError) }
+    say_result(mut c, what, m, now)
 }
-priv fn say_result(mut c: Channels, what: server.rules.FactorWork, m: server.rules.Msg, now: u64) -> bool needs { crypto.Sys } {
-    let .FactorResult { status, policy, enrolled, left, fresh, all, .. } = m else { return false }
+priv fn say_result(mut c: Channels, what: server.rules.FactorWork, m: server.rules.Msg, now: u64) needs { crypto.Sys } {
+    let .FactorResult { status, policy, enrolled, left, fresh, all, .. } = m else { return }
     match what {
-        .Status => c.s.reply(now, .MfaStatusReply { policy, totp: enrolled, recovery_left: left, fresh }),
-        .Remove => c.s.reply(now, .MfaReply { status }),
+        .Status => c.answer(now, .MfaStatusReply { policy, totp: enrolled, recovery_left: left, fresh }),
+        .Remove => c.answer(now, .MfaReply { status }),
         .Start => {
-            if status != DONE || all.len() != 3 { return c.s.reply(now, .MfaEnrolChallenge { status: if status == DONE { LATER } else { status }, seed: [0u8; 20], digits: 6, period: 30, label: "", issuer: "" }) }
-            c.s.reply(now, .MfaEnrolChallenge { status, seed: all[0], digits: 6, period: 30, label: start_of(all[1], 255), issuer: start_of(all[2], 255) })
+            if status != DONE || all.len() != 3 { return c.answer(now, .MfaEnrolChallenge { status: if status == DONE { LATER } else { status }, seed: [0u8; 20], digits: 6, period: 30, label: "", issuer: "" }) }
+            c.answer(now, .MfaEnrolChallenge { status, seed: all[0], digits: 6, period: 30, label: start_of(all[1], 255), issuer: start_of(all[2], 255) })
         }
         .Confirm | .NewCodes => {
             let raw = Vec.with_capacity<u8>(1024)
             defer crypto.cleanse(mut raw)
-            for code in all { if !native.push_code(mut raw, code) { return false } }
-            c.s.reply(now, .MfaCodes { status, codes: native.List { n: all.len().to_u8(), raw } })
+            for code in all { if !native.push_code(mut raw, code) { return c.s.end(now, .InternalError) } }
+            c.answer(now, .MfaCodes { status, codes: native.List { n: all.len().to_u8(), raw } })
         }
     }
 }

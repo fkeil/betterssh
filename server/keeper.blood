@@ -93,7 +93,7 @@ fn Stay.hear_keeper(mut h: Stay, mut c: Channels, now: u64) needs { server.os.Os
     let b = std.bytes.of_str(text)
     let short = b[0..std.num.min(b.len(), 255)]
     let answer: native.SessionMsg = if adds { .KeyRegisterReply { status, text: short } } else { .KeyRemoveReply { status, text: short } }
-    if !c.s.reply(now, answer) { c.s.end(now, .ProtocolError) }
+    c.answer(now, answer)
 }
 
 /// The process, and the channel to it. `settings`: as every process gets them.

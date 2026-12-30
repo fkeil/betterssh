@@ -1,0 +1,36 @@
+/// An answer that a client waits for, and a connection that is lost at the same moment.
+namespace server
+
+test "an answer that comes just when the connection is lost does not end the session" {
+    provide { server.os.Os, crypto.Sys } {
+        server.os.Os.begin()
+        // 0: from the process that changes a key file. 1: from the helper, about the second factor.
+        for how in 0u32..2 {
+            let (near, far) = wires()
+            let m = Mate { fd: near.fd }
+            let c = native.Client.new(native.ClientConfig.default(.Native, 1), server.os.Os.ms())
+            defer c.close()
+            let .Some(a) = admit(mut m, mut c, far.fd)? else { assert false; return }
+            let s = Channels.new(native.session.ServerSession.new(move a, native.MIN_REPLAY, server.os.Os.ms()))
+            defer s.close()
+            let x = a_session(far.fd)?
+            let .Some((helper, its)) = server.os.pair() else { assert false; return }
+            let h = Stay { helper: its, settings: -1, wire: far.fd, resume_ms: 100000, listed: true }
+            assert c.send(1, .OpenSession { window: 1 << 20, mode: 2, command: "echo up; exec cat", pty: .None, env: native.List.empty() })
+            for _ in 0u32..200 { m.turn(mut c); assert x.round(mut s, mut h, 10); if m.back >= 3 { break } }
+            assert m.back >= 3
+
+            let .Some((keeper, at)) = server.os.pair() else { assert false; return }
+            if how == 0 { h.keeper = .Some(Keeper { fd: at, pid: 0, until: server.os.Os.ms() + 10000, serial: h.serial, adds: true, blob: [] }) } else { server.os.Os.close(at); h.papers = .Some(.Status) }
+            server.os.Os.close(near.fd)
+            if how == 0 {
+                // This round finds the connection gone, and the next one the answer.
+                assert x.round(mut s, mut h, 1000) && tell(keeper, .KeyResult { status: DONE, text: "" })
+            } else { assert tell(helper, .FactorResult { serial: h.serial, status: DONE, policy: 1, enrolled: true, left: 3, fresh: true, ticket: [], all: [] }) }
+            for _ in 0..3 { assert x.round(mut s, mut h, 0) }
+            assert h.alone is .Some(_) && h.keeper is .None && x.tasks.len() == 1 && s.all.len() == 1
+            for t in x.tasks { t.stop() }
+            server.os.close_all([helper, its, keeper])
+        }
+    }
+}

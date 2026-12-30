@@ -30,6 +30,8 @@ linear struct Channels { s: native.session.ServerSession, all: Vec<Channel> = []
 
 fn Channels.new(move s: native.session.ServerSession) -> Channels { Channels { s: move s, owed: std.VecDeque.new<(u32, Owed)>() } }
 fn Channels.close(move c: Channels) needs { crypto.Sys } { let Channels { s, .. } = move c; s.close() }
+/// Answers the client. Without room for that it has asked too much ahead. If it is gone, so is the answer, and the session stays.
+fn Channels.answer(mut c: Channels, now: u64, m: native.SessionMsg) needs { crypto.Sys } { if !c.s.reply(now, m) && c.s.is_live() { c.s.end(now, .ProtocolError) } }
 fn Channels.find(c: Channels, id: u32) -> Option<u64> { c.all.find_index { x => x.id == id } }
 
 /// How much data the client takes on this channel now. Nothing overtakes what still has to be said.
