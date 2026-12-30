@@ -138,7 +138,7 @@ Without root all of them run as the one account, and are confined just the same.
   comes back, the session checks its proof, the helper asks again whether the account and the key's line still let it in, and
   only then the connection changes hands. The options of the line count as they were at the login; if they have changed since,
   the client has to log in anew.
-- A user has at most 32 such sessions, 8 of them without a connection. One more ends the one that has waited longest.
+- A user has at most 32 such sessions, 8 of them without a connection and 16 begun with keys that may not do everything. One more ends the one that has waited longest.
 - Besides these, 16 logins may wait for their first channel, 8 of them with keys that may not do everything and 4 with any one of
   those. One more ends the oldest of the same key, so such a key cannot keep the others out (protocol.md 11.3).
 - A session without a connection keeps what its programs say until 4 MB are full. Then those without a terminal wait, as they

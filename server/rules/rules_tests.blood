@@ -350,6 +350,18 @@ test "eight sessions for a restricted key" {
     assert room_for(all, "ann", "restricted", true) == .After(4)
 }
 
+test "restricted keys have half of an account's sessions, however many keys there are" {
+    let all: Vec<Held> = []
+    for i in 0u32..16 { let key = "restricted ${i / 8}"; assert room_for(all, "ann", key, true) == .Yes; all.push(held(i + 1, "ann", key, 0)); all[i.to_u64()].restricted = true }
+    assert room_for(all, "ann", "restricted 2", true) == .No && room_for(all, "ann", "a", false) == .Yes && room_for(all, "ben", "restricted 2", true) == .Yes
+    // The key's own may go for it, and nobody else's.
+    all[9].alone = .Some(5)
+    assert room_for(all, "ann", "restricted 2", true) == .No && room_for(all, "ann", "restricted 1", true) == .After(10)
+    // The others have the rest.
+    for i in 16u32..32 { assert room_for(all, "ann", "a", false) == .Yes; all.push(held(i + 1, "ann", "a", 0)) }
+    assert room_for(all, "ann", "a", false) == .After(10)
+}
+
 test "nine sessions without a connection are one too many" {
     let all: Vec<Held> = [held(100, "ann", "restricted", 1), held(101, "ann", "a", 0), held(102, "ben", "a", 1)]
     for i in 0u32..7 { all.push(held(i + 1, "ann", "b", 10 + i.to_u64())); assert too_many_alone(all, i + 1) is .None }

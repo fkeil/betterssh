@@ -3,7 +3,8 @@
 namespace server.rules
 
 pub const PER_USER: u64 = 32
-/// Made by one key that may not do everything.
+/// Made by keys that may not do everything: by all of them, and by any one.
+pub const RESTRICTED: u64 = 16
 pub const PER_RESTRICTED_KEY: u64 = 8
 pub const ALONE_PER_USER: u64 = 8
 pub const ALONE: u64 = 256
@@ -31,8 +32,9 @@ pub enum Room { Yes, After(u32), No }
 /// Whether `user` may have one more, made with `key`: at once, after the session of this id has ended, or not at all.
 pub fn room_for(all: Vec<Held>, user: str, key: [u8], restricted: bool) -> Room {
     let own = all.count { h => h.user == user && std.bytes.eq(h.key, key) }
+    let narrow = all.count { h => h.user == user && h.restricted }
     let full = all.count { h => h.user == user } >= PER_USER
-    if !full && !(restricted && own >= PER_RESTRICTED_KEY) { return .Yes }
+    if !full && !(restricted && (own >= PER_RESTRICTED_KEY || narrow >= RESTRICTED)) { return .Yes }
     if gives_way(all, user, key, restricted, 0) is .Some(id) { .After(id) } else { .No }
 }
 /// Whether one more login of `user` with `key` may wait for its first channel. `all` are those that do, with the time of their login
