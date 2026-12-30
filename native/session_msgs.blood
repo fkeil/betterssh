@@ -92,7 +92,8 @@ priv fn SessionMsg.read(kind: u8, b: [u8], mut at: u64) -> Option<SessionMsg> {
             let n = span_at(b, mut at, 1, MAX_PTYS)?
             let raw = b[at..]
             for _ in 0..n {
-                if u32_at(b, mut at)? == 0 { return .None }
+                let channel = u32_at(b, mut at)?
+                if channel == 0 || channel >= next_channel { return .None }
                 take(b, mut at, 4)?
                 read8(b, mut at)?
                 take(b, mut at, 4)?

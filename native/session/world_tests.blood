@@ -428,7 +428,7 @@ pub fn World.deliver_down(mut w: World, i: u64, n: u64) needs { crypto.Sys } {
 pub fn World.is_quiet(w: World) -> bool {
     for i in 0..w.peers.len_linear() {
         let p = w.peers[i]
-        if p.up.len() > 0 && p.place != .Gone && !p.dead { return false }
+        if (p.up.len() > 0 || p.up_ended) && p.place != .Gone && !p.dead { return false }
         if p.down.len() > 0 && !p.dead { return false }
     }
     true

@@ -201,13 +201,12 @@ test "a sender changes its key by itself at the limits of section 10, and a rece
         }
         let p = pipe(.Open, .Client)?
         defer p.close()
-        p.a.frames_out = MAX_FRAMES_IN
         p.b.frames_in = MAX_FRAMES_IN
-        // Without the sender's own limit: seal by hand.
-        let mark = p.a.tx.len()
-        p.a.tx.push_bytes([0, 0, 0, 0, 0, 0, 1])
-        p.a.commit(mark, .Data, 0)?
-        p.b.give(p.a.output())
+        // The sender's own limit is lower: seal by hand.
+        let frame = Header { kind: .Data, flags: ENC, len: 17 }.encode().to_vec()
+        frame.resize_u8(HEADER_LEN + 17, 1)
+        if p.a.writer is .Some(t) { t.seal(MAX_FRAMES_IN, mut frame)? }
+        p.b.give(frame)
         assert p.b.take() == .Err(.Protocol)
     }
 }
@@ -481,6 +480,16 @@ test "the limits of single fields" {
     out.truncate(6)
     assert !SessionMsg.ListReply { entries: List { n: 33, raw: entries } }.encode(mut out)
     assert !SessionMsg.AttachOk { next_channel: 1, ptys: List.empty() }.encode(mut out)
+    let ptys: Vec<u8> = Vec.new<u8>()
+    for channel in [7u32, 2] { assert push_pty(mut ptys, PtyEntry { channel, window: 5, term: "vt100", history: 100 }) }
+    for (next_channel, good) in [(0u32, false), (2, false), (3, false), (7, false), (8, true), (0xFFFF_FFFF, true)] {
+        assert SessionMsg.AttachOk { next_channel, ptys: List { n: 2, raw: ptys } }.encode(mut out) == good
+        out.truncate(6)
+    }
+    for (resume_timeout, good) in [(0u32, true), (604_800, true), (604_801, false), (0xFFFF_FFFF, false)] {
+        assert AuthMsg.Success { grant: AuthSuccess { max_channels: 1, resume_timeout, replay_buffer: 0, idle_timeout: 90, flags: 0, failed_logins: 0 } }.encode(mut out) == good
+        out.truncate(6)
+    }
     for c in ["a b", "a\n", "a\"", "a,b", "#"] {
         assert !SessionMsg.KeyRegister { shared_file_ok: true, sig_alg: "alg", pubkey: "key", comment: std.bytes.of_str(c), signature: "sig" }.encode(mut out)
     }

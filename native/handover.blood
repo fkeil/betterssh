@@ -146,9 +146,6 @@ pub const ADMITTED_LEN: u64 = 108
 pub const ATTACH_LEN: u64 = 30
 /// What [[Link.write]] writes besides the bytes on their way.
 priv const LINK_LEN: u64 = 112
-/// The hard limits of section 10 for a sending key.
-priv const HARD_FRAMES: u64 = 0x100_0000
-priv const HARD_BYTES: u64 = 0x4000_0000
 
 priv fn Traffic.write(traffic: Option<Traffic>, mut p: Pen) {
     if traffic is .Some(t) { if t.secret is .Some(s) { p.put(s.bytes()); return } }
@@ -177,7 +174,7 @@ pub fn Link.restore(b: [u8], now: u64) -> Option<Link> needs { crypto.Sys } {
     let alg = suite_of(u16_at(b, mut at)?)?
     let (from_client, from_server) = (take(b, mut at, HASH_LEN)?, take(b, mut at, HASH_LEN)?)
     let (frames_in, frames_out, bytes_out) = (u64_at(b, mut at)?, u64_at(b, mut at)?, u64_at(b, mut at)?)
-    if frames_in > MAX_FRAMES_IN || frames_out > HARD_FRAMES || bytes_out > HARD_BYTES { return .None }
+    if frames_in > MAX_FRAMES_IN || frames_out >= HARD_FRAMES || bytes_out >= HARD_BYTES { return .None }
     let age = u32_at(b, mut at)?.to_u64()
     let owed_rekey: Option<bool> = match u8_at(b, mut at)? { 0 => .None, 1 => .Some(false), 2 => .Some(true), _ => return .None }
     let owes_pong = flag_at(b, mut at)?

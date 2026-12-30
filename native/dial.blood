@@ -325,10 +325,10 @@ priv fn Dial.sealed(mut d: Dial, f: Frame) -> Went needs { crypto.Sys } fails { 
 }
 
 /// Sends ClientFinished, after ResumeState in a resume, and moves to the application keys. Answers the pair of
-/// this connection.
+/// this connection. After a failure nothing more can be sent: the server may expect the next key already.
 pub fn Dial.finish(mut d: Dial, now: u64, recv_next: u64) -> Pair needs { crypto.Sys } fails { ShakeError } {
     let r: Option<Pair> = try d.finish_inner(now, recv_next)
-    let .Some(p) = move r else { fail .Say { code: .InternalError } }
+    let .Some(p) = move r else { d.link.shut(); fail .Quiet }
     move p
 }
 priv fn Dial.finish_inner(mut d: Dial, now: u64, recv_next: u64) -> Pair needs { crypto.Sys } fails { crypto.Error, Fault } {

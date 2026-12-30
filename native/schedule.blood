@@ -48,7 +48,10 @@ pub fn signer_session_id(banner: [u8], client: [u8], server: [u8], random: [u8; 
         if h.kind != .Handshake || h.len.to_u64() != frame.len() - HEADER_LEN { return .None }
     }
     let hello = ServerHello.decode(server[HEADER_LEN..])?
-    if hello.hostkey_alg != alg || !std.bytes.eq(hello.random, random) { return .None }
+    // No host key signs in a resume.
+    if hello.resume_index != NO_INDEX || hello.hostkey_alg != alg || !std.bytes.eq(hello.random, random) { return .None }
+    let key: Option<keys.PublicKey> = try keys.PublicKey.from_blob(host)
+    if (key?).kind() != (hostkey_of(alg)?).kind() { return .None }
     let body = encode_blob(MSG_HOST_KEY, host)?
     let t = Transcript.new(banner)
     t.add("", client)

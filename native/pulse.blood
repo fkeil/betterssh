@@ -32,7 +32,9 @@ pub struct Pulse {
     priv idle: u64,
     priv heard: u64,
     priv probe: Option<Probe>,
+    /// When the probe was due, from where the patience counts, and when it went out, from where its round trip does.
     priv probed_at: u64,
+    priv sent_at: u64,
     /// The token of a ping that found no room yet.
     priv unsent: Option<u64>,
     /// Server: no Data frame asks for an Ack before this.
@@ -46,7 +48,7 @@ pub struct Pulse {
 }
 
 pub fn Pulse.new(role: Role, now: u64, idle: u64, floor: u64) -> Pulse {
-    Pulse { role, idle, heard: now, probe: .None, probed_at: now, unsent: .None, calm_until: now, token: 0, srtt: 0, rttvar: 0, floor }
+    Pulse { role, idle, heard: now, probe: .None, probed_at: now, sent_at: now, unsent: .None, calm_until: now, token: 0, srtt: 0, rttvar: 0, floor }
 }
 
 /// One round trip took `ms`. RFC 6298 section 2.
@@ -71,6 +73,7 @@ pub fn Pulse.wants_probe(p: Pulse, now: u64) -> bool {
 pub fn Pulse.probed(mut p: Pulse, now: u64, what: Probe) {
     p.probe = .Some(what)
     p.probed_at = now
+    p.sent_at = now
     p.unsent = .None
     p.calm_until = now + SERVER_PROBE_GAP
 }
@@ -81,13 +84,13 @@ pub fn Pulse.ping(mut p: Pulse, now: u64) {
     p.probed(now, .Ping { token: p.token })
     p.unsent = .Some(p.token)
 }
-/// Only now can the peer answer, and only from now on is the time to its answer a round trip.
+/// Only now can the peer answer.
 pub fn Pulse.went_out(mut p: Pulse, now: u64) {
     p.unsent = .None
-    p.probed_at = now
+    p.sent_at = now
 }
 priv fn Pulse.answered(mut p: Pulse, now: u64) {
-    p.sample(now.saturating_sub(p.probed_at))
+    p.sample(now.saturating_sub(p.sent_at))
     p.probe = .None
 }
 pub fn Pulse.pong(mut p: Pulse, now: u64, token: u64) {

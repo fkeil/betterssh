@@ -79,10 +79,13 @@ pub fn Header.check(b: [u8], phase: Phase, receiver: Role) -> Option<Header> {
     .Some(Header { kind, flags, len })
 }
 
-/// A sender starts a new key at the latest here (section 10); the hard limit is 2^24 frames or 1 GiB.
+/// A sender starts a new key at the latest here (section 10).
 priv const REKEY_FRAMES: u64 = 0x80_0000
 priv const REKEY_BYTES: u64 = 0x2000_0000
 priv const REKEY_AGE: u64 = 3_600_000
+/// Nothing is sent beyond this under one key, whatever the state: before the login succeeded no Rekey is allowed.
+priv const HARD_FRAMES: u64 = 0x100_0000
+priv const HARD_BYTES: u64 = 0x4000_0000
 /// A receiver takes no more than this under one key.
 priv const MAX_FRAMES_IN: u64 = 0x200_0000
 
