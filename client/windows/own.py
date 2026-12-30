@@ -266,8 +266,8 @@ def the_agent():
     # Another computer's pipe, a socket of Git Bash, and a pipe that is somebody else's.
     for sock in ("//10.0.2.2/pipe/openssh-ssh-agent", "/tmp/ssh-x/agent.1"):
         has(run(home, "-v", "-p", plain, "127.0.0.1", "true", env={"SSH_AUTH_SOCK": sock})[1], "no agent at")
-    _, err, _ = run(home, "-p", plain, "127.0.0.1", "true", env={"SSH_AUTH_SOCK": "//./pipe/InitShutdown"})
-    print(err)
+    # This one is LOCAL SERVICE's.
+    has(run(home, "-p", plain, "127.0.0.1", "true", env={"SSH_AUTH_SOCK": "//./pipe/eventlog"})[1], "belongs to somebody else")
 
 
 # --- the end ---

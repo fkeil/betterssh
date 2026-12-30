@@ -1,17 +1,20 @@
 # Builds what is given to others: out/bssh-windows-arm64.zip and out/bssh-windows-x86_64.zip, on an x64 Windows computer after openssl.ps1.
-# release.sh beside this file does it in the VM. The programs run on every 64-bit processor that Windows 11 runs on.
+# release.sh beside this file does it in the VM. With arm64 or x86_64 it makes only that one. The programs run on every 64-bit processor that Windows 11 runs on.
+param([string[]]$only = @('arm64', 'x86_64'))
 $ErrorActionPreference = 'Stop'
 $env:BLOOD_CPU = 'generic'   # Otherwise x64 needs AVX2, and Arm needs ARMv8.1.
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
 $inc0 = $env:INCLUDE; $lib0 = $env:LIB
 Set-Location (Split-Path $PSScriptRoot); New-Item -ItemType Directory -Force out | Out-Null
-# The kind of processor in the header of a program. A mixed one (ARM64EC, ARM64X) says so in its load configuration.
+# The kind of processor in the header. A program of ours that is mixed (ARM64EC, ARM64X) has something in its load configuration.
+# Microsoft's own DLL for Arm is ARM64X: for Arm programs it is an ordinary ARM64 one, and it has a second half for ARM64EC.
 function Machine($file) {
   $all = & "$tools\dumpbin.exe" /nologo /headers /loadconfig $file | Out-String
-  if ($all -match 'ARM64EC|ARM64X|CHPE|Hybrid') { return 'mixed' }
+  if ($file -like '*.exe' -and $all -match '(?m)^\s*0*[1-9A-F][0-9A-F]* (Hybrid|CHPE) metadata pointer') { return 'mixed' }
   if ($all -match '(?m)^\s*([0-9A-F]+) machine') { $Matches[1] }
 }
 foreach ($a in @(@{ to = 'arm64'; vs = 'arm64'; machine = 'AA64' }, @{ to = 'x86_64'; vs = 'x64'; machine = '8664' })) {
+  if ($a.to -notin $only) { continue }
   $env:INCLUDE = $inc0; $env:LIB = $lib0
   foreach ($l in (cmd /c "`"$vs\Common7\Tools\VsDevCmd.bat`" -no_logo -host_arch=x64 -arch=$($a.vs) && set")) {
     if ($l -match '^(INCLUDE|LIB|LIBPATH)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] }
@@ -38,5 +41,5 @@ foreach ($a in @(@{ to = 'arm64'; vs = 'arm64'; machine = 'AA64' }, @{ to = 'x86
     if ($m -ne $a.machine) { throw "$($f.Name) is for $m, not for $($a.machine)" }
   }
   Compress-Archive -Force $to "$to.zip"
+  "ok: $to.zip"
 }
-"ok: out/bssh-windows-arm64.zip and out/bssh-windows-x86_64.zip"

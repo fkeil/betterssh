@@ -540,6 +540,8 @@ def lost_without_resume():
         if which == "runs":
             equal(p.stdout.readline(), b"go\n")
         elif which == "silent":
+            while (line := p.stderr.readline()) and b"Authenticated" not in line:
+                pass
             time.sleep(1)
         else:
             wait_for(lambda: listens(own), "the listener")
