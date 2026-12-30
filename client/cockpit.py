@@ -464,7 +464,8 @@ def back_to_vaults(w, *said):
     """`bssh vault ...` has ended on the user's own screen, and what it said stays there until Enter."""
     for text in said:
         w.see(text)
-    w.see("bssh: press Enter for the vaults.").in_session()
+    # The line of this program, not that of the one before, which is still on the screen.
+    w.expect("bssh: press Enter for the vaults.").in_session()
     in_vaults(w.key("\r"))
     # A question of the next program is not one of this one.
     w.at = len(w.out)
@@ -492,7 +493,9 @@ def the_vaults_and_what_bssh_vault_does_from_there():
     back_to_vaults(vaults.unlock(w, lab, "lab", secret="not the right one").expect("does not take the client").key("\x03"))
     w.see("bssh vault: bssh was ended by Ctrl-C." if WINDOWS else "bssh vault: bssh was ended by signal 2.", "Tested     fine, just now")
     w.key("\r").in_session()
-    back_to_vaults(vaults.unlock(w, lab, "lab", secret="not the right one").expect("does not take the client").expect(": ").key("\r"))
+    # An empty answer to the second question gives up. The answer waits for that question: what is typed before it is thrown away.
+    vaults.unlock(w, lab, "lab", secret="not the right one").expect("does not take the client")
+    back_to_vaults(w.expect('client secret of the vault "lab"').expect(": ").key("\r"))
     w.see("lab: the test did not pass. What bssh said is above the list: quit to read it again.", "Tested     failed, just now")
     # A second vault is registered from here, and is the chosen one afterwards.
     w.key("\x01").in_session().see("bssh: bssh vault add")
