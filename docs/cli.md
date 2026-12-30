@@ -161,6 +161,8 @@ that the **jump host** refused, not the target.
 
 While bssh logs in to a jump host again, everything of section 8 holds: the row at the top, `~.`, and a key that brings the next
 try forward. If a password or an answer is needed, the question appears in the terminal, which is the program's again afterwards.
+It comes on a line of its own, names the server that asks, and waits until no key was pressed for a second: what you were typing is
+for the program on the target and does not become the answer.
 Without a terminal nobody can be asked, and the session ends. So it does if the login is refused or the jump host shows another
 host key.
 

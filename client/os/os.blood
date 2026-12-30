@@ -45,6 +45,8 @@ pub extern service Os {
     fn raw(fd: i32) -> i32 = "bssh_os_raw"
     /// What is typed stays invisible.
     fn quiet(fd: i32) -> i32 = "bssh_os_quiet"
+    /// What was typed and that nobody has read yet is gone.
+    fn forget_typed(fd: i32) = "bssh_os_forget_typed"
     /// Undoes [[Os.raw]] and [[Os.quiet]].
     fn restore() = "bssh_os_restore"
     /// Stops the program as Ctrl-Z does, and comes back once it goes on.

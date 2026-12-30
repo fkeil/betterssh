@@ -61,15 +61,15 @@ fn Known.judge(k: Known, s: bssh.plan.Settings, key: keys.PublicKey, address: Op
 }
 
 /// Whether a person accepts the key.
-priv fn ask_about(mut w: Way, question: str, key: keys.PublicKey) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+priv fn ask_about(mut w: Way, host: str, question: str, key: keys.PublicKey) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let print = key.fingerprint() catch { e => fail wrong("internal error ($e)") }
-    let prompt = "$question${bssh.plan.REALLY}"
+    let prompt = "$question${w.asker(host)}${bssh.plan.REALLY}"
     while true {
         let .Some(s) = ask(mut w, prompt, false)? else { return false }
         let answer = bssh.plan.read_answer(s.text(), print)
         s.close()
         if answer is .Some(yes) { return yes }
-        prompt = bssh.plan.REALLY_AGAIN.clone()
+        prompt = "${w.asker(host)}${bssh.plan.REALLY_AGAIN}"
     }
     false
 }

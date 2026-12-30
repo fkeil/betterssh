@@ -29,6 +29,7 @@ int32_t bssh_os_size(int32_t fd, uint32_t *out, size_t n) { (void)fd; (void)out;
 int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
 int32_t bssh_os_raw(int32_t fd) { (void)fd; return FAILED; }
 int32_t bssh_os_quiet(int32_t fd) { (void)fd; return FAILED; }
+void bssh_os_forget_typed(int32_t fd) { (void)fd; }
 void bssh_os_restore(void) {}
 void bssh_os_suspend(void) {}
 int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
@@ -305,6 +306,7 @@ int32_t bssh_os_quiet(int32_t fd) {
     to.c_lflag &= ~(tcflag_t)(ECHO | ECHOE | ECHOK | ECHONL);
     return change(fd, TCSAFLUSH, &was, &to);
 }
+void bssh_os_forget_typed(int32_t fd) { tcflush(fd, TCIFLUSH); }
 void bssh_os_suspend(void) {
     int again = changed;
     struct sigaction now, usual;

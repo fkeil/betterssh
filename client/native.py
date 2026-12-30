@@ -523,6 +523,37 @@ def a_file_is_no_paste():
 
 
 @case
+def a_question_while_somebody_types():
+    """A jump host wants an answer in the middle of a session. What is typed until the question is there is for the shell."""
+
+    def go(jump, question, answer):
+        a, b = Net(jump), Net(good)
+        home = home_for(a.port, b.port)
+        t = Terminal(home, "-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1").expect(question).send(answer + "\r").expect("$ ")
+        a.cut()
+        # A question that is not typed at comes well within this time.
+        for word in ("echo ", "typ", "ed$((1", "+1)", ")") * 2:
+            t.send(word)
+            time.sleep(0.3)
+        while t.more(0):
+            pass
+        equal(question in t.out[t.at:].decode(), False, "a question in the middle of a word")
+        t.expect(f"\r\n({me}@127.0.0.1) {question}")
+        time.sleep(0.2)
+        t.send(answer + "\r")
+        # The answer was right the first time, and the shell has every key.
+        t.send("\r").expect("typed2echo typed2\r\n").expect("$ ")
+        equal(t.out.decode().count(question), 2, t.out.decode())
+        t.send("exit 3\r").end(3)
+
+    # It knows no keys.
+    asks = with_port_file("jump-types", [drive, "server", f"hostkey={dir}/host-ed25519", "authorized=/dev/null", "port=PORT", "version=SSH-2.0-drive", "password=open"])
+    second = dialog_server("jump-code", "password=x", "code=123456789012", "second=yes")
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(go, (asks, second), ("Password: ", "Verification code: "), ("open", "123456789012")))
+
+
+@case
 def the_end_does_not_take_long():
     """Also while the server is still sending, and with a connection inside another one."""
     inner = server()

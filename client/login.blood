@@ -55,7 +55,7 @@ priv fn meet(mut w: Way, s: bssh.plan.Settings, home: str)
                     w.hops[i].engine.host_answer(.Unknown)?
                     if w.hops[i].engine.is_native() { let .HostProven = w.event(end)? else { fail wrong("internal error (no proof)") } }
                     w.hang_up()
-                    if !ask_about(mut w, question, key)? { fail wrong("Host key verification failed.") }
+                    if !ask_about(mut w, s.host, question, key)? { fail wrong("Host key verification failed.") }
                     algorithms.host_keys.retain { a => a.kind() == key.kind() }
                     accepted = .Some(key)
                     continue

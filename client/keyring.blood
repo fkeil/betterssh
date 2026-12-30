@@ -109,7 +109,7 @@ priv fn open_key(mut w: Way, s: bssh.plan.Settings, f: KeyFile) -> Option<keys.P
         .Err(_) => {}
     }
     if s.batch { debug("${f.path} needs a passphrase"); return .None }
-    let prompt = "Enter passphrase for key '${f.path}': "
+    let prompt = "${w.asker(s.host)}Enter passphrase for key '${f.path}': "
     for _ in 0..s.prompts {
         let .Some(typed) = ask(mut w, prompt, true)? else { return .None }
         if typed.len == 0 { typed.close(); debug("no passphrase given, trying the next key"); return .None }
