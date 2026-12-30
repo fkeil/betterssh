@@ -667,9 +667,17 @@ port, and takes it from there at the next login. For other logins no vault is as
 is. bssh has no terminal of its own in between. So copying, pasting, the mouse, the wheel, scrolling back and programs that take the whole
 screen work as with `ssh`, and as the terminal does them. On top of that bssh has three things of its own:
 
-**The title of the window** says where it is: `server - bssh (Ctrl+] ? for keys)`, with the name as you typed it. A shell on the server that
-sets a title of its own replaces it, as with `ssh`. While the server does not answer it is `server: no answer - bssh`. At the end the
-title from before comes back where the terminal keeps one, and an empty one where it does not.
+**The title of the window** says where it is: `server - bssh (Ctrl+] ? for keys)`, with the name as you typed it. While the server does
+not answer it is `server: no answer - bssh`. At the end the title from before comes back where the terminal keeps one, and an empty one
+where it does not.
+
+A program on the server can name the window itself, and the `.bashrc` of Debian and Ubuntu does so at every prompt
+(`user@host: ~`). Its title stays, and bssh sets it once more with its words behind it: `user@host: ~ - bssh (Ctrl+] ? for keys)`. So the
+key is in the title for as long as the session lasts, behind what the shell or an editor says there, where a long title is cut first.
+What the program wrote goes to the terminal as it wrote it; bssh's title follows as a sequence of its own, after everything the program
+wrote at once, and never in the middle of another sequence. Nothing is added to a title that has bssh's words already (a bssh inside this
+session), to one of more than 254 bytes, and with `-e none` or `-e ^]`, where the words would be wrong. A program that reads the title back
+from the terminal gets it with these words; few terminals answer that question at all.
 
 **A line only when something happens**, in the top row: that the server does not answer and for how long (section 8), and for four seconds
 that it answers again. After `Ctrl+]` `d` bssh says that the session goes on, and the command that leads back to it.

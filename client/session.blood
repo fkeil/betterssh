@@ -371,6 +371,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
         x.out_fd = -1
         return
     }
+    x.follow_title()
     let old = std.num.min(x.replayed, had - x.out.len())
     x.focus.shown += had - x.out.len() - old
     x.focus.owed = x.focus.owed.saturating_sub(had - x.out.len())

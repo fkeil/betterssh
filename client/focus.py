@@ -278,6 +278,51 @@ def the_connection_is_lost_and_back():
 
 
 @case
+def a_shell_that_names_the_window():
+    """The .bashrc of Debian and Ubuntu sets the title at every prompt, so bssh's words in it were gone with the first one. The title of
+    the shell stays, and bssh sets it again with its words behind it. What the shell wrote reaches the terminal as it was written."""
+    WORDS = " - bssh (Ctrl+] ? for keys)"
+
+    def title(w, want, what):
+        return w.until(lambda: w.screen.title == want, f"{what}: the title {want!r} (it is {w.screen.title!r})")
+
+    port, _ = real_server()
+    w = Window(home_for(port), "box").prompt()
+    equal(w.screen.title, TITLE)
+    # A title that ends in the other way, one that comes in two pieces, and none at all, which is the one of the start again.
+    title(w.key("printf '\\033]2;one\\033\\\\'\r"), "one" + WORDS, "a title")
+    title(w.prompt().key("printf '\\033]0;spl'; sleep 0.3; printf 'it\\007'\r"), "split" + WORDS, "in two pieces")
+    title(w.prompt().key("printf '\\033]0;\\007'\r"), TITLE, "an empty one")
+    # Nothing is added to one that has the words, as that of a bssh in this session has, or that is too long to be read to its end.
+    title(w.prompt().key(f"printf '\\033]2;inner{WORDS}\\007'\r"), "inner" + WORDS, "one of a bssh there")
+    title(w.prompt().key("printf '\\033]2;%0300d\\007' 7\r"), "0" * 299 + "7", "a long one")
+    # As the prompt of Debian does it. Every prompt names the window, and every time bssh's words follow.
+    title(w.prompt().key("PS1='\\[\\e]0;me@box: ~\\a\\]$ '\r"), "me@box: ~" + WORDS, "the prompt")
+    before = len(w.out)
+    w.key("echo o''ne\r").see("one").key("echo tw''o\r").see("two").prompt()
+    title(w, "me@box: ~" + WORDS, "after two more prompts")
+    wrote = w.out[before:].decode(errors="replace")
+    equal((titled(wrote, "me@box: ~"), titled(wrote, "me@box: ~" + WORDS)), (2, 2), "one title of bssh's for each of the shell's")
+    if not WINDOWS:
+        # The console of Windows writes titles in its own words. Elsewhere the shell's bytes are there as they were, and bssh's title comes
+        # after all that the shell wrote at once: here the rest of its prompt.
+        has(wrote, "\x1b]0;me@box: ~\x07$ \x1b]2;me@box: ~" + WORDS + "\x1b\\")
+    # A page of bssh's changes nothing in it, and at the end the title of before the session is back.
+    page(w.key(MENU + "s"), "Session")
+    title(shell(w.key(ESC)), "me@box: ~" + WORDS, "after a page")
+    w.key("exit\r").end(0)
+    equal(w.screen.title, "", "the title after the session")
+    # Without bssh's keys there are no words to add, to an ordinary SSH server as well.
+    w = Window(home_for(plain), "-e", "none", "box").prompt()
+    equal(w.screen.title, "box - bssh")
+    title(w.key("printf '\\033]2;one\\007'\r"), "one", "with -e none").prompt()
+    w.key("exit\r").end(0)
+    w = Window(home_for(plain), "box").prompt()
+    title(w.key("printf '\\033]2;one\\007'\r"), "one" + WORDS, "ordinary SSH").prompt()
+    w.key("exit\r").end(0)
+
+
+@case
 def the_time_of_an_answer():
     """The page says how long the last answer of the server took, and by how much the answers differ once there are four. bssh's own
     protocol times the acknowledgements of what is typed and of its pings; ordinary SSH has the opening of the session, and the answers to

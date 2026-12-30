@@ -73,6 +73,27 @@ priv fn undone(out: str) -> str {
     assert whole.undo() == parts.undo()
     std.text.replace(whole.undo(), "\x1b", "^")
 }
+/// How many times this output names the window, and the last name: in one piece and byte by byte.
+priv fn named(out: str) -> (u64, str) {
+    let (whole, parts) = (Traces {}, Traces {})
+    whole.read(out)
+    for b in std.bytes.of_str(out) { parts.read([b]) }
+    assert whole.titles() == parts.titles() && whole.title() == parts.title() && whole.is_whole() == parts.is_whole()
+    (whole.titles(), whole.title())
+}
+test "a program names the window" {
+    // As the prompt of Debian's shell does it, and with the other end; the name of the icon alone is no title.
+    assert named("\x1b]0;me@box: ~\x07me@box:~$$ ") == (1, "me@box: ~")
+    assert named("a\x1b]2;one\x1b\\b\x1b]0;two\x07c\x1b]1;icon\x07") == (2, "two")
+    assert named("\x1b]2;\x07") == (1, "") && named("\x1b]0;wörld ✓\x07") == (1, "wörld ✓")
+    // Not a title: other things in quotes, one that never ends, one that is broken off, and one that is too long to be one.
+    assert named("\x1b]52;c;QUJD\x07\x1bP0;title\x1b\\\x1b_2;x\x07\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\").0 == 0
+    assert named("\x1b]0;half").0 == 0 && named("\x1b]0;off\x18\x07").0 == 0 && named("\x1b]0;off\x1b[0m\x07").0 == 0
+    assert named("\x1b]0;${std.text.repeat("x", 300)}\x07").0 == 0 && named("\x1b]0;${std.text.repeat("x", 254)}\x07").0 == 1
+    // The one after a broken one counts.
+    assert named("\x1b]0;off\x1b]2;good\x07") == (1, "good")
+}
+
 test "what a dead connection leaves in the terminal" {
     for tidy in ["", "text", "\x1b[31mred\x1b[0m", "\x1b[?1049h\x1b[?1000;1006h\x1b[?1000;1006l\x1b[?1049l", "\x1b[?25l\x1b[?25h", "\x1b[>1u\x1b[<u", "\x1b[?1003h\x1bc",
         "\x1b]0;title [?1000h\x07", "\x1b]52;c;QUJD\x1b\\", "\x1b[?12h\x1b[2J", "\x1b[5;10r\x1b[r", "\x1b[?7l\x1b[!p", "\x1b(0qqq\x1b(B", "\x1b[>4;2m\x1b[>4;0m"] {

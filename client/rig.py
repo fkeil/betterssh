@@ -403,8 +403,8 @@ class Terminal:
         return self.out.decode(errors="replace").replace("\r\n", "\n")
 
 
-# What bssh itself writes for the title of the window (docs/cli.md section 15): at the start of a session at a terminal, and at its end.
-# The console of Windows passes a title on in its own way of writing it.
+# What bssh itself writes for the title of the window (docs/cli.md section 15): at the start of a session at a terminal, after a title of
+# a program there, and at its end. The console of Windows passes a title on in its own way of writing it.
 OWN_TITLE = re.compile(r"\x1b\[2[23];2t|\x1b\][02];([^\x1b\x07]* - bssh[^\x1b\x07]*)?(\x1b\\|\x07)")
 
 

@@ -1,5 +1,6 @@
 /// What the programs on the server have changed in this terminal and not put back yet. When the connection dies for good they never will, and
-/// the user's own shell would get garbage at every move of the mouse. So bssh reads along, and changes nothing in what it passes on.
+/// the user's own shell would get garbage at every move of the mouse. So bssh reads along, and changes nothing in what it passes on. It also
+/// sees when one of them names the window, because bssh's own words in the title are gone then (`focus.blood`).
 namespace bssh.plan
 
 pub struct Traces {
@@ -11,6 +12,12 @@ pub struct Traces {
     priv pushed: [u64; 2] = [0; 2]
     priv at: Part = .Text
     priv args: Vec<u8> = []
+    /// What is read into `args` now is an `OSC`, which may name the window.
+    priv naming: bool = false
+    /// The title that a program gave the window last (`OSC 0` or `OSC 2`), and how many titles there were. One that `args` cannot hold is
+    /// not counted.
+    priv title: str = ""
+    priv titles: u64 = 0
 }
 @derive(Copy, Eq)
 priv enum Part { Text, Escape, Control, Quoted, Letters, Skipped }
@@ -30,6 +37,14 @@ priv fn Traces.set(mut t: Traces, back: str, needed: bool) {
 }
 /// Nothing is half said: no colour, title or other order to the terminal that still waits for its end.
 pub fn Traces.is_whole(t: Traces) -> bool { t.at == .Text }
+/// How many times a program has named the window, and the last name.
+pub fn Traces.titles(t: Traces) -> u64 { t.titles }
+pub fn Traces.title(t: Traces) -> str { t.title.clone() }
+priv fn Traces.named(mut t: Traces) {
+    if t.args.len() < 2 || !(t.args[0] is '0' | '2') || t.args[1] != ';' { return }
+    t.title = std.text.from_utf8_lossy(t.args.view_of()[2..])
+    t.titles += 1
+}
 /// A program is on the terminal's other screen.
 pub fn Traces.is_elsewhere(t: Traces) -> bool { t.elsewhere() == 1 }
 priv fn Traces.elsewhere(t: Traces) -> u64 { if t.modes.any({ m => is_other_screen(m) }) { 1 } else { 0 } }
@@ -46,12 +61,15 @@ pub fn Traces.read(mut t: Traces, out: [u8]) {
         let c = out[i]
         i += 1
         if c == 0x1b { t.at = .Escape; continue }
-        if c == 0x18 || c == 0x1a { t.at = .Text; continue }
+        if c == 0x18 || c == 0x1a { t.at = .Text; t.naming = false; continue }
         match t.at {
             .Escape => {
+                // `ESC \` ends what was quoted, and anything else breaks it off.
+                if c == '\\' && t.naming { t.named() }
+                t.naming = c == ']'
                 t.at = match c {
-                    '[' => { t.args.clear(); .Control }
-                    ']' | 'P' | '_' | '^' | 'X' => .Quoted,
+                    '[' | ']' => { t.args.clear(); if c == '[' { .Control } else { .Quoted } }
+                    'P' | '_' | '^' | 'X' => .Quoted,
                     '(' => .Letters,
                     _ => if c >= ' ' && c < '0' { .Skipped } else { .Text }
                 }
@@ -61,7 +79,13 @@ pub fn Traces.read(mut t: Traces, out: [u8]) {
             .Control => {
                 if c >= '@' && c < 0x7f { t.at = .Text; t.control(c) } else if c >= ' ' && c < '@' && t.args.len() < MAX_ARGS { t.args.push(c) }
             }
-            .Quoted => { if c == 0x07 { t.at = .Text } }
+            .Quoted => {
+                if c == 0x07 {
+                    t.at = .Text
+                    if t.naming { t.named() }
+                    t.naming = false
+                } else if t.naming { if t.args.len() < MAX_ARGS { t.args.push(c) } else { t.naming = false } }
+            }
             .Letters => { t.at = .Text; t.set("\x1b(B", c != 'B') }
             .Skipped => { t.at = .Text }
             .Text => {}

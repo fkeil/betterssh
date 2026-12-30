@@ -204,6 +204,15 @@ test "the colours are those of the list of hosts" {
     for colour in ["[38;", "[32m", "[33m", "[35m", "[92m", "[93m", "[95m"] { assert !plain.contains(colour) }
 }
 
+test "the title after one that a program gave the window" {
+    assert title_after("me@box: ~", "box") == "\x1b]2;me@box: ~ - bssh (Ctrl+] ? for keys)\x1b\\"
+    // No title: the one of the start. A title that has the words, as a bssh in this session gives it: nothing.
+    assert title_after("", "box") == window_title("box", .WithKeys) && title_after("  ", "box") == window_title("box", .WithKeys)
+    assert title_after("inner - bssh (Ctrl+] ? for keys)", "box") == "" && title_after("inner: no answer - bssh", "box") == ""
+    // Only text goes into a title of bssh's own.
+    assert title_after("a\nb\x08c", "box") == "\x1b]2;a b\\010c - bssh (Ctrl+] ? for keys)\x1b\\"
+}
+
 test "the title of the window" {
     assert window_title("box", .WithKeys) == "\x1b]2;box - bssh (Ctrl+] ? for keys)\x1b\\"
     assert window_title("box", .Plain) == "\x1b]2;box - bssh\x1b\\" && window_title("box", .Silent) == "\x1b]2;box: no answer - bssh\x1b\\"

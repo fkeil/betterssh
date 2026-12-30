@@ -53,7 +53,17 @@ pub enum Title { Plain, WithKeys, Silent }
 /// The title of the window while the session is there.
 pub fn window_title(host: str, says: Title) -> str {
     let name = harmless_line(host, 64)
-    "\x1b]2;${match says { .Silent => "$name: no answer - bssh", .WithKeys => "$name - bssh (Ctrl+] ? for keys)", .Plain => "$name - bssh" }}\x1b\\"
+    "\x1b]2;${match says { .Silent => "$name: no answer - bssh", .WithKeys => "$name$WITH_KEYS", .Plain => "$name - bssh" }}\x1b\\"
+}
+/// bssh's words in the title: that it is there, and which key says more.
+priv const WITH_KEYS: str = " - bssh (Ctrl+] ? for keys)"
+/// A program on the server has named the window `title`, as the shell of Debian and Ubuntu does at every prompt, and bssh's words went with
+/// the old name. This is the title to set after it: the program's, and bssh's words behind it. Empty: the title has them, as that of a bssh
+/// in this session does.
+pub fn title_after(title: str, host: str) -> str {
+    if title.contains(" - bssh") { return "" }
+    if std.text.trim(title).len() == 0 { return window_title(host, .WithKeys) }
+    "\x1b]2;${harmless_line(title, 256)}$WITH_KEYS\x1b\\"
 }
 /// The terminal keeps the title that it had, where it can, and takes it out again.
 pub const KEEP_TITLE: str = "\x1b[22;2t"

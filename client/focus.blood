@@ -40,9 +40,11 @@ struct Focus {
     trips: Vec<u64> = []
     trip: u64 = 0
     trip_at: u64 = 0
-    /// The window has a title of bssh's, and the one for a silent server.
+    /// The window has a title of bssh's, and the one for a silent server. `named`: the last title of a program there that bssh has
+    /// put its words behind.
     titled: bool = false
     silent: bool = false
+    named: u64 = 0
     /// The server as the user named it, and the account there.
     name: str = ""
     account: str = ""
@@ -94,6 +96,18 @@ fn Session.title_silence(mut x: Session, silent: bool) needs { bssh.os.Os } {
     x.focus.stale = true
     let title = bssh.plan.window_title(x.focus.name, if silent { .Silent } else if x.me.escapes.menu { .WithKeys } else { .Plain })
     put(x.me.err_fd, if silent { "${bssh.plan.KEEP_TITLE}$title" } else { "$title${bssh.plan.OLD_TITLE}" })
+}
+
+/// A program there has named the window, and bssh's words were gone with the old name: on Debian and Ubuntu at the first prompt. The
+/// program's title stays, and bssh sets it once more with its words behind it, when the terminal has the whole of what the program wrote
+/// and nothing is half said. What the server sent goes on as it is.
+fn Session.follow_title(mut x: Session) needs { bssh.os.Os } {
+    if !x.focus.titled || x.focus.silent || !x.me.escapes.menu || x.out_fd < 0 { return }
+    let which = x.out.traces.titles()
+    if which == x.focus.named || !x.out.traces.is_whole() { return }
+    x.focus.named = which
+    let ours = bssh.plan.title_after(x.out.traces.title(), x.focus.name)
+    if ours.len() > 0 { put(x.out_fd, ours) }
 }
 
 /// How much of the output may go to the terminal now: none behind a page of bssh's own, and before one only what came before it was asked for.
