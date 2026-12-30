@@ -58,7 +58,7 @@ fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index
 
 /// The next thing the last server did. `.None`: nothing more until [[Way.wait]] says so. When a connection before the last one ends,
 /// what the last one got until then still comes first.
-fn Way.next(mut w: Way) -> Option<Event> needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+fn Way.next(mut w: Way) -> Option<Event> needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     while true {
         w.read_sockets()
         for i in 0..w.hops.len_linear() {
@@ -74,7 +74,7 @@ fn Way.next(mut w: Way) -> Option<Event> needs { bssh.os.Os, crypto.Sys, std.sys
     .None
 }
 /// Goes on with one hop until it has nothing more to do, or the last one has something to tell.
-fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     let name = w.hops[i].name.clone()
     w.feed(i)?
     while true {
@@ -251,7 +251,7 @@ fn Way.relay(mut w: Way, i: u64, e: Event) needs { bssh.os.Os, crypto.Sys, Say }
 
 // New connections to the same server. Nobody waits for them.
 
-fn Way.dial_again(mut w: Way, i: u64, id: u32) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+fn Way.dial_again(mut w: Way, i: u64, id: u32) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     let l = Line { id, inbox: new_queue() }
     if i > 0 {
         // See [[Way.mend]].
@@ -264,7 +264,7 @@ fn Way.dial_again(mut w: Way, i: u64, id: u32) needs { bssh.os.Os, crypto.Sys, s
     w.dial_spots(move l)
 }
 /// Connects to one address of the first server after the other, and nobody waits for it.
-fn Way.dial_spots(mut w: Way, move l: Line) needs { bssh.os.Os, std.sys.Net, Say } {
+fn Way.dial_spots(mut w: Way, move l: Line) needs { bssh.os.Os, Say } {
     // The server may have moved. Nobody waits for the answer: see [[Way.read_lookup]].
     if w.lookup < 0 { w.lookup = bssh.os.Os.look_up(w.hops[0].engine.settings.host) }
     l.spots = w.spots.clone()
@@ -272,17 +272,16 @@ fn Way.dial_spots(mut w: Way, move l: Line) needs { bssh.os.Os, std.sys.Net, Say
     w.try_spot(w.hops[0].lines.len() - 1)
 }
 /// Starts with the first address left. Without one the connection has failed.
-fn Way.try_spot(mut w: Way, k: u64) needs { bssh.os.Os, std.sys.Net, Say } {
+fn Way.try_spot(mut w: Way, k: u64) needs { bssh.os.Os, Say } {
     while w.hops[0].lines[k].spots.get_cloned(0) is .Some(spot) {
         debug("connecting to ${w.hops[0].name} [${spot.to.ip()}] again")
-        match try begin(spot) {
-            .Ok(fd) => {
-                w.hops[0].lines[k].fd = std.os.into_raw(move fd)
-                w.hops[0].lines[k].next_at = if w.hops[0].lines[k].spots.len() > 1 { .Some(now() + ONE_SPOT) } else { .None }
-                return
-            }
-            .Err(e) => w.spot_failed(k, e.kind.message()),
+        let fd = begin(spot)
+        if fd >= 0 {
+            w.hops[0].lines[k].fd = fd
+            w.hops[0].lines[k].next_at = if w.hops[0].lines[k].spots.len() > 1 { .Some(now() + ONE_SPOT) } else { .None }
+            return
         }
+        w.spot_failed(k, trouble(fd))
     }
     w.hops[0].lines[k].ended = true
 }
@@ -294,16 +293,13 @@ fn Way.spot_failed(mut w: Way, k: u64, why: str) needs { bssh.os.Os, Say } {
     w.hops[0].lines[k].spots = [x.clone() for x in w.hops[0].lines[k].spots[1..]]
 }
 /// `ready`: the sockets that can be written to, which is how a connection that is being made shows its end.
-fn Way.go_on_dialling(mut w: Way, ready: Vec<i32>) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } {
+fn Way.go_on_dialling(mut w: Way, ready: Vec<i32>) needs { bssh.os.Os, crypto.Sys, Say } {
     for k in 0..w.hops[0].lines.len() {
         if w.hops[0].lines[k].up || w.hops[0].lines[k].fd < 0 { continue }
         let fd = w.hops[0].lines[k].fd
         if ready.contains(fd) {
-            let f = std.os.from_raw(fd)
-            let done = try std.sys.Net.connect_finish(f)
-            let _ = std.os.into_raw(move f)
-            match done {
-                .Ok(_) => {
+            match bssh.os.Os.connected(fd) {
+                0 => {
                     bssh.os.Os.tune(fd)
                     let spot = w.hops[0].lines[k].spots[0].clone()
                     w.prefer(spot)
@@ -312,7 +308,7 @@ fn Way.go_on_dialling(mut w: Way, ready: Vec<i32>) needs { bssh.os.Os, crypto.Sy
                     let id = w.hops[0].lines[k].id
                     w.hops[0].engine.connected(id)
                 }
-                .Err(e) => { w.spot_failed(k, e.kind.message()); w.try_spot(k) }
+                e => { w.spot_failed(k, trouble(e)); w.try_spot(k) }
             }
         } else if w.hops[0].lines[k].next_at is .Some(t) { if now() >= t { w.spot_failed(k, "no answer yet"); w.try_spot(k) } }
     }
@@ -360,7 +356,7 @@ fn Way.network_changed(mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } {
 // Waiting.
 
 /// Waits until something can happen: on the way, at one of `fds`, or because `ms` are over; with 0 it only looks. `events` is as in `Os.poll`.
-fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     // Whatever went out may have made room for something else.
     let at_once = w.flush()? || ms == .Some(0)
     let nothing = w.hops.len_linear() == 0
@@ -423,7 +419,7 @@ priv fn Way.look_after(mut w: Way) -> Option<u64> needs { bssh.os.Os } {
 }
 priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { .Some(std.num.min(x, b ?? x)) } else { b } }
 /// Waits for the next event, at most until `end` if there is one.
-fn Way.event(mut w: Way, end: Option<u64>) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+fn Way.event(mut w: Way, end: Option<u64>) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let none: Vec<i32> = []
     while true {
         if w.next()? is .Some(e) { return move e }
@@ -437,7 +433,7 @@ fn Way.event(mut w: Way, end: Option<u64>) -> Event needs { bssh.os.Os, crypto.S
 // The end.
 
 /// Ends the last connection and leaves the others.
-fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } {
+fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
     if w.hops.len_linear() == 0 { return }
     let i = w.last()
     try { w.say_goodbye(i)? } catch { bssh.plan.Wrong { text, .. } => debug(text) }
@@ -446,7 +442,7 @@ fn Way.hang_up(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.
     let Hop { engine, .. } = move hop
     engine.close()
 }
-fn Way.say_goodbye(mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+fn Way.say_goodbye(mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     // A session that could go on without this client has to hear that it is over.
     let matters = w.hops[i].engine.survives()
     // Unless there is no way to say so.
@@ -465,7 +461,7 @@ fn Way.say_goodbye(mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.N
         if w.hops[i].lines.len() > 0 { w.wait([], mut none, .Some(end - std.num.min(end, now())))? }
     }
 }
-fn Way.close(move w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } {
+fn Way.close(move w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
     while w.hops.len_linear() > 0 { w.hang_up() }
     bssh.os.Os.close(w.lookup)
     bssh.os.Os.close(w.network)

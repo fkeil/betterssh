@@ -17,7 +17,7 @@ pub enum FileError {
     /// Others may read the private key, or write to the file or a directory above it.
     BadMode,
     TooLarge,
-    /// Windows, until the ACL check exists. No file is read there.
+    /// [[read_trusted_file]] on Windows, where there is no server.
     Unsupported,
 }
 
@@ -34,7 +34,7 @@ priv fn length(rc: i64) -> u64 fails { FileError } {
 }
 
 /// A private key file: owned by this user and closed to everyone else (`mode & 077 == 0`), or owned by
-/// root. A macOS extended ACL is not seen. Fails `TooLarge` when the file fills `out`.
+/// root. On Windows SYSTEM and the Administrators count as root does here. A macOS extended ACL is not seen. Fails `TooLarge` when the file fills `out`.
 pub fn read_private_file(path: str, mut out: [u8]) -> u64 needs { Files } fails { FileError } {
     length(Files.private_file(path, mut out))?
 }

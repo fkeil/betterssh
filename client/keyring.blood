@@ -17,7 +17,7 @@ struct Keyring {
 }
 
 priv fn new_keyring(mut w: Way, s: bssh.plan.Settings) -> Keyring
-    needs { bssh.os.Os, crypto.Sys, std.sys.Unix, std.sys.Net, bssh.plan.Place, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, bssh.plan.Place, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let r = Keyring { agent: -1, held: [], files: [], offers: [] }
     if s.agent is .Some(path) { r.open_agent(mut w, path)? }
@@ -48,10 +48,10 @@ priv fn public_line(text: [u8]) -> Option<Vec<u8>> {
     match try keys.UserKey.from_text(words[0], words[1]) { .Ok(k) => .Some(k.blob().to_vec()), .Err(_) => .None }
 }
 
-fn Keyring.open_agent(mut r: Keyring, mut w: Way, path: str) needs { bssh.os.Os, crypto.Sys, std.sys.Unix, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
-    let fd = std.sys.Unix.connect(path) catch { e => { debug("no agent at $path: ${e.kind.message()}"); return } }
-    std.sys.Net.set_nonblocking(fd, true) catch { e => debug("agent: ${e.kind.message()}") }
-    r.agent = std.os.into_raw(move fd)
+fn Keyring.open_agent(mut r: Keyring, mut w: Way, path: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    r.agent = bssh.os.Os.agent(path)
+    if r.agent == bssh.os.INSECURE.to_i32() { info("the agent at $path belongs to somebody else, so bssh does not use it") }
+    if r.agent < 0 { r.agent = -1; debug("no agent at $path"); return }
     // It lets the agent keep a key to the servers it is meant for. An older agent does not know the message.
     if w.hops[w.last()].engine.agent_binding() is .Some(m) { let _ = r.talk(mut w, bssh.plan.framed(m))? }
     let reply = r.talk(mut w, bssh.plan.ask_for_keys())? ?? []
@@ -61,7 +61,7 @@ fn Keyring.open_agent(mut r: Keyring, mut w: Way, path: str) needs { bssh.os.Os,
     }
 }
 /// The agent may ask a person, so this can take long. `.None`, and no more agent, if it does not answer.
-fn Keyring.talk(mut r: Keyring, mut w: Way, message: [u8]) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+fn Keyring.talk(mut r: Keyring, mut w: Way, message: [u8]) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     if r.agent < 0 { return .None }
     let out = new_queue()
     let reply = new_queue()
@@ -85,6 +85,7 @@ fn Keyring.talk(mut r: Keyring, mut w: Way, message: [u8]) -> Option<Vec<u8>> ne
 }
 
 enum NotLoaded { NeedPassphrase, WrongPassphrase, Because(str) }
+priv const BAD_FILE: str = "bad permissions"
 priv fn load(path: str, passphrase: Option<[u8]>) -> keys.PrivateKey needs { crypto.Sys, keys.Files } fails { NotLoaded } {
     try { keys.PrivateKey.load(path, passphrase)? } catch {
         keys.Error.NeedPassphrase => fail NotLoaded.NeedPassphrase,
@@ -94,14 +95,13 @@ priv fn load(path: str, passphrase: Option<[u8]>) -> keys.PrivateKey needs { cry
         keys.Error.Backend => fail NotLoaded.Because("internal error"),
         keys.Error.Malformed | keys.Error.BadSignature => fail NotLoaded.Because("it has no private key that bssh can read"),
         keys.FileError.NotFound => fail NotLoaded.Because("No such file or directory"),
-        keys.FileError.BadOwner | keys.FileError.BadMode => fail NotLoaded.Because("bad permissions. Private key files must belong to you and must not be accessible by others. This key is ignored"),
-        keys.FileError.Unsupported => fail NotLoaded.Because("bssh cannot check the permissions of files on this system yet"),
-        keys.FileError.Io | keys.FileError.NotRegular | keys.FileError.TooLarge => fail NotLoaded.Because("it cannot be read"),
+        keys.FileError.BadOwner | keys.FileError.BadMode => fail NotLoaded.Because("$BAD_FILE. Private key files must belong to you and must not be accessible by others. This key is ignored"),
+        keys.FileError.Unsupported | keys.FileError.Io | keys.FileError.NotRegular | keys.FileError.TooLarge => fail NotLoaded.Because("it cannot be read"),
     }
 }
 /// Asks for the passphrase if it needs one. `.None`: go on without this key.
 priv fn open_key(mut w: Way, s: bssh.plan.Settings, f: KeyFile) -> Option<keys.PrivateKey>
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     match try load(f.path, .None) {
         .Ok(k) => { return .Some(move k) }
@@ -125,11 +125,14 @@ priv fn open_key(mut w: Way, s: bssh.plan.Settings, f: KeyFile) -> Option<keys.P
     .None
 }
 /// A key nobody asked for is no reason for a message.
-priv fn tell(f: KeyFile, why: str) needs { Say } { if f.asked { info("Load key \"${f.path}\": $why") } else { debug("${f.path}: $why") } }
+priv fn tell(f: KeyFile, because: str) needs { bssh.os.Os, Say } {
+    let why = if because.starts_with(BAD_FILE) { "$because${bssh.plan.put_right(f.path, account(0) ?? "")}" } else { because.clone() }
+    if f.asked { info("Load key \"${f.path}\": $why") } else { debug("${f.path}: $why") }
+}
 
 /// Offers one key and returns the server's answer, or `.None` if the key is of no use.
 fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan.Offer) -> Option<Event>
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let shown: Option<Vec<u8>> = match o.agent { .Some(a) => .Some(r.held[a].blob.clone()), .None => r.files[o.file ?? 0].public.clone() }

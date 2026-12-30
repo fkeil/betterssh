@@ -16,6 +16,8 @@ struct Session {
     /// The channel is closed from here, and the server has not answered that yet. Nothing may be said in it any more.
     closing: bool
     closed: bool
+    /// The program came to its own end, so the terminal is as it wants it.
+    finished: bool = false
     /// 255 until the server says something else.
     code: u8
     detach: Detach
@@ -40,7 +42,7 @@ priv const TURN: u64 = 64
 /// Runs until the session and all forwarded connections are over. Returns the exit status.
 /// `trip`: how to get to the servers again.
 priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan.Program>, terminal: bool, trip: Trip) -> u8
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let f = Forwards { listeners: [], pipes: [] }
     defer f.close()
@@ -51,12 +53,13 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         }
     }
     let escape: Option<u8> = if terminal { s.escape } else { .None }
-    let tells = terminal && bssh.os.Os.is_terminal(2) != 0 && !((std.sys.Env.var("TERM") ?? "dumb") is "dumb" | "")
+    let tells = terminal && bssh.os.Os.is_terminal(2) != 0 && !((terminal_here() ?? "dumb") is "dumb" | "")
     let x = Session {
         me: Person { host: s.host.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), keys: bssh.os.Os.is_terminal(0) != 0, typed: new_queue(), reading: false, ended: false, err_fd: bssh.os.Os.output(2), tells, told: .None },
         ch: 0, program: program.clone(), out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), running: false, ends: false,
         closing: false, closed: false, code: 255, detach: .No,
     }
+    x.out.shown = terminal && bssh.os.Os.is_terminal(1) != 0
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
     defer bssh.os.Os.restore()
@@ -82,7 +85,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
 }
 
 fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Settings, trip: Trip)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     while true {
         // Not until there are no more: output without end must not keep the keyboard waiting.
@@ -137,7 +140,7 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
             if stderr { x.err.push(w.hops[i].engine.data()) } else { x.out.push(w.hops[i].engine.data()) }
             x.write_out(mut w)?
         }
-        .Exited(code) => { x.code = (code & 255).to_u8() }
+        .Exited(code) => { x.finished = true; x.code = (code & 255).to_u8() }
         .Killed(signal) => debug("the command was ended by SIG$signal"),
         // A program's end shows in its exit status; that of a connection has to reach whoever reads stdout.
         .Eof(ch) if mine && ch == x.ch => { if x.program is .Some(.Through { .. }) { x.ends = true; x.write_out(mut w)? } }
@@ -162,6 +165,11 @@ fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.o
     x.me.ended = x.me.ended || s.no_input
     x.pass_on(mut w)?
 }
+/// A console on Windows is one of these, and has no variable that says so.
+priv fn terminal_here() -> Option<str> needs { std.sys.Env } {
+    let t = std.sys.Env.var("TERM")
+    if t is .None && std.os.windows() { .Some("xterm-256color") } else { t }
+}
 /// Opens the session and says what runs in it.
 fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan.Program) needs { bssh.os.Os, crypto.Sys, std.sys.Env } fails { bssh.plan.Wrong } {
     let screen: Option<Screen> = .None
@@ -169,7 +177,7 @@ fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan
         let modes: [u8; 1024] = [0u8; 1024]
         let n = std.num.max(bssh.os.Os.modes(0, mut modes), 0).to_u64()
         // An empty list is a single 0.
-        screen = .Some(Screen { term: bssh.plan.terminal_name(s, std.sys.Env.var("TERM")), size: window() ?? ssh2.Size { cols: 0, rows: 0 }, modes: modes[0..std.num.max(n, 1)].to_vec() })
+        screen = .Some(Screen { term: bssh.plan.terminal_name(s, terminal_here()), size: window() ?? ssh2.Size { cols: 0, rows: 0 }, modes: modes[0..std.num.max(n, 1)].to_vec() })
     }
     let here = [(std.text.from_utf8_lossy(v.key.view_of()), v.value.view_of().to_vec()) for v in std.sys.Env.vars_bytes()]
     x.ch = w.hops[w.last()].engine.open_session(Wanted { program: p.clone(), screen: move screen, env: bssh.plan.variables(s, here) })?
@@ -219,9 +227,14 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
 priv fn complain(why: i64) needs { Say } { if why == bssh.os.FAILED { error("bssh: cannot write to stdout") } }
 /// The last output may take its time.
 fn Session.drain(mut x: Session) needs { bssh.os.Os, Say } {
-    let n = put_all(x.out_fd, x.out.bytes())
-    if n < 0 { x.code = 255; complain(n) }
+    while x.out.len() > 0 {
+        let n = x.out.write_to(x.out_fd)
+        if n < 0 || bssh.os.Os.ended() != 0 { x.code = 255; if n < 0 { complain(n) }; break }
+        let events = [if x.out.len() > 0 { bssh.os.WRITE } else { 0 }]
+        if events[0] != 0 { bssh.os.Os.poll([x.out_fd], mut events, 1000) }
+    }
     put(x.me.err_fd, x.err.bytes())
+    if x.out.shown && !x.finished { put(x.out_fd, x.out.traces.undo()) }
 }
 
 /// How much of stdin there is room for. What is typed waits here if it must, so that the escape keys always work; the rest waits outside.

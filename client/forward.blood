@@ -26,7 +26,7 @@ priv const PORTION: u64 = 65536
 priv const PATIENCE: u64 = 60000
 
 /// Listens for one `-L`. False if that is not possible at any of its addresses.
-priv fn listen(f: bssh.plan.Forward, family: bssh.plan.Family, mut out: Vec<Listener>) -> bool needs { std.sys.Net, std.sys.Dns, Say } {
+priv fn listen(f: bssh.plan.Forward, family: bssh.plan.Family, mut out: Vec<Listener>) -> bool needs { bssh.os.Os, std.sys.Dns, Say } {
     let hosts: Vec<str> = match f.from {
         .None => ["127.0.0.1", "::1"],
         .Some(h) => if h == "localhost" { ["127.0.0.1", "::1"] } else if h.len() == 0 || h == "*" { ["0.0.0.0", "::"] } else { [h.clone()] },
@@ -37,15 +37,12 @@ priv fn listen(f: bssh.plan.Forward, family: bssh.plan.Family, mut out: Vec<List
         for a in all {
             let is_v4 = a.family() == .V4
             if family != .Any && is_v4 != (family == .V4) { continue }
-            match try std.sys.Net.listen(a, std.sys.ListenOptions { v6_only: if is_v4 { .None } else { .Some(true) } }) {
-                .Ok(fd) => {
-                    std.sys.Net.set_nonblocking(fd, true) catch { e => debug("listener: ${e.kind.message()}") }
-                    out.push(Listener { fd: std.os.into_raw(move fd), to: f.clone() })
-                    any = true
-                    debug("listening on [${a.ip()}]:${f.from_port}")
-                }
-                .Err(e) => error("bind [${a.ip()}]:${f.from_port}: ${e.kind.message()}"),
-            }
+            let (ip, scope) = numeric(a)
+            let fd = bssh.os.Os.listen(ip, scope, f.from_port)
+            if fd < 0 { error("bind [$ip]:${f.from_port}: ${trouble(fd)}"); continue }
+            out.push(Listener { fd, to: f.clone() })
+            any = true
+            debug("listening on [$ip]:${f.from_port}")
         }
     }
     if !any { error("cannot listen to port: ${f.from_port}") }
@@ -62,27 +59,20 @@ fn Forwards.close(mut f: Forwards) needs { bssh.os.Os } {
 }
 
 /// Takes a new connection and asks the server to go on with it.
-priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } {
-    let listener = std.os.from_raw(f.listeners[l].fd)
-    let got = try std.sys.Net.accept_nonblocking(listener)
-    let _ = std.os.into_raw(move listener)
-    match got {
-        .Ok(fd) => {
-            let raw = std.os.into_raw(move fd)
-            let to = f.listeners[l].to.clone()
-            if !w.hops[w.last()].engine.may_open() {
-                info("a forwarded connection was not possible: the server allows only ${w.hops[w.last()].engine.channels()} at a time, and the session counts")
-                bssh.os.Os.cut(raw)
-                return
-            }
-            debug("a connection to port ${to.from_port} goes to ${to.host} port ${to.port}")
-            let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port) catch {
-                bssh.plan.Wrong { text, .. } => { info("a forwarded connection was not possible: $text"); bssh.os.Os.cut(raw); return }
-            }
-            f.pipes.push(Pipe { fd: raw, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
-        }
-        .Err(_) => {}
+priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys, Say } {
+    let fd = bssh.os.Os.accept(f.listeners[l].fd)
+    if fd < 0 { return }
+    let to = f.listeners[l].to.clone()
+    if !w.hops[w.last()].engine.may_open() {
+        info("a forwarded connection was not possible: the server allows only ${w.hops[w.last()].engine.channels()} at a time, and the session counts")
+        bssh.os.Os.cut(fd)
+        return
     }
+    debug("a connection to port ${to.from_port} goes to ${to.host} port ${to.port}")
+    let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port) catch {
+        bssh.plan.Wrong { text, .. } => { info("a forwarded connection was not possible: $text"); bssh.os.Os.cut(fd); return }
+    }
+    f.pipes.push(Pipe { fd, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
 }
 fn Forwards.find(f: Forwards, ch: u32) -> Option<u64> { f.pipes.find_index({ p => p.ch == ch && !p.gone }) }
 /// Forgets the connections that are over.
@@ -160,7 +150,7 @@ fn Forwards.watch(f: Forwards, w: Way, mut fds: Vec<i32>, mut events: Vec<i32>) 
     }
 }
 /// `events` as [[Forwards.watch]] made them, from `at` on.
-fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     let first = at + f.listeners.len()
     for i in 0..f.pipes.len() {
         let ready = events[first + i]

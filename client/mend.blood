@@ -46,7 +46,7 @@ priv fn Way.is_cut(w: Way) -> bool {
 }
 /// Logs in to the servers from number `from` on again, up to the one that still has its session. False: the user gave up.
 fn Way.mend(mut w: Way, mut me: Person, from: u64, trip: Trip) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let good = from
     while w.hops[good].over is .Some(_) { good += 1 }
@@ -76,7 +76,7 @@ priv fn nobody() -> Person {
 }
 /// Until there are `good` servers in a row that answer.
 priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     while true {
         // Whoever is behind a server that is lost is lost, too.
@@ -99,13 +99,13 @@ priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
     }
 }
 priv fn Way.log_in_to(mut w: Way, s: bssh.plan.Settings, home: str)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     meet(mut w, s, home)?
     log_in(mut w, s)?
 }
 /// Waits until the next try is due, or somebody is in a hurry.
-priv fn Way.rest(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+priv fn Way.rest(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let none: Vec<i32> = []
     w.mending.hurried = false
     while true {

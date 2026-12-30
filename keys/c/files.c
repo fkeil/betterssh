@@ -13,13 +13,89 @@
 #define UNSUPPORTED (-7)
 
 #ifdef _WIN32
-/* Windows needs the ACL of the open handle (docs/vaults.md 5.2: GetSecurityInfo; owner is the user,
-   Administrators or SYSTEM; no allow entry for anyone else; no NULL DACL). Until that exists every
-   file is refused. */
-int64_t bssh_file_private(const uint8_t *path, size_t pn, uint8_t *out, size_t on) {
-    (void)path; (void)pn; (void)out; (void)on;
-    return UNSUPPORTED;
+#include <windows.h>
+#include <aclapi.h>
+#include <string.h>
+#include "files.h"
+
+static BOOL is_one_of_us(PSID who, PSID user) {
+    return EqualSid(who, user) || IsWellKnownSid(who, WinLocalSystemSid) || IsWellKnownSid(who, WinBuiltinAdministratorsSid) ||
+           IsWellKnownSid(who, WinCreatorOwnerRightsSid);
 }
+/* The rule of Microsoft's OpenSSH: the owner is this user, SYSTEM or the Administrators, and nobody else may do more than `others`
+   says. Only the open file counts, not its name. */
+int32_t bssh_file_acl(void *file, int32_t others) {
+    union { TOKEN_USER user; uint8_t room[256]; } me;
+    HANDLE token;
+    DWORD n;
+    PSID owner = NULL;
+    PACL list = NULL;
+    PSECURITY_DESCRIPTOR all = NULL;
+    int32_t r = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return IO;
+    BOOL known = GetTokenInformation(token, TokenUser, &me, sizeof me, &n);
+    CloseHandle(token);
+    if (!known || GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &list, NULL, &all) != ERROR_SUCCESS) return IO;
+    if (!owner || !is_one_of_us(owner, me.user.User.Sid)) r = BAD_OWNER;
+    else if (others == ANYBODY) {}
+    else if (!list) r = BAD_MODE; /* Without a list everybody may do everything. */
+    for (DWORD i = 0; r == 0 && others != ANYBODY && i < list->AceCount; i++) {
+        ACCESS_ALLOWED_ACE *a;
+        if (!GetAce(list, i, (void **)&a)) { r = IO; break; }
+        BYTE type = a->Header.AceType;
+        /* One that only things inside a directory get, and one that takes away. */
+        if ((a->Header.AceFlags & INHERIT_ONLY_ACE) || type == ACCESS_DENIED_ACE_TYPE || type == ACCESS_DENIED_CALLBACK_ACE_TYPE) continue;
+        if (type != ACCESS_ALLOWED_ACE_TYPE && type != ACCESS_ALLOWED_CALLBACK_ACE_TYPE) { r = BAD_MODE; break; }
+        if (is_one_of_us((PSID)&a->SidStart, me.user.User.Sid)) continue;
+        if (others == NOTHING || (a->Mask & ~(DWORD)(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE)) != 0) r = BAD_MODE;
+    }
+    LocalFree(all);
+    return r;
+}
+
+/* UTF-8 with either slash. Long ones need a form in which Windows changes nothing. */
+int32_t bssh_file_wide(const uint8_t *path, size_t n, wchar_t *to, size_t room) {
+    if (n == 0 || n > 32000 || memchr(path, 0, n)) return 0;
+    if (n == 9 && memcmp(path, "/dev/null", 9) == 0) { path = (const uint8_t *)"NUL"; n = 3; }
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)n, to, (int)room - 1);
+    if (len <= 0) return 0;
+    to[len] = 0;
+    for (int i = 0; i < len; i++) if (to[i] == L'/') to[i] = L'\\';
+    if (len < 240 || wcsncmp(to, L"\\\\", 2) == 0) return 1;
+    wchar_t full[32768];
+    DWORD got = GetFullPathNameW(to, 32768, full, NULL);
+    if (got == 0 || got + 5 > room) return 0;
+    memcpy(to, L"\\\\?\\", 4 * sizeof *to);
+    memcpy(to + 4, full, (got + 1) * sizeof *to);
+    return 1;
+}
+
+/* A private key. As with ssh a link to it is fine: what counts is the file at its end. */
+int64_t bssh_file_private(const uint8_t *path, size_t pn, uint8_t *out, size_t on) {
+    wchar_t p[32768];
+    BY_HANDLE_FILE_INFORMATION about;
+    size_t at = 0;
+    if (!bssh_file_wide(path, pn, p, 32768)) return NOT_FOUND;
+    /* If it is a pipe, whoever made that cannot act as this user. */
+    HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME || e == ERROR_BAD_PATHNAME ? NOT_FOUND : IO;
+    }
+    int64_t r = GetFileType(f) != FILE_TYPE_DISK || !GetFileInformationByHandle(f, &about) || (about.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        ? NOT_REGULAR : bssh_file_acl(f, NOTHING);
+    while (r == 0 && at < on) {
+        DWORD got = 0;
+        if (!ReadFile(f, out + at, (DWORD)(on - at), &got, NULL)) r = IO;
+        if (got == 0) break;
+        at += got;
+    }
+    CloseHandle(f);
+    /* A full buffer may be a cut-off file. */
+    return r ? r : at == on ? TOO_LARGE : (int64_t)at;
+}
+/* authorized_keys are for the server, which does not run here. */
 int64_t bssh_file_trusted(const uint8_t *path, size_t pn, const uint8_t *home, size_t hn, uint32_t uid, uint8_t *out, size_t on) {
     (void)path; (void)pn; (void)home; (void)hn; (void)uid; (void)out; (void)on;
     return UNSUPPORTED;

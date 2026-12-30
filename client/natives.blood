@@ -6,6 +6,7 @@ priv const MAX_NATIVES: u64 = 1048576
 
 /// Where the file is, as it is written.
 priv fn natives_dir(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
+    if std.os.windows() { return "$home/AppData/Local/bssh" }
     let place = "$home/.cache"
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { if x.starts_with("/") && !has_test_home() { place = x } }
     "$place/bssh"
