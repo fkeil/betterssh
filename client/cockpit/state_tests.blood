@@ -296,13 +296,17 @@ test "the colours: what the user sets, what the terminal says, and how many it h
 test "a key in a vault: the list names it, and never writes over what another bssh has noted" {
     let own = std.sync.Shared.new_mutex(own_files())
     defer std.sync.Shared.release_mutex(move own)
-    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
-        let s = State.new(me(), Paths { vaults: "/own/vaults.toml", ..places() })
+    let id = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000001")?
+    let word = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000002")?
+    let noted = vault.base.with_password(vault.base.with_key(BOOK_TEXT, "deploy", "web1.example.lan", 2222, id)?, "deploy", "web1.example.lan", 2222, word, .None)?
+    let files = ssh_files()
+    files.insert("/own/hosts.toml", noted.clone())
+    provide { Files(files), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(bssh.plan.Local { own: "/own", ..me() }, Paths { vaults: "/own/vaults.toml", ..places() })
         s.load()
         assert s.vaults == .Some(0)
         // Another bssh, meanwhile.
-        let id = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000001")?
-        assert Shelf.write("/own/hosts.toml", vault.base.with_key(BOOK_TEXT, "deploy", "web1.example.lan", 2222, id)?)
+        assert Shelf.write("/own/hosts.toml", noted)
         assert Shelf.write("/own/vaults.toml", "version = 1\n[vault.home]\ntype = \"vaultwarden\"\nurl = \"https://vw.example\"\nclient_id = \"user.1\"\ndevice_id = \"2\"\nlogin = \"prompt\"\n")
         // The first host is changed, and one is added, without the list having read the file again.
         let _ = key(mut s, 'e', terminal.MOD_CTRL)
@@ -312,10 +316,12 @@ test "a key in a vault: the list names it, and never writes over what another bs
         assert s.note.text == "Changed web1 in hosts.toml." && s.vaults == .Some(1)
         let text = match Shelf.read("/own/hosts.toml") { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "" }
         assert text.contains("credential = \"${id.text()}\"") && text.contains("group = \"prodx\"")
-        let _ = key(mut s, 'r', terminal.MOD_CTRL)
         let app: tui.TestApp<Msg> = tui.TestApp.new_mono<Msg>(120, 36)
         let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
-        assert app.contains("Its key stays in the vault home") && app.contains("Vaults: 1")
+        assert s.detail.password == "home" && app.contains("Password")
+        let _ = key(mut s, 'r', terminal.MOD_CTRL)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("Its key and its password stay in the vault home") && app.contains("Vaults: 1")
         // A file that is broken by then stays as it is.
         assert Shelf.write("/own/hosts.toml", "version = 1\n[host.web1\n")
         let _ = key(mut s, terminal.KEY_ENTER, 0)

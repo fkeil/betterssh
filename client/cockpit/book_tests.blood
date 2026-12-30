@@ -69,10 +69,25 @@ test "hosts.toml: what a key in a vault notes there, the list reads and keeps" {
         // As bssh writes it after a login, into a file that the list has written, and the other way round.
         let text = vault.base.with_key(read_book(BOOK)?.text(), user, address, 2222, id)?
         let b = read_book(text)?
-        assert b.hosts.any({ h => h.user == user && h.address == address && h.port == .Some(2222) && h.vault() == .Some("lab") })
+        assert b.hosts.any({ h => h.user == user && h.address == address && h.port == .Some(2222) && h.in_vaults().0 == .Some("lab") })
         assert (match vault.base.key_for(b.text(), user, address, 2222)? { .Some(k) => k.text(), .None => "" }) == id.text()
         assert b.hosts[0].tags == ["eu", "db"]
     }
-    assert read_book(BOOK)?.hosts[0].vault() == .Some("lab") && read_book(BOOK)?.hosts[1].vault() == .None
-    for other in ["\"prompt\"", "\"file:///home/me/key\"", "7", "\"infisical://\""] { assert read_book("version = 1\n[host.a]\ncredential = $other\n")?.hosts[0].vault() == .None }
+    assert read_book(BOOK)?.hosts[0].in_vaults().0 == .Some("lab") && read_book(BOOK)?.hosts[1].in_vaults().0 == .None
+    for other in ["\"prompt\"", "\"file:///home/me/key\"", "7", "\"infisical://\""] { assert read_book("version = 1\n[host.a]\ncredential = $other\n")?.hosts[0].in_vaults().0 == .None }
+}
+
+test "hosts.toml: which vault has the password of a host" {
+    let key = vault.base.ResourceId.parse("infisical://lab/p/prod/ssh/KEY_2")?
+    let word = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000001")?
+    let print = "SHA256:abc"
+    let text = vault.base.with_password("", "anna", "web1", 22, word, .Some(print.clone()))?
+    assert read_book(text)?.hosts[0].in_vaults() == (.None, .Some("home"))
+    let both = vault.base.with_key(read_book(text)?.text(), "anna", "web1", 22, key)?
+    let b = read_book(both)?
+    assert b.hosts.len() == 1 && b.hosts[0].in_vaults() == (.Some("lab"), .Some("home"))
+    // The list writes everything back.
+    let n = vault.base.noted_for(b.text(), "anna", "web1", 22)?
+    assert n.key == .Some(key) && n.password == .Some(word) && n.host_keys == [print]
+    assert read_book("version = 1\n[host.a]\nauth = \"prompt\"\ncredential = \"infisical://lab/p/prod/ssh/KEY_2\"\n")?.hosts[0].in_vaults() == (.None, .None)
 }

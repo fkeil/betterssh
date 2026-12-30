@@ -10,6 +10,8 @@ pub struct Detail {
     pub port: u16 = 22
     /// The key that is in a vault, which is tried first, and the key files that are there, as the user wrote them.
     pub keys: Vec<str> = []
+    /// The vault that has a password for it, which bssh sends if the server wants one.
+    pub password: str = ""
     /// The agent's socket.
     pub agent: str = ""
     /// The way there, first step first.
@@ -113,6 +115,9 @@ priv fn fill(s: bssh.plan.Settings, natives: str, home: str) -> Detail needs { b
         let shown = from_home(i.shown, home)
         if bssh.plan.Place.exists(i.path) && !d.keys.contains(shown) { d.keys.push(shown) }
     }
+    if s.own.len() > 0 { if bssh.plan.Place.read("${s.own}/${vault.base.HOSTS_FILE}", true) is .Bytes(text) {
+        if (try vault.base.noted_for(text, s.user, s.host, s.port)) is .Ok(noted) { if noted.password is .Some(id) { d.password = id.profile.clone() } }
+    } }
     if s.agent is .Some(a) { d.agent = a.clone() }
     if s.escape is .Some(key) { d.escape = if key < ' ' { "^${std.text.from_utf8_lossy([key + 64])}" } else { std.text.from_utf8_lossy([key]) } }
     // The name in known_hosts, as the client looks it up.
