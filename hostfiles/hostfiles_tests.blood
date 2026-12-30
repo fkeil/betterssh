@@ -344,3 +344,22 @@ test "a line that is written says what was meant" {
         for name in ["*", "a*", "!a", "a,b", "a b", "|1|", "#a", "@revoked", "a\n"] { assert known_line(name, 22, key, false)? is .None }
     }
 }
+
+test "which files close the door for passwords" {
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+    provide { std.sys.Host } {
+        for (closing, text) in [
+            (true, "$key"), (true, "# x\n\n$key me@home\n"), (true, "from=\"192.0.2.1\" $key"), (true, "expiry-time=\"20010101\" $key"),
+            (true, "command=\"x\" $key\n$key"), (true, "restrict,pty,port-forwarding $key"), (true, "$key a bssh-new: elsewhere"),
+            (false, ""), (false, "$key bssh-new: laptop"), (false, "command=\"x\" $key"), (false, "restrict $key"), (false, "no-pty $key"),
+            (false, "permitopen=\"a:1\" $key"), (false, "cert-authority $key"), (false, "nonsense $key"), (false, "ssh-ed25519 AAAA"),
+        ] {
+            let got = has_closing_key(text)
+            if got != .Some(closing) { let _ = dbg(text.clone()) }
+            assert got == .Some(closing)
+        }
+        // Too long to tell, although the key is there.
+        assert has_closing_key("#\n".repeat(1000)) == .Some(false) && has_closing_key("#\n".repeat(1001)) is .None
+        assert has_closing_key(Vec.filled<u8>(MAX_AUTHORIZED_KEYS + 1, '\n')) is .None
+    }
+}

@@ -1,0 +1,37 @@
+/// What the signer and the checker look at before they do anything: both must assume that the net process lies.
+namespace server.rules
+
+/// The signer's rule (auth.md A4.1): the exchange hash of an SSH-2 connection, or a session id of the native protocol.
+pub fn may_sign(input: [u8]) -> bool {
+    match input.len() {
+        32 | 48 | 64 => !std.bytes.starts_with(input, "SSHSIG"),
+        40 => std.bytes.starts_with(input, "bssh-v1") && input[7] == 0,
+        _ => false,
+    }
+}
+
+/// Whether `message` is what a client signs to log in as `user` with this key on this server, and nothing else (RFC 4252
+/// section 7, OpenSSH PROTOCOL section 3.1). A signature over anything else proves nothing.
+pub fn is_login_request(message: [u8], user: str, alg: str, blob: [u8], host_keys: Vec<Vec<u8>>) -> bool {
+    let at: u64 = 0
+    let .Some(session) = keys.read_string(message, mut at) else { return false }
+    if session.len() != 32 && session.len() != 48 && session.len() != 64 { return false }
+    let .Some(kind) = keys.read_bytes(message, mut at, 1) else { return false }
+    if kind[0] != 50 { return false }
+    let bound = false
+    for i in 0u64..3 {
+        let .Some(s) = keys.read_string(message, mut at) else { return false }
+        if i == 2 && std.bytes.eq(s, "publickey-hostbound-v00@openssh.com") { bound = true; continue }
+        if !std.bytes.eq(s, match i { 0 => user, 1 => "ssh-connection", _ => "publickey" }) { return false }
+    }
+    let .Some(signed) = keys.read_bytes(message, mut at, 1) else { return false }
+    if signed[0] == 0 { return false }
+    let .Some(name) = keys.read_string(message, mut at) else { return false }
+    let .Some(key) = keys.read_string(message, mut at) else { return false }
+    if !std.bytes.eq(name, alg) || !std.bytes.eq(key, blob) { return false }
+    if bound {
+        let .Some(host) = keys.read_string(message, mut at) else { return false }
+        if !host_keys.any({ k => std.bytes.eq(k, host) }) { return false }
+    }
+    at == message.len()
+}

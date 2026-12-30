@@ -30,6 +30,8 @@ priv linear struct Exchange {
     /// The own KEXINIT is out and the own NEWKEYS is not: nothing else may be sent.
     busy: bool = false
     strict: bool = false
+    /// A server that has not moved yet; see [[Conn.pack]].
+    movable: bool = false
     /// The peer has no strict key exchange, so the own KEXINIT offers only what [[Algorithms.without_strict_kex]] leaves.
     narrow: bool = false
     /// The client understands EXT_INFO.
@@ -383,8 +385,9 @@ priv fn derive(h: crypto.Hash, k: [u8], hash: [u8], letter: u8, session: [u8], m
 /// The keys of both directions; they wait for the NEWKEYS of each.
 priv fn make_keys(mut c: Conn, picked: Picked, move hash: Vec<u8>, k: [u8]) needs { crypto.Sys } fails { Error } {
     if c.kex.first { c.kex.session = hash.clone() }
-    let to_server = guard_for(picked.kex, picked.to_server, hash, c.kex.session, k, "ACE", !c.server)?
-    let to_client = guard_for(picked.kex, picked.to_client, hash, c.kex.session, k, "BDF", c.server) catch { e => { close_guard(move to_server); fail e } }
+    let keep = c.kex.movable
+    let to_server = guard_for(picked.kex, picked.to_server, hash, c.kex.session, k, "ACE", !c.server, keep)?
+    let to_client = guard_for(picked.kex, picked.to_client, hash, c.kex.session, k, "BDF", c.server, keep) catch { e => { close_guard(move to_server); fail e } }
     c.kex.hash = move hash
     if c.server { set_next(mut c.kex.next_in, move to_server); set_next(mut c.kex.next_out, move to_client) }
     else { set_next(mut c.kex.next_out, move to_server); set_next(mut c.kex.next_in, move to_client) }
@@ -394,7 +397,7 @@ priv fn set_next(mut place: Option<Guard>, move g: Guard) needs { crypto.Sys } {
     if move old is .Some(o) { close_guard(move o) }
 }
 /// `letters` stand for the IV, the key and the MAC key of the direction.
-priv fn guard_for(kex: Kex, suite: Suite, hash: [u8], session: [u8], k: [u8], letters: [u8], seal: bool) -> Guard needs { crypto.Sys } fails { Error } {
+priv fn guard_for(kex: Kex, suite: Suite, hash: [u8], session: [u8], k: [u8], letters: [u8], seal: bool, keep: bool) -> Guard needs { crypto.Sys } fails { Error } {
     let iv: [u8; 64] = [0u8; 64]
     let key: [u8; 64] = [0u8; 64]
     let mac: [u8; 64] = [0u8; 64]
@@ -405,7 +408,16 @@ priv fn guard_for(kex: Kex, suite: Suite, hash: [u8], session: [u8], k: [u8], le
     derive(h, k, hash, letters[0], session, mut iv[0..16])?
     derive(h, k, hash, letters[1], session, mut key[0..key_n])?
     derive(h, k, hash, letters[2], session, mut mac[0..mac_n])?
-    new_guard(suite, Material { iv: iv[0..16], key: key[0..key_n], mac: mac[0..mac_n] }, seal)?
+    let g = new_guard(suite, Material { iv: iv[0..16], key: key[0..key_n], mac: mac[0..mac_n] }, seal)?
+    if keep {
+        let secret = Vec.with_capacity<u8>(key_n + mac_n)
+        secret.push_bytes(key[0..key_n])
+        secret.push_bytes(mac[0..mac_n])
+        let first: [u8; 16] = [0u8; 16]
+        for i in 0u64..16 { first[i] = iv[i] }
+        g.copy = .Some(Copy { suite, iv: first, secret })
+    }
+    move g
 }
 
 /// Sends NEWKEYS, uses the new keys from there on and lets go what had to wait.

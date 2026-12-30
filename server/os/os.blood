@@ -1,0 +1,176 @@
+/// See the C files for what each call does. -1 means that it would block, -2 that it cannot work any more.
+namespace server.os
+
+pub const BLOCKED: i64 = -1
+pub const GONE: i64 = -2
+
+pub extern service Os {
+    fn begin() = "bssh_os_begin"
+    fn spawn(role: [u8], fds: [i32]) -> i32 = "bssh_os_spawn"
+    fn be_silent() = "bssh_os_be_silent"
+    /// A child that has ended: `pid`, or any if that is -1. 0 if there is none.
+    fn reap(pid: i32, mut how: i32) -> i32 = "bssh_os_reap"
+    fn wait(pid: i32) -> i32 = "bssh_os_wait"
+    fn kill(pid: i32, sig: i32) = "bssh_os_kill"
+    fn kill_group(pid: i32, sig: i32) = "bssh_os_kill_group"
+    fn follow_parent(sig: i32) = "bssh_os_follow_parent"
+    fn exit(code: i32) = "bssh_os_exit"
+    fn ms() -> u64 = "bssh_os_ms"
+
+    fn uid() -> u32 = "bssh_os_uid"
+    priv fn account(name: [u8], mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account"
+    priv fn account_of(uid: u32, mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account_of"
+    fn is_locked(name: [u8]) -> i32 = "bssh_os_is_locked"
+    fn become(uid: u32, gid: u32) -> i32 = "bssh_os_become"
+    fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
+    fn raise_files() = "bssh_os_raise_files"
+    fn lock_memory() -> i32 = "bssh_os_lock_memory"
+    /// `fds` is how many descriptors a poll may take from now on; 0 leaves that as it is.
+    fn confine(fds: u32) -> i32 = "bssh_os_confine"
+
+    fn store(b: [u8]) -> i32 = "bssh_os_store"
+    priv fn load(fd: i32, mut out: [u8]) -> i64 = "bssh_os_load"
+    priv fn read_file(path: [u8], mut out: [u8]) -> i64 = "bssh_os_read_file"
+    fn is_directory(path: [u8]) -> i32 = "bssh_os_is_directory"
+    fn is_program(path: [u8]) -> i32 = "bssh_os_is_program"
+
+    priv fn pair(mut fds: [i32]) -> i32 = "bssh_os_pair"
+    fn send(fd: i32, b: [u8], fds: [i32]) -> i64 = "bssh_os_send"
+    fn recv(fd: i32, mut b: [u8], mut fds: [i32]) -> i64 = "bssh_os_recv"
+    fn read(fd: i32, mut b: [u8]) -> i64 = "bssh_os_read"
+    fn write(fd: i32, b: [u8]) -> i64 = "bssh_os_write"
+    fn close(fd: i32) = "bssh_os_close"
+    fn dup(fd: i32) -> i32 = "bssh_os_dup"
+    fn shut(fd: i32, both: i32) = "bssh_os_shut"
+    /// Events: 1 to read, 2 to write, 3 both, 0 to skip it. Afterwards what is ready. It ends early when a child does.
+    fn poll(fds: [i32], mut events: [i32], ms: i64) -> i32 = "bssh_os_poll"
+    fn listen(address: [u8], port: u32) -> i32 = "bssh_os_listen"
+    fn accept(s: i32) -> i32 = "bssh_os_accept"
+    priv fn name(s: i32, own: i32, mut out: [u8]) -> i64 = "bssh_os_name"
+    fn dial(host: [u8], port: u32, skip: u32) -> i32 = "bssh_os_dial"
+    fn is_connected(s: i32) -> i32 = "bssh_os_is_connected"
+    priv fn reason(mut out: [u8]) -> i64 = "bssh_os_reason"
+
+    priv fn terminal(modes: [u8], mut name: [u8]) -> i32 = "bssh_os_terminal"
+    fn resize(fd: i32, cols: u32, rows: u32, width: u32, height: u32) = "bssh_os_resize"
+    fn start(command: [u8], env: [u8], home: [u8], tty: [u8], mut fds: [i32]) -> i32 = "bssh_os_start"
+}
+
+pub extern service Pam {
+    priv fn begin_with(service: [u8], user: [u8], from: [u8], rules: [u8], channel: i32, kinds: u32, until: u64) -> i32 = "bssh_pam_begin"
+    fn authenticate(password: [u8]) -> i32 = "bssh_pam_authenticate"
+    fn is_for(user: [u8]) -> i32 = "bssh_pam_is_for"
+    fn account() -> i32 = "bssh_pam_account"
+    fn new_password() -> i32 = "bssh_pam_new_password"
+    fn open() -> i32 = "bssh_pam_open"
+    fn end() = "bssh_pam_end"
+    priv fn texts_into(mut out: [u8]) -> i64 = "bssh_pam_texts"
+    priv fn environment_into(mut out: [u8]) -> i64 = "bssh_pam_environment"
+    priv fn reason_into(mut out: [u8]) -> i64 = "bssh_pam_reason"
+}
+pub const PAM_SUCCESS: i32 = 0
+pub const PAM_NEW_PASSWORD: i32 = 12
+
+/// Both ends of a new channel for whole messages.
+pub fn pair() -> Option<(i32, i32)> needs { Os } {
+    let fds: [i32; 2] = [-1i32; 2]
+    if Os.pair(mut fds) == 0 { .Some((fds[0], fds[1])) } else { .None }
+}
+pub fn close_all(fds: [i32]) needs { Os } { for fd in fds { Os.close(fd) } }
+
+/// An account of the system.
+pub struct Account { pub name: str, pub home: str, pub shell: str, pub uid: u32, pub gid: u32 }
+
+pub fn account(name: str) -> Option<Account> needs { Os } {
+    let out = Vec.filled<u8>(8192, 0)
+    let ids: [u32; 2] = [0u32; 2]
+    read_account(Os.account(name, mut out, mut ids), out, ids)
+}
+pub fn account_of(uid: u32) -> Option<Account> needs { Os } {
+    let out = Vec.filled<u8>(8192, 0)
+    let ids: [u32; 2] = [0u32; 2]
+    read_account(Os.account_of(uid, mut out, mut ids), out, ids)
+}
+priv fn read_account(n: i64, out: Vec<u8>, ids: [u32; 2]) -> Option<Account> {
+    if n < 0 { return .None }
+    let parts = split_zero(out.view_of()[0..n.to_u64()])
+    if parts.len() != 3 { return .None }
+    .Some(Account { name: parts[0].clone(), home: parts[1].clone(), shell: parts[2].clone(), uid: ids[0], gid: ids[1] })
+}
+/// The strings of a list where each has a zero byte behind it. One that is not UTF-8 empties the list.
+pub fn split_zero(b: [u8]) -> Vec<str> {
+    let all: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 0)
+        let .Ok(s) = try std.text.from_utf8_slice(b[at..end]) else { return [] }
+        all.push(s)
+        at = end + 1
+    }
+    all
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileError { Missing, Unreadable }
+
+pub fn load(fd: i32, most: u64) -> Option<Vec<u8>> needs { Os } {
+    let out = Vec.filled<u8>(most, 0)
+    let n = Os.load(fd, mut out)
+    if n < 0 { return .None }
+    out.truncate(n.to_u64())
+    .Some(out)
+}
+/// The whole of a regular file, whoever may write to it. One of more than `most` bytes is unreadable.
+pub fn read_file(path: str, most: u64) -> Vec<u8> needs { Os } fails { FileError } {
+    let out = Vec.filled<u8>(most, 0)
+    let n = Os.read_file(path, mut out)
+    if n == BLOCKED { fail FileError.Missing }
+    if n < 0 { fail FileError.Unreadable }
+    out.truncate(n.to_u64())
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place { pub address: std.sys.IpAddr, pub port: u16 }
+/// Who is on the other side of a connection, or which address of this machine is on this side.
+pub fn place(socket: i32, own: bool) -> Option<Place> needs { Os } {
+    let out: [u8; 80] = [0u8; 80]
+    let n = Os.name(socket, if own { 1 } else { 0 }, mut out)
+    if n < 0 { return .None }
+    let s = out[0..n.to_u64()]
+    let gap = std.bytes.find_byte(s, 0, s.len(), ' ')
+    let .Ok(address) = try std.sys.IpAddr.parse_bytes(s[0..gap]) else { return .None }
+    let port: Option<u64> = try std.text.parse_u64(std.text.from_utf8_lossy(s[gap + 1..]))
+    .Some(Place { address, port: (port ?? 0).to_u16() })
+}
+pub fn reason() -> str needs { Os } {
+    let out: [u8; 200] = [0u8; 200]
+    let n = Os.reason(mut out)
+    std.text.from_utf8_lossy(out[0..std.num.max(n, 0).to_u64()])
+}
+
+/// A terminal: this side's descriptor, and the path of the other.
+pub struct Terminal { pub fd: i32, pub path: str }
+pub fn terminal(modes: [u8]) -> Option<Terminal> needs { Os } {
+    let name: [u8; 256] = [0u8; 256]
+    let fd = Os.terminal(modes, mut name)
+    if fd < 0 { return .None }
+    .Some(Terminal { fd, path: std.text.from_utf8_lossy(name[0..std.bytes.find_byte(name, 0, 256, 0)]) })
+}
+
+/// Where PAM's modules may ask the person at the client, how these messages begin, and until when.
+@derive(Copy)
+pub struct Questions { pub channel: i32, pub ask: u8, pub answers: u8, pub until: u64 }
+/// `rules` replaces /etc/pam.d, for tests.
+pub struct Transaction { pub service: str, pub user: str, pub from: str, pub rules: str = "" }
+pub fn pam_begin(t: Transaction, q: Option<Questions>) -> bool needs { Pam } {
+    let x = q ?? Questions { channel: -1, ask: 0, answers: 0, until: 0 }
+    Pam.begin_with(t.service, t.user, t.from, t.rules, x.channel, (x.ask.to_u32() << 8) | x.answers.to_u32(), x.until) == 1
+}
+pub fn pam_texts() -> Vec<u8> needs { Pam } { let out = Vec.filled<u8>(16384, 0); let n = Pam.texts_into(mut out); out.truncate(n.to_u64()); out }
+pub fn pam_environment() -> Vec<u8> needs { Pam } { let out = Vec.filled<u8>(32768, 0); let n = Pam.environment_into(mut out); out.truncate(n.to_u64()); out }
+pub fn pam_reason() -> str needs { Pam } {
+    let out: [u8; 200] = [0u8; 200]
+    let n = Pam.reason_into(mut out)
+    std.text.from_utf8_lossy(out[0..n.to_u64()])
+}

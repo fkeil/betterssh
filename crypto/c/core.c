@@ -35,8 +35,11 @@ int32_t bssh_harden(void) {
     int32_t got = 0;
     if (CRYPTO_secure_malloc_initialized() || CRYPTO_secure_malloc_init(1 << 20, 16) == 1) got |= 1;
 #ifndef _WIN32
-    struct rlimit none = {0, 0};
-    int quiet = setrlimit(RLIMIT_CORE, &none) == 0;
+    /* Only the soft limit: a session's commands get back what the account had. */
+    struct rlimit core;
+    int quiet = getrlimit(RLIMIT_CORE, &core) == 0;
+    core.rlim_cur = 0;
+    quiet = quiet && setrlimit(RLIMIT_CORE, &core) == 0;
 #ifdef __linux__
     quiet = quiet && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0;
 #endif

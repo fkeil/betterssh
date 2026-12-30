@@ -118,6 +118,16 @@ priv fn session() needs { crypto.Sys } fails { crypto.Error, keys.Error, Broken 
     want(std.bytes.eq(b.got, "one two"), "data across a resume")?
 }
 
+/// What the server decides is the same on every system, even where there is no server yet.
+priv fn rules() fails { server.rules.Mistake, server.rules.Bad, Broken } {
+    let s = server.rules.Settings.parse("Port 2222\nPasswordLogin never")?
+    want(s.listen.len() == 2 && s.password_login == .Never, "settings")?
+    let m = server.rules.Msg.unpack(server.rules.Msg.Dialog { user: "ann" }.pack())?
+    want(m is .Dialog, "messages")?
+    want(server.rules.may_sign("01234567890123456789012345678901") && !server.rules.may_sign("short"), "the signer")?
+    want(server.rules.source_of(.V4(std.sys.Ipv4Addr.from_bits(0x7f000001))) == "127.0.0.1", "sources")?
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     provide { crypto.Sys, keys.Files } {
         std.sys.Stdio.eprintln("info ${crypto.harden()}")
@@ -128,10 +138,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         let d: Option<()> = try trust()
         let e: Option<()> = try connections()
         let f: Option<()> = try session()
-        for r in [("records", a.is_some()), ("hashes", b.is_some()), ("key exchange", c.is_some()), ("keys and host files", d.is_some()), ("SSH-2", e.is_some()), ("native session", f.is_some())] {
+        let g: Option<()> = try rules()
+        for r in [("records", a.is_some()), ("hashes", b.is_some()), ("key exchange", c.is_some()), ("keys and host files", d.is_some()), ("SSH-2", e.is_some()), ("native session", f.is_some()), ("the server's rules", g.is_some())] {
             let (name, ok) = r
             std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $name")
         }
-        if a.is_some() && b.is_some() && c.is_some() && d.is_some() && e.is_some() { 0 } else { 1 }
+        if a.is_some() && b.is_some() && c.is_some() && d.is_some() && e.is_some() && f.is_some() && g.is_some() { 0 } else { 1 }
     }
 }

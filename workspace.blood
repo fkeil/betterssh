@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.26"
-    members: ["crypto", "keys", "hostfiles", "native", "native/session", "ssh2", "ssh2pair", "ssh2drive", "memtest", "client", "client/plan", "client/os", "client/testserver", "smoke", "smoke/both", "smoke/apart", "smoke/apart/net"]
+    members: ["crypto", "keys", "hostfiles", "native", "native/session", "ssh2", "ssh2pair", "ssh2drive", "memtest", "client", "client/plan", "client/os", "client/testserver", "smoke", "smoke/both", "smoke/apart", "smoke/apart/net", "server/os", "server/rules", "server"]
 }

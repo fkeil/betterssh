@@ -1,0 +1,11 @@
+/// Everything the server asks of the system that Blood's std does not have. Linux only, and the only place that is.
+Package {
+    name: "server.os"
+    caps: []
+    test_caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [Dep { name: "crypto", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bssh_os_*", "bssh_pam_*"]
+        linux: Link { c_sources: ["c/process.c", "c/channel.c", "c/confine.c", "c/command.c", "c/pam.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+}

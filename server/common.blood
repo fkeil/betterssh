@@ -1,0 +1,131 @@
+/// What all processes of the server share: what they are told at the start, and how they talk to each other.
+namespace server
+
+priv const VERSION: str = "SSH-2.0-bssh_0.1"
+
+priv const HUP: i32 = 1
+priv const KILL: i32 = 9
+
+/// The first own descriptor of every process; the others follow in the order in which its parent lists them.
+priv const FIRST: i32 = 3
+
+/// The settings and the public host keys. Every process reads the same sealed copy, so they cannot disagree.
+priv struct Shared { settings: server.rules.Settings, host_keys: Vec<Vec<u8>> }
+
+priv fn share(text: str, host_keys: Vec<Vec<u8>>) -> i32 needs { server.os.Os } {
+    let b: Vec<u8> = []
+    keys.push_string(mut b, text)
+    keys.push_string(mut b, server.rules.Msg.HostKeys { blobs: host_keys.clone() }.pack())
+    server.os.Os.store(b)
+}
+priv fn read_shared(fd: i32) -> Option<Shared> needs { server.os.Os } {
+    let .Some(b) = server.os.load(fd, 1048576) else { return .None }
+    let at: u64 = 0
+    let .Some(text) = keys.read_string(b, mut at) else { return .None }
+    let .Some(list) = keys.read_string(b, mut at) else { return .None }
+    let .Ok(settings) = try read_settings(std.text.from_utf8_lossy(text)) else { return .None }
+    let .Ok(m) = try server.rules.Msg.unpack(list) else { return .None }
+    let .HostKeys { blobs } = m else { return .None }
+    .Some(Shared { settings, host_keys: blobs })
+}
+/// Without root there are no other accounts and no way to check a password.
+priv fn read_settings(text: str) -> server.rules.Settings needs { server.os.Os } fails { server.rules.Mistake } {
+    let s = server.rules.Settings.parse(text)?
+    if server.os.Os.uid() != 0 { s.use_pam = false }
+    if !s.use_pam { s.password_login = .Never }
+    s
+}
+
+/// An account as this server sees it.
+priv fn account(s: Shared, name: str) -> Option<server.os.Account> needs { server.os.Os } {
+    let .Some(a) = server.os.account(name) else { return .None }
+    if s.settings.home.len() > 0 && server.os.Os.uid() != 0 { a.home = s.settings.home.clone() }
+    .Some(a)
+}
+
+priv enum Heard { Msg(server.rules.Msg), Nothing, Gone }
+
+/// The next message, with the descriptors that came along. Nonsense ends the channel like the other side's end.
+priv fn hear(fd: i32, mut fds: [i32]) -> Heard needs { server.os.Os, crypto.Sys } {
+    let b = Vec.filled<u8>(server.rules.MAX_MESSAGE, 0)
+    let n = server.os.Os.recv(fd, mut b, mut fds)
+    if n == server.os.BLOCKED { return .Nothing }
+    if n < 0 { return .Gone }
+    let got = try server.rules.Msg.unpack(b.view_of()[0..n.to_u64()])
+    crypto.cleanse(mut b.slice_mut(0, n.to_u64()))
+    match move got {
+        .Ok(m) => .Msg(move m),
+        .Err(_) => { server.os.close_all(fds); .Gone }
+    }
+}
+/// The same, but waits for it.
+priv fn wait_for(fd: i32, until: u64) -> Option<server.rules.Msg> needs { server.os.Os, crypto.Sys } {
+    let none: [i32; 0] = []
+    loop {
+        match move hear(fd, mut none) { .Msg(m) => return .Some(move m), .Gone => return .None, .Nothing => {} }
+        if !wait_until(fd, 1, until) { return .None }
+    }
+}
+/// Until `fd` can be read (1) or written (2). False if that takes too long.
+priv fn wait_until(fd: i32, what: i32, until: u64) -> bool needs { server.os.Os } {
+    loop {
+        let now = server.os.Os.ms()
+        if now >= until { return false }
+        let ready: [i32; 1] = [what]
+        if server.os.Os.poll([fd], mut ready, (until - now).to_i64()) < 0 { return false }
+        if ready[0] != 0 { return true }
+    }
+}
+/// False if the other side is gone, or does not read what it has got already.
+priv fn tell(fd: i32, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys } { tell_with(fd, m, []) }
+priv fn tell_with(fd: i32, m: server.rules.Msg, fds: [i32]) -> bool needs { server.os.Os, crypto.Sys } {
+    let b = m.pack()
+    let n = server.os.Os.send(fd, b, fds)
+    crypto.cleanse(mut b)
+    n >= 0
+}
+priv fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// The connection's socket with the engine on it.
+pub struct Wire { fd: i32, input: Vec<u8>, at: u64, end: u64 }
+priv fn new_wire(fd: i32) -> Wire { Wire { fd, input: Vec.filled<u8>(65536, 0), at: 0, end: 0 } }
+
+/// Reads if nothing is left, and hands the engine what it takes. 0: nothing new. -1: the client is gone.
+pub fn Wire.pull(mut w: Wire, mut c: ssh2.Conn) -> i64 needs { server.os.Os, crypto.Sys } {
+    if w.at == w.end {
+        let n = server.os.Os.read(w.fd, mut w.input)
+        if n == server.os.BLOCKED { return 0 }
+        if n < 0 { return -1 }
+        w.at = 0
+        w.end = n.to_u64()
+    }
+    let n = c.feed(w.input.view_of()[w.at..w.end])
+    w.at += n
+    n.to_i64()
+}
+/// Sends what the engine has to say, as far as the network takes it. False if the client is gone.
+pub fn Wire.push(w: Wire, mut c: ssh2.Conn) -> bool needs { server.os.Os } {
+    while c.output().len() > 0 {
+        let n = server.os.Os.write(w.fd, c.output())
+        if n == server.os.BLOCKED { return true }
+        if n < 0 { return false }
+        c.sent(n.to_u64())
+    }
+    true
+}
+/// What the engine should be told about: more input only if there is a use for it.
+pub fn Wire.events(w: Wire, c: ssh2.Conn) -> i32 { (if w.at == w.end && !c.is_deciding() { 1 } else { 0 }) | (if c.output().len() > 0 { 2 } else { 0 }) }
+priv fn wait_ms(c: ssh2.Conn, now: u64, most: u64) -> i64 {
+    let end = c.deadline() ?? now + most
+    std.num.min(most, end.saturating_sub(now)).to_i64()
+}
+
+priv fn engine_options(s: Shared) -> ssh2.ServerOptions {
+    let password = s.settings.password_login != .Never
+    let host_keys: Vec<keys.PublicKey> = []
+    for b in s.host_keys { if (try keys.PublicKey.from_blob(b)) is .Ok(k) { host_keys.push(k) } }
+    ssh2.ServerOptions {
+        version: VERSION, host_keys, algorithms: ssh2.Algorithms.standard(), methods: ssh2.Methods { publickey: true, password, interactive: password },
+        limits: ssh2.Limits { attempts: s.settings.attempts, login_ms: s.settings.login_ms },
+    }
+}

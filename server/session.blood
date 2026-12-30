@@ -1,0 +1,381 @@
+/// The connection after the login: everything in here runs as the account (auth.md A4.1). Its descriptors: the login process,
+/// the connection, the net process, the way to the signer, the settings.
+namespace server
+
+/// Terminals on one connection (protocol.md 11.3). The engine limits the channels.
+priv const TERMINALS: u64 = 8
+
+/// Who is logged in, and what is allowed.
+priv struct User { account: server.os.Account, grant: hostfiles.Grant, client: server.os.Place, here: server.os.Place, environment: Vec<str>, texts: str }
+
+priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } {
+    let root = server.os.Os.uid() == 0
+    // Raising the limit takes root, so it comes before everything else.
+    if root { let _ = server.os.Os.lock_memory() }
+    let .Some(s) = read_shared(FIRST + 4) else { return 1 }
+    server.os.Os.close(FIRST + 4)
+    let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    server.os.Os.close(FIRST)
+    let .Some(u) = who(s, m) else { return 1 }
+    if root && server.os.Os.become(u.account.uid, u.account.gid) == 0 { return 1 }
+    // Now, because a change of the user takes it back. Its commands have the same.
+    server.os.Os.follow_parent(HUP)
+    let _ = crypto.harden()
+
+    let .Some(parcel) = take_over(FIRST + 2) else { return 1 }
+    server.os.Os.close(FIRST + 2)
+    let p = move parcel
+    let opened = try ssh2.Conn.unpack(p, engine_options(s), server.os.Os.ms())
+    crypto.cleanse(mut p)
+    let .Ok(c) = move opened else { return 1 }
+    let x = Session { s: s.settings, u, signer: FIRST + 3, wire: new_wire(FIRST + 1), tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
+    let broken = (try run(mut x, mut c)) is .Err(_)
+    // What is left tells the client why.
+    let _ = x.wire.push(mut c)
+    c.close()
+    for t in x.tasks { t.stop() }
+    if broken { 1 } else { 0 }
+}
+priv fn who(s: Shared, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
+    let .Start { user, line, blob, texts, environment } = m else { return .None }
+    let .Some(account) = account(s, user) else { return .None }
+    let .Some(client) = server.os.place(FIRST + 1, false) else { return .None }
+    let .Some(here) = server.os.place(FIRST + 1, true) else { return .None }
+    // A password allows everything the account may do.
+    let grant = hostfiles.Grant {
+        command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
+    }
+    if blob.len() > 0 {
+        // The checker's line again, by the same reader, so that nothing of it gets lost on the way.
+        let .Ok(key) = try keys.UserKey.from_blob(blob) else { return .None }
+        let login = hostfiles.Login { address: client.address, host: .None, now: server_time(), allow_environment: s.settings.key_environment }
+        let .Ok(g) = try hostfiles.authorize(line, key, login) else { return .None }
+        grant = g.clone()
+    }
+    .Some(User { account, grant, client, here, environment: server.os.split_zero(environment), texts: std.text.from_utf8_lossy(texts) })
+}
+
+priv struct Session {
+    s: server.rules.Settings
+    u: User
+    signer: i32
+    wire: Wire
+    tasks: Vec<Task>
+    /// What PAM had to say was shown.
+    greeted: bool
+    // Kept from round to round, so that moving data allocates nothing.
+    scratch: Vec<u8>
+    fds: Vec<i32>
+    ready: Vec<i32>
+}
+
+/// A channel, with a program or a connection behind it, or nothing yet.
+pub struct Task {
+    ch: u32
+    /// To what is behind the channel, from it, and its stderr. -1 when that is over. A terminal has one descriptor for both ways.
+    fds: [i32; 3] = [-1; 3]
+    /// From the client, not yet written: at most a channel's window.
+    input: Vec<u8> = []
+    at: u64 = 0
+    input_over: bool = false
+    said_eof: bool = false
+    done: bool = false
+    /// The engine has forgotten the channel, and may use its number again.
+    refused: bool = false
+
+    // A program.
+    pid: i32 = 0
+    started: bool = false
+    /// When it ended.
+    ended: Option<u64> = .None
+    environment: Vec<(str, Vec<u8>)> = []
+    terminal: Option<server.os.Terminal> = .None
+    term: str = ""
+    /// As in OpenSSH, a client may not send signals to what it did not choose.
+    chosen: bool = true
+
+    // A connection. While `dialing`, the address number `tries` is being tried.
+    dialing: bool = false
+    host: str = ""
+    port: u16 = 0
+    tries: u32 = 0
+}
+
+pub fn Task.stop(t: Task) needs { server.os.Os } {
+    if t.pid > 0 && t.ended is .None { server.os.Os.kill_group(t.pid, HUP) }
+    server.os.close_all(t.fds)
+    if t.terminal is .Some(x) { if !t.started { server.os.Os.close(x.fd) } }
+}
+
+priv fn run(mut x: Session, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } { while turn(mut x, mut c, 3600000)? {} }
+/// Everything that can be done now, and then a wait of at most `most` ms for more. False once the connection is over.
+priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let none: [i32; 0] = []
+    let now = server.os.Os.ms()
+    c.tick(now)?
+    loop {
+        while c.next()? is .Some(e) { x.on(mut c, move e)? }
+        if !x.wire.push(mut c) { return false }
+        // The engine stops while its output is full. If the network has taken that, there may be more in what it has read.
+        if x.wire.at == x.wire.end || c.is_deciding() { break }
+        if x.wire.pull(mut c) <= 0 { break }
+    }
+    for i in 0u64..x.tasks.len() { work(mut x.tasks[i], mut c, mut x.scratch, now)? }
+    x.tasks.retain { t => !t.refused }
+    if !x.wire.push(mut c) { return false }
+
+    x.fds.clear()
+    x.ready.clear()
+    x.watch(x.wire.fd, x.wire.events(c))
+    x.watch(x.signer, 1)
+    let soon = most
+    for i in 0u64..x.tasks.len() {
+        let t: view Task = x.tasks[i]
+        let writes = t.dialing || t.at < t.input.len()
+        let room = !t.dialing && c.room(t.ch) > 0
+        let (a, b, d) = (t.fds[0], t.fds[1], t.fds[2])
+        if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done { soon = std.num.min(most, 50) }
+        x.watch(a, if writes { 2 } else { 0 })
+        x.watch(b, if room { 1 } else { 0 })
+        x.watch(d, if room { 1 } else { 0 })
+    }
+    if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return false }
+
+    let how: i32 = 0
+    loop {
+        let pid = server.os.Os.reap(-1, mut how)
+        if pid <= 0 { break }
+        if x.tasks.find_index({ t => t.pid == pid && t.ended is .None }) is .Some(i) { report(mut c, mut x.tasks[i], how)? }
+    }
+    if x.ready[1] != 0 {
+        match move hear(x.signer, mut none) {
+            .Msg(.Signature { bytes }) if c.is_deciding() => c.host_signature(bytes)?,
+            .Nothing => {}
+            // Without the signer the connection lasts until its keys have to change.
+            .Gone => { server.os.Os.close(x.signer); x.signer = -1 }
+            _ => return false
+        }
+    }
+    if x.ready[0] & 1 != 0 { if x.wire.pull(mut c) < 0 { return false } }
+    true
+}
+priv fn Session.watch(mut x: Session, fd: i32, what: i32) { x.fds.push(fd); x.ready.push(what) }
+
+priv fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    match move e {
+        .Data { ch, .. } => {
+            let .Some(i) = x.find(ch) else { return }
+            if x.tasks[i].fds[0] < 0 && x.tasks[i].started { return c.consumed(ch, c.data().len())? }
+            x.tasks[i].input.push_bytes(c.data())
+        }
+        .SignHost { alg, hash } => { if !tell(x.signer, .Sign { alg: alg.name(), hash }) { fail ssh2.Error.Backend } }
+        .OpenSession { ch } => { x.tasks.push(Task { ch }); c.accept_channel(ch)? }
+        .OpenTcp { ch, host, port, .. } => {
+            // 1: not allowed (RFC 4254 section 5.1).
+            if !x.s.tcp_forwarding || !x.u.grant.may_open(host, port) { return c.refuse_channel(ch, 1)? }
+            x.tasks.push(Task { ch, dialing: true, host, port })
+            let i = x.tasks.len() - 1
+            dial(mut x.tasks[i])
+        }
+        .Pty { ch, term, size, modes } => {
+            let used = x.tasks.count { t => t.terminal is .Some(_) }
+            let .Some(i) = x.find(ch) else { return c.reply(false)? }
+            if !x.u.grant.pty || !x.s.terminals || used >= TERMINALS || x.tasks[i].started || x.tasks[i].terminal is .Some(_) { return c.reply(false)? }
+            let .Some(t) = server.os.terminal(modes) else { return c.reply(false)? }
+            server.os.Os.resize(t.fd, size.cols, size.rows, size.width, size.height)
+            x.tasks[i].terminal = .Some(t)
+            x.tasks[i].term = term
+            c.reply(true)?
+        }
+        .Env { ch, name, value } => {
+            let .Some(i) = x.find(ch) else { return c.reply(false)? }
+            let good = x.s.accepts_env(name) && !std.text.contains(name, "=") && std.bytes.find_byte_opt(value, 0) is .None
+            if good { x.tasks[i].environment.push((name, value)) }
+            c.reply(good)?
+        }
+        .Shell { ch } => x.start(mut c, ch, [], false)?,
+        .Exec { ch, command } => x.start(mut c, ch, command, false)?,
+        .Subsystem { ch, name } => {
+            if name != "sftp" || x.s.sftp.len() == 0 { return c.reply(false)? }
+            let program = std.bytes.of_str(x.s.sftp)
+            x.start(mut c, ch, program, true)?
+        }
+        .Resize { ch, size } => {
+            let .Some(i) = x.find(ch) else { return }
+            if x.tasks[i].terminal is .Some(t) { if !x.tasks[i].done { server.os.Os.resize(if x.tasks[i].started { x.tasks[i].fds[0] } else { t.fd }, size.cols, size.rows, size.width, size.height) } }
+        }
+        .Signal { ch, name } => {
+            let .Some(i) = x.find(ch) else { return }
+            let sig: i32 = match name { "HUP" => 1, "INT" => 2, "QUIT" => 3, "KILL" => 9, "USR1" => 10, "USR2" => 12, "TERM" => 15, _ => 0 }
+            if sig != 0 && x.tasks[i].pid > 0 && x.tasks[i].ended is .None && x.tasks[i].chosen { server.os.Os.kill_group(x.tasks[i].pid, sig) }
+        }
+        .Eof { ch } => { if x.find(ch) is .Some(i) { x.tasks[i].input_over = true } }
+        .Closed { ch } => {
+            if x.find(ch) is .Some(i) { x.tasks[i].stop() }
+            x.tasks.retain { t => t.ch != ch }
+        }
+        // Logins are over, and this side asks for nothing.
+        _ => {}
+    }
+}
+priv fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch } }
+
+/// Runs a shell for an empty `command`, otherwise that, unless the key's line has its own.
+priv fn Session.start(mut x: Session, mut c: ssh2.Conn, ch: u32, command: [u8], subsystem: bool) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let .Some(i) = x.find(ch) else { return c.reply(false)? }
+    if x.tasks[i].started || x.tasks[i].dialing { return c.reply(false)? }
+    let env = x.environment(x.tasks[i])
+    let run = command.to_vec()
+    if x.u.grant.command is .Some(own) {
+        if command.len() > 0 { set(mut env, "SSH_ORIGINAL_COMMAND", command) }
+        run = own.clone()
+    }
+    x.tasks[i].chosen = x.u.grant.command is .None && !subsystem
+    if std.bytes.find_byte_opt(run, 0) is .Some(_) { return c.reply(false)? }
+    // The program, and what it is told it is called: a login shell has a dash in front.
+    let shell = x.u.account.shell.clone()
+    let name = std.text.split(shell, "/")[std.text.count(shell, "/")].clone()
+    let words: Vec<u8> = []
+    let list: Vec<str> = if run.len() == 0 { [shell, "-$name"] } else { [shell, name, "-c"] }
+    for w in list { words.push_bytes(w); words.push(0) }
+    if run.len() > 0 { words.push_bytes(run); words.push(0) }
+
+    let tty = match x.tasks[i].terminal { .Some(t) => t.path.clone(), .None => "" }
+    let fds: [i32; 3] = [-1; 3]
+    let pid = server.os.Os.start(words, joined(env), x.u.account.home, tty, mut fds)
+    if pid < 0 { return c.reply(false)? }
+    if x.tasks[i].terminal is .Some(t) { fds = [t.fd, server.os.Os.dup(t.fd), -1] }
+    x.tasks[i].pid = pid
+    x.tasks[i].fds = fds
+    x.tasks[i].started = true
+    c.reply(true)?
+    // Only somebody who sits there wants to read it.
+    if run.len() == 0 && tty.len() > 0 && !x.greeted {
+        x.greeted = true
+        let text = x.u.texts.replace("\n", "\r\n")
+        if text.len() > 0 { let _ = c.send_data(ch, false, text)? }
+    }
+}
+/// In OpenSSH's order: the client's variables cannot replace those of the server.
+priv fn Session.environment(x: Session, t: Task) -> Vec<(str, Vec<u8>)> {
+    let u = x.u
+    let env: Vec<(str, Vec<u8>)> = []
+    for v in t.environment { set(mut env, v.0, v.1) }
+    set(mut env, "USER", u.account.name)
+    set(mut env, "LOGNAME", u.account.name)
+    set(mut env, "HOME", u.account.home)
+    set(mut env, "PATH", if u.account.uid == 0 { "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" } else { "/usr/local/bin:/usr/bin:/bin:/usr/games" })
+    if !x.s.use_pam { set(mut env, "MAIL", "/var/mail/${u.account.name}") }
+    set(mut env, "SHELL", u.account.shell)
+    if t.terminal is .Some(_) { set(mut env, "TERM", t.term) }
+    for v in u.grant.environment { set(mut env, v.name, v.value) }
+    for line in u.environment {
+        let eq = std.bytes.find_byte(line, 0, line.len(), '=')
+        // As OpenSSH, which keeps modules from telling lies about the connection.
+        if eq == 0 || eq == line.len() || std.text.starts_with(line, "SSH_CONNECTION") || std.text.starts_with(line, "SSH_AUTH_INFO") { continue }
+        set(mut env, line[0..eq].clone(), line[eq + 1..line.len()])
+    }
+    let from = "${u.client.address.text()} ${u.client.port}"
+    set(mut env, "SSH_CLIENT", "$from ${u.here.port}")
+    set(mut env, "SSH_CONNECTION", "$from ${u.here.address.text()} ${u.here.port}")
+    if t.terminal is .Some(p) { set(mut env, "SSH_TTY", p.path) }
+    env
+}
+priv fn set(mut env: Vec<(str, Vec<u8>)>, name: str, value: [u8]) {
+    env.retain { v => v.0 != name }
+    env.push((name.clone(), value.to_vec()))
+}
+priv fn joined(env: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for v in env { b.push_bytes(v.0); b.push('='); b.push_bytes(v.1); b.push(0) }
+    b
+}
+
+/// The next address of the host that lets itself be tried. `dialing` stays on without a descriptor if there is none left.
+priv fn dial(mut t: Task) needs { server.os.Os } {
+    loop {
+        let fd = server.os.Os.dial(t.host, t.port.to_u32(), t.tries)
+        t.tries += 1
+        // Some name servers list hundreds.
+        if fd == -3 || t.tries > 16 { t.fds[0] = -1; return }
+        if fd >= 0 { t.fds[0] = fd; return }
+    }
+}
+
+/// Exit status or signal, as soon as the program has ended; its output may still go on.
+priv fn report(mut c: ssh2.Conn, mut t: Task, how: i32) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    t.ended = .Some(server.os.Os.ms())
+    if t.done { return }
+    if how < 256 { return c.send_exit(t.ch, how.to_u32())? }
+    let name = match how - 256 {
+        1 => "HUP", 2 => "INT", 3 => "QUIT", 4 => "ILL", 6 => "ABRT", 8 => "FPE", 9 => "KILL", 10 => "USR1", 11 => "SEGV", 12 => "USR2",
+        13 => "PIPE", 14 => "ALRM", 15 => "TERM", _ => "SIG@openssh.com",
+    }
+    c.send_exit_signal(t.ch, name, false)?
+}
+
+/// Moves data between a channel and what is behind it.
+priv fn work(mut t: Task, mut c: ssh2.Conn, mut scratch: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    if t.done { return }
+    if t.dialing { return finish_dial(mut t, mut c)? }
+    if !t.started { return }
+    // Towards the program.
+    let taken: u64 = 0
+    while t.fds[0] >= 0 && t.at < t.input.len() {
+        let n = server.os.Os.write(t.fds[0], t.input.view_of()[t.at..])
+        if n == server.os.BLOCKED { break }
+        // Nobody reads there any more. A terminal still has to be read.
+        if n < 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; break }
+        t.at += n.to_u64()
+        taken += n.to_u64()
+    }
+    if t.fds[0] < 0 { taken += t.input.len() - t.at; t.at = t.input.len() }
+    if t.at == t.input.len() { t.input.clear(); t.at = 0 }
+    if taken > 0 { c.consumed(t.ch, taken)? }
+    // The end of the input is the end of a pipe or of one direction of a connection. A terminal knows no such thing.
+    if t.input_over && t.input.len() == 0 && t.fds[0] >= 0 && t.terminal is .None {
+        if t.pid == 0 { server.os.Os.shut(t.fds[0], 0) }
+        server.os.Os.close(t.fds[0])
+        t.fds[0] = -1
+    }
+    // From the program.
+    let quiet = true
+    for which in 1u64..3 {
+        while t.fds[which] >= 0 && c.room(t.ch) > 0 {
+            let most = std.num.min(scratch.len(), c.room(t.ch))
+            let n = server.os.Os.read(t.fds[which], mut scratch.slice_mut(0, most))
+            if n == server.os.BLOCKED { break }
+            quiet = false
+            if n < 0 { server.os.Os.close(t.fds[which]); t.fds[which] = -1; break }
+            let _ = c.send_data(t.ch, which == 2, scratch.view_of()[0..n.to_u64()])?
+        }
+    }
+    if t.ended is .Some(at) {
+        // Something in the background may hold the terminal open for ever. What the program wrote last has long arrived.
+        if t.terminal is .Some(_) && quiet && t.fds[1] >= 0 && c.room(t.ch) > 0 && now > at + 200 { server.os.Os.close(t.fds[1]); t.fds[1] = -1 }
+    }
+    if t.fds[1] >= 0 || t.fds[2] >= 0 { return }
+    if !t.said_eof { c.send_eof(t.ch)?; t.said_eof = true }
+    let over = if t.pid == 0 { t.input_over && t.fds[0] < 0 } else { t.ended is .Some(_) }
+    if over {
+        server.os.Os.close(t.fds[0])
+        t.fds[0] = -1
+        c.close_channel(t.ch)?
+        t.done = true
+    }
+}
+priv fn finish_dial(mut t: Task, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    loop {
+        // 2: the connection fails (RFC 4254 section 5.1).
+        if t.fds[0] < 0 { t.refused = true; return c.refuse_channel(t.ch, 2)? }
+        let ready: [i32; 1] = [2]
+        if server.os.Os.poll([t.fds[0]], mut ready, 0) < 0 || ready[0] == 0 { return }
+        if server.os.Os.is_connected(t.fds[0]) == 1 { break }
+        server.os.Os.close(t.fds[0])
+        dial(mut t)
+    }
+    t.fds[1] = server.os.Os.dup(t.fds[0])
+    t.dialing = false
+    t.started = true
+    c.accept_channel(t.ch)?
+}

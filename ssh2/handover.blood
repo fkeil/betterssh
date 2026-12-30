@@ -1,0 +1,120 @@
+/// A server's connection moves to another process once its login is through (auth.md A4.1): the process that read what
+/// strangers sent ends, and one that runs as the account goes on.
+namespace ssh2
+
+priv const HANDOVER_VERSION: u8 = 1
+
+/// Whether [[Conn.pack]] can do it now: right after [[Conn.accept_login]], unless the client is in the middle of a key
+/// exchange. Then go on with [[Conn.feed]] and [[Conn.next]] until it is through.
+pub fn Conn.can_pack(c: Conn) -> bool {
+    c.server && c.over is .None && c.login.done && c.kex.step == .Idle && c.held.len() == 0 && c.channels.len() == 0
+        && c.rx.guard.copy is .Some(_) && c.tx.guard.copy is .Some(_)
+}
+
+/// Uses up the connection. The result holds its keys, what was read and not yet looked at, and the output not yet sent, so
+/// nothing may be read or written after this. The caller wipes it. Fails `Misuse` if [[Conn.can_pack]] is false; the
+/// connection is closed all the same.
+pub fn Conn.pack(move c: Conn) -> Vec<u8> needs { crypto.Sys } fails { Error } {
+    defer c.close()
+    if !c.can_pack() { fail Error.Misuse }
+    let .Some(host) = c.kex.host else { fail Error.Misuse }
+    let unread = c.rx.buf.view_range(c.rx.at, c.rx.buf.len())
+    // Room for everything: a buffer that grows leaves copies behind.
+    let m = Vec.with_capacity<u8>(4096 + host.blob().len() + unread.len() + queued(c.tx))
+    m.push(HANDOVER_VERSION)
+    keys.push_string(mut m, c.line)
+    keys.push_string(mut m, c.peer_line)
+    keys.push_string(mut m, c.kex.session)
+    keys.push_string(mut m, host.blob())
+    keys.push_string(mut m, c.login.user)
+    push_bool(mut m, c.kex.strict)
+    push_bool(mut m, c.kex.narrow)
+    m.push_u64_be(c.now - c.kex.since)
+    push_direction(mut m, c.rx.guard, c.rx.count)?
+    push_direction(mut m, c.tx.guard, c.tx.count)?
+    m.push_u32_be(c.rx.need.to_u32())
+    keys.push_string(mut m, unread)
+    keys.push_string(mut m, c.output())
+    m
+}
+priv fn push_direction(mut m: Vec<u8>, g: Guard, n: Count) fails { Error } {
+    let .Some(x) = g.copy else { fail Error.Misuse }
+    keys.push_string(mut m, x.suite.cipher.name())
+    keys.push_string(mut m, x.suite.mac.name())
+    keys.push_string(mut m, x.secret)
+    let iv = x.iv
+    if g.gcm is .Some(_) { for i in 0u64..12 { iv[i] = g.nonce[i] } }
+    add_blocks(mut iv, g.blocks)
+    keys.push_string(mut m, iv)
+    m.push_u32_be(n.seq)
+    m.push_u64_be(n.packets)
+    m.push_u64_be(n.bytes)
+}
+/// AES-CTR counts in the whole block, big-endian.
+priv fn add_blocks(mut iv: [u8; 16], n: u64) {
+    let carry = n
+    for i in 0u64..16 {
+        let sum = iv[15 - i].to_u64() + (carry & 0xff)
+        iv[15 - i] = (sum & 0xff).to_u8()
+        carry = (carry >> 8) + (sum >> 8)
+    }
+}
+
+/// The connection of [[Conn.pack]] in its new process. `o` is what [[Conn.server]] was given; `now` is that of this process.
+/// Whoever made the parcel may be broken: it fails `Protocol` for whatever does not fit.
+pub fn Conn.unpack(parcel: [u8], move o: ServerOptions, now: u64) -> Conn needs { crypto.Sys } fails { Error } {
+    o.version_sent = true
+    let line = std.bytes.of_str(o.version)
+    let host_keys = o.host_keys.clone()
+    let c = Conn.server(move o, now)?
+    errdefer c.close()
+    let at: u64 = 0
+    let p = parcel
+    if p.len() == 0 || p[0] != HANDOVER_VERSION { fail Error.Protocol }
+    at = 1
+    if !std.bytes.eq(take_string(p, mut at)?, line) { fail Error.Protocol }
+    c.peer_line = take_string(p, mut at)?.to_vec()
+    c.kex.session = take_string(p, mut at)?.to_vec()
+    let blob = take_string(p, mut at)?
+    let .Some(i) = host_keys.find_index { k => std.bytes.eq(k.blob(), blob) } else { fail Error.Protocol }
+    if !is_version(c.peer_line) || c.kex.session.len() < 32 || c.kex.session.len() > 64 { fail Error.Protocol }
+    c.kex.host = .Some(host_keys[i].clone())
+    c.login.user = take_text(p, mut at, 255)?
+    c.kex.strict = take_bool(p, mut at)?
+    c.kex.narrow = take_bool(p, mut at)?
+    c.kex.since = now - std.num.min(now, take_u64(p, mut at)?)
+    let (suite, n) = take_direction(p, mut at, mut c.rx.guard, false)?
+    c.rx.count = n
+    if !c.kex.strict && is_terrapin(suite) { fail Error.Protocol }
+    let (suite_out, n_out) = take_direction(p, mut at, mut c.tx.guard, true)?
+    c.tx.count = n_out
+    if !c.kex.strict && is_terrapin(suite_out) { fail Error.Protocol }
+    c.rx.need = take_u32(p, mut at)?.to_u64()
+    if c.rx.need != 0 && (c.rx.need < 9 + c.rx.guard.tag || c.rx.need > 4 + MAX_PACKET + c.rx.guard.tag) { fail Error.Protocol }
+    let unread = take_string(p, mut at)?
+    let unsent = take_string(p, mut at)?
+    finish(p, at)?
+    if unread.len() > MAX_PACKET + 4 + 64 { fail Error.Protocol }
+    c.rx.buf.push_bytes(unread)
+    c.tx.buf.push_bytes(unsent)
+    c.rx.secret = false
+    c.rx.limit = MAX_PACKET
+    c.login.named = true
+    c.login.done = true
+    c.kex.first = false
+    c.kex.movable = false
+    move c
+}
+priv fn take_u64(p: [u8], mut at: u64) -> u64 fails { Error } { (take_u32(p, mut at)?.to_u64() << 32) | take_u32(p, mut at)?.to_u64() }
+priv fn take_direction(p: [u8], mut at: u64, mut g: Guard, seal: bool) -> (Suite, Count) needs { crypto.Sys } fails { Error } {
+    let .Some(cipher) = Cipher.from_name(take_string(p, mut at)?) else { fail Error.Protocol }
+    let .Some(mac) = Mac.from_name(take_string(p, mut at)?) else { fail Error.Protocol }
+    let suite = Suite { cipher, mac }
+    let secret = take_string(p, mut at)?
+    let iv = take_string(p, mut at)?
+    let n = key_len(cipher)
+    if secret.len() != n + mac_hash(mac).len() || iv.len() != 16 { fail Error.Protocol }
+    let old = std.mem.replace(mut g, new_guard(suite, Material { iv, key: secret[0..n], mac: secret[n..] }, seal)?)
+    close_guard(move old)
+    (suite, Count { seq: take_u32(p, mut at)?, packets: take_u64(p, mut at)?, bytes: take_u64(p, mut at)?, first: false })
+}

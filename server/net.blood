@@ -1,0 +1,162 @@
+/// Talks to a stranger until the login is through (auth.md A4.1). It knows nothing but the connection's own keys and what the
+/// client says, it has no files and no privileges, and it decides nothing: that is what the helper is for. Its descriptors:
+/// the connection, the helper, the signer, the settings.
+namespace server
+
+/// How long the client may take for its first byte (protocol.md 3.2).
+priv const FIRST_BYTE: u64 = 10000
+
+priv fn net_main() -> i32 needs { server.os.Os, crypto.Sys } {
+    let helper = FIRST + 1
+    let signer = FIRST + 2
+    server.os.Os.be_silent()
+    let .Some(s) = read_shared(FIRST + 3) else { return 1 }
+    server.os.Os.close(FIRST + 3)
+    if server.os.Os.uid() == 0 { let _ = server.os.Os.lock_memory() }
+    if !leave_root(s.settings.net_user) { return 1 }
+    let _ = crypto.harden()
+    // libcrypto looks for its settings and its source of random numbers now, or never.
+    let warm: [u8; 32] = [0u8; 32]
+    if (try crypto.random(mut warm)) is .Err(_) || (try crypto.digest(.Sha256, "warm", mut warm)) is .Err(_) { return 1 }
+    if server.os.Os.confine(3) == 0 { return 1 }
+
+    let started = server.os.Os.ms()
+    let .Ok(c) = try ssh2.Conn.server(engine_options(s), started) else { return 1 }
+    match move login(move c, new_wire(FIRST), helper, signer, started) {
+        .Some(parcel) => { let p = move parcel; if hand_over(mut p, helper) { 0 } else { 1 } }
+        .None => 0,
+    }
+}
+
+/// The connection, packed for the session, once the client is logged in. `.None` if it comes to nothing.
+priv fn login(move c: ssh2.Conn, move w: Wire, helper: i32, signer: i32, started: u64) -> Option<Vec<u8>> needs { server.os.Os, crypto.Sys } {
+    let done = false
+    match try talk(mut c, mut w, helper, signer, started) { .Ok(d) => { done = d }, .Err(_) => {} }
+    if !done || w.at < w.end {
+        // What is left of the output tells the client why.
+        let _ = w.push(mut c)
+        c.close()
+        return .None
+    }
+    let parcel: Option<Vec<u8>> = try c.pack()
+    parcel
+}
+/// True if the client is in and the connection can move.
+priv fn talk(mut c: ssh2.Conn, mut w: Wire, helper: i32, signer: i32, started: u64) -> bool needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let none: [i32; 0] = []
+    let heard = false
+    loop {
+        c.tick(server.os.Os.ms())?
+        while !c.can_pack() {
+            let .Some(e) = c.next()? else { break }
+            if !pass_on(move e, c, helper, signer) { return false }
+        }
+        if c.can_pack() { return true }
+        if !w.push(mut c) { return false }
+        let now = server.os.Os.ms()
+        if !heard && now >= started + FIRST_BYTE { return false }
+        let ready: [i32; 3] = [w.events(c), 1, 1]
+        let left = if heard { 60000 } else { started + FIRST_BYTE - now }
+        if server.os.Os.poll([w.fd, helper, signer], mut ready, if w.at < w.end { 0 } else { wait_ms(c, now, left) }) < 0 { return false }
+        if ready[1] != 0 {
+            match move hear(helper, mut none) { .Msg(m) => obey(mut c, m)?, .Nothing => {}, .Gone => return false }
+        }
+        if ready[2] != 0 {
+            match move hear(signer, mut none) {
+                .Msg(.Signature { bytes }) => c.host_signature(bytes)?,
+                .Nothing => {}
+                _ => return false
+            }
+        }
+        if !c.is_deciding() && (w.at < w.end || ready[0] & 1 != 0) {
+            if w.pull(mut c) < 0 { return false }
+            // Anything else is not an SSH-2 client (protocol.md 3.2).
+            if !heard && w.end > 0 { if w.input[0] != 'S' { return false }; heard = true }
+        }
+    }
+}
+/// What the client wants, to whoever decides on it.
+priv fn pass_on(move e: ssh2.Event, c: ssh2.Conn, helper: i32, signer: i32) -> bool needs { server.os.Os, crypto.Sys } {
+    match move e {
+        .SignHost { alg, hash } => tell(signer, .Sign { alg: alg.name(), hash }),
+        .Key { user, alg, key, proof } => {
+            let m: Vec<u8> = []
+            let signature: Vec<u8> = []
+            if proof is .Some(p) { m = p.message.clone(); signature = p.signature.clone() }
+            tell(helper, .Key { user, alg: alg.name(), blob: key.blob().to_vec(), message: m, signature })
+        }
+        .Password { user } => {
+            let password = c.data().to_vec()
+            let m: server.rules.Msg = .Password { user, password: move password }
+            let sent = tell(helper, m)
+            wipe(move m)
+            sent
+        }
+        .Dialog { user } => tell(helper, .Dialog { user }),
+        .Answers { count } => {
+            let m: server.rules.Msg = .Answers { all: [c.answer_at(i).to_vec() for i in 0u64..count] }
+            let sent = tell(helper, m)
+            wipe(move m)
+            sent
+        }
+        // Nothing else happens before the login is done.
+        _ => false,
+    }
+}
+priv fn obey(mut c: ssh2.Conn, m: server.rules.Msg) needs { crypto.Sys } fails { ssh2.Error } {
+    match m {
+        .Yes { waive_touch, need_verified } => {
+            if waive_touch { c.waive_touch()? }
+            if need_verified { c.need_verified()? }
+            c.accept_login()?
+        }
+        .No { text } => { if text.len() > 0 { c.banner(text)? }; c.refuse_login()? }
+        .Ask { name, instruction, questions } => c.ask(name, instruction, [ssh2.Prompt { text: q.text.clone(), echo: q.echo } for q in questions])?,
+        _ => fail ssh2.Error.Protocol
+    }
+}
+/// The secrets of a message that is not needed any more.
+priv fn wipe(move m: server.rules.Msg) needs { crypto.Sys } {
+    match move m {
+        .Password { password, .. } | .Login { password, .. } => { let p = move password; crypto.cleanse(mut p) }
+        .Answers { all } => { let a = move all; wipe_all(mut a) }
+        _ => {}
+    }
+}
+priv fn wipe_all(mut all: Vec<Vec<u8>>) needs { crypto.Sys } { for i in 0u64..all.len() { crypto.cleanse(mut all[i]) } }
+
+/// Pieces that fit into a message.
+priv const PIECE: u64 = 32768
+priv const PATIENCE: u64 = 30000
+
+/// To the session process, which is at the helper's end of the channel by the time it reads this.
+priv fn hand_over(mut parcel: Vec<u8>, to: i32) -> bool needs { server.os.Os, crypto.Sys } {
+    defer crypto.cleanse(mut parcel)
+    let until = server.os.Os.ms() + PATIENCE
+    if !tell(to, .Parcel { size: parcel.len().to_u32() }) { return false }
+    let at: u64 = 0
+    while at < parcel.len() {
+        let n = std.num.min(PIECE, parcel.len() - at)
+        let sent = server.os.Os.send(to, parcel.view_of()[at..at + n], [])
+        if sent == server.os.BLOCKED { if !wait_until(to, 2, until) { return false }; continue }
+        if sent < 0 { return false }
+        at += n
+    }
+    true
+}
+priv fn take_over(from: i32) -> Option<Vec<u8>> needs { server.os.Os, crypto.Sys } {
+    let until = server.os.Os.ms() + PATIENCE
+    let .Some(first) = wait_for(from, until) else { return .None }
+    let .Parcel { size } = first else { return .None }
+    if size > 1048576 { return .None }
+    let parcel = Vec.filled<u8>(size.to_u64(), 0)
+    let none: [i32; 0] = []
+    let at: u64 = 0
+    while at < parcel.len() {
+        let n = server.os.Os.recv(from, mut parcel.slice_mut(at, std.num.min(at + PIECE, parcel.len())), mut none)
+        if n == server.os.BLOCKED { if wait_until(from, 1, until) { continue } }
+        if n < 0 { crypto.cleanse(mut parcel); return .None }
+        at += n.to_u64()
+    }
+    .Some(parcel)
+}

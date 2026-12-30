@@ -1,0 +1,104 @@
+namespace server.os
+
+priv fn soon() -> u64 needs { Os } { Os.ms() + 5000 }
+/// Waits until `fd` can be read, and reads it.
+priv fn read_next(fd: i32, mut b: [u8]) -> i64 needs { Os } {
+    let until = soon()
+    loop {
+        let n = Os.read(fd, mut b)
+        if n != BLOCKED || Os.ms() > until { return n }
+        let ready: [i32; 1] = [1]
+        let _ = Os.poll([fd], mut ready, 1000)
+    }
+}
+priv fn read_all(fd: i32) -> str needs { Os } {
+    let b = Vec.filled<u8>(10000, 0)
+    let all: Vec<u8> = []
+    loop {
+        let n = read_next(fd, mut b)
+        if n < 0 { return std.text.from_utf8_lossy(all) }
+        all.push_bytes(b.view_of()[0..n.to_u64()])
+    }
+}
+priv fn ended(pid: i32) -> i32 needs { Os } { Os.wait(pid) }
+
+test "a channel: whole messages, descriptors that come along, and the end" {
+    provide { Os } {
+        let (a, b) = pair().get()?
+        let (c, d) = pair().get()?
+        let buffer: [u8; 8] = [0u8; 8]
+        let got: [i32; 2] = [7; 2]
+        assert Os.recv(b, mut buffer, mut got) == BLOCKED && got[0] == -1 && got[1] == -1
+        assert Os.send(a, "one", [c]) == 3 && Os.send(a, "second", []) == 6
+        assert Os.recv(b, mut buffer, mut got) == 3 && got[0] > 2 && got[1] == -1 && std.bytes.eq(buffer[0..3], "one")
+        // What came along is the same channel under another number.
+        let same = got[0]
+        assert Os.send(same, "x", []) == 1 && Os.recv(d, mut buffer, mut got) == 1 && got[0] == -1
+        Os.close(same)
+        assert Os.recv(b, mut buffer, mut got) == 6 && got[0] == -1
+        // Too long, too many descriptors, and nothing at all.
+        assert Os.send(a, "nine chars", []) == 10 && Os.recv(b, mut buffer, mut got) == GONE
+        assert Os.send(a, "x", [c, c, c]) == 1 && Os.recv(b, mut buffer, mut got) == GONE && got[0] == -1
+        assert Os.send(a, "", []) == GONE
+        Os.close(a)
+        assert Os.recv(b, mut buffer, mut got) == GONE && Os.send(b, "x", []) == GONE
+        close_all([b, c, d])
+    }
+}
+
+test "programs: pipes, status, signals, the environment and the directory" {
+    provide { Os } {
+        let fds: [i32; 3] = [-1; 3]
+        let pid = Os.start("/bin/sh\0sh\0-c\0read x; echo \"$$x $$A $$PWD\"; echo err >&2; exit 5\0", "A=b c\0", "/", "", mut fds)
+        assert pid > 0 && Os.write(fds[0], "word\n") == 5
+        assert read_all(fds[1]) == "word b c /\n" && read_all(fds[2]) == "err\n" && ended(pid) == 5
+        close_all(fds)
+        let pid = Os.start("/bin/sh\0sh\0-c\0echo $$PPID; kill -9 $$$$\0", "A=\0", "/not/there", "", mut fds)
+        let said = read_all(fds[1])
+        assert said.len() > 1 && std.text.contains(read_all(fds[2]), "Could not chdir to home directory /not/there") && ended(pid) == 256 + 9
+        close_all(fds)
+        let pid = Os.start("/not/there\0x\0", "A=\0", "/", "", mut fds)
+        assert ended(pid) == 1 && std.text.contains(read_all(fds[2]), "/not/there")
+        close_all(fds)
+        // No list of strings.
+        assert Os.start("/bin/sh", "", "/", "", mut fds) < 0 && Os.start("/bin/sh\0sh\0", "A=b", "/", "", mut fds) < 0 && Os.start("", "", "/", "", mut fds) < 0
+    }
+}
+
+test "a terminal has its modes and size, and is there until its program ends" {
+    provide { Os } {
+        // VINTR to ^X, no ECHO, then the end; what follows does not count.
+        let t = terminal([1, 0, 0, 0, 24, 53, 0, 0, 0, 0, 0, 51, 0, 0, 0, 0]).get()?
+        Os.resize(t.fd, 101, 33, 0, 0)
+        let fds: [i32; 3] = [-1; 3]
+        let pid = Os.start("/bin/sh\0sh\0-c\0sleep 0.1; stty size; stty -a; tty\0", "PATH=/usr/bin:/bin\0", "/", t.path, mut fds)
+        let said = read_all(t.fd)
+        assert ended(pid) == 0 && fds[0] == -1 && std.text.contains(said, "33 101")
+        assert std.text.contains(said, "intr = ^X") && std.text.contains(said, "-echo ") && std.text.contains(said, " icanon") && std.text.contains(said, t.path)
+        Os.close(t.fd)
+        // Damaged ones are no reason to refuse a terminal.
+        let t = terminal([1, 0, 0]).get()?
+        Os.close(t.fd)
+    }
+}
+
+test "files: whole, missing, no file, too long; and what nobody can change" {
+    provide { Os } {
+        assert read_file("/etc/passwd", 1000000)?.len() > 10
+        assert (try read_file("/not/there", 100)) is .Err(.Missing) && (try read_file("/etc", 100)) is .Err(.Unreadable)
+        assert (try read_file("/etc/passwd", 9)) is .Err(.Unreadable) && (try read_file("/dev/zero", 9)) is .Err(.Unreadable) && (try read_file("/etc/passwd\0x", 1000000)) is .Err(_)
+        let fd = Os.store("content")
+        let all = load(fd, 100).get()?
+        assert std.bytes.eq(all, "content") && load(fd, 3) is .None && Os.write(fd, "x") == GONE
+        Os.close(fd)
+    }
+}
+
+test "accounts" {
+    provide { Os } {
+        let root = account("root").get()?
+        assert root.uid == 0 && root.gid == 0 && root.home == "/root"
+        assert account_of(Os.uid()).get()?.uid == Os.uid() && account("no such name") is .None && account("") is .None && account("root\0x") is .None
+        assert Os.is_directory("/etc") == 1 && Os.is_directory("/etc/passwd") == 0 && Os.is_program("/bin/sh") == 1 && Os.is_program("/etc/passwd") == 0 && Os.is_program("/etc") == 0
+    }
+}

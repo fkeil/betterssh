@@ -1,0 +1,143 @@
+/// Who may connect (protocol.md 11.3), and who may try passwords (auth.md A5). Times are in milliseconds of the caller's clock.
+namespace server.rules
+
+/// Where a connection comes from, as far as limits go: an IPv4 address, or the first 64 bits of an IPv6 address.
+pub fn source_of(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(a) => a.text(),
+        .V6(a) if a.hi == 0 && a.lo >> 32 == 0xffff => std.sys.Ipv4Addr.from_bits((a.lo & 0xffff_ffff).to_u32()).text(),
+        .V6(a) => std.sys.Ipv6Addr { hi: a.hi, lo: 0 }.text(),
+    }
+}
+
+/// How many addresses are remembered. Above it the one that would be forgotten first goes, as in OpenSSH.
+priv const MANY: u64 = 65536
+
+/// Connections without a login yet: all of them, those of one source, and sources that have to wait. The numbers are those of
+/// OpenSSH's MaxStartups and PerSourcePenalties.
+pub struct Gate {
+    priv s: Settings
+    priv open: Vec<(u32, str)>
+    /// Until when a source's penalties last, and whether they have reached the minimum that shuts the door.
+    priv penalties: std.SecureMap<str, Penalty>
+}
+@derive(Copy)
+priv struct Penalty { until: u64, shut: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { Penalty, Source, Total }
+
+pub fn Gate.new(s: Settings, key: std.crypto.SipKey) -> Gate { Gate { s: s.clone(), open: [], penalties: std.SecureMap.with_key<str, Penalty>(key) } }
+
+/// `dice` is a random number below 100. `.None`: the connection is in, until [[Gate.leave]].
+pub fn Gate.enter(mut g: Gate, id: u32, source: str, now: u64, dice: u32) -> Option<Refusal> {
+    if g.penalties.get_view(source) is .Some(p) { if p.shut && p.until > now { return .Some(.Penalty) } }
+    let n = g.open.len()
+    let most = g.s.startups
+    if n >= most.full.to_u64() { return .Some(.Total) }
+    if n >= most.begin.to_u64() && most.full > most.begin {
+        let above = n.to_u32() - most.begin
+        if dice < (100 - most.rate) * above / (most.full - most.begin) + most.rate { return .Some(.Total) }
+    }
+    if g.open.count({ x => x.1 == source }) >= g.s.per_source.to_u64() { return .Some(.Source) }
+    g.open.push((id, source.clone()))
+    .None
+}
+/// The connection has logged in or is over. `crashed`: its net process did not end by itself.
+pub fn Gate.leave(mut g: Gate, id: u32, how: How, crashed: bool, now: u64) {
+    let .Some(i) = g.open.find_index { x => x.0 == id } else { return }
+    let source = g.open[i].1.clone()
+    g.open.retain { x => x.0 != id }
+    if !g.s.penalties { return }
+    let ms: u64 = if crashed { 90000 } else { match how { .LoggedIn => return, .Failed => 5000, .NoTry => 1000, .TooLate => 10000 } }
+    let p = g.penalties.get_cloned(source) ?? Penalty { until: now, shut: false }
+    p.until = std.num.min(std.num.max(p.until, now) + ms, now + 600000)
+    p.shut = (p.shut && p.until > now + ms) || p.until - now >= 15000
+    if !g.penalties.contains(source) && g.penalties.len() >= MANY { forget_first(mut g.penalties, now) { p => p.until } }
+    g.penalties.insert(source, p)
+}
+
+/// Makes room: what is over goes, or else the entry that ends first.
+priv fn forget_first<V: std.Clone>(mut m: std.SecureMap<str, V>, now: u64, end: V -> u64) {
+    let first: u64 = 0xffff_ffff_ffff_ffff
+    m.for_each { _, v => { first = std.num.min(first, end(v)) } }
+    let limit = std.num.max(first, now)
+    m.retain { _, v => end(v) > limit }
+}
+
+/// Failed passwords and how often a name may be tried (auth.md A5.1).
+pub struct Guesses {
+    priv key: std.crypto.SipKey
+    priv sources: std.SecureMap<str, Failures>
+    /// One bucket for many names, found by a keyed hash, so that names nobody has cost nothing. A bucket is the time at which
+    /// it will be full again.
+    priv names: Vec<u64>
+    /// Where accounts logged in from, by the hash of the name.
+    priv known: std.SecureMap<str, Vec<Known>>
+}
+@derive(Copy)
+priv struct Failures { count: u32, since: u64, shut: u64, next: u64 }
+priv struct Known { source: str, last: u64, full: u64 }
+
+priv const NAMES: u64 = 4096
+/// One more try every 30 s, up to 5.
+priv const TOKEN: u64 = 30000
+priv const TOKENS: u64 = 5
+priv const TEN_MINUTES: u64 = 600000
+priv const DAY: u64 = 86400000
+
+pub fn Guesses.new(key: std.crypto.SipKey) -> Guesses {
+    Guesses { key, sources: std.SecureMap.with_key<str, Failures>(key), names: Vec.filled<u64>(NAMES, 0), known: std.SecureMap.with_key<str, Vec<Known>>(key) }
+}
+priv fn take(mut full: u64, now: u64) -> bool {
+    let from = std.num.max(full, now)
+    if from - now > (TOKENS - 1) * TOKEN { return false }
+    full = from + TOKEN
+    true
+}
+/// Whether a password for `name`, as the client sent it, may be checked now. That uses up one of the tries.
+pub fn Guesses.may_try(mut g: Guesses, name: str, source: str, now: u64) -> bool {
+    if g.sources.get_view(source) is .Some(f) { if f.shut > now { return false } }
+    if g.known.index_of_str_opt(name) is .Some(_) {
+        let all = g.known.get_cloned(name) ?? []
+        if all.find_index({ k => k.source == source && k.last + 30 * DAY > now }) is .Some(i) {
+            let good = take(mut all[i].full, now)
+            g.known.insert(name.clone(), all)
+            return good
+        }
+    }
+    let i = g.key.hash24(name) % NAMES
+    take(mut g.names[i], now)
+}
+pub fn Guesses.failed(mut g: Guesses, source: str, now: u64) {
+    let f = g.sources.get_cloned(source) ?? Failures { count: 0, since: now, shut: 0, next: TEN_MINUTES }
+    if now.saturating_sub(f.since) > TEN_MINUTES { f.count = 0; f.since = now }
+    f.count += 1
+    if f.count >= 10 {
+        f.shut = now + f.next
+        f.next = std.num.min(2 * f.next, DAY)
+        f.count = 0
+        f.since = f.shut
+    }
+    if !g.sources.contains(source) && g.sources.len() >= MANY { forget_first(mut g.sources, now) { f => forgotten(f) } }
+    g.sources.insert(source.clone(), f)
+}
+/// A source starts from the beginning after a quiet day.
+priv fn forgotten(f: Failures) -> u64 { std.num.max(f.shut, f.since) + DAY }
+/// Now and then: what no longer counts.
+pub fn Guesses.tidy(mut g: Guesses, now: u64) { g.sources.retain { _, f => forgotten(f) > now } }
+
+/// The account `name` has logged in from there, in whatever way.
+pub fn Guesses.logged_in(mut g: Guesses, name: str, source: str, now: u64) {
+    let all = g.known.get_cloned(name) ?? []
+    match all.find_index({ k => k.source == source }) {
+        .Some(i) => { all[i].last = now }
+        .None if all.len() < 8 => all.push(Known { source: source.clone(), last: now, full: 0 }),
+        .None => {
+            let oldest: u64 = 0
+            for i in 1u64..all.len() { if all[i].last < all[oldest].last { oldest = i } }
+            all[oldest] = Known { source: source.clone(), last: now, full: 0 }
+        }
+    }
+    g.known.insert(name.clone(), all)
+}
