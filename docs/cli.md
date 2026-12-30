@@ -70,16 +70,32 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 
 | Option that applies to the host | bssh |
 | --- | --- |
-| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` | Honoured |
+| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` `NumberOfPasswordPrompts` `ConnectionAttempts` `ExitOnForwardFailure` `SessionType` `StdinNull` `RekeyLimit` `RefuseConnection` `RequiredRSASize` | Honoured. `RequiredRSASize` below 2048 counts as 2048. |
+| `RevokedHostKeys` | Honoured for a file with public keys, for both protocols. A binary revocation list (KRL), or a file that cannot be read: stop. |
 | `Match` with `all`, `host`, `originalhost`, `user`, `localuser` | Evaluated |
 | `Match` with anything else | Stop, name the line: bssh cannot know whether it applies |
 | `ProxyJump` | Honoured, see section 6 |
 | `ProxyCommand` other than `none` | Stop: connecting directly would take another route than the user set up. For the old form `ssh -W %h:%p HOST` the message suggests `ProxyJump HOST`. |
 | `StrictHostKeyChecking no` or `off` | An unknown key is accepted as in OpenSSH. A **changed** key still stops, and so does an unknown key of a host covered by a `@cert-authority` line (protocol.md 4.9); both are stricter. |
-| Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Not applied, one line with `-v`. bssh's own lists are at least as strict (protocol.md 13). |
-| Options for something bssh lacks (`ForwardAgent`, `ForwardX11`, `RemoteForward`, `DynamicForward`, `Tunnel`) | The connection is made without it, with one line on stderr |
-| Everything else OpenSSH knows (`GSSAPI*`, `Control*`, `ServerAlive*`, `Compression`, ...) | No effect on where or how safely the connection goes: ignored, one line with `-v` |
+| Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Honoured, see below |
+| `CanonicalizeHostname` other than `no`, `KnownHostsCommand` other than `none`, `BindInterface`, `ForkAfterAuthentication yes` | Stop: they decide which host is meant, which key is right or which way the connection goes |
+| Options for something bssh lacks: `ForwardAgent` `ForwardX11` `ForwardX11Trusted` `RemoteForward` `DynamicForward` `Tunnel` `LocalCommand` with `PermitLocalCommand yes` `CertificateFile` `PKCS11Provider` `SecurityKeyProvider` `CheckHostIP yes` `ObscureKeystrokeTiming` other than `no` | The connection is made without it, with one line on stderr |
+| `GSSAPI*` `Control*` `ServerAlive*` `TCPKeepAlive` `Compression` `IPQoS` `AddKeysToAgent` `UpdateHostKeys` `VisualHostKey` `VerifyHostKeyDNS` `FingerprintHash` `NoHostAuthenticationForLocalhost` `Hostbased*` `EnableSSHKeysign` `KbdInteractiveDevices` `CASignatureAlgorithms` `SyslogFacility` `LogVerbose` `WarnWeakCrypto` `VersionAddendum` `ChannelTimeout` `EnableEscapeCommandline` `ProxyUseFdpass` `StreamLocalBind*` `TunnelDevice` `GatewayPorts` `PermitRemoteOpen` `XAuthLocation` `ForwardX11Timeout` `Tag`, the other `Canonical*` options, and everything OpenSSH itself ignores as deprecated or unsupported | No effect on where or how safely the connection goes: ignored, one line with `-v` |
+| An option OpenSSH knows that is in no row of this table | Stop and name it. A new OpenSSH option is never taken for harmless. |
 | An option OpenSSH does not know | Error with file and line, unless `IgnoreUnknown` covers it |
+
+**Algorithm lists.** bssh uses what is both in the user's list and in its own (protocol.md 13), in the user's
+order, and stops if nothing is left. `+`, `-` and `^` change bssh's own list as they change OpenSSH's. Names that OpenSSH knows
+and bssh lacks are left out, with one line with `-v`. The native protocol obeys the same lists:
+
+| Native | Allowed when the list has |
+| --- | --- |
+| X25519MLKEM768 | `mlkem768x25519-sha256` |
+| X25519 | `curve25519-sha256` or `curve25519-sha256@libssh.org` |
+| ChaCha20-Poly1305, AES-256-GCM | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` |
+| Host and user keys | the same SSH names |
+
+`MACs` has no effect on native, which has no separate MAC.
 
 An option given with `-o` follows the same table. A setting that switches a missing feature **off** is always
 accepted silently.
@@ -148,6 +164,9 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - A table of command lines and config files is resolved by both `ssh -G` and `bssh -G`; host, user, port, key
   files, known_hosts files, jump hosts and forwards must agree. No network is needed.
 - The three calls of section 5 run against a bssh server and an OpenSSH server.
+- Every option in OpenSSH's `readconf.c` is in exactly one row of the table in section 4. The test takes the names from
+  the installed `ssh`'s source list, kept in the repository, and fails for a name without a row.
+- Algorithm lists that leave one algorithm, none, or only unknown ones, for both protocols.
 - Subcommand words as host names, and the program called as `ssh`.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.

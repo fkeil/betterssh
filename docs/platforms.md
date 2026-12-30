@@ -4,7 +4,7 @@
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
 | Windows x64 | `windows-x64` | v1 | v1 | All tests pass in the VM, except the four below |
-| Windows on Arm | `windows-arm64` | **v1, required** | not requested | Compiles to Arm objects, not linked or run yet |
+| Windows on Arm | `windows-arm64` | **v1, required** | not requested | Test programs build; not run on an Arm computer yet |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
 
 ## Windows x64
@@ -29,10 +29,13 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   one Arm laptop on which version 0.0.22 passed the ABI checks and built Blood, but it is not part of their
   automatic tests, and 0.0.26 has no ready-made compiler for Windows on Arm. We build on another machine and
   must do the running tests ourselves.
-- **Checked on 2026-12-30:** Blood 0.0.26 generates code for the feasibility server and relay (88 files) and for
-  a small program with the `tui` library (65 files), and clang 21 turns all of them into ARM64 objects. The C shims were not compiled and nothing was linked: both need the
-  Windows SDK with its ARM64 libraries.
-- **libcrypto** must be built for `aarch64-pc-windows-msvc` as well.
+- **Checked on 2026-12-30:** on the x64 Windows VM, the program that uses every package and the ConPTY relay
+  build and link as native ARM64 programs, C shims and a static OpenSSL 3.5.10 included (`windows/test.ps1 arm`).
+  The `tui` library compiles for Arm as well; nothing that uses it was linked yet.
+- **First run:** copy `smoke.exe`, `relay.exe`, `vcruntime140.dll` (ARM64) and `windows/try.cmd` into one folder on
+  the Arm computer and start `try.cmd`.
+- **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
+  release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on
   x86's strong memory order.
 - **Every test run** also generates code for `windows-arm64`, so that a break shows at once.
