@@ -34,12 +34,6 @@ pub fn no_password(b: [u8]) -> Option<str> {
     if b.any({ c => c is '\n' | '\r' | 0 }) { return .Some("a text of more than one line") }
     .None
 }
-
-/// that have a line with BEGIN, and that of PuTTY.
-pub fn is_private_key(b: [u8]) -> bool {
-    (has(b, "BEGIN ") && has(b, "PRIVATE KEY")) || has(b, "PuTTY-User-Key-File-") || has(b, "b3BlbnNzaC1rZXktdjE") || has(b, "openssh-key-v1")
-}
-priv fn has(b: [u8], text: str) -> bool { std.bytes.find(b, 0, b.len(), text) < b.len() }
 /// Bitwarden's clients take 10000 letters of ciphertext in some fields. A key of 16384 bits has 12700 bytes.
 pub const MOST_SECRET: u64 = 65536
 

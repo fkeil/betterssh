@@ -607,7 +607,8 @@ the key is gone: an SSD, snapshots, a cloud folder or a backup may keep copies. 
 
 **In a KeePass entry** the field URL says for which login it is: `ssh://anna@web1` or `ssh://anna@web1:2222`, or `ssh://web1` with the user name beside it. The password is in its own field.
 A key is an attachment, and its passphrase is the password of the entry, as KeeAgent and KeePassXC have it. More addresses go into the fields `KP2A_URL`, `KP2A_URL_1` and so on.
-The file has to open with a password alone.
+The file has to open with a password alone. If its settings ask for more than 512 MiB of memory or some ten seconds of work for each try of the password, bssh says so and asks
+first, for whoever wrote the file has chosen them. Ctrl+C stops the work.
 
 **The login of a vault** is kept in the system's keychain if there is one and the user wants that, otherwise it is typed each time.
 
@@ -662,6 +663,8 @@ Send the saved password to this server? (yes/no):
 
 It is sent once. If it is wrong, bssh says so, asks for the right one, and offers to save that in its place. With `BatchMode=yes`, or where
 there is no terminal (a service, cron), it is not sent: only keys work there.
+A private key is never saved or sent as a password. If a login in Vaultwarden was made with an old client and its address does not count, bssh says so: open the item in a Bitwarden client
+of today and save it there, or use `bssh vault save password`.
 Once a key works for the login, bssh asks whether to take the password out of the vault. If it stays, it is a way back in, and bssh asks each time before it sends it.
 
 **With a second factor** (section 12) the vault is asked once per login, not again for the code.
