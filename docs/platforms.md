@@ -63,6 +63,11 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
 - **The client, 2026-12-30**, on the same laptop (Windows build 28000): every line of `check.cmd` is ok, built from `77c207d`. That includes the
   locked memory, the clock that counts sleep, the check of key files, the console, and `bssh.exe` itself against a server in the check. No agent
   ran there. **Next:** a login to a real server.
+- **The list of hosts** (`bssh` without arguments, cli.md section 11) has not run on Windows yet, on x64 or on Arm: every test run generates
+  its code for both, and its C compiles for both, nothing more. Open there: the console's keys and mouse through Blood's `terminal` library,
+  starting `bssh` for the chosen host with the console inherited, Ctrl-C at a question of that client (it may end the list too), and the
+  settings of the console after a kill. To build there, the machine needs the Blood packages `tui`, `terminal` and `ui.tokens` in its cache
+  (`package.lock` names them): the release archive has only the repository's own files.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on

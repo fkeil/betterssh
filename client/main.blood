@@ -23,7 +23,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns,
     }
 }
 
-/// `list`: `main` shows the host list (docs/cli.md section 10) and has the exit status.
+/// `list`: `main` shows the host list (docs/cli.md section 11) and has the exit status.
 priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }

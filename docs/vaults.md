@@ -1086,6 +1086,12 @@ aliases    = ["web"]
 # secret_host_keys = ["SHA256:..."]   # server keys that may get the saved password or code (10.1)
 ```
 
+The list of hosts (`bssh` without arguments, [cli.md](cli.md) section 11) reads and writes this file today, without vaults. It knows these
+keys more, all optional: `group = "prod"` and `tags = ["eu", "db"]` to find hosts by, and `jump = "[user@]host[:port]"`, which is `-J` for
+this host. It writes `address`, `port`, `user`, `jump`, `group`, `tags` and `aliases`, and keeps every other line of an entry as it is, comments
+too. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
+`%APPDATA%\bssh`. A file that cannot be understood is not used and never written over: the list names the line.
+
 `secret_host_keys` is written when a password or code seed is saved after a login, with the key that server showed.
 Without it a saved secret would follow the host **name**: whoever cleans up `known_hosts` after a "changed key"
 warning would hand the password to the new key's owner without noticing.

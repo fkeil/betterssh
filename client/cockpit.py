@@ -7,6 +7,9 @@ from rig import *
 sys.path.insert(0, str(root / "client" / "cockpit"))
 import vt
 
+# As rig.py does for ^C: a script's background job ignores this signal too, and so would every list that a test wants to end with it.
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
 UP, DOWN, PAGE_DOWN, PAGE_UP, HOME, END, ESC, TAB = "\x1b[A", "\x1b[B", "\x1b[6~", "\x1b[5~", "\x1b[H", "\x1b[F", "\x1b", "\t"
 # What the list switches on, and so has to switch off: the mouse, the other screen, pasting in brackets and what the library asks for.
 ITS_MODES = {1000, 1002, 1003, 1004, 1006, 1049, 2004, 2027, 2031, 2048}
@@ -16,8 +19,8 @@ pictures = os.environ.get("PICTURES")
 class Window(Terminal):
     """The program at a terminal that keeps a screen."""
 
-    def __init__(self, home, *args, size=(36, 120), env={}, light=False):
-        super().__init__(home, *args, env={"TERM": "xterm-256color", **env}, size=size)
+    def __init__(self, home, *args, size=(36, 120), env={}, light=False, shell=None):
+        super().__init__(home, *args, env={"TERM": "xterm-256color", **env}, size=size, shell=shell)
         self.screen = vt.Screen(*size, light=light)
 
     def more(self, seconds):
@@ -274,7 +277,7 @@ def every_size_gives_a_whole_picture():
         w.resize(rows, cols)
         w.until(lambda: all(t in w.screen.text() for t in there) and not any(t in w.screen.text() for t in away) and (rows < 6 or "Connect" in w.screen.line(rows - 1)), f"the picture at {cols}x{rows}")
         if rows >= 6:
-            w.whole()
+            w.whole().shot("list")
     # The choice and the search outlive a new size.
     w.pick("web", "web1")
     w.resize(20, 60).until(lambda: w.chosen() == "web1" and "Search: web" in w.screen.text() and "deploy@web1.example.lan port 2222" in w.screen.text(), "the same at 60x20")
@@ -375,7 +378,7 @@ def hosts_are_added_changed_and_removed_in_hosts_toml_only():
 def a_session_and_back_to_the_list():
     home = sample()
     before = untouched(home)
-    w = Window(home).in_list().pick("sshd", "sshd").see(f"{me}@127.0.0.1", str(plain), "decided when connecting")
+    w = Window(home).in_list().pick("sshd").see(f"{me}@127.0.0.1", str(plain), "decided when connecting")
     w.key("\r").in_session().prompt()
     # The session is the one of `bssh sshd`: the whole terminal, its size, its keys.
     w.key("stty size; echo $((6 * 7))\r").see("36 120", "42")
@@ -425,7 +428,7 @@ def an_error_stays_readable():
 @case
 def a_test_of_a_host_only_when_asked():
     home = sample()
-    w = Window(home).in_list().pick("sshd", "sshd").see("Not tested.")
+    w = Window(home).in_list().pick("sshd").see("Not tested.")
     w.key("\x14").see("Reachable: yes", "ms").shot("test")
     has(w.screen.text(), f"sshd: 127.0.0.1 port {plain} took the connection in ")
     w.pick("\x15closed", "closed").see("Not tested.").click("^T").see("Reachable: no", "refused")
@@ -456,6 +459,7 @@ def a_session_is_left_running_and_found_again():
     other = Terminal(home, "box", env={"TERM": "xterm-256color"}).expect("$ ")
     w = Window(home).in_list().see("session left", "You left session").key("\x13")
     w.see("Sessions", "on box", "in use now", "free, left", "Enter Go in", "What was on its screen comes back").shot("sessions")
+    w.resize(20, 60).see("Session", "free, left", "^S goes back in", "Enter Go in", "^S Sessions").shot("sessions").resize(36, 120).see("STARTED", "Network")
     row = w.screen.find(f"> {name}")
     equal(row is not None, True, "the free session is the chosen one")
     # One that another client is in: bssh asks before it takes it over, as `bssh attach` does.
@@ -486,19 +490,27 @@ def a_kill_leaves_the_terminal_usable():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGSEGV, signal.SIGABRT):
         w = Window(home).in_list().key("?").see("Any key closes this.")
         os.kill(w.p.pid, sig)
-        w.end(-sig)  # Also: the settings of the terminal are those from before.
+        try:
+            w.end(-sig)  # Also: the settings of the terminal are those from before.
+        except Wrong as e:
+            raise Wrong(f"after {sig.name}: {str(e)[:300]}") from None
         equal((sig.name, w.screen.modes & ITS_MODES, w.screen.other is None, w.screen.keyboard), (sig.name, set(), True, 0), "what is left switched on")
     # Ctrl-C at the keyboard is a key for the list, and quits it.
     w = Window(home).in_list().key("\x03")
     w.end(0)
     equal(w.screen.modes & ITS_MODES, set())
-    # The terminal goes away while a session runs: both programs end.
-    w = Window(home).in_list().pick("sshd", "sshd").key("\r").in_session().prompt()
-    os.killpg(w.p.pid, signal.SIGHUP)
-    w.end()
+    # A hangup for both programs while a session runs, under a shell as a person has one: both end, and the shell has its terminal back
+    # as it was. (Without the shell the list would lead the session of the terminal, and the terminal would go away with it.)
+    w = Window(home, shell='"$1"; echo the shell goes on').in_list().pick("sshd").key("\r").in_session().prompt()
+    its = int(sh("pgrep", "-P", w.p.pid).split()[0])
+    client = int(sh("pgrep", "-P", its).split()[0])
+    os.kill(its, signal.SIGHUP)
+    os.kill(client, signal.SIGHUP)
+    w.see("the shell goes on")
+    w.end(0)
     equal(w.screen.modes & ITS_MODES, set())
     # The client of a session is killed: the list comes back and says so.
-    w = Window(home).in_list().pick("sshd", "sshd").key("\r").in_session().prompt()
+    w = Window(home).in_list().pick("sshd").key("\r").in_session().prompt()
     child = int(sh("pgrep", "-P", w.p.pid).split()[0])
     os.kill(child, signal.SIGKILL)
     w.in_list().see("sshd: bssh was ended by signal 9.")

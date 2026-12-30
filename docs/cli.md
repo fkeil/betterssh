@@ -298,3 +298,64 @@ of the session only when it knows:
 | The session goes on | That, and the command that brings it back, with the options you used | 0 |
 | It has ended | That nothing was left that could go on | 255 |
 | None, the connection was lost | That it should go on but is not certain, and the `bssh sessions` command to look | 255 |
+
+## 11. The list of hosts
+
+`bssh` without arguments, with a terminal on stdin and stdout and a `TERM` that is not `dumb`, shows a list of hosts to choose from. Called as
+`ssh`, without a terminal or with arguments nothing changes: `bssh user@server` is `ssh user@server`, and does not load the code that paints.
+
+**Where the hosts come from.** Three files, each host once:
+
+| File | What counts | Written by the list |
+| --- | --- | --- |
+| bssh's `hosts.toml` ([vaults.md](vaults.md) section 9) | every entry | yes: add, change, remove |
+| `~/.ssh/config` and what it includes | the names of `Host` lines without `*`, `?` or `!` | never |
+| `~/.ssh/known_hosts`, `known_hosts2` | names that are not hashed; `[name]:port`; a name before its address | never |
+
+The system's ssh_config is not searched for names: it seldom has hosts of this user. The host that was chosen last is on top; the times are in
+`recent_hosts`, next to `native_hosts`, in a directory that only the user can write to.
+
+**What it shows.** For the chosen host: user, address, port, the way through jump hosts, the key files that are there, whether an agent is
+asked, whether the server spoke bssh's protocol the last time, and the fingerprints in known_hosts. All of it is worked out by the code that
+`bssh host` runs, with the same files, and nothing connects anywhere. If `bssh host` would stop with an error, the list says that error.
+Vaults are not there yet, and the list says so in one line. From 100 columns there are three panes, from 64 two, below that the list and
+a few lines about the chosen host, down to a few rows. Text and ground are the terminal's own colours; green and red always come with the
+word that says the same, and `NO_COLOR` switches them off.
+
+**Keys.** Typing filters, so the commands are Ctrl keys. Every hint at the bottom can be clicked.
+
+| Key | What it does |
+| --- | --- |
+| letters | filter by name, address, user, group or tag; every word has to fit |
+| Up, Down, PgUp, PgDn, Home, End, the wheel | choose |
+| Enter, double click | connect |
+| Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
+| Ctrl+S | ask the chosen server for the sessions it keeps (section 10), and go into one |
+| Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
+| Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
+| Ctrl+L | read the files again |
+| Ctrl+U, Ctrl+W | empty the search, take its last word away |
+| ? | the keys; it scrolls where the terminal is small |
+| Esc | empty the search, then quit. Ctrl+Q and Ctrl+C quit at once |
+
+To copy text, select it with Shift held, as in every program that uses the mouse. The list never connects by itself: not to test, and not to
+ask for sessions.
+
+**Connecting.** The list leaves the terminal as it found it (the usual screen, no mouse, the cursor, the settings) and starts `bssh` for the
+host as a program of its own: options first, then `--`, then the name. What hosts.toml states goes as `-o HostName=`, `-p`, `-l` and `-J`, so it
+wins over ssh_config, which fills in the rest. The session is the one of `bssh host`, with its questions and its `~` keys. When it ends, the
+list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. If the list is
+killed, the terminal is put back; only `kill -9` cannot be caught.
+
+**Sessions that go on.** With a server that speaks bssh's protocol, the list shows how to leave a session so that it goes on (Enter, `~`, `d`),
+how to come back, and that Ctrl+D ends it. A session that is started from the list says one line before the shell appears:
+`To leave this session running: Enter ~ d`. After `~d` the list says with that host that a session was left, when, and for how long the
+server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as a fact: Ctrl+S asks the server, and
+what the server does not name is forgotten. Ctrl+S runs `bssh sessions` for the host and shows its answer; Enter runs `bssh attach HOST
+SESSION`, which asks before it takes a session over that another client is in.
+
+The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
+reads it.
+
+**Not there yet.** A status line while a session is connected, a side panel, and `Ctrl+]` as the key for both.
+

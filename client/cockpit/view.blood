@@ -62,7 +62,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>, now: u64) {
             v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { mut v =>
                 hint(mut v, "Enter", "Connect", .Connect)
                 if w >= 52 { hint(mut v, "^O", "user@host", .Type) }
-                if w >= 64 { hint(mut v, "^S", "Sessions", .Sessions) }
+                if w >= 60 { hint(mut v, "^S", "Sessions", .Sessions) }
                 if w >= 88 { hint(mut v, "^A", "Add", .Add); hint(mut v, "^E", "Edit", .Edit); hint(mut v, "^R", "Remove", .Remove) }
                 if w >= 100 { hint(mut v, "^T", "Test", .Probe) }
                 hint(mut v, "?", "Help", .Help)
@@ -421,7 +421,7 @@ priv fn sessions(s: State, mut v: tui.View<Msg>, w: u16) {
         }
         v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
             v.text("  SESSION", dim: true, width: .fixed(10))
-            if w >= 60 { v.text("STARTED", dim: true, width: .fixed(16)) }
+            if w >= 72 { v.text("STARTED", dim: true, width: .fixed(16)) }
             v.text("LAST USED", dim: true, width: .Fill)
             if w >= 46 { v.text("SIZE", dim: true, width: .fixed(8)) }
         }
@@ -431,7 +431,7 @@ priv fn sessions(s: State, mut v: tui.View<Msg>, w: u16) {
             v.indexed(i) { mut v =>
                 v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
                     v.text_untrusted("${if chosen { ">" } else { " " }} ${x.name}", bold: chosen, reverse: chosen, width: .fixed(10))
-                    if w >= 60 { v.text_untrusted(x.started, reverse: chosen, width: .fixed(16)) }
+                    if w >= 72 { v.text_untrusted(x.started, reverse: chosen, width: .fixed(16)) }
                     // In words, not by a colour: another client is in it, or it is free.
                     v.text_untrusted(if x.used { "in use now" } else { "free, left ${x.last}" }, reverse: chosen, width: .Fill)
                     if w >= 46 { v.text_untrusted(x.size, reverse: chosen, width: .fixed(8)) }
