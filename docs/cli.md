@@ -193,7 +193,10 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - **In a terminal** nothing is shown for a pause of less than three seconds. After that the top row says for how long the server
   has not answered. What you type is kept and sent later. The row disappears when the connection is back, and the program gets a
   change of size, so that it paints the screen again.
-- **`~.` gives up**, also while there is no connection. Then the server cannot be told, bssh says so, and the session ends there
+- **A paste is never sent with a hole.** bssh keeps up to 4 MiB of what you type while the server does not take it. If that is not
+  enough, it says so, keeps the whole lines it has, and drops everything after them with a bell. Once the server has got what was
+  kept, and nothing was typed for a moment, bssh says that typing counts again. A pipe or a file as stdin just waits, also with `-tt`.
+- **`~.` gives up**, also while there is no connection and however much was typed. Then the server cannot be told, bssh says so, and the session ends there
   after the server's time limit.
 - **In scripts** nothing is shown without `-v`; the command only takes longer.
 - A second connection is tried as soon as the first one looks dead, and the first that works carries on. After suspend, or when

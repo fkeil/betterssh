@@ -72,7 +72,7 @@ fn Way.mend(mut w: Way, mut me: Person, from: u64, trip: Trip) -> bool
 }
 priv fn move_last(mut from: Vec<Hop>, mut to: Vec<Hop>) { to.push_linear(from.pop_linear() catch { std.NotFound { .. } => { return } }) }
 priv fn nobody() -> Person {
-    Person { host: "", terminal: false, escape: .None, escapes: bssh.plan.Escapes.new(.None), typed: new_queue(), reading: false, ended: false, err_fd: -1, tells: false, told: .None }
+    Person { host: "", terminal: false, escape: .None, escapes: bssh.plan.Escapes.new(.None), keys: false, typed: new_queue(), reading: false, ended: false, err_fd: -1, tells: false, told: .None }
 }
 /// Until there are `good` servers in a row that answer.
 priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)

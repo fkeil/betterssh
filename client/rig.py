@@ -318,6 +318,15 @@ class Terminal:
         os.write(self.fd, text.encode())
         return self
 
+    def paste(self, data):
+        """Much at once. What the program says meanwhile is read, or both would wait for each other."""
+        while data:
+            self.more(0)
+            if select.select([], [self.fd], [], 10)[1]:
+                data = data[os.write(self.fd, data[:4096]):]
+            else:
+                raise Wrong(f"nobody reads what is pasted, {len(data)} bytes are left")
+
     def echoes(self):
         return bool(termios.tcgetattr(self.fd)[3] & termios.ECHO)
 

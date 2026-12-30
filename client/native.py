@@ -452,6 +452,76 @@ def giving_up_and_idle_waiting():
     has(err, "nobody can tell whether the command was started")
 
 
+def lines(n):
+    """n numbered lines of 100 bytes, as they are typed."""
+    return b"".join(b"%099d\r" % i for i in range(n))
+
+
+@case
+def a_paste_during_a_pause():
+    """What fits comes whole. Of what does not, the server gets whole lines from the start, and nothing after a hole."""
+
+    def go(size, jump=False):
+        net = Net(plain if jump else good)
+        home = home_for(net.port, good)
+        file = home / "got"
+        way = ("-J", f"127.0.0.1:{net.port}", "-p", good) if jump else ("-p", net.port)
+        t = Terminal(home, *way, "-tt", "127.0.0.1", f"stty raw -echo; echo go; exec cat >{file}").expect("go")
+        net.cut(closed=True)
+        paste = lines(size)
+        t.paste(paste)
+        if size > 41944:
+            t.expect("From here on it is dropped", 20)
+        if size > 100000:  # Nobody opens the network again.
+            t.send("\r~.").expect("cannot be told").end(255, 3)
+            return
+        net.open()
+        if size > 41944:
+            t.expect("goes to 127.0.0.1 again", 40)
+        t.send("last\r")
+        wait_for(lambda: file.exists() and file.read_bytes().endswith(b"last\r"), "the last line", 30)
+        got = file.read_bytes()[:-5]
+        equal((paste.startswith(got), len(got) % 100, len(got) > min(len(paste) - 1, 4_000_000)), (True, 0, True), f"{len(got)} of {len(paste)}")
+        t.send("\r~.").end(255)
+
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        list(pool.map(go, (30000, 60000, 110000, 60000, 110000), (False, False, False, True, True)))
+
+
+@case
+def a_paste_that_goes_on():
+    """The connection is good, but the program does not read for a while, and is there again in the middle of the paste."""
+    home = home_for(good)
+    file = home / "got"
+    t = Terminal(home, "-p", good, "-tt", "127.0.0.1", f"stty raw -echo; echo go; until [ -e {home}/gate ]; do sleep 0.05; done; exec cat >{file}").expect("go")
+    paste = lines(140000)
+    t.paste(paste[:9_000_000])
+    t.expect("From here on it is dropped", 20)
+    (home / "gate").touch()
+    for at in range(9_000_000, len(paste), 100_000):
+        t.paste(paste[at:at + 100_000])
+        time.sleep(0.08)
+    t.expect("goes to 127.0.0.1 again", 20).send("last\r")
+    wait_for(lambda: file.read_bytes().endswith(b"last\r"), "the last line", 20)
+    got = file.read_bytes()[:-5]
+    equal((paste.startswith(got), len(got) % 100), (True, 0), f"{len(got)} of {len(paste)}")
+    t.send("\r~.").end(255)
+
+
+@case
+def a_file_is_no_paste():
+    """With -tt as well: a program that writes to a pipe waits, and nothing is lost."""
+    net = Net(good)
+    data = os.urandom(8_000_000).replace(b"~", b"-")
+    (dir / "no-paste").write_bytes(data)
+    p = begin(home_for(net.port), "-tt", "-p", net.port, "127.0.0.1", f"stty raw -echo; echo go; head -c {len(data)} | sha256sum", input=dir / "no-paste")
+    equal(p.stdout.readline(), b"go\n")
+    net.cut(closed=True)
+    time.sleep(2)
+    net.open()
+    equal(finish(p)[0].split()[0].decode(), digest(data))
+
+
 @case
 def the_end_does_not_take_long():
     """Also while the server is still sending, and with a connection inside another one."""

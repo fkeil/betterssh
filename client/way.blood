@@ -382,7 +382,7 @@ fn Way.wait(mut w: Way, fds: [i32], mut events: Vec<i32>, ms: Option<u64>) needs
     ready.push(if nothing || w.network < 0 { 0 } else { bssh.os.READ })
     let sits = w.mending.on && !w.mending.asking
     all.push(0)
-    ready.push(if sits && w.mending.person.terminal && w.mending.person.reading && w.mending.person.typed.len() < TYPED { bssh.os.READ } else { 0 })
+    ready.push(if sits && w.mending.person.terminal && w.mending.person.reading && w.mending.person.takes() > 0 { bssh.os.READ } else { 0 })
     if sits { end = sooner(end, w.look_after()) }
     let time = now()
     // One more millisecond, or a wait of less than one goes round and round.

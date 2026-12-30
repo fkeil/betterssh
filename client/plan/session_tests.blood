@@ -57,8 +57,9 @@ test "variables: those of this computer by pattern, and the given ones" {
 }
 
 test "the status line fits on the screen and says the way out only where there is one" {
-    assert silence_line("h", 59, .Some('~'), 200) == "bssh: no answer from h for 59 s. A key tries again now, and is kept. (Enter ~. gives up)"
-    assert silence_line("h", 61, .None, 200) == "bssh: no answer from h for 1 min 1 s. A key tries again now, and is kept."
-    assert silence_line("h", 1, .Some('~'), 20) == "bssh: no answer from"
-    assert silence_line("h", 1, .Some('~'), 0) == ""
+    assert silence_line("h", 59, true, .Some('~'), 200) == "bssh: no answer from h for 59 s. A key tries again now, and is kept. (Enter ~. gives up)"
+    assert silence_line("h", 61, true, .None, 200) == "bssh: no answer from h for 1 min 1 s. A key tries again now, and is kept."
+    assert silence_line("h", 61, false, .None, 200) == "bssh: no answer from h for 1 min 1 s. A key tries again now, and is dropped."
+    assert silence_line("h", 1, true, .Some('~'), 20) == "bssh: no answer from"
+    assert silence_line("h", 1, true, .Some('~'), 0) == ""
 }

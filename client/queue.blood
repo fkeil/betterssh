@@ -13,6 +13,13 @@ fn Queue.drop(mut q: Queue, n: u64) {
     if q.at == q.b.len() { q.b.clear(); q.at = 0 } else if q.at >= 65536 && q.at >= q.len() { q.b.consume(q.at); q.at = 0 }
 }
 
+/// Takes back what comes after the last line end, if there is one.
+fn Queue.drop_last_line(mut q: Queue) {
+    let n = q.b.len()
+    while n > q.at && !(q.b.view_range(n - 1, n)[0] is '\r' | '\n') { n -= 1 }
+    if n > q.at { q.b.truncate(n) }
+}
+
 /// Writes what the descriptor takes and returns how much that was, or below zero what [[bssh.os.Os.write]] said.
 fn Queue.write_to(mut q: Queue, fd: i32) -> i64 needs { bssh.os.Os } {
     let done: i64 = 0
