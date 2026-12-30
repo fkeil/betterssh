@@ -104,8 +104,8 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `Mfa` | `off` | A second factor at the login: `off`, `available` (for whoever has set one up), `required`. With `user=NAME` and `group=NAME` behind it only for those; may be repeated (auth.md A7, and section 3.1). |
 | `MfaAfter` | `any` | `password`: only after a password, not after a key. `user=` and `group=` as above. |
 | `MfaSkVerified` | `yes` | Whether a FIDO key that has asked for a PIN or a finger is enough alone. |
-| `MfaMaxAge` | `0` | After this time a session of bssh's own protocol does not come back to its client without a new login with a second factor; its terminals stay. `0`: never. |
-| `MfaStore` | `/var/lib/bssh/mfa` | A directory of root's with mode 0700. The server does not make it. |
+| `MfaMaxAge` | `0` | After this time a session of bssh's own protocol does not come back to its client without a new login with a second factor; its terminals stay. Accounts that need none are not concerned. `0`: never. |
+| `MfaStore` | `/var/lib/bssh/mfa` | A directory of root's with mode 0700, below directories that nobody else can write to. The server does not make it. |
 | `NativeProtocol` | `yes` | Whether the server announces and speaks bssh's own protocol. SSH-2 is always there. |
 | `ResumeTimeout` | `1d` | How long a session of bssh's own protocol waits for its client after the connection is lost. Its programs run on meanwhile. At most a week; `0`: it ends with its connection. |
 | `TerminalHistory` | 262144 | How many bytes of its newest output each terminal of such a session keeps, for a client that comes back later. At most 4194304; `0`: none. |
@@ -122,7 +122,8 @@ Codes of an authenticator app or a password manager, and ten recovery codes (aut
 otherwise. For one account, on a server that runs:
 
 1. `install -d -m 700 /var/lib/bssh /var/lib/bssh/mfa`, once (`install.sh` has done it), and `Mfa available` in the settings, then
-   restart the service. Sessions with a connection go on.
+   restart the service. Sessions with a connection go on. `user=` and `group=` take the name that `id` shows; the log says at the start if
+   one of them counts for nobody.
 2. `bssh-server mfa ticket anna` shows an enrolment code, good for 24 hours. Without one nobody can set up a second factor, or a thief with
    the password could.
 3. With `ssh`, anna logs in with keyboard-interactive or a key, is asked for the code, and reads the rest there. `bssh` sets it up over the connection.

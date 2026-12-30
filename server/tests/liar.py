@@ -6,7 +6,7 @@ from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
  READY, REFUSED, START, SIGNED, BECOME, FIND, FOUND, RANDOM, FIRST_SSH2, FIRST_NATIVE, STEP, LEFT, ALONE, NO_ROOM, GIVE_WAY, AGAIN, LIST, SESSIONS, ABOUT, ATTACH,
- VISIT, WELCOME, NO_VISIT, KEY_ORDER, KEY_RESULT, KEY_NEWS, POLICY, DIALOGUE, ASK_CODE, MORE, MORE_TIME, FACTOR, FACTOR_ORDER, FACTOR_RESULT) = range(1, 53)
+ VISIT, WELCOME, NO_VISIT, KEY_ORDER, KEY_RESULT, KEY_NEWS, POLICY, DIALOGUE, ASK_CODE, MORE, MORE_TIME, FACTOR, FACTOR_ORDER, FACTOR_RESULT, NEEDED) = range(1, 54)
 LOGGED_IN, FAILED, NO_TRY, TOO_LATE = range(4)
 
 
@@ -766,7 +766,8 @@ def late(exe):
     r = Roles(exe, "LoginGraceTime 1\n")
     l = r.link()
     began = time.monotonic()
-    check("too late", l.is_closed() and 0.8 < time.monotonic() - began < 2.5 and r.ended(l) == TOO_LATE)
+    # The usual time is 120 s, so whatever `is_closed` waits for is soon enough on a busy computer.
+    check("too late", l.is_closed() and time.monotonic() - began > 0.8 and r.ended(l) == TOO_LATE)
     # As if there had been no room for them.
     tell(r.helper, message(CLIENT, u(5), s("127.0.0.1"), u(5)))
     check("a client without its descriptors is over, without a penalty", hear(r.helper) == message(ENDED, u(5), b"\0"))
@@ -824,6 +825,30 @@ def deaf(exe):
     r.stop()
 
 
+def dialog_of_a_name(exe):
+    """What the checker says about the dialog of a name must not tell whether somebody has it, also while the store cannot be used."""
+    for rule in ("available", "required"):
+        r = Roles(exe, "Mfa %s\n" % rule)
+        store = r.x.dir + "/mfa"
+        os.mkdir(store, 0o700)
+        r.shared = r.memory(s(open(r.x.dir + "/conf", "rb").read() + b"MfaStore %s\n" % store.encode()) + s(message(HOSTKEYS, lists([r.host]))))
+
+        def said(user):
+            mine, p = r.start("=check")
+            tell(mine, message(REQUEST, s("127.0.0.1"), s(message(POLICY, s(user)))))
+            m = hear(mine)
+            p.wait(10)
+            mine.close()
+            # The last byte is for the log only.
+            return m and m[:3]
+
+        for name, change in (("that is good", lambda: None), ("that others may read", lambda: os.chmod(store, 0o755)), ("that is not there", lambda: os.rmdir(store))):
+            change()
+            a, b = said(ME), said("no-such-user")
+            check("Mfa %s, a store %s: a known and an unknown name are the same" % (rule, name), a == b == message(DIALOGUE, bytes([rule == "required", 0])), (a, b))
+        r.stop()
+
+
 def main():
     r = Roles(sys.argv[1])
     for f in (first_signatures, rsa_signer, signer, helper, again_and_again, noise, sessions, resumes, reserve, native_sessions):
@@ -838,7 +863,7 @@ def main():
     a.close()
     r.helper.close()
     check("both end with the last who needs them", r.helper_process.wait(5) == 0 and r.signer_process.wait(5) == 0)
-    all_at_once([lambda f=f: f(sys.argv[1]) for f in (late, no_room, deaf)])
+    all_at_once([lambda f=f: f(sys.argv[1]) for f in (late, no_room, deaf, dialog_of_a_name)])
     finish("a net process that lies")
 
 

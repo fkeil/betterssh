@@ -25,6 +25,10 @@ struct Pass { key: Vec<u8>, alg: str, line: [u8; 32], restricted: bool, stamp: V
     factor: server.rules.Factor = .None
     at: u64 = 0
     fresh: u64 = 0
+    /// What this login has asked about second factors, and how often it has begun to set one up. That goes with it, over resumes and to
+    /// the session that it attaches to.
+    asked: u32 = 0
+    starts: u32 = 0
 }
 
 /// Somebody who wants to attach to a session.
@@ -128,7 +132,7 @@ priv const SILENT: str = "it does not answer"
 /// No, for the login behind `k`. The client hears only the number.
 priv fn Helper.keep_out(mut h: Helper, k: u64, handle: [u8], reason: u8, why: str) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     h.lives[k].asks = false
-    h.lives[k].refused += 1
+    h.lives[k].refused = h.lives[k].refused.saturating_add(1)
     let v = h.lives[k]
     if v.refused <= REFUSALS { log("refused session ${short(handle)} to ${v.held.user} from ${v.pass.address} port ${v.pass.port}: $why${if v.refused == REFUSALS { ". No more lines about this login" } else { "" }}") }
     tell(h.lives[k].steady, .Welcome { reason })

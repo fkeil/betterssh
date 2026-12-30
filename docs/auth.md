@@ -606,7 +606,9 @@ MfaAfter password group=deploy
 ```
 
 Each line has one value and any number of `user=` and `group=`; without any it is for everybody. If the groups of an account cannot
-be found out, nobody gets in with it. A name that does not exist is written to the log at the start.
+be found out, nobody gets in with it. The log says at the start which names do not exist, and which ones an account or a group has only besides
+its own: a directory service may take several names for one account (`ANNA`, `anna@example.org`), a login is compared with the one that the system
+returns, and a line with another one counts for nobody.
 
 ### A7.1 After which first factor
 
@@ -714,7 +716,12 @@ target does not matter for HMAC.
   per lock period, and each lock is logged.
 - Recovery codes and enrolment tickets at the code prompt fall under the same counter. What is sent with the messages of A10 does
   not, because a mistyped first code of a new app must not lock the owner out: there the limits are 5 seeds per login and 5 wrong
-  first codes per seed, and a ticket has 80 bits.
+  first codes per seed.
+- **Only the code prompt of a login takes a code.** `MfaEnrolStart` takes the ticket and nothing else: whatever is in its field is
+  compared with the ticket alone, never with a code of the app or a recovery code, and every other text gets the same answer
+  (status 2 of A10), also when there is no ticket. Otherwise a login that has shown no second factor could try codes there, where
+  nothing is used up or counted. Wrong tickets are not counted: nobody guesses 80 bits, and a count would only be a way to lock the
+  owner out. The first code of a new app is compared with the new seed alone, which its sender knows.
 - A wrong code is on the disk before the answer goes out. An empty answer counts for nothing.
 - **While the second factor is locked,** the dialog looks exactly as it does otherwise: the code
   prompt is shown, and every code counts as wrong. After a **password** the answer is `AuthFailure`
@@ -744,10 +751,12 @@ target does not matter for HMAC.
 | Enrolment ticket | same file | Salted SHA-256, when it was made, expiry time |
 
 The file is text, one item per line, with a last line that says it is whole. It is replaced as a whole (new file, `fsync`, rename),
-under a lock on the directory. The directory belongs to root and nobody else may read it (0700). `MfaStore` can name another one.
+under a lock on the directory. The directory belongs to root and nobody else may read it (0700). `MfaStore` can name another one. Every directory
+above it must belong to root and be writable for nobody else, as for `authorized_keys`, or somebody could put another store in its place. One with the
+sticky bit, as `/tmp`, will do, because there everybody can only move what is their own.
 
 **If the store cannot be used, everybody is refused who may need a second factor** (every account for which `Mfa` is not `off`): the
-directory is missing, a link, somebody else's or open to others, the file is damaged, or the disk is full, so that a used code could not be
+directory is missing, a link, somebody else's or open to others, or a directory above it is; the file is damaged, or the disk is full, so that a used code could not be
 written down. The server never creates the directory itself: if it did, a disk that is not mounted would look like a server on
 which nobody has enrolled. `bssh-server mfa` says how to make it (`install -d -m 700 /var/lib/bssh/mfa`), and the server says so in the log at its start.
 Root at the console always gets out of this: with `mfa reset`, which also takes a damaged file, or with `Mfa off user=NAME`.
@@ -791,7 +800,8 @@ at the end.
 Whether a code prompt appears is decided from the **account name as sent** alone (the `Mfa` and
 `MfaAfter` settings that apply to that name, whether it is enrolled, and under `available` whether a
 ticket is pending; unknown names get the server default). It never depends on the password. What remains visible: that a name is in a group with a
-second factor, or has enrolled. Where every account has the same setting, nothing is visible.
+second factor, or has enrolled. Where every account has the same setting, nothing is visible. If the store or the groups of an account cannot be
+read, its dialog is that of an unknown name: the login fails in any case (A8.4), and a prompt would only tell that the account exists.
 
 A code is evaluated only if the password was right (A8.2). If the password was wrong the answer is the
 general failure after the general delay, and no second-factor state was touched.
@@ -860,7 +870,7 @@ empty answer logs in without enrolling. The method `password` goes on without a 
 | Type | Name | Sender | Body |
 | --- | --- | --- | --- |
 | `0x0C` | MfaStatus | client | empty |
-| `0x0D` | MfaStatusReply | server | `policy u8` (0 off, 1 available, 2 required), `enrolled u8` (bit 0: TOTP), `recovery_left u8`, `fresh u8` (1: this connection has shown a code at most 10 minutes ago) |
+| `0x0D` | MfaStatusReply | server | `policy u8` (0 off, 1 available, 2 required, 3 cannot be said now, as status 5; the other fields are 0 then), `enrolled u8` (bit 0: TOTP), `recovery_left u8`, `fresh u8` (1: this connection has shown a code at most 10 minutes ago) |
 | `0x0E` | MfaEnrolStart | client | `ticket opaque8` (empty when the connection is fresh) |
 | `0x0F` | MfaEnrolChallenge | server | `status u8`, `seed 20 bytes`, `digits u8` (6), `period u8` (30), `label opaque8`, `issuer opaque8` |
 | `0x10` | MfaEnrolConfirm | client | `code opaque8` |
@@ -886,7 +896,8 @@ Rules:
 - `MfaRemove` and `MfaNewRecovery` need a fresh second factor. `MfaRemove` is refused with status 4
   under `required`.
 - At most 5 `MfaEnrolStart` per login (then status 5), 5 wrong codes per seed (then the seed is gone, status 2) and 50 of these messages
-  altogether. They do not count against A8.2.
+  altogether (then status 5, and policy 3 for `MfaStatus`). They do not count against A8.2. What a login has used up goes with it: a resume does
+  not begin again, and a session that a login attaches to has the numbers of that login from then on.
 - One at a time: until the reply is there the client sends no other message of this table and no `SessionAttach`, which would
   be a PROTOCOL_ERROR. Everything else goes on. The reply can take 10 s; a first `CH_OPEN` waits for it.
 - A resume in between: the reply is lost, and the pending seed with it. `MfaStatus` says whether the last change was made.
@@ -913,7 +924,7 @@ Afterwards, in SELECT, OPEN or enrol only:
 
 | Step | The client sends | The server answers | Then |
 | --- | --- | --- | --- |
-| Look | `MfaStatus` | `MfaStatusReply` | Policy 0: offer nothing. Not enrolled: a ticket is needed. Enrolled and `fresh` 0: changes need a new login with a code first |
+| Look | `MfaStatus` | `MfaStatusReply` | Policy 0: offer nothing. Policy 3: say that it is not known now, and to try later on another connection. Not enrolled: a ticket is needed. Enrolled and `fresh` 0: changes need a new login with a code first |
 | Begin | `MfaEnrolStart` with the ticket, or empty if the login showed one or is fresh | 0, seed, label, issuer | Stores the seed (vault or `otpauth://totp/ISSUER:LABEL?secret=...&issuer=ISSUER`), computes or asks for a code |
 | | | 1 | Enrolled, no ticket, and this connection has shown no code lately. Log in again: the server asks for a code then. If it does not ask, because this first factor needs none (`MfaAfter password`, a FIDO key with a PIN), log in with a password, or ask for a ticket |
 | | | 2 | No ticket, a wrong one, one that has expired or that somebody has used |
@@ -931,7 +942,8 @@ Afterwards, in SELECT, OPEN or enrol only:
 - Registering a key (A6) after a login with a second factor works for 10 minutes; then `KeyRegisterReply` 9, and a new login helps. The same after
   an attach: what counts is the login that attached. `KeyRemove` is not limited, because it only takes back what nobody has used.
 - A resume never asks for a code, and ends `fresh`. If the server declines it because of `MfaMaxAge`, the client sees
-  what it sees when a session is gone, logs in with a code, finds the session in the list and attaches to it.
+  what it sees when a session is gone, logs in with a code, finds the session in the list and attaches to it. That also happens to a login
+  that has shown no code because the account had no second factor then.
 - `SessionAttachFail` 1 also comes if the waiting login has shown no code and one is needed by now, or if it is older than `MfaMaxAge`. A new login helps.
 
 ## A11. FIDO security keys
@@ -1039,16 +1051,19 @@ native programs for a relying party the program can legitimately claim.
 | New login | yes, by policy | |
 | Attach (protocol.md §8.8) | yes | An attach is a new full login by construction. |
 | Local attach with `bssh attach` (protocol.md §8.8.8) | no new code; the login it runs in must have passed it | The command acts for a login that this server authenticated. That login passed the second factor where the policy asks for one, and is not older than `MfaMaxAge` if set. A login the server did not make (another SSH server, cron) is refused. |
-| Resume after a lost connection | **no** | It continues the same authenticated session. It needs the resume secret, which exists only in the memory of the client process that passed the second factor, is never sent, and changes on every connection (protocol.md §8.1). Whoever can steal it can already use the live session. Asking for a code on every network drop would make the main use case unusable and add nothing against that attacker. |
+| Resume after a lost connection | **no**, but see `MfaMaxAge` below | It continues the same authenticated session. It needs the resume secret, which exists only in the memory of the client process that passed the second factor, is never sent, and changes on every connection (protocol.md §8.1). Whoever can steal it can already use the live session. Asking for a code on every network drop would make the main use case unusable and add nothing against that attacker. |
 | Key registration, after a login that passed a second factor | a **fresh** one | "Fresh" means: this connection itself did a full login that passed a second factor (TOTP, recovery code, or a verified FIDO key), or has set one up, at most 10 minutes ago. A resumed connection is never fresh. A login that needed none (exempt, or `available` and not enrolled at that time) is not limited. |
 | Replacing or removing a factor, new recovery codes | a fresh **code** | The same, but a FIDO key is not enough: whoever has such a login could have made that key in software. |
 | Enrolling the first one | a ticket | A7.3 |
 | An attach with a login that waits since before the account had a second factor | yes: refused, log in again | The server asks again whether the login would still be let in (protocol.md §8.8.4). |
 
 **Maximum age.** A session that is resumed again and again never passes a second factor again. With
-`MfaMaxAge` set (off by default), a session whose last full login passed a second factor and is older loses its resume
-credentials at the next resume attempt and becomes attach-only: the user logs in fully and attaches,
-terminals survive (protocol.md §8.8.4). A connection that never dropped is not interrupted. Whether
+`MfaMaxAge` set (off by default), a session whose last full login is older loses its resume
+credentials at the next resume attempt and becomes attach-only, if that login passed a second factor, or if it passed none and one would be
+needed by now: the account has set one up since, or the settings have changed. The user logs in fully and attaches,
+terminals survive (protocol.md §8.8.4). A login that needs none now either is not limited, however old it is. If the server cannot say whether
+one is needed (A8.4), it is. Setting up an app counts like a login with it, because its code was shown just then: the time begins again. A connection
+that never dropped is not interrupted. Whether
 the default should be a value such as 7 days is open (protocol.md Q23).
 
 ## A14. Attack table

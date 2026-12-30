@@ -44,6 +44,8 @@ def copy(path, root):
 
 
 def pack(root, exe):
+    # As on a real system, whoever runs this: nobody else can write to the directories of root.
+    os.umask(0o022)
     for d in ("bin", "proc", "sys", "dev", "tmp", "root", "home", "test", "etc/pam.d", "etc/bssh", "var/log", "run", "srv", "usr/sbin"):
         os.makedirs(root + "/" + d)
     copy("/usr/bin/busybox", root)
