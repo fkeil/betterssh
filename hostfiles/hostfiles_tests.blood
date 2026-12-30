@@ -311,3 +311,36 @@ test "mutated files never trap and never widen a grant" (seed: u64) {
         }
     }
 }
+
+test "known_hosts tells where a line stands and who has an authority" {
+    provide { crypto.Sys } {
+        let k = KnownHosts.new()
+        let bad = k.add("# first\n@cert-authority *.corp.org,!open.corp.org $OTHER_KEY\n@cert-authority\nexample.org $OTHER_KEY\n[a.org]:2222 $HOST_KEY\n")?
+        assert bad == [3]
+        let _ = k.add("|1|MrOO/zDd3/wTcqOGlHKCHDvKqRY=|bk2gv5pz5B2TpGeb9bEG7wwAUhw= $HOST_KEY\n@revoked b.org $HOST_KEY\n")?
+        let key = key_of(HOST_KEY)?
+        assert k.has_authority("a.corp.org", 22)? && k.has_authority("a.corp.org", 2222)? && !k.has_authority("open.corp.org", 22)? && !k.has_authority("corp.org", 22)?
+        assert k.contradiction("example.org", 22, key)? == .Some(Spot { file: 0, line: 4 })
+        assert k.contradiction("a.org", 2222, key)? is .None
+        let names = k.names_of(key)
+        assert names.len() == 2
+        assert names[0].0 == Spot { file: 0, line: 5 } && names[0].1 == .Some("[a.org]:2222")
+        assert names[1].0 == Spot { file: 1, line: 1 } && names[1].1 is .None
+    }
+}
+
+test "a line that is written says what was meant" {
+    provide { crypto.Sys } {
+        let key = key_of(HOST_KEY)?
+        for hashed in [false, true] {
+            for port in [22u16, 2222] {
+                let .Some(line) = known_line("Example.org", port, key, hashed)? else { assert false; return }
+                assert line.contains("example.org") != hashed
+                let k = KnownHosts.new()
+                assert k.add(line)?.len() == 0
+                assert k.check("example.org", port, key)? == .Known && k.check("example.net", port, key)? == .Unknown
+            }
+        }
+        for name in ["*", "a*", "!a", "a,b", "a b", "|1|", "#a", "@revoked", "a\n"] { assert known_line(name, 22, key, false)? is .None }
+    }
+}
