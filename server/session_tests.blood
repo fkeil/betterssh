@@ -311,8 +311,7 @@ priv fn lose_no_child(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w:
 priv fn reset(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     let (ch, target) = forwarded(mut x, mut s, mut c, mut w)?
     let _ = c.send_data(ch, false, "never read")?
-    assert w.push(mut c) && turn(mut x, mut s, 100)?
-    let _ = server.os.Os.wait_for(target, 1, 1000)
+    while server.os.Os.wait_for(target, 1, 0) == 0 { let _ = round(mut x, mut s, mut c, mut w)? }
     server.os.Os.close(target)
     let until = server.os.Os.ms() + 3000
     let eof = false
