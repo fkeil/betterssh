@@ -56,6 +56,8 @@ pub extern service Os {
     /// Whoever reads this output sees its end. The number stays taken.
     fn end_output(fd: i32) = "bssh_os_end_output"
     fn close(fd: i32) = "bssh_os_close"
+    /// Closes a socket so that the other end sees an error instead of the end.
+    fn cut(fd: i32) = "bssh_os_cut"
     /// Waits until a descriptor is ready, a signal came, or the time is over; `ms` below 0 waits for ever. `events` is replaced by
     /// what is ready. A descriptor whose events are 0 is left out.
     fn poll(fds: [i32], mut events: [i32], ms: i32) = "bssh_os_poll"

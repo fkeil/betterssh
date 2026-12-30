@@ -90,7 +90,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
             if x.out.len() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
-        w.wait(fds, mut events, if more { .Some(0) } else { .None })?
+        w.wait(fds, mut events, if more { .Some(0) } else { f.patience() })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
         if x.terminal && x.running && bssh.os.Os.resized() != 0 { if window() is .Some(size) { w.hops[i].engine.resize(x.ch, size)? } }
         if events[0] != 0 { if !x.read_in(mut w)? { return } }
@@ -104,7 +104,7 @@ priv fn window() -> Option<ssh2.Size> needs { bssh.os.Os } {
 }
 
 fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Settings, e: Event)
-    needs { bssh.os.Os, crypto.Sys, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let mine = x.program is .Some(_) && !x.closed
     let i = w.last()

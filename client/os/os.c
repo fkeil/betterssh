@@ -33,6 +33,7 @@ int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) { (void)fd; (void)
 void bssh_os_shut(int32_t fd) { (void)fd; }
 void bssh_os_end_output(int32_t fd) { (void)fd; }
 void bssh_os_close(int32_t fd) { (void)fd; }
+void bssh_os_cut(int32_t fd) { (void)fd; }
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) { (void)fds; (void)n; (void)events; (void)ne; (void)ms; }
 void bssh_os_keep_alive(int32_t fd) { (void)fd; }
 #else
@@ -353,6 +354,12 @@ void bssh_os_end_output(int32_t fd) {
     if (none >= 0) { dup2(none, fd); close(none); }
 }
 void bssh_os_close(int32_t fd) { if (fd >= 0) close(fd); }
+void bssh_os_cut(int32_t fd) {
+    struct linger none = {.l_onoff = 1, .l_linger = 0};
+    if (fd < 0) return;
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
+    close(fd);
+}
 
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) {
     struct pollfd p[256];

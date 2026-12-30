@@ -2,11 +2,15 @@
 namespace bssh
 
 struct Listener { fd: i32, to: bssh.plan.Forward }
-/// One connection. Its descriptor is -1 once it is closed here, and it waits for the server's last word.
+/// One connection. Its descriptor is -1 once it is closed here; it is over when the channel is gone as well.
 struct Pipe {
     fd: i32
     ch: u32
     open: bool
+    /// The server closed the channel, so the number may be another one's by now. What is in the queue still goes to `fd`.
+    gone: bool
+    /// When something was last written after that.
+    since: u64
     /// On their way to `fd`.
     out: Queue
     /// The server sends no more, and `fd` has been told.
@@ -18,6 +22,8 @@ struct Pipe {
 /// So many at a time; the rest waits in the system's queue. The engine has 64 channels.
 priv const MAX_PIPES: u64 = 60
 priv const PORTION: u64 = 65536
+/// Milliseconds for a program that reads nothing at all to take the rest of what came for it.
+priv const PATIENCE: u64 = 60000
 
 /// Listens for one `-L`. False if that is not possible at any of its addresses.
 priv fn listen(f: bssh.plan.Forward, family: bssh.plan.Family, mut out: Vec<Listener>) -> bool needs { std.sys.Net, std.sys.Dns, Say } {
@@ -66,37 +72,50 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { crypto.Sys, std.sys.Ne
             let to = f.listeners[l].to.clone()
             debug("a connection to port ${to.from_port} goes to ${to.host} port ${to.port}")
             let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port)?
-            f.pipes.push(Pipe { fd: raw, ch, open: false, out: new_queue(), their_end: false, our_end: false, told: false })
+            f.pipes.push(Pipe { fd: raw, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
         }
         .Err(_) => {}
     }
 }
-fn Forwards.find(f: Forwards, ch: u32) -> Option<u64> { f.pipes.find_index({ p => p.ch == ch }) }
-fn Forwards.drop(mut f: Forwards, i: u64) needs { bssh.os.Os } {
-    let ch = f.pipes[i].ch
-    bssh.os.Os.close(f.pipes[i].fd)
-    f.pipes.retain { p => p.ch != ch }
-}
+fn Forwards.find(f: Forwards, ch: u32) -> Option<u64> { f.pipes.find_index({ p => p.ch == ch && !p.gone }) }
+/// Forgets the connections that are over.
+fn Forwards.sweep(mut f: Forwards) { f.pipes.retain { p => p.fd >= 0 || !p.gone } }
 
 /// An event of a channel that is not the session's.
-fn Forwards.handle(mut f: Forwards, mut w: Way, e: Event) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+fn Forwards.handle(mut f: Forwards, mut w: Way, e: Event) needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
     match e {
         .Opened(ch) => { if f.find(ch) is .Some(i) { f.pipes[i].open = true } }
-        .Refused { ch, why } => { if f.find(ch) is .Some(i) { info("a forwarded connection was refused: $why"); f.drop(i) } }
+        .Refused { ch, why } => { if f.find(ch) is .Some(i) { info("a forwarded connection was refused: $why"); f.end(mut w, i)? } }
         .Data { ch, .. } => { if f.find(ch) is .Some(i) { f.pipes[i].out.push(w.hops[w.last()].engine.data()); f.serve(mut w, i)? } }
         .Eof(ch) => { if f.find(ch) is .Some(i) { f.pipes[i].their_end = true; f.serve(mut w, i)? } }
-        // What is still in the queue gets one more chance; whoever does not read it by then does not want it.
-        .Closed(ch) => { if f.find(ch) is .Some(i) { let _ = f.pipes[i].out.write_to(f.pipes[i].fd); f.drop(i) } }
+        .Closed(ch) => { if f.find(ch) is .Some(i) { f.end(mut w, i)? } }
         _ => {}
     }
 }
+/// The channel is gone. The connection lasts until everything is written.
+fn Forwards.end(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
+    f.pipes[i].gone = true
+    f.pipes[i].since = now()
+    f.pipes[i].open = true
+    f.pipes[i].their_end = true
+    f.pipes[i].our_end = true
+    f.serve(mut w, i)?
+    f.sweep()
+}
+/// How long until somebody's patience is over, if anybody waits.
+fn Forwards.patience(f: Forwards) -> Option<u64> needs { std.sys.Clock } {
+    let least: Option<u64> = .None
+    let time = now()
+    for p in f.pipes { if p.gone { let end = p.since + PATIENCE; let left = end - std.num.min(end, time); least = .Some(std.num.min(least ?? left, left)) } }
+    least
+}
 /// Moves what came from the server on.
-fn Forwards.serve(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Forwards.serve(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
     let ch = f.pipes[i].ch
     if f.pipes[i].fd < 0 || !f.pipes[i].open { return }
     let fd = f.pipes[i].fd
     let .Some(n) = f.pipes[i].out.write_to(fd) else { f.give_up(mut w, i)?; return }
-    w.hops[w.last()].engine.consumed(ch, n)?
+    if f.pipes[i].gone { if n > 0 { f.pipes[i].since = now() } } else { w.hops[w.last()].engine.consumed(ch, n)? }
     if f.pipes[i].their_end && f.pipes[i].out.len() == 0 && !f.pipes[i].told { f.pipes[i].told = true; bssh.os.Os.shut(fd) }
     if f.pipes[i].told && f.pipes[i].our_end { f.give_up(mut w, i)? }
 }
@@ -104,10 +123,10 @@ fn Forwards.serve(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypt
 fn Forwards.give_up(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     bssh.os.Os.close(f.pipes[i].fd)
     f.pipes[i].fd = -1
-    w.hops[w.last()].engine.close_channel(f.pipes[i].ch)?
+    if !f.pipes[i].gone { w.hops[w.last()].engine.close_channel(f.pipes[i].ch)? }
 }
 /// Takes what the program at this end wrote.
-fn Forwards.read(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Forwards.read(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Clock } fails { bssh.plan.Wrong } {
     let ch = f.pipes[i].ch
     let e = w.last()
     let most = std.num.min(w.hops[e].engine.room(ch), PORTION)
@@ -131,12 +150,21 @@ fn Forwards.watch(f: Forwards, w: Way, mut fds: Vec<i32>, mut events: Vec<i32>) 
     }
 }
 /// `events` as [[Forwards.watch]] made them, from `at` on.
-fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Net, Say } fails { bssh.plan.Wrong } {
+fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Clock, std.sys.Net, Say } fails { bssh.plan.Wrong } {
     let first = at + f.listeners.len()
     for i in 0..f.pipes.len() {
         let ready = events[first + i]
         if ready & bssh.os.WRITE != 0 { f.serve(mut w, i)? }
         if ready & bssh.os.READ != 0 && f.pipes[i].fd >= 0 { f.read(mut w, i)? }
     }
+    let time = now()
+    for i in 0..f.pipes.len() {
+        if !f.pipes[i].gone || f.pipes[i].fd < 0 || time < f.pipes[i].since + PATIENCE { continue }
+        info("a forwarded connection was cut off: nobody reads the last ${f.pipes[i].out.len()} bytes")
+        // Not a clean end, or whoever reads on would take a part for the whole.
+        bssh.os.Os.cut(f.pipes[i].fd)
+        f.pipes[i].fd = -1
+    }
+    f.sweep()
     for l in 0..f.listeners.len() { if events[at + l] != 0 { take(mut f, mut w, l)? } }
 }

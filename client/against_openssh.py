@@ -753,6 +753,27 @@ def forwards():
     has(p.stderr.read().decode(), "refused")
 
 
+@case
+def forward_to_a_slow_reader():
+    # The service sends all it has and closes. Whoever reads slowly still gets everything, even after the session's end.
+    home, size = known_home(), 12_000_000
+    # It answers whoever asked and has nothing more to say.
+    service, _ = raw_server(lambda c, n: [c.recv(1) and c.recv(1) == b"" and c.sendall(b"z" * size), c.close()])
+    port = free_port()
+    p = subprocess.Popen([bssh, "-L", f"{port}:127.0.0.1:{service}", "-p", str(plain), "127.0.0.1", "sleep 1"], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, env=home_env(home), start_new_session=True)
+    wait_for(lambda: listens(port), "the forward")
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        s.connect(("127.0.0.1", port))
+        s.sendall(b"x")
+        s.shutdown(socket.SHUT_WR)
+        got = 0
+        while part := s.recv(65536):
+            got += len(part)
+            time.sleep(0.01)
+    equal((got, p.wait(5), p.stderr.read()), (size, 0, b""))
+
+
 def copy_back(c):
     while data := c.recv(65536):
         c.sendall(data)
