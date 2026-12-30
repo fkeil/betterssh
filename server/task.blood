@@ -81,8 +81,23 @@ pub fn Task.new(ch: u32) -> Task { Task { ch, input: std.bytes.Bytes.new() } }
 
 /// Keeps the newest `size` bytes of the terminal's output from now on.
 fn Task.keep(mut t: Task, size: u64) { t.keeps = true; t.ring = Ring { b: Vec.filled<u8>(size, 0) } }
-/// Nobody will ask for what is in the ring any more.
-fn Task.forget(mut t: Task) needs { crypto.Sys } { crypto.cleanse(mut t.ring.b); t.ring = Ring {} }
+/// Nobody will ask any more for what is in the ring, or take what was typed.
+fn Task.forget(mut t: Task) needs { crypto.Sys } {
+    crypto.cleanse(mut t.ring.b)
+    t.ring = Ring {}
+    t.input.zeroize()
+}
+/// From the client. When the buffer has to grow, nothing of it stays where it was.
+fn Task.push_input(mut t: Task, bytes: [u8]) {
+    let need = t.input.len() + bytes.len()
+    if need > t.input.cap() {
+        let larger = std.bytes.Bytes.with_capacity(std.num.max(need, 2 * t.input.cap()))
+        larger.push_bytes(t.input.view_of())
+        t.input.zeroize()
+        t.input = move larger
+    }
+    t.input.push_bytes(bytes)
+}
 pub fn Task.stop(t: Task) needs { server.os.Os } {
     if t.pid > 0 && t.ended is .None { server.os.Os.kill_group(t.pid, HUP) }
     server.os.close_all(t.fds)

@@ -13,6 +13,7 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
     }
     let was_full = c.output().len() > 0
     for i in 0u64..x.tasks.len() { serve(mut x.tasks[i], mut c, mut x.scratch, now)? }
+    for i in 0u64..x.tasks.len() { if x.tasks[i].over { x.tasks[i].forget() } }
     x.tasks.retain { t => !t.over }
     if !x.wire.push(mut c) { return false }
 
@@ -43,7 +44,7 @@ fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs { serv
         .Data { ch, .. } => {
             let .Some(i) = x.find(ch) else { return }
             if x.tasks[i].fds[0] < 0 && x.tasks[i].started { return c.consumed(ch, c.data().len())? }
-            x.tasks[i].input.push_bytes(c.data())
+            x.tasks[i].push_input(c.data())
         }
         .SignHost { alg, hash } => { if !tell(x.signer, .Sign { alg: alg.name(), hash }) { fail ssh2.Error.Backend } }
         // 4: resource shortage (RFC 4254 section 5.1).

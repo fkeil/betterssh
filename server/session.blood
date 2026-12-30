@@ -34,7 +34,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     // What is left tells the client why.
     let _ = x.wire.push(mut c)
     c.close()
-    for t in x.tasks { t.stop() }
+    x.end()
     if broken { 1 } else { 0 }
 }
 priv fn who(s: Shared, account: server.os.Account, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
@@ -70,6 +70,12 @@ struct Session {
     ready: Vec<i32> = []
 }
 
+/// Nothing of what was typed or shown stays in this process, which may take a while to go.
+fn Session.end(mut x: Session) needs { server.os.Os, crypto.Sys } {
+    for i in 0u64..x.tasks.len() { x.tasks[i].stop(); x.tasks[i].forget() }
+    crypto.cleanse(mut x.scratch)
+    crypto.cleanse(mut x.wire.input)
+}
 fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch && !t.closed } }
 
 /// Whether there may be no other channel now.

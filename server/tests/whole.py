@@ -1,5 +1,5 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import os, pwd, re, signal, socket, subprocess, sys, threading, time
+import ctypes, os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
 import daily, drive, liar
@@ -268,6 +268,31 @@ def finds(pid, secret):
             except OSError:
                 pass
     return found
+
+
+def held_at_the_end(pid, secrets, end):
+    """How often each is in the memory of a process when that ends by itself, after `end()`. The kernel stops it there, with all of
+    its memory, for whoever traces it."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    trace = lambda what, a=0, b=0: libc.ptrace(ctypes.c_long(what), ctypes.c_long(pid), ctypes.c_void_p(a), ctypes.c_void_p(b))
+    SEIZE, CONT, DETACH, TRACE_EXIT, EXIT = 0x4206, 7, 17, 0x40, signal.SIGTRAP | 6 << 8
+    if trace(SEIZE, 0, TRACE_EXIT) != 0:
+        return "not traced"
+    end()
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        found, status = os.waitpid(pid, 0x40000000 | os.WNOHANG)
+        if found == 0:
+            time.sleep(0.01)
+        elif not os.WIFSTOPPED(status):
+            return "ended unseen"
+        elif status >> 8 == EXIT:
+            got = [finds(pid, x) for x in secrets]
+            trace(DETACH)
+            return got
+        else:
+            trace(CONT, 0, os.WSTOPSIG(status) if status >> 16 == 0 else 0)
+    return "did not end"
 
 
 def secrets(s):
@@ -601,6 +626,23 @@ def native_protocol():
         d.quit()
         check("attach: nothing is left of the session", eventually(lambda: not s.role("=session"), 5), s.processes())
 
+    def ending():
+        """What a session's process knows of its terminals and of what was typed, when it ends in good order."""
+        shown, typed = b"shown-" * 5, "typed-" * 5
+        before = s.role("=session")
+        a = begin("anna", command="exec sleep 20")
+        pid = next(p for p in s.role("=session") if p not in before)
+        a.run("stty -echo; for i in 1 2 3 4 5; do printf shown-; done; echo; exec sleep 20", 2, pty=1)
+        a.has(2, shown)
+        # More than a pipe takes, and nobody reads it.
+        for i in range(20):
+            a.type(1, typed * 200)
+        a.type(2, typed)
+        check("ending: it is in the session's memory before", eventually(lambda: finds(pid, shown) and finds(pid, typed.encode())), a.said[-3:])
+        got = held_at_the_end(pid, [shown, typed.encode()], lambda: a.do("leave"))
+        check("ending: and not at its end", got == [0, 0], got)
+        a.quit()
+
     def refused():
         """A good login without a place: PAM's session, which was open already, is closed again."""
         lines = [keygen("%s/narrow%d" % (s.dir, i)) for i in range(3)]
@@ -616,7 +658,8 @@ def native_protocol():
     password_changed()
     password_changed_before()
     refused()
-    # Alone again: it looks at all processes too.
+    # Alone again: they look at all processes too.
+    ending()
     attaching()
     check("native: nothing is left", eventually(s.is_at_rest, 10), (s.at_rest, {(p, r): [os.readlink("/proc/%d/fd/%s" % (p, f)) for f in os.listdir("/proc/%d/fd" % p)] for p, r in s.processes().items()}))
     opened = lambda what: len(re.findall(what + "_session", open("/var/log/pam").read()))

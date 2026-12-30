@@ -202,7 +202,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
         .Data { bytes, .. } => {
             let .Some(i) = x.find(id) else { return true }
             if x.tasks[i].fds[0] < 0 && x.tasks[i].started { let n = bytes.len(); c.say(id, .Took(n)); return true }
-            x.tasks[i].input.push_bytes(bytes)
+            x.tasks[i].push_input(bytes)
         }
         .Resize { cols, rows, xpixel, ypixel } => { if x.find(id) is .Some(i) { x.tasks[i].resize(cols.to_u32(), rows.to_u32(), xpixel.to_u32(), ypixel.to_u32()) } }
         .Signal { name } => { if x.find(id) is .Some(i) { x.tasks[i].signal(std.text.from_utf8_lossy(name)) } }
@@ -457,6 +457,6 @@ priv fn native_session(s: Shared, u: User, grant: [u8]) -> i32 needs { server.os
     x.live(mut c, mut h)
     if h.door >= 0 { return if hand_on(move c, h.door, h.wire) { 0 } else { 1 } }
     c.close()
-    for t in x.tasks { t.stop() }
+    x.end()
     0
 }
