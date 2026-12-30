@@ -407,9 +407,10 @@ int32_t bssh_os_resized(void) {
     last_size = size;
     return 1;
 }
-/* RFC 4254 section 8. The console has no such settings; these are what its keys mean: Backspace sends 127, and text is UTF-8. */
+/* RFC 4254 section 8. The console has no such settings; these are what its keys mean: Backspace sends 127, and text is UTF-8.
+   IXON (38) is off: no console stops its output at Ctrl-S, so nobody here expects a shell to stand still after it until Ctrl-Q. */
 int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) {
-    static const uint8_t all[] = {128, 0, 0, 0x96, 0, 129, 0, 0, 0x96, 0, 3, 0, 0, 0, 127, 42, 0, 0, 0, 1, 0};
+    static const uint8_t all[] = {128, 0, 0, 0x96, 0, 129, 0, 0, 0x96, 0, 3, 0, 0, 0, 127, 38, 0, 0, 0, 0, 42, 0, 0, 0, 1, 0};
     (void)fd;
     if (n < sizeof all) return FAILED;
     memcpy(out, all, sizeof all);

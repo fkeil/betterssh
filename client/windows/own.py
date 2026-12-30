@@ -165,6 +165,23 @@ def a_shell():
         t.send("\x04").expect("10000", 20).expect("$ ").send("exit 5\r").end(5)
 
 
+@case
+def ctrl_s_is_a_key():
+    """No console stops its output at Ctrl-S, so bssh.exe asks for a terminal that does not either (IXON off): the key is the program's."""
+    own, _ = real_server()
+    for port in (plain, own):
+        place = tempfile.mkdtemp(dir=dir, prefix="keys-")
+        t = Terminal(new_home([port]), "-p", port, "127.0.0.1", "-t", f"cd {place} && env -i TERM=xterm-256color HOME=/nowhere HISTFILE=/dev/null PATH=$PATH bash --norc -i").expect("$ ")
+        t.send("stty -a | grep -ow -e '-*ixon'\r").expect("-ixon\r\n").expect("$ ")
+        # bash searches forward with it, and a program that reads keys gets it.
+        t.send("\x13").expect("(i-search)`':").send("\x07").expect("$ ")
+        t.send("read -rsn1 x; echo \"go''t $x.\" | cat -v\r\x13").expect("got ^S.").expect("$ ")
+        # nano saves with it. vi has no use for it, and what vi writes afterwards still appears.
+        t.send("nano -I note\r").expect("nano").send("some text\x13").expect("Wrote 1 line").send("\x18").expect("$ ")
+        t.send("vi -u NONE -i NONE other\r").expect("other").send("iabc\x1b").expect("abc").send("\x13Adef\x1b:wq\r").expect("$ ")
+        t.send("cat note other; exit 5\r").expect("some text\r\nabcdef\r\n").end(5)
+
+
 # --- files and pipes ---
 
 

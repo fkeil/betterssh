@@ -396,6 +396,9 @@ def terminal():
     # The settings of the terminal are the same there.
     t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty -a; echo end", shell='old=$(stty -g); stty 19200 -ixon intr ^g; "$@"; stty $old')
     has(t.expect("end").end(0), "speed 19200 baud", " cs8 ", " -ixon ", "intr = ^G")
+    # Also the one that holds the output at Ctrl-S: here it is the user's own, and only bssh.exe switches it off (client/windows/own.py).
+    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty -a; echo end", shell='old=$(stty -g); stty ixon; "$@"; stty $old')
+    has(t.expect("end").end(0), " ixon ")
     # A shell, and Ctrl-C goes to it and not to bssh.
     t = Terminal(home, "-p", plain, "127.0.0.1", env={"PS1": "$ "})
     t.send("echo a$((1+1))b\r").expect("a2b").send("sleep 9\r")
