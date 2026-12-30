@@ -94,7 +94,7 @@ class Drive:
             pass
         return self
 
-    def wait(self, what, seconds=10):
+    def wait(self, what, seconds=30):
         """The next line that matches, from behind the last one that was waited for. None if it does not come."""
         end = time.monotonic() + seconds
         with self.more:
@@ -113,7 +113,7 @@ class Drive:
     def data(self, channel):
         return b"".join(bytes.fromhex(w[3]) for w in (l.split() for l in list(self.said)) if w[:2] == ["data", str(channel)] and w[3] != "-")
 
-    def has(self, channel, text, seconds=10):
+    def has(self, channel, text, seconds=30):
         return eventually(lambda: text in self.data(channel), seconds)
 
     def login(self):

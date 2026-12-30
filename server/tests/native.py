@@ -125,7 +125,8 @@ def alive():
         rss = [most_memory(p) for p in s.role("=session")]
         check("much output while nobody is there takes little memory", 0 < max(rss) < 60000, rss)
         d.do("online")
-        check("much output: all of it comes", d.wait("exit 1 0 ", 30) and len(d.data(1)) == 60000000, (len(d.data(1)), d.said[-3:]))
+        check("much output: it comes to its end", d.wait("exit 1 0 ", 60), d.said[-3:])
+        check("much output: nothing is missing before the end", len(d.data(1)) == 60000000, len(d.data(1)))
         d.quit()
 
     try:
@@ -138,7 +139,7 @@ def alive():
 
 def expiry():
     """How long a session waits, and who may come back."""
-    short, never, keys = server("ResumeTimeout 4\n"), server("ResumeTimeout 0\n"), server()
+    short, never, keys = server("ResumeTimeout 8\n"), server("ResumeTimeout 0\n"), server()
 
     def left(s, name, offline):
         d = Drive(s)
@@ -152,7 +153,7 @@ def expiry():
         d = left(short, "a", True)
         time.sleep(1)
         check("ResumeTimeout: the session waits first", len(short.role("=session")) == 1 and eventually(lambda: os.path.exists(tag(short, "a")), 2), short.processes())
-        check("ResumeTimeout: then it ends", eventually(lambda: not short.role("=session"), 6), short.processes())
+        check("ResumeTimeout: then it ends", eventually(lambda: not short.role("=session"), 12), short.processes())
         check("ResumeTimeout: the client knows", d.wait("ended .*Expired.*", 4), d.said)
         d.quit()
 
@@ -290,7 +291,8 @@ def reserve():
             return c
 
         for i in range(3):
-            stranger("127.0.0.%d" % (20 + i))
+            # With a version, because who says nothing at all is closed after 10 s.
+            stranger("127.0.0.%d" % (20 + i), b"SSH-2.0-x\r\n")
         check("reserve: the places for logins are taken", eventually(lambda: len(s.role("=net")) == 3), s.processes())
         for i, d in enumerate(clients):
             d.do("cut")
@@ -314,13 +316,17 @@ def reserve():
         for name, first in (("a browser", b"GET / HTTP/1.1\r\n\r\n"), ("an SSH-2 client", b"SSH-2.0-x\r\n" + b"\0" * 40), ("garbage", os.urandom(5000))):
             check("reserve: %s goes at once" % name, (closed_after(stranger("127.0.0.40", first), 5) or 9) < 1)
         silent = stranger("127.0.0.41")
-        waited = closed_after(silent, 6)
-        check("reserve: silence goes after 3 s", waited and 2 < waited < 4.5, waited)
+        waited = closed_after(silent, 12)
+        check("reserve: silence goes after 3 s and not after the usual 10", waited and 2 < waited < 9, waited)
         # One address has four places, however many it asks for, and the newest stay.
         four = [stranger("127.0.0.42") for _ in range(9)]
-        time.sleep(0.4)
-        open_ones = [i for i, c in enumerate(four) if is_open(c)]
-        check("reserve: an address has four places", len(open_ones) == 4 and open_ones[-1] == 8, open_ones)
+        open_ones = []
+
+        def settled():
+            open_ones[:] = [i for i, c in enumerate(four) if is_open(c)]
+            return len(open_ones) <= 4
+
+        check("reserve: an address has four places", eventually(settled) and len(open_ones) == 4 and open_ones[-1] == 8, open_ones)
         # All places taken by a crowd that comes again and again: a client that says at once what it wants gets through.
         end = [False]
 

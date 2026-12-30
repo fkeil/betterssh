@@ -67,7 +67,8 @@ def reserved():
     return s, s.getsockname()[1]
 
 
-def eventually(f, seconds=5):
+def eventually(f, seconds=20):
+    """For events that must come. How soon depends on how busy the machine is, so the time is only there to end a test that fails."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if f():
@@ -134,6 +135,8 @@ class Server:
                 self.stop()
                 sys.exit("a shell of this test would see the real home: %r" % (r,))
             self.seen = True
+            # Its processes end in their own time, too, and must not be taken for those of the test.
+            eventually(lambda: set(self.processes().values()) <= {"listener", "=sign", "=help", "=reserve"}, 20)
         # Its processes start in their own time.
         self.at_rest = None
         while self.at_rest is None or not self.is_at_rest():

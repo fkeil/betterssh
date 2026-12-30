@@ -229,7 +229,9 @@ def at_once():
             return f
 
         def busy():
-            return eventually(lambda: s.role("=keys"))
+            found = []
+            eventually(lambda: found.extend(s.role("=keys")) or found)
+            return found
 
         def idle():
             return eventually(lambda: not s.role("=keys"), 20)
@@ -237,11 +239,13 @@ def at_once():
         # An editor puts a new file in its place meanwhile.
         idle()
         a, line = new_key(s)
+        with open(s.file + ".new", "w") as new:
+            new.write("# edited\n")
+        os.chmod(s.file + ".new", 0o600)
         d, f = login(s), hold()
         d.do("register %s/%s x" % (s.dir, a))
+        # From now on there are 3 s.
         busy()
-        open(s.file + ".new", "w").write("# edited\n")
-        os.chmod(s.file + ".new", 0o600)
         os.rename(s.file + ".new", s.file)
         f.close()
         check("at once: the line is in the new file", d.wait("register .*") == "register 0 " and content(s) == "# edited\n" + line + " bssh-new:x\n", (d.said, content(s)))
@@ -249,8 +253,7 @@ def at_once():
         f, old = hold(), content(s)
         b, _ = new_key(s)
         d.do("register %s/%s x" % (s.dir, b))
-        busy()
-        os.kill(s.role("=keys")[0], signal.SIGKILL)
+        os.kill(busy()[0], signal.SIGKILL)
         check("at once: the process that does it is killed", d.wait("register .*") == "register 5 " and content(s) == old, (d.said, content(s)))
         check("at once: somebody else has the file for too long", register(d, b) == "register 5 " + s.file and content(s) == old, (d.said, content(s)))
 
