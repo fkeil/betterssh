@@ -51,9 +51,9 @@ def pair():
 class Roles:
     """The helper and the signer, each with this script as its parent and listener."""
 
-    def __init__(self, exe, settings="", files=None):
+    def __init__(self, exe, settings="", files=None, base=None):
         self.files = files
-        self.x = Server(exe, settings)
+        self.x = Server(exe, settings, base)
         self.x.key = keygen(self.x.dir + "/rsa", "-t", "rsa", "-b", "2048", "-m", "PEM")
         self.x.lines = [self.x.key]
         self.x.write()
@@ -273,7 +273,7 @@ def helper(r):
         check("the helper ends a connection on " + name, l.ask(m) == b"" and l.is_closed() and r.ended(l) in (FAILED, NO_TRY))
     l = r.link()
     got = [l.ask(r.key()) for _ in range(64)]
-    check("64 questions", all(g and g[0] == YES for g in got) and l.ask(r.key()) == b"" and r.ended(l) == NO_TRY)
+    check("64 questions", all(g and g[0] == YES for g in got) and l.ask(r.key()) == b"" and r.ended(l) == FAILED)
     l = r.link()
     got = [l.ask(r.key(user="nobody-here", m=r.request())) for _ in range(6)]
     check("six wrong tries", all(g and g[0] == NO for g in got) and l.ask(r.key()) == b"" and r.ended(l) == FAILED)
@@ -285,6 +285,23 @@ def helper(r):
     except (BlockingIOError, BrokenPipeError):
         pass
     check("one that only talks", r.ended(l) is not None)
+
+
+def dialogs(r):
+    """Only for a server that takes passwords, so as root."""
+    ask = message(ASK, s(""), s(""), u(1), s("Password: "), b"\0")
+    l = r.link()
+    check("a dialog", l.ask(message(DIALOG, s("anna"))) == ask)
+    got = l.ask(r.key(user="anna"))
+    check("dropped for a key", got == message(YES, b"\0\0"), got)
+    check("and begun again", l.ask(message(DIALOG, s("anna"))) == ask)
+    check("dropped for itself", l.ask(message(DIALOG, s("anna"))) == ask)
+    check("but not without end", l.ask(message(DIALOG, s("anna"))) == b"" and l.is_closed() and r.ended(l) == FAILED)
+    l = r.link()
+    check("answers to a dialog that was dropped", l.ask(message(DIALOG, s("anna"))) == ask and l.ask(r.key(user="anna"))[0] == YES and l.ask(message(ANSWERS, lists([b"x"]))) == b"")
+    l = r.link()
+    l.net.close()
+    check("one that asks for nothing", r.ended(l) == NO_TRY)
 
 
 def hostile_messages(r):

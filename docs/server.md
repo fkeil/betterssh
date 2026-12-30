@@ -87,7 +87,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `MaxAuthTries` | 6 | Three of them may be passwords. |
 | `MaxStartups` | `10:30:100` | Connections without a login. A server that may only have few open files lowers it to a quarter of them, and says so in the log. The signer needs one open file for each connection and session. |
 | `PerSourceMaxStartups` | 8 | The same for each address (IPv6: each /64), or `none`. |
-| `PerSourcePenalties` | `yes` | Shuts out an address for a while after failures, for as long as `sshd` does by default. Only `yes` and `no`. |
+| `PerSourcePenalties` | `yes` | Shuts out an address for a while after failures, for as long as `sshd` does by default. As there, a login request that the net process refuses by itself (an unknown method or algorithm) counts as none. Only `yes` and `no`. |
 | `AcceptEnv` | `LANG LC_*` | `*` only at the end. May be repeated. As for `sshd`, `none` is only a name, so no variable of any use is taken then. |
 | `PermitUserEnvironment` | `no` | Whether `environment=` in `authorized_keys` counts. |
 | `AllowTcpForwarding` | `yes` | `yes`, `all` and `local` mean the same, as there is no remote forwarding yet; or `no`. |

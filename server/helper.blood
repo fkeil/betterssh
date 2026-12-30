@@ -155,7 +155,8 @@ priv fn Helper.welcome(mut h: Helper) -> News needs { server.os.Os, crypto.Sys, 
 /// The connection has not logged in and never will. Closing its socket here is enough, whatever the net process does.
 priv fn Helper.drop(mut h: Helper, i: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let l = h.links[i]
-    let how: server.rules.How = if server.os.Os.ms() >= l.until { .TooLate } else if l.failures > 0 { .Failed } else { .NoTry }
+    // As OpenSSH: whatever the helper was asked is a try, and what the net process refuses by itself is none.
+    let how: server.rules.How = if server.os.Os.ms() >= l.until { .TooLate } else if l.requests > 0 { .Failed } else { .NoTry }
     if how == .TooLate { log("Timeout before authentication for ${l.address} port ${l.port}") }
     if l.pid > 0 { server.os.Os.kill(l.pid, KILL) }
     server.os.Os.shut(l.client, 1)
@@ -210,7 +211,13 @@ priv fn Link.dismiss(mut l: Link) needs { server.os.Os } {
 priv fn Helper.request(mut h: Helper, i: u64, move m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     // The engine ends such a connection itself.
     if h.links[i].failures >= h.s.settings.attempts { return false }
-    let asked = h.links[i].step == .Answers
+    let asked = h.links[i].step == .Answers && m is .Answers
+    if h.links[i].step == .Answers && !asked {
+        // The client may drop a dialog and begin something else (RFC 4256 section 3.1). That is a try that failed.
+        h.links[i].failures += 1
+        h.links[i].step = .Request
+        if h.links[i].failures >= h.s.settings.attempts { return false }
+    }
     h.links[i].began = now
     match move m {
         .Key { user, alg, blob, message, signature } if !asked => {

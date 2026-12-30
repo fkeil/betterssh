@@ -79,7 +79,7 @@ def pack(root, exe):
     shutil.copy(exe, root + "/usr/sbin/bssh-server")
     for lib in re.findall(r"(/\S+) \(0x", subprocess.run(["ldd", exe], capture_output=True, text=True).stdout):
         copy(lib, root)
-    for f in ("common.py", "daily.py", "whole.py"):
+    for f in ("common.py", "daily.py", "liar.py", "whole.py"):
         shutil.copy(HERE + "/" + f, root + "/test")
     open(root + "/init", "w").write(INIT)
     os.chmod(root + "/init", 0o755)

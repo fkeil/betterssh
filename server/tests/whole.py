@@ -2,7 +2,7 @@
 import os, pwd, re, socket, subprocess, sys, threading, time
 import common
 from common import *
-import daily
+import daily, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
@@ -288,7 +288,15 @@ def secrets(s):
     t.join()
 
 
+def dialogs():
+    r = liar.Roles("/usr/sbin/bssh-server", QUIET + "PasswordLogin always\n", base="/srv")
+    give_key("anna", r.x.key)
+    liar.dialogs(r)
+    r.stop()
+
+
 def other_settings():
+    dialogs()
     write("/tmp/conf", "HomeDirectory /tmp\n")
     r = run(["/usr/sbin/bssh-server", "-t", "-f", "/tmp/conf"])
     check("no other homes with root", r[0] == 1 and b"only for a server without root" in r[2], r)

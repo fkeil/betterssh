@@ -257,10 +257,33 @@ test "passwords: ten failures shut a source out, longer each time, and nobody el
     for i in 0u64..30 { now += 90000; g.failed("slow", now) }
     assert g.may_try("m4", "slow", now)
     // Never more than a day, and forgotten after a quiet one.
-    for i in 0u64..20 { for k in 0u64..10 { g.failed("c", now) } }
-    assert g.may_try("m5", "c", now + 86400000)
+    let t = now
+    for i in 0u64..12 { for k in 0u64..10 { g.failed("c", t) }; t += std.num.min(600000 << i, 86400000) }
+    assert !g.may_try("m5", "c", t - 1) && g.may_try("m5", "c", t)
+    now = t
     g.tidy(now + 2 * 86400000)
     assert g.sources.len() == 0
+}
+
+test "passwords: any ten minutes count, and nothing while the source is shut out" {
+    let g = Guesses.new(key())
+    let now: u64 = 1000000
+    g.failed("a", now)
+    // Nine more at the end of the first one's ten minutes.
+    now += 599000
+    for i in 0u64..8 { g.failed("a", now) }
+    assert g.may_try("n0", "a", now)
+    // The first is forgotten by now, so this is the ninth, and the next the tenth.
+    now += 1000
+    g.failed("a", now)
+    assert g.may_try("n1", "a", now)
+    g.failed("a", now)
+    assert !g.may_try("n2", "a", now)
+    // Seven checks were still running.
+    for i in 0u64..7 { g.failed("a", now + 2000) }
+    assert g.may_try("n3", "a", now + 600000)
+    for i in 0u64..9 { g.failed("a", now + 600000) }
+    assert g.may_try("n4", "a", now + 600000)
 }
 
 test "passwords: a name has five tries and one more every 30 s, and a known source its own" {
