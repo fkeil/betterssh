@@ -1,0 +1,560 @@
+/// Known attacks and broken peers. Each test says what the attacker does; none may get anywhere.
+namespace ssh2
+
+/// A packet of this side that the engine would never send.
+priv fn inject(mut from: Conn, payload: [u8]) needs { crypto.Sys } fails { Error } { push_packet(mut from.tx, payload, "", 0)? }
+priv fn msg(number: u8, fields: Vec<Vec<u8>>) -> Vec<u8> {
+    let m = message(number, 64)
+    for f in fields { m.push_bytes(f) }
+    m
+}
+priv fn st(s: [u8]) -> Vec<u8> { let v: Vec<u8> = []; keys.push_string(mut v, s); v }
+priv fn n32(n: u32) -> Vec<u8> { let v: Vec<u8> = []; v.push_u32_be(n); v }
+
+/// Both version lines and the client's KEXINIT are out, but the server has not read the latter.
+priv fn at_kexinit(move o: Setup) -> Duo needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let d = new_duo(move o)?
+    errdefer close_duo(move d)
+    assert carry(mut d.s, mut d.c, 1000)
+    assert d.c.next()? is .None
+    d
+}
+priv fn s_failed(d: Duo, e: Error) -> bool { d.s_error == .Some(e) }
+priv fn c_failed(d: Duo, e: Error) -> bool { d.c_error == .Some(e) }
+
+test "terrapin: a peer without strict key exchange gets no cipher the attack works on" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for x in Algorithms.standard().ciphers {
+            for m in Algorithms.standard().macs {
+                if !uses_mac(x) && m != .Sha256 { continue }
+                for old_server in [false, true] {
+                    let o = standard()
+                    o.client.ciphers = [x]
+                    o.client.macs = [m]
+                    let d = at_kexinit(move o)?
+                    defer close_duo(move d)
+                    // The marker goes from one side's list, on the wire and in the hash: an old peer.
+                    if old_server {
+                        // Only the version line, so that its KEXINIT is there but nothing is agreed.
+                        assert carry(mut d.c, mut d.s, d.c.line.len() + 2)
+                        assert d.s.next()? is .None
+                        unmark(mut d.s)
+                    } else { unmark(mut d.c) }
+                    talk(mut d)?
+                    let safe = x == .Aes256Gcm || x == .Aes128Gcm || (uses_mac(x) && !is_etm(m))
+                    if safe {
+                        assert d.c_error is .None && d.s_error is .None && !d.c.kex.strict && !d.s.kex.strict
+                        assert std.text.contains(heard(mut d), "LoginReady")
+                    } else { assert (if old_server { c_failed(d, .Terrapin) } else { s_failed(d, .Terrapin) }) }
+                }
+            }
+        }
+    }
+}
+/// Spoils `kex-strict-` in the KEXINIT that waits in the output, and where the exchange hash takes it from.
+priv fn unmark(mut c: Conn) {
+    let i = std.bytes.find(c.kex.own_init, 0, c.kex.own_init.len(), "kex-strict")
+    if i < c.kex.own_init.len() { c.kex.own_init[i] = 'x' }
+    let at = std.bytes.find(c.tx.buf.view_of(), 0, c.tx.buf.len(), "kex-strict")
+    if at < c.tx.buf.len() { c.tx.buf.set(at, 'x') }
+}
+
+test "terrapin: strict key exchange takes no extra message, and a removed one is noticed" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        // In front of KEXINIT.
+        for t in [IGNORE, DEBUG, UNIMPLEMENTED] {
+            let d = at_kexinit(standard())?
+            defer close_duo(move d)
+            let out = d.c.output().to_vec()
+            let line = std.bytes.find_byte(out, 0, out.len(), '\n') + 1
+            let extra = new_writer()
+            defer close_writer(move extra)
+            push_packet(mut extra, msg(t, [n32(0)]), "", 0)?
+            for part in [out.view_of()[0..line], extra.buf.view_of(), out.view_of()[line..]] { assert d.s.feed(part) == part.len() }
+            d.c.sent(out.len())
+            talk(mut d)?
+            assert s_failed(d, .Protocol)
+        }
+        // Between KEXINIT and the share, from either side.
+        for t in [IGNORE, DEBUG, UNIMPLEMENTED] {
+            let d = at_kexinit(standard())?
+            defer close_duo(move d)
+            inject(mut d.c, msg(t, [n32(0)]))?
+            talk(mut d)?
+            assert s_failed(d, .Protocol)
+            let e = at_kexinit(standard())?
+            defer close_duo(move e)
+            assert carry(mut e.c, mut e.s, 100000)
+            assert e.s.next()? is .None
+            inject(mut e.s, msg(t, [n32(0)]))?
+            talk(mut e)?
+            assert c_failed(e, .Protocol)
+        }
+        // The attack itself: the first encrypted packet, EXT_INFO, disappears.
+        for x in Algorithms.standard().ciphers {
+            let o = standard()
+            o.client.ciphers = [x]
+            let d = at_kexinit(move o)?
+            defer close_duo(move d)
+            while d.s.kex.step != .Caller { assert carry(mut d.c, mut d.s, 100000) || carry(mut d.s, mut d.c, 100000); let _ = d.s.next()?; let _ = d.c.next()? }
+            let sig = d.host_keys[0].sign(.Ed25519, d.s.kex.hash)?
+            d.s.kex.wants_ext = false
+            d.s.host_signature(sig)?
+            let keep = d.s.tx.buf.len()
+            push_packet(mut d.s.tx, server_extensions(d.s), "", 0)?
+            d.s.tx.buf.truncate(keep)
+            talk(mut d)?
+            assert c_failed(d, .Corrupt)
+        }
+    }
+}
+
+test "strict key exchange starts the packet numbers again with every NEWKEYS" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        assert d.c.kex.strict && d.s.kex.strict && d.c.tx.count.seq == d.s.rx.count.seq && d.s.tx.count.seq == d.c.rx.count.seq
+        for i in 0u32..50 { d.c.keepalive()?; talk(mut d)? }
+        assert d.c.tx.count.seq > 50 && d.s.tx.count.seq > 50
+        d.c.rekey()?
+        talk(mut d)?
+        assert d.c.tx.count.seq == 0 && d.s.tx.count.seq == 0 && d.c.rx.count.seq == 0 && d.s.rx.count.seq == 0
+    }
+}
+
+/// Whether handing `p` to this side does nothing but fail. The state is put back, so that many can be tried on one connection.
+priv fn fails_with(mut c: Conn, p: [u8]) -> Option<Error> needs { crypto.Sys } {
+    let step = c.kex.step
+    let got: Option<Error> = match move (try dispatch(mut c, p)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    c.kex.step = step
+    got
+}
+
+test "messages of the wrong phase end the connection, cve-2018-10933 and cve-2025-32433" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let body = msg(0, [n32(0), n32(0), n32(0), n32(0)])
+        // Before any key exchange, and in the middle of it.
+        for middle in [false, true] {
+            let d = at_kexinit(standard())?
+            defer close_duo(move d)
+            if middle { assert carry(mut d.c, mut d.s, 100000); assert d.s.next()? is .None } else { assert d.s.feed("SSH-2.0-x\r\n") == 11; assert d.s.next()? is .None }
+            for t in 5u64..256 {
+                if t == 20 || (middle && t == 30) { continue }
+                body[0] = t.to_u8()
+                assert fails_with(mut d.s, body) == .Some(.Protocol)
+                assert fails_with(mut d.c, body) == .Some(.Protocol)
+            }
+            assert !d.s.login.done && !d.c.login.done && d.s.channels.len() == 0
+        }
+        // With keys, before the login.
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let _ = heard(mut d)
+        for t in 5u64..256 {
+            body[0] = t.to_u8()
+            let defined = t == 8 || (t >= 21 && t < 50) || t == 51 || t == 52 || t == 60 || t == 61 || (t >= 80 && t <= 82) || (t >= 90 && t <= 100)
+            let undefined = (t > 8 && t < 20) || (t > 53 && t < 60) || (t > 61 && t < 80) || (t > 82 && t < 90) || t > 100
+            if defined { assert fails_with(mut d.s, body) == .Some(.Protocol) && fails_with(mut d.c, body) == .Some(.Protocol) }
+            if undefined { assert fails_with(mut d.s, body) is .None && fails_with(mut d.c, body) is .None }
+        }
+        assert !d.s.login.done && !d.c.login.done && d.s.channels.len() == 0
+        // The two attacks as they were, over the wire.
+        for p in [
+            [USERAUTH_SUCCESS].to_vec(),
+            msg(CHANNEL_OPEN, [st("session"), n32(0), n32(1000), n32(1000)]),
+            msg(CHANNEL_REQUEST, [n32(0), st("exec"), b"\x01", st("id")]),
+            msg(GLOBAL_REQUEST, [st("x"), b"\x01"]),
+        ] {
+            let e = new_duo(standard())?
+            defer close_duo(move e)
+            talk(mut e)?
+            let _ = heard(mut e)
+            inject(mut e.c, p)?
+            talk(mut e)?
+            assert s_failed(e, .Protocol) && !e.s.login.done
+            expect(mut e, "")
+        }
+        // A server that says yes to nothing, and to a mere question about a key.
+        let f = new_duo(standard())?
+        defer close_duo(move f)
+        talk(mut f)?
+        inject(mut f.s, [USERAUTH_SUCCESS])?
+        talk(mut f)?
+        assert c_failed(f, .Protocol) && !f.c.login.done
+        let g = new_duo(standard())?
+        defer close_duo(move g)
+        talk(mut g)?
+        g.c.query_key(.Plain(.Ed25519), g.host_keys[0].public().blob())?
+        inject(mut g.s, [USERAUTH_SUCCESS])?
+        talk(mut g)?
+        assert c_failed(g, .Protocol) && !g.c.login.done
+    }
+}
+
+priv fn request_for(user: str, service: str, method: str, rest: Vec<u8>) -> Vec<u8> { msg(USERAUTH_REQUEST, [st(user), st(service), st(method), rest.clone()]) }
+
+test "neither the user nor the service may change between two requests" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let secret = msg(0, [st("right")])
+        for change in [request_for("root", "ssh-connection", "password", secret), request_for("ann", "ssh-userauth", "password", secret),
+            request_for("ann", "", "password", secret), request_for("", "ssh-connection", "password", secret), request_for("ann\x00", "ssh-connection", "password", secret)] {
+            let d = new_duo(standard())?
+            defer close_duo(move d)
+            talk(mut d)?
+            d.c.login_none()?
+            talk(mut d)?
+            let _ = heard(mut d)
+            inject(mut d.c, change)?
+            talk(mut d)?
+            assert s_failed(d, .Protocol)
+            expect(mut d, "")
+        }
+    }
+}
+
+/// Runs the start of a key exchange up to the server's answer, with the client's share replaced.
+priv fn with_share(kex: Kex, share: [u8]) -> Option<Error> needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let o = standard()
+    o.client.kex = [kex]
+    let d = at_kexinit(move o)?
+    defer close_duo(move d)
+    assert carry(mut d.c, mut d.s, 100000)
+    let m = message(KEX_FIRST, 600)
+    push_share(mut m, kex, share)
+    inject(mut d.c, m)?
+    assert carry(mut d.c, mut d.s, 100000)
+    match move (try d.s.next()) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+/// The same for the server's share.
+priv fn with_answer(kex: Kex, share: [u8]) -> Option<Error> needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let o = standard()
+    o.client.kex = [kex]
+    let d = at_kexinit(move o)?
+    defer close_duo(move d)
+    while d.s.kex.step != .Caller { assert carry(mut d.c, mut d.s, 100000) || carry(mut d.s, mut d.c, 100000); let _ = d.s.next()?; let _ = d.c.next()? }
+    d.s.kex.share = share.to_vec()
+    d.s.host_signature(d.host_keys[0].sign(.Ed25519, d.s.kex.hash)?)?
+    assert carry(mut d.s, mut d.c, 100000)
+    match move (try d.c.next()) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "shares off the curve, of small order or out of range end the key exchange" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let one = Vec.filled<u8>(32, 0)
+        one[0] = 1
+        // RFC 7748 section 7: both have small order, so the secret would be zero.
+        for bad in [Vec.filled<u8>(32, 0), one, Vec.filled<u8>(31, 9), Vec.filled<u8>(33, 9), []] {
+            assert with_share(.Curve25519, bad)? == .Some(.Protocol) && with_answer(.Curve25519, bad)? == .Some(.Protocol)
+        }
+        for kex in [Kex.NistP256, .NistP384, .NistP521] {
+            let n = kex_group(kex).client_share_len()
+            let off = Vec.filled<u8>(n, 1)
+            off[0] = 4
+            let compressed = Vec.filled<u8>(n / 2 + 1, 1)
+            compressed[0] = 2
+            for bad in [off, compressed, b"\x00", Vec.filled<u8>(n, 0)] {
+                assert with_share(kex, bad)? == .Some(.Protocol) && with_answer(kex, bad)? == .Some(.Protocol)
+            }
+        }
+        for kex in [Kex.Group14, .Group16] {
+            let n = kex_group(kex).client_share_len()
+            // 0, 1, more than p, and one byte too long.
+            for bad in [Vec.new<u8>(), b"\x01", Vec.filled<u8>(n, 0xff), Vec.filled<u8>(n + 1, 0x7f)] {
+                assert with_share(kex, bad)? == .Some(.Protocol) && with_answer(kex, bad)? == .Some(.Protocol)
+            }
+        }
+        // The hybrid: each half wrong on its own.
+        let e = crypto.Ephemeral.generate(.X25519MlKem768)?
+        defer e.close()
+        let share = Vec.filled<u8>(1216, 0)
+        e.public(mut share)?
+        let low = share.clone()
+        for i in 1184u64..1216 { low[i] = 0 }
+        let coefficients = share.clone()
+        for i in 0u64..30 { coefficients[i] = 0xff }
+        for bad in [low, coefficients, share.view_of()[0..1184].to_vec()] { assert with_share(.MlKem768X25519, bad)? == .Some(.Protocol) }
+        assert with_share(.MlKem768X25519, share)? is .None
+    }
+}
+
+/// The connection up to the point where the server's caller signs.
+priv fn at_signature(mut d: Duo) needs { crypto.Sys, std.test.Asserts } fails { Error } {
+    while d.s.kex.step != .Caller { assert carry(mut d.c, mut d.s, 100000) || carry(mut d.s, mut d.c, 100000); let _ = d.s.next()?; let _ = d.c.next()? }
+}
+
+test "a server that cannot sign, signs something else, or shows another key" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for how in 0u64..5 {
+            let d = at_kexinit(standard())?
+            defer close_duo(move d)
+            at_signature(mut d)?
+            let hash = d.s.kex.hash.clone()
+            if how == 1 { hash[0] = hash[0] ^ 1 }
+            // An RSA key signs with SHA-512 where Ed25519 was agreed.
+            let sig = if how == 2 { d.host_keys[1].sign(.RsaSha512, hash)? } else { d.host_keys[0].sign(.Ed25519, hash)? }
+            if how == 3 { sig.push(0) }
+            if how == 4 { d.s.kex.host = .Some(d.host_keys[2].public().to_owned()) }
+            d.s.host_signature(sig)?
+            talk(mut d)?
+            assert (if how == 0 { d.c_error is .None } else { c_failed(d, .HostKey) })
+            assert std.text.contains(heard(mut d), "HostKey") == (how == 0)
+        }
+        // The caller has not looked at the key yet: nothing leaves, not even NEWKEYS.
+        let d = at_kexinit(standard())?
+        defer close_duo(move d)
+        at_signature(mut d)?
+        d.s.host_signature(d.host_keys[0].sign(.Ed25519, d.s.kex.hash)?)?
+        assert carry(mut d.s, mut d.c, 100000)
+        assert d.c.next()? is .Some(.HostKey { .. })
+        assert d.c.next()? is .None && d.c.output().len() == 0 && (try d.c.login_password("x")) is .Err(.Misuse) && d.c.output().len() == 0
+    }
+}
+
+test "the host key cannot change later" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let o = standard()
+        let d = new_duo(move o)?
+        defer close_duo(move d)
+        login(mut d)?
+        d.c.rekey()?
+        talk(mut d)?
+        assert d.c_error is .None
+        // Another valid Ed25519 key, with a valid signature.
+        let other = keys.PrivateKey.parse("-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIEzNCJb/m9rJbW4PXWz/W4qmZPAxCXp7nRnDUVvDpvW2\n-----END PRIVATE KEY-----\n", .None)?
+        defer other.close()
+        assert other.public().blob().len() == 51 && !std.bytes.eq(other.public().blob(), d.host_keys[0].public().blob())
+        d.s.kex.host = .Some(other.public().to_owned())
+        d.s.rekey()?
+        while d.s.kex.step != .Caller { assert carry(mut d.s, mut d.c, 100000) || carry(mut d.c, mut d.s, 100000); let _ = d.s.next()?; let _ = d.c.next()? }
+        d.s.host_signature(other.sign(.Ed25519, d.s.kex.hash)?)?
+        talk(mut d)?
+        assert c_failed(d, .HostKey)
+    }
+}
+
+/// An RSA blob with a modulus of `bits`.
+priv fn rsa_blob(bits: u64) -> Vec<u8> {
+    let n = Vec.filled<u8>(bits / 8, 0xff)
+    let b = st("ssh-rsa")
+    keys.push_mpint(mut b, b"\x01\x00\x01")
+    keys.push_mpint(mut b, n)
+    b
+}
+
+test "short rsa keys and sha-1 signatures are refused" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        // The caller is not even asked.
+        for (alg, blob) in [("rsa-sha2-256", rsa_blob(1024)), ("rsa-sha2-512", rsa_blob(2040)), ("ssh-rsa", rsa_blob(2048)), ("ssh-dss", rsa_blob(2048)), ("ssh-ed25519", rsa_blob(2048))] {
+            let d = new_duo(standard())?
+            defer close_duo(move d)
+            talk(mut d)?
+            let _ = heard(mut d)
+            d.c.login.asked = .Query
+            inject(mut d.c, request_for("ann", "ssh-connection", "publickey", msg(0, [st(alg), st(blob)])))?
+            talk(mut d)?
+            expect(mut d, "c LoginFailed false true true true")
+        }
+        // A good RSA key, a request for SHA-256, and a signature that names SHA-1.
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let _ = heard(mut d)
+        let blob = d.host_keys[1].public().blob().to_vec()
+        let sig = d.host_keys[1].sign(.RsaSha256, d.c.key_message(.Plain(.RsaSha256), blob)?)?
+        let body = sig.view_of()[4 + 12..].to_vec()
+        let sha1 = st("ssh-rsa")
+        sha1.push_bytes(body)
+        d.c.login_key(.Plain(.RsaSha256), blob, sha1)?
+        talk(mut d)?
+        expect(mut d, "s Key ann rsa-sha2-256 wrong")
+        d.s.accept_login()?
+        talk(mut d)?
+        expect(mut d, "c LoginFailed false true true true")
+        d.c.login_key(.Plain(.RsaSha256), blob, sig)?
+        talk(mut d)?
+        expect(mut d, "s Key ann rsa-sha2-256 valid")
+        // A server cannot offer a short key: its public half does not load.
+        assert (try keys.PublicKey.from_blob(rsa_blob(1024))) is .Err(.Unsupported)
+    }
+}
+
+test "a signature counts for one user, one connection and one server" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let first = new_duo(standard())?
+        defer close_duo(move first)
+        talk(mut first)?
+        let blob = first.host_keys[0].public().blob().to_vec()
+        let old = first.host_keys[0].sign(.Ed25519, first.c.key_message(.Plain(.Ed25519), blob)?)?
+        for bound in [true, false] {
+            let d = new_duo(standard())?
+            defer close_duo(move d)
+            talk(mut d)?
+            let _ = heard(mut d)
+            d.c.login.host_bound = bound
+            // Replayed from another connection; then made for another name; then right, and accepted.
+            d.c.login_key(.Plain(.Ed25519), blob, old)?
+            talk(mut d)?
+            expect(mut d, "s Key ann ssh-ed25519 wrong")
+            d.s.accept_login()?
+            talk(mut d)?
+            expect(mut d, "c LoginFailed false true true true")
+            d.c.login.user = "bob"
+            let bob = d.host_keys[0].sign(.Ed25519, d.c.key_message(.Plain(.Ed25519), blob)?)?
+            d.c.login.user = "ann"
+            d.c.login_key(.Plain(.Ed25519), blob, bob)?
+            talk(mut d)?
+            d.s.accept_untouched()?
+            talk(mut d)?
+            expect(mut d, "s Key ann ssh-ed25519 wrong; c LoginFailed false true true true")
+            d.c.login_key(.Plain(.Ed25519), blob, d.host_keys[0].sign(.Ed25519, d.c.key_message(.Plain(.Ed25519), blob)?)?)?
+            talk(mut d)?
+            d.s.accept_login()?
+            talk(mut d)?
+            expect(mut d, "s Key ann ssh-ed25519 valid; c LoggedIn")
+        }
+        // The client was led to another server, which passes its messages on.
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        talk(mut d)?
+        let _ = heard(mut d)
+        d.c.kex.host = .Some(d.host_keys[2].public().to_owned())
+        d.c.query_key(.Plain(.Ed25519), blob)?
+        talk(mut d)?
+        assert s_failed(d, .HostKey)
+        expect(mut d, "")
+    }
+}
+
+test "security keys: openssh's own signatures, and what breaks them" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for line in std.text.split(std.sys.Fs.read_text("ssh2/testdata/security_keys.txt")?, "\n") {
+            let f = std.text.split(line, "|")
+            if f.len() != 4 { continue }
+            let alg = if f[0] == "ed25519_sk" { UserAlg.SkEd25519 } else { UserAlg.SkEcdsa }
+            let blob = std.enc.hex_decode_vec(f[1])?
+            let message = std.enc.hex_decode_vec(f[2])?
+            let sig = std.enc.hex_decode_vec(f[3])?
+            let .Some(key) = parse_user_key(alg, blob) else { fail Error.Protocol }
+            let good = check_signature(key, message.clone(), sig)?
+            assert good.valid && good.touched && good.counter > 0
+            // The flags, the counter, the signature, its name: one bit anywhere.
+            for i in 0..sig.len() {
+                let bad = sig.clone()
+                bad[i] = bad[i] ^ 1
+                assert !check_signature(key, message.clone(), bad)?.valid
+                assert !check_signature(key, message.clone(), sig.view_of()[0..i])?.valid
+            }
+            let more = sig.clone()
+            more.push(0)
+            assert !check_signature(key, message.clone(), more)?.valid
+            message[5] = message[5] ^ 1
+            assert !check_signature(key, message.clone(), sig)?.valid
+            // A key made for a web site, and the other type's name.
+            let site = blob.clone()
+            site[blob.len() - 4] = 'x'
+            assert parse_user_key(alg, site) is .None
+            assert parse_user_key(if alg == .SkEd25519 { .SkEcdsa } else { .SkEd25519 }, blob) is .None
+        }
+    }
+}
+
+test "a security key nobody touched does not log in unless the caller allows it" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for allowed in [false, true] {
+            let d = new_duo(standard())?
+            defer close_duo(move d)
+            talk(mut d)?
+            let _ = heard(mut d)
+            // The host key of the test plays the security key.
+            let blob = st("sk-ssh-ed25519@openssh.com")
+            blob.push_bytes(d.host_keys[0].public().blob()[15..])
+            keys.push_string(mut blob, "ssh:")
+            let signed = Vec.filled<u8>(69, 0)
+            crypto.digest(.Sha256, "ssh:", mut signed.slice_mut(0, 32))?
+            signed[36] = 9
+            crypto.digest(.Sha256, d.c.key_message(.SkEd25519, blob)?, mut signed.slice_mut(37, 69))?
+            let plain = d.host_keys[0].sign(.Ed25519, signed)?
+            let sig = st("sk-ssh-ed25519@openssh.com")
+            sig.push_bytes(plain.view_of()[15..])
+            sig.push_bytes(b"\x00\x00\x00\x00\x09")
+            d.c.login_key(.SkEd25519, blob, sig)?
+            talk(mut d)?
+            expect(mut d, "s Key ann sk-ssh-ed25519@openssh.com valid")
+            assert d.events[0] is .Key { proof: .Some(p), .. } && !p.touched && !p.verified && p.counter == 9
+            if allowed { d.s.accept_untouched()? } else { d.s.accept_login()? }
+            talk(mut d)?
+            expect(mut d, if allowed { "c LoggedIn" } else { "c LoginFailed false true true true" })
+        }
+    }
+}
+
+test "windows: no more than was allowed, and no overflow" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for how in 0u64..7 {
+            let o = standard()
+            o.limits.window = 40000
+            let d = new_duo(move o)?
+            defer close_duo(move d)
+            d.eats = false
+            login(mut d)?
+            let ch = session(mut d)?
+            let _ = heard(mut d)
+            assert d.c.room(ch) == 40000 && d.c.send_data(ch, false, Vec.filled<u8>(50000, 1))? == 40000 && d.c.room(ch) == 0
+            talk(mut d)?
+            assert d.s_error is .None && d.s_data.len() >= 40000
+            expect(mut d, "s Data 0 false; s Data 0 false")
+            match how {
+                0 => inject(mut d.c, msg(CHANNEL_DATA, [n32(0), st("x")]))?,
+                1 => inject(mut d.c, msg(EXTENDED_DATA, [n32(0), n32(1), st("x")]))?,
+                2 => inject(mut d.c, msg(WINDOW_ADJUST, [n32(0), n32(0xffffffff)]))?,
+                3 => {
+                    d.s.consumed(ch, 40000)?
+                    talk(mut d)?
+                    assert d.c.room(ch) == 40000
+                    inject(mut d.c, msg(CHANNEL_DATA, [n32(0), st(Vec.filled<u8>(32769, 1))]))?
+                }
+                4 => {
+                    d.c.send_eof(ch)?
+                    d.s.consumed(ch, 40000)?
+                    inject(mut d.c, msg(CHANNEL_DATA, [n32(0), st("x")]))?
+                }
+                5 => { assert (try d.s.consumed(ch, 40001)) is .Err(.Misuse); inject(mut d.c, msg(CHANNEL_DATA, [n32(0), n32(5), b"x"]))? }
+                // Up to 2^32 - 1 is fine.
+                _ => inject(mut d.c, msg(WINDOW_ADJUST, [n32(0), n32(0xffffffff - 40000)]))?
+            }
+            talk(mut d)?
+            assert (if how == 6 { d.s_error is .None && d.s.channels[0].credit == 0xffffffff } else { s_failed(d, .Protocol) })
+        }
+    }
+}
+
+test "messages for channels that are not open" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        // 0 is offered but not accepted, 1 was never there, 4294967295 is far away.
+        for ch in [0u32, 1, 0xffffffff] {
+            for m in [msg(CHANNEL_REQUEST, [n32(ch), st("exec"), b"\x01", st("id")]), msg(CHANNEL_DATA, [n32(ch), st("x")]), msg(EXTENDED_DATA, [n32(ch), n32(1), st("x")]),
+                msg(CHANNEL_EOF, [n32(ch)]), msg(CHANNEL_CLOSE, [n32(ch)]), msg(CHANNEL_SUCCESS, [n32(ch)]), msg(CHANNEL_FAILURE, [n32(ch)]),
+                msg(OPEN_CONFIRMATION, [n32(ch), n32(0), n32(1), n32(1)]), msg(OPEN_FAILURE, [n32(ch), n32(1), st(""), st("")]), msg(REQUEST_SUCCESS, [])] {
+                let d = new_duo(standard())?
+                defer close_duo(move d)
+                login(mut d)?
+                let _ = d.c.open_session()?
+                talk(mut d)?
+                let _ = heard(mut d)
+                inject(mut d.c, m)?
+                talk(mut d)?
+                assert s_failed(d, .Protocol)
+                expect(mut d, "")
+            }
+        }
+        // WINDOW_ADJUST may cross with CLOSE, so OpenSSH and this engine let it pass.
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        inject(mut d.c, msg(WINDOW_ADJUST, [n32(7), n32(1)]))?
+        talk(mut d)?
+        assert d.s_error is .None
+    }
+}

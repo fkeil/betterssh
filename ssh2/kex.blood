@@ -159,18 +159,18 @@ priv fn on_init(mut c: Conn, p: [u8]) needs { crypto.Sys } fails { Error } {
     let theirs = read_init(p)?
     let own = std.mem.take(mut c.kex.own_init)
     let ours = read_init(own)?
-    let mine: [u8] = if c.server { p } else { own }
-    let other: [u8] = if c.server { own } else { p }
+    let client: [u8] = if c.server { p } else { own }
+    let server: [u8] = if c.server { own } else { p }
     let a = if c.server { theirs.lists } else { ours.lists }
     let b = if c.server { ours.lists } else { theirs.lists }
     if c.kex.first {
         let marks = p[theirs.lists[0].from..theirs.lists[0].to]
-        c.kex.strict = has_name(marks, if c.server { "kex-strict-c-v00@openssh.com" } else { "kex-strict-s-v00@openssh.com" })
+        c.kex.strict = has_name(client[a[0].from..a[0].to], "kex-strict-c-v00@openssh.com") && has_name(server[b[0].from..b[0].to], "kex-strict-s-v00@openssh.com")
         c.kex.wants_ext = has_name(marks, "ext-info-c")
         // Strict key exchange, rule 1: nothing came before this message.
         if c.kex.strict && c.rx.count.seq != 1 { fail Error.Protocol }
     }
-    let common = [first_common(mine[a[i].from..a[i].to], other[b[i].from..b[i].to]) for i in 0u64..8]
+    let common = [first_common(client[a[i].from..a[i].to], server[b[i].from..b[i].to]) for i in 0u64..8]
     let .Some(kex) = Kex.from_name(common[0] ?? "") else { fail Error.NoCommon(.Kex) }
     let .Some(host) = keys.SigAlg.from_name(common[1] ?? "") else { fail Error.NoCommon(.HostKey) }
     let to_server = pick_suite(common[2], common[4])?
@@ -178,7 +178,7 @@ priv fn on_init(mut c: Conn, p: [u8]) needs { crypto.Sys } fails { Error } {
     if common[6] is .None || common[7] is .None { fail Error.NoCommon(.Compression) }
     if !c.kex.strict && (is_terrapin(to_server) || is_terrapin(to_client)) { fail Error.Terrapin }
     // RFC 4253 section 7: a guess is right only if both sides like the same method and the same host key best.
-    c.kex.skip = theirs.guessed && !(same_first(mine[a[0].from..a[0].to], other[b[0].from..b[0].to]) && same_first(mine[a[1].from..a[1].to], other[b[1].from..b[1].to]))
+    c.kex.skip = theirs.guessed && !(same_first(client[a[0].from..a[0].to], server[b[0].from..b[0].to]) && same_first(client[a[1].from..a[1].to], server[b[1].from..b[1].to]))
     c.kex.peer_init = p.to_vec()
     c.kex.own_init = move own
     c.kex.picked = .Some(Picked { kex, host, to_server, to_client })
@@ -243,7 +243,8 @@ priv fn on_share(mut c: Conn, p: [u8], picked: Picked) -> Event needs { crypto.S
     let share = Vec.filled<u8>(group.server_share_len(), 0)
     let secret = Vec.filled<u8>(group.secret_len(), 0)
     defer crypto.cleanse(mut secret)
-    crypto.respond(group, theirs, mut share, mut secret) catch { crypto.Error.Refused => fail Error.Protocol, _ => fail Error.Backend }
+    // libcrypto does not say why. All of this side's part is right, so it is the share.
+    crypto.respond(group, theirs, mut share, mut secret) catch { _ => fail Error.Protocol }
     if c.kex.host is .None {
         let .Some(i) = c.kex.host_keys.find_index { k => k.kind() == picked.host.kind() } else { fail Error.Backend }
         c.kex.host = .Some(c.kex.host_keys[i].clone())
@@ -293,7 +294,8 @@ priv fn on_reply(mut c: Conn, p: [u8], picked: Picked) -> Option<Event> needs { 
     let .Some(own) = move private else { fail Error.Backend }
     let agreed = try own.agree(theirs, mut secret)
     own.close()
-    match agreed { .Ok(_) => {}, .Err(e) => fail if e == .Refused { Error.Protocol } else { Error.Backend } }
+    // As in [[on_share]].
+    if agreed is .Err(_) { fail Error.Protocol }
     let k = shared(picked.kex, secret)?
     defer crypto.cleanse(mut k)
     let hash = exchange_hash(c, picked.kex, blob, c.kex.share, theirs, k)?
