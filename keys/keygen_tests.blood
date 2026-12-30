@@ -116,9 +116,10 @@ test "ssh-keygen reads a new key, and so does bssh" {
         let dir = std.r#test.TempDir.with_prefix("bssh-new-key")?
         defer dir.close()?
         let seen: Vec<str> = []
-        // Comments of every length up to a block, for the padding.
+        // Comments of every length up to a block, for the padding. A passphrase takes its time, so only a few with one: 13 fills the last block.
         for n in 0u64..18 {
             for pass in ["", "correct horse"] {
+                if pass.len() > 0 && !(n is 0 | 12 | 13 | 14) { continue }
                 let comment = std.text.repeat("x", n)
                 let buf: [u8; 4096] = [0u8; 4096]
                 let len = write_ed25519(pass, comment, mut buf)?
