@@ -98,7 +98,7 @@ def accounts(w):
         d.quit()
     check("inside: no process is left for that", eventually(lambda: not s.role("=local")), s.processes())
     s.stop()
-    check("inside: nor the socket", not os.path.exists(s.socket))
+    check("inside: nor the socket", eventually(lambda: not os.path.exists(s.socket)))
 
 
 def rooted(w, name, settings, *with_keys):
