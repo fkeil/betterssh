@@ -725,6 +725,7 @@ def registering():
         hint = b"ssh-copy-id -p %d ben@SERVER" % s.port
         r = shell("ben")
         check("registering: somebody with an ordinary ssh reads how to do it", hint in r[1] and b"Welcome to the machine" in r[1], r)
+        check("registering: and to try the key before this window is closed", b"before you close this window, log in once with the key" in r[1].split(hint)[-1], r)
         r = with_password(s, "ben", OLD)
         check("registering: but no command has that in what it says", is_in(r, "ben") and hint not in r[1] + r[2], r)
         r = s.ssh("-tt", "id", user="eve")

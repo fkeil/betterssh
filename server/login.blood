@@ -95,7 +95,7 @@ priv fn stamp_of(user: str) -> Vec<u8> needs { server.os.Os, crypto.Sys } {
 priv fn how_to_add_a_key(user: str) -> str needs { server.os.Os } {
     let port: u16 = if server.os.place(FIRST + 1, true) is .Some(p) { p.port } else { 22 }
     let option = if port == 22 { "" } else { "-p $port " }
-    "This account still lets you in with a password, because it has no key yet. With one it is safer, and\nthe password does not work here any more. To add one, run this on your own computer, with the\nname or address of this server that you have just used:\n\n    ssh-copy-id $option$user@SERVER\n\n"
+    "This account still lets you in with a password, because it has no key yet. With one it is safer, and\nthe password does not work here any more. To add one, run this on your own computer, with the\nname or address of this server that you have just used:\n\n    ssh-copy-id $option$user@SERVER\n\nThat closes the password at once. So before you close this window, log in once with the key in a\nsecond one.\n\n"
 }
 
 /// Starts the session with the connection and waits for its end. `proves`: the key of this login, if it is new.

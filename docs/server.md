@@ -174,7 +174,7 @@ Without root all of them run as the one account, and are confined just the same.
 
 - Passwords stop working for an account that has a key in its `authorized_keys`, and never work for root, unless the settings
   say otherwise. The log says so; the client only sees a no. Until then a shell that was opened with a password begins with a
-  few lines about how to add a key.
+  few lines about how to add a key, and that it should be tried in a second window before this one is closed.
 - A no to a password takes 2 to 2.5 seconds, and is the same for every name. Too many wrong passwords from one address, or for
   one name, and the next ones are not even checked for a while.
 - An account whose password has expired cannot log in with a key either, because SSH-2 has no dialog for that. It can with

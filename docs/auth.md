@@ -532,6 +532,7 @@ key the server would accept.
 **An ordinary `ssh`** cannot be asked. After a login with a password under `until-key` the server shows, in
 the first shell with a terminal, that the password works only until the account has a key, and the
 `ssh-copy-id` command that adds one. Such a line has no tag, so it closes the password at once, as above.
+Therefore the text also says: log in once with the key in a second window before you close this one.
 Commands without a terminal say nothing of it, because that would get into their output.
 
 **Unsure:** the in-place tag (protocol.md Q18). The user can edit the tag by hand; that only affects
