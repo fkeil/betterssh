@@ -180,6 +180,25 @@ class Roles:
         return message(FIRST_NATIVE, s("ssh-ed25519"), s(banner), s(client), s(server)), b"bssh-v1\0" + hashlib.sha256(all).digest()
 
 
+def parcel(kind, content, version=1):
+    """One step of native/handover.blood."""
+    return bytes([version, kind]) + u(len(content)) + content
+
+
+def step(kind, content, version=1):
+    return message(STEP, s(parcel(kind, content, version)))
+
+
+def question(ids=1, size=0, share=32, group=0x1D):
+    """A net process's question whether a session goes on: a hello that offers sessions nobody has."""
+    banner = b"SSH-2.0-bssh_0.1 native=1\r\n"
+    hello = frame(b"\x01BSSH" + bytes(100 + size) + b"".join(os.urandom(16) + u(1) for _ in range(ids)) + os.urandom(32 * ids))
+    return struct.pack(">HHBB", 1, group, ids, len(banner)) + banner + struct.pack(">H", len(hello)) + hello + bytes(share)
+
+
+DECLINED = step(6, b"\0\0")
+
+
 def frame(body):
     return b"\1\0" + u(len(body)) + body
 
@@ -477,6 +496,122 @@ def sessions(r):
     check("no session is left", eventually(lambda: not children(r.helper_process.pid)), children(r.helper_process.pid))
 
 
+def resumes(r):
+    """What a net process may say about a session that is to go on, and when."""
+    l = r.link(None)
+    check("a question about sessions that nobody has", l.ask(step(3, question())) == DECLINED and l.ask(step(3, question())) == b"" and l.is_closed())
+    l = r.link(None)
+    check("with two offers", l.ask(step(3, question(2))) == DECLINED)
+    check("and then a full handshake", l.first("native"))
+    m = r.request(l.session, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+    check("and a login", l.ask(r.key(m, r.sign(m)))[0] == YES)
+    l.net.close()
+    for name, m in {
+        "that is empty": step(3, b""), "of another version": step(3, question(), 2), "that ends early": message(STEP, s(parcel(3, question())[:-1])), "with a byte too many": message(STEP, s(parcel(3, question()) + b"x")),
+        "without an offer": step(3, question(0)), "with three offers": step(3, question(3)), "with a share of another size": step(3, question(share=33)), "in a group that is none": step(3, question(group=9)), "that is too long": step(3, question(size=4000)),
+        **{"that is parcel %d" % k: step(k, question()[:n]) for k, n in ((1, 226), (2, 256), (4, 2), (5, 1), (6, 2), (7, 83), (8, 130), (9, 58), (10, 16), (11, 1), (12, 1), (13, 1))},
+        "that is a session's": message(ALONE), "that is the helper's": message(NO_ROOM), "that says who gives way": message(GIVE_WAY), "that is a checker's": message(AGAIN, s(ME), s(""), s(""), s("")),
+    }.items():
+        l = r.link(None)
+        check("the helper ends a connection with a question " + name, l.ask(m) == b"" and l.is_closed() and r.ended(l) == NO_TRY)
+    l = r.link("native")
+    check("a question after the handshake", l.ask(step(3, question())) == b"" and l.is_closed())
+
+
+def reserve(r):
+    """The reserve process lies. All it can do is ask for connections that it has."""
+    def send(m, sockets=1):
+        listener = socket.create_server(("127.0.0.1", 0))
+        near = [socket.create_connection(listener.getsockname()) for _ in range(sockets)]
+        far = [listener.accept()[0] for _ in near]
+        listener.close()
+        tell(r.reserve, m, [f.fileno() for f in far])
+        for f in far:
+            f.close()
+        return near
+
+    def closed(c):
+        c.settimeout(5)
+        try:
+            return c.recv(1) == b""
+        except socket.timeout:
+            return False
+
+    for name, m in {"a good question about nothing": step(3, question()), "another parcel": step(10, bytes(16)), "another message": message(LEFT), "a login": r.key(), "a client": message(CLIENT, u(1), s("127.0.0.1"), u(1))}.items():
+        check("the reserve process sends %s: the connection is closed" % name, closed(send(m)[0]))
+    send(step(3, question()), 0)
+    many = [send(step(3, question()))[0] for _ in range(200)]
+    check("two hundred of them", all(closed(c) for c in many))
+    # A pipe instead of a connection.
+    a, b = os.pipe()
+    tell(r.reserve, step(3, question()), [a])
+    os.close(a)
+    os.close(b)
+    # What is no message at all closes the channel: from then on only the reserve is missing.
+    check("the reserve process sends noise: the connection is closed", closed(send(b"\xff" + os.urandom(500))[0]))
+    r.rest[1] -= 1
+    check("the helper after a reserve process that lies", eventually(lambda: r.descriptors()[1] == r.rest[1]) and r.link().ask(r.key()) == WOULD_DO, r.descriptors())
+
+
+def handed_over(grant, id=b"bssh-v1\0" + bytes(32), resume=None, suite=1, unread=b"", unsent=b"", counts=(1, 1, 100), ages=(0, 0, 0, 0)):
+    """The Login parcel with keys that this script has made up."""
+    link = struct.pack(">H", suite) + os.urandom(64) + struct.pack(">QQQ", *counts) + struct.pack(">IBBQ", *ages) + s(unread) + s(unsent)
+    return grant + u(20) + id + (resume or os.urandom(16)) + os.urandom(32) + link
+
+
+def native_sessions(r):
+    """A true login with the native protocol, and then lies to the session."""
+    def begin():
+        l = r.link("native")
+        m = r.request(l.session, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+        yes = l.ask(r.key(m, r.sign(m)))
+        check("a good native login", yes and yes[0] == YES and r.ended(l) == LOGGED_IN, yes)
+        return l, yes[7:]
+
+    l, grant = begin()
+    more = grant[:-1] + bytes([grant[-1] ^ 1])
+    l.net.close()
+    check("nothing after the login", l.is_closed())
+    for name, m in {
+        "an empty parcel": step(1, b""), "a kind that is none": b"\xff", "a parcel as for SSH-2": message(PARCEL, u(100)), "another parcel": step(2, handed_over(grant)), "noise": step(1, os.urandom(300)),
+        "other rights than the helper gave": step(1, handed_over(more)), "an id of another protocol": step(1, handed_over(grant, id=bytes(40))), "an unknown cipher": step(1, handed_over(grant, suite=9)),
+        "counters beyond all limits": step(1, handed_over(grant, counts=(1 << 63, 1, 1))), "more keys than one": step(1, handed_over(grant, ages=(0, 3, 0, 0))), "a pong that nobody asked for": step(1, handed_over(grant, ages=(0, 0, 0, 5))),
+        "a parcel with something behind it": step(1, handed_over(grant) + b"x"), "a parcel that ends early": step(1, handed_over(grant)[:-1]),
+    }.items():
+        l, _ = begin()
+        tell(l.net, m)
+        check("the session ends after " + name, l.is_closed())
+        l.net.close()
+    for name, unread in {"a frame that nobody has sealed": b"\x10\0" + u(50) + bytes(50), "bytes that are no frame": os.urandom(100)}.items():
+        l, _ = begin()
+        tell(l.net, step(1, handed_over(grant, unread=unread)))
+        check("the session ends after " + name, closed_soon(l.client, 5))
+        l.net.close()
+    l, _ = begin()
+    tell(l.net, step(1, handed_over(grant)))
+    check("a session with keys that this script made up", not closed_soon(l.client))
+    try:
+        tell(l.net, step(1, handed_over(grant)))
+    except OSError:
+        pass
+    check("takes one parcel and no other", not closed_soon(l.client))
+    l.client.sendall(os.urandom(400))
+    check("and ends on bytes that are not from its client", closed_soon(l.client, 5))
+    l.net.close()
+    check("no native session is left", eventually(lambda: not children(r.helper_process.pid)), children(r.helper_process.pid))
+
+
+def closed_soon(c, seconds=0.3):
+    """Whatever it says before."""
+    c.settimeout(seconds)
+    try:
+        while c.recv(1000):
+            pass
+        return True
+    except socket.timeout:
+        return False
+
+
 def children(pid):
     return open("/proc/%d/task/%d/children" % (pid, pid)).read().split()
 
@@ -545,7 +680,7 @@ def deaf(exe):
 
 def main():
     r = Roles(sys.argv[1])
-    for f in (first_signatures, signer, helper, noise, sessions):
+    for f in (first_signatures, signer, helper, noise, sessions, resumes, reserve, native_sessions):
         f(r)
     check("no descriptor and no process is left behind", eventually(lambda: r.descriptors() == r.rest and not children(r.helper_process.pid)), (r.rest, r.descriptors()))
     lines = open(r.x.dir + "/log", errors="replace").read()

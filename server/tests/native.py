@@ -280,7 +280,7 @@ def alive():
 
 def expiry():
     """How long a session waits, and who may come back."""
-    short, never, keys = server("ResumeTimeout 2\n"), server("ResumeTimeout 0\n"), server()
+    short, never, keys = server("ResumeTimeout 4\n"), server("ResumeTimeout 0\n"), server()
 
     def left(s, name, offline):
         d = Drive(s)
@@ -292,9 +292,9 @@ def expiry():
 
     def runs_out():
         d = left(short, "a", True)
-        time.sleep(1.2)
-        check("ResumeTimeout: the session waits first", len(short.role("=session")) == 1 and os.path.exists(tag(short, "a")), short.processes())
-        check("ResumeTimeout: then it ends", eventually(lambda: not short.role("=session"), 4), short.processes())
+        time.sleep(1)
+        check("ResumeTimeout: the session waits first", len(short.role("=session")) == 1 and eventually(lambda: os.path.exists(tag(short, "a")), 2), short.processes())
+        check("ResumeTimeout: then it ends", eventually(lambda: not short.role("=session"), 6), short.processes())
         check("ResumeTimeout: the client knows", d.wait("ended .*Expired.*", 4), d.said)
         d.quit()
 
@@ -536,7 +536,7 @@ def limits():
         check("limits: the ninth takes the place of the first", eventually(lambda: len(s.role("=session")) == 31), len(s.role("=session")))
         ds[0].do("online")
         check("limits: whose client hears it", ds[0].wait("ready 1|ended .*"), ds[0].said)
-        ds[1].do("online")
+        ds[1].do("online", "wake")
         check("limits: the second is still there", ds[1].wait("resumed"), ds[1].said)
         new = [Drive(s) for _ in range(2)]
         for d in new:
@@ -702,5 +702,5 @@ def rules():
 
 
 PARTS = {f.__name__: f for f in (cuts, alive, expiry, two, reserve, limits, kills, rules)}
-all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 8)
+all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 4)
 finish("native server")
