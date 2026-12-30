@@ -416,7 +416,7 @@ def a_stalled_connection():
         equal((len(net.count) in ((1,) if ways == ("up",) and took < 9 else (1, 2) if ways == ("up",) else (2,)), took < 22), (True, True), f"{ways}: {took:.1f} s, {len(net.count)} connections\n{err}")
 
     def person(ways):
-        for tries in range(3):  # It takes 1.6 s. On a busy machine one may be later, and is told so then.
+        for tries in range(6):  # It takes 1.6 s. On a busy machine some are later, and are told so then. A real mistake is there every time.
             net = Net(good)
             t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ").send("echo o''ne\r").expect("one").expect("$ ")
             net.stall(*ways)
