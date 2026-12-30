@@ -193,7 +193,7 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
   the Windows client. On the server itself (10.1): `client/here.py`.
-- Vaults: `client/vault.py`, and `client/saved.py` for KeePass, `scan` and saved passwords, with servers of their own that behave like Infisical and Vaultwarden (platforms.md).
+- Vaults: `client/vault.py`, and `client/saved.py` for KeePass, `scan` and saved passwords, with servers of their own that behave like Infisical and Vaultwarden (platforms.md), and `client/keeper.py` with one that stands for Keeper (vaults.md 2.9).
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
