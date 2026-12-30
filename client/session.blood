@@ -26,6 +26,11 @@ struct Session {
     /// What the terminal has shown before this client came, and how much of `out` is that, for which the server has its room back already.
     past: bssh.plan.Past
     replayed: u64 = 0
+    /// What it has shown, to find its place in the past after another login.
+    seen: bssh.plan.Seen
+    returned: bool = false
+    /// Since when the server has not heard anything, the last time that this was so.
+    silent: u64 = 0
     /// Others were in this session before.
     joined: bool = false
 }
@@ -64,7 +69,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     let x = Session {
         me: Person { host: s.host.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), keys: bssh.os.Os.is_terminal(0) != 0, typed: new_queue(), reading: false, ended: false, err_fd: bssh.os.Os.output(2), tells, told: .None, back: bssh.plan.again("attach", trip.way) },
         ch: 0, program: program.clone(), out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), running: false, ends: false,
-        closing: false, closed: false, code: 255, detach: .No, past: bssh.plan.Past.none(),
+        closing: false, closed: false, code: 255, detach: .No, past: bssh.plan.Past.none(), seen: bssh.plan.Seen.new(),
     }
     x.out.shown = terminal && bssh.os.Os.is_terminal(1) != 0
     bssh.os.Os.catch_signals()
@@ -81,6 +86,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         w.hint = "\nTo see what goes on there: ${bssh.plan.again("sessions", trip.way)}"
         remind_of_leaving(x.me.escape)
     }
+    w.returns = terminal && w.hops[w.last()].doubly && w.hops[w.last()].engine.keeps() > 0
     let done = try x.loop_until_over(mut w, mut f, s, trip)
     x.drain()
     bssh.os.Os.restore()
@@ -122,6 +128,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         // Not until there are no more: output without end must not keep the keyboard waiting.
         let more = for _ in 0..TURN {
             let .Some(e) = w.next()? else { break false }
+            if e is .SessionLost { .. } { if !x.come_back(mut w, mut f, trip)? { x.closed = true; x.code = 255; return }; continue }
             x.handle(mut w, mut f, s, e)?
         } else { true }
         x.write_out(mut w)?
@@ -129,7 +136,9 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         if x.closed && x.detach != .Said && (f.pipes.len() == 0 || x.detach == .Done) { return }
         x.pass_on(mut w)?
         if w.broken() is .Some(from) {
+            x.me.elsewhere = x.out.traces.is_elsewhere()
             if !w.mend(mut x.me, from, trip)? { x.closed = true; x.code = 255; return }
+            if w.mending.wiped { x.repaint(mut w)? }
             continue
         }
         let i = w.last()
@@ -139,6 +148,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
             if x.out.len() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
+        if w.silent_since() is .Some(t) { x.silent = t }
         let through = x.me.typed.len() == 0 && w.silent_since() is .None
         let next = sooner(sooner(f.patience(), x.me.find_again(through)), x.tell_silence(mut w)?)
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
@@ -147,6 +157,24 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         if events[0] != 0 { if !x.read_in(mut w, f.pipes.len())? { return } }
         f.react(mut w, events, 3)?
     }
+}
+/// The connection is there again, but the server wants a new login before it goes on (auth.md A13). The session is the same one, and the screen shows
+/// it already: only what came in between is missing there. What was typed in between never got to the server. False: the user gave up.
+fn Session.come_back(mut x: Session, mut w: Way, mut f: Forwards, trip: Trip) -> bool
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    f.lose_all()
+    // The engine had what was typed first, so the rest would be a text with a hole.
+    x.me.typed = new_queue()
+    x.me.elsewhere = x.out.traces.is_elsewhere()
+    let .Some(.Attached { ch, history }) = w.return_to(mut x.me, x.silent, trip)? else { return false }
+    x.ch = ch
+    x.joined = true
+    x.returned = true
+    x.past = bssh.plan.Past.new(history)
+    if history == 0 { x.show_past(mut w)? }
+    if w.mending.wiped { x.repaint(mut w)? }
+    true
 }
 priv fn window() -> Option<ssh2.Size> needs { bssh.os.Os } {
     let n: [u32; 4] = [0u32; 4]
@@ -178,11 +206,15 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
             let n = x.past.take(bytes)
             w.hops[i].engine.consumed(ch, n)?
             if x.past.left == 0 { x.show_past(mut w)? }
+            x.seen.note(bytes[n..])
             x.out.push(bytes[n..])
             x.write_out(mut w)?
         }
         .Data { ch, stderr } if mine && ch == x.ch => {
-            if stderr { x.err.push(w.hops[i].engine.data()) } else { x.out.push(w.hops[i].engine.data()) }
+            if stderr { x.err.push(w.hops[i].engine.data()) } else {
+                if w.returns { x.seen.note(w.hops[i].engine.data()) }
+                x.out.push(w.hops[i].engine.data())
+            }
             x.write_out(mut w)?
         }
         .Exited(code) => { x.show_past(mut w)?; x.finished = true; x.code = (code & 255).to_u8() }
@@ -244,6 +276,16 @@ fn Session.join(mut x: Session, mut w: Way, s: bssh.plan.Settings, ch: u32, hist
 fn Session.show_past(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     if !x.past.waits { return }
     x.past.waits = false
+    let new: Option<Vec<u8>> = if x.returned { x.past.news(x.seen) } else { .None }
+    x.returned = false
+    x.seen = bssh.plan.Seen.new()
+    x.seen.note(x.past.bytes())
+    if new is .Some(new) {
+        x.replayed += new.len()
+        x.out.push(new)
+        x.past = bssh.plan.Past.none()
+        return x.write_out(mut w)?
+    }
     let (bytes, skipped) = x.past.shown()
     let missing = x.past.lost + skipped
     let had = x.out.len()
@@ -290,6 +332,8 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
         if x.out_fd >= 0 { complain(n) }
         // Nobody reads what the command writes, so there is no use for the command: `bssh host yes | head`.
         x.out = new_queue()
+        // On the server itself the session goes on.
+        if w.hops[i].engine.is_here() { x.closed = true }
         if x.out_fd >= 0 && !x.closed { x.closing = true; w.hops[i].engine.close_channel(x.ch)? }
         x.out_fd = -1
         return
@@ -326,6 +370,7 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
     if most == 0 { return true }
     let got = new_queue()
     let .Some(n) = got.read_from(0, most) else { return true }
+    if n <= 0 && w.hops[w.last()].engine.is_here() { return false }
     if n <= 0 { x.me.reading = false; x.me.ended = true } else if x.me.terminal { w.hurry() }
     x.me.make_room(got.len())
     let at: u64 = 0
@@ -335,6 +380,7 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
         let press = if x.detach is .Wanted | .Said { x.me.escapes.read(got.bytes(), mut at, mut nowhere) } else { x.me.press(got, mut at) }
         match press {
             .Some(.Disconnect) => {
+                w.ends = true
                 if w.silent_since() is .Some(_) { x.me.serve(.Disconnect) }
                 return false
             }

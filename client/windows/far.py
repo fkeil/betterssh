@@ -44,7 +44,7 @@ def take(n):
 
 def split(args):
     """The arguments as they are there, and the files, the ports of servers and the ports of forwards in them."""
-    task = args[:2] if args[:2] == ["key", "add"] else args[:1] if args[:1] in (["attach"], ["sessions"]) else []
+    task = args[:2] if args[:2] == ["key", "add"] or args[:1] == ["mfa"] else args[:1] if args[:1] in (["attach"], ["sessions"]) else []
     out, files, ports, own, host, i = [*task], [], set(), [], False, len(task)
     while i < len(args):
         a = args[i]

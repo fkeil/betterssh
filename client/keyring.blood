@@ -8,19 +8,23 @@ struct KeyFile {
     /// The public key, if it can be known without a passphrase.
     public: Option<Vec<u8>>
 }
-struct Keyring {
+linear struct Keyring {
     /// -1 without an agent.
     agent: i32
     held: Vec<bssh.plan.AgentKey>
     files: Vec<KeyFile>
     offers: Vec<bssh.plan.Offer>
+    /// The key that was offered last, and its private half if that was in a file: the server may want it again with another code.
+    last: Option<bssh.plan.Offer>
+    device: bool = false
+    open: Vec<keys.PrivateKey>
 }
 
 priv fn new_keyring(mut w: Way, s: bssh.plan.Settings) -> Keyring
     needs { bssh.os.Os, crypto.Sys, bssh.plan.Place, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
-    let r = Keyring { agent: -1, held: [], files: [], offers: [] }
-    if s.agent is .Some(path) { r.open_agent(mut w, path)? }
+    let r = Keyring { agent: -1, held: [], files: [], offers: [], last: .None, open: Vec.new_linear<keys.PrivateKey>() }
+    if s.agent is .Some(path) { r.open_agent(mut w, path) catch { e => { r.close(); fail e } } }
     for i in s.identities {
         if bssh.plan.Place.exists(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: i.asked, public: public_of(i.path) }) }
         else if i.asked { info("no such identity: ${i.path}: No such file or directory") }
@@ -30,9 +34,17 @@ priv fn new_keyring(mut w: Way, s: bssh.plan.Settings) -> Keyring
     let made = [i.path.clone() for i in s.identities if i.made]
     let is_made = [match o.file { .Some(f) => made.contains(r.files[f].path), .None => false } for o in all]
     for first in [true, false] { for i in 0..all.len() { if is_made[i] == first { r.offers.push(all[i]) } } }
-    r
+    move r
 }
-fn Keyring.close(mut r: Keyring) needs { bssh.os.Os } { bssh.os.Os.close(r.agent); r.agent = -1 }
+fn Keyring.forget(mut r: Keyring) needs { crypto.Sys } {
+    let k = r.open.pop_linear() catch { std.NotFound { .. } => { return } }
+    k.close()
+}
+fn Keyring.close(move r: Keyring) needs { bssh.os.Os, crypto.Sys } {
+    let Keyring { agent, open, .. } = move r
+    bssh.os.Os.close(agent)
+    open.drain_with { move k => k.close() }
+}
 
 /// The public key in the file, which may be a private key in any form or a public key, or else in the file beside it.
 priv fn public_of(path: str) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys } {
@@ -84,7 +96,8 @@ fn Keyring.talk(mut r: Keyring, mut w: Way, message: [u8]) -> Option<Vec<u8>> ne
         if at > 0 && reply.len() > size + 4 { break }
     }
     info("the agent does not answer")
-    r.close()
+    bssh.os.Os.close(r.agent)
+    r.agent = -1
     .None
 }
 
@@ -134,33 +147,42 @@ priv fn tell(f: KeyFile, because: str) needs { bssh.os.Os, Say } {
     if f.asked { info("Load key \"${f.path}\": $why") } else { debug("${f.path}: $why") }
 }
 
-/// Offers one key and returns the server's answer, or `.None` if the key is of no use.
+/// Offers one key and returns the server's answer, or `.None` if the key is of no use. The same one twice in a row was right the first time.
 fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan.Offer) -> Option<Event>
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
+    let again = r.last == .Some(o)
+    if !again { r.last = .Some(o); r.forget() }
     let shown: Option<Vec<u8>> = match o.agent { .Some(a) => .Some(r.held[a].blob.clone()), .None => r.files[o.file ?? 0].public.clone() }
     let source = match o.file { .Some(f) => r.files[f].path.clone(), .None => bssh.plan.harmless_line(r.held[o.agent ?? 0].comment, 200) }
     if shown is .Some(blob) {
         let .Some(alg) = usable(w, s, blob, source) else { return .None }
-        debug("offering $source")
-        w.hops[i].engine.query_key(alg, blob)?
-        let e = w.reply()?
-        if !(e is .KeyWelcome) { return .Some(move e) }
+        if !again {
+            debug("offering $source")
+            w.hops[i].engine.query_key(alg, blob)?
+            let e = w.reply()?
+            if !(e is .KeyWelcome) { return .Some(move e) }
+        }
+        let device = alg is .SkEd25519 | .SkEcdsa
+        r.device = device
         if o.agent is .Some(_) {
             let message = w.hops[i].engine.key_message(alg, blob)?
+            if device { w.tell(bssh.plan.touch_line(source)) }
             let reply = r.talk(mut w, bssh.plan.ask_to_sign(blob, alg, message))? ?? []
-            let .Some(signature) = bssh.plan.read_signature(reply, alg) else { info("the agent refuses to sign with $source"); return .None }
+            let .Some(signature) = bssh.plan.read_signature(reply, alg) else { info("the agent refuses to sign with $source${if device { bssh.plan.NO_TOUCH } else { "" }}"); return .None }
             w.hops[i].engine.login_key(alg, blob, signature)?
             return .Some(w.reply()?)
         }
+        if device { info("$source is on a security key. bssh reaches that only through ssh-agent: ssh-add ${bssh.plan.shell_word(source)}"); return .None }
     }
-    let f: view KeyFile = r.files[o.file ?? 0]
-    let .Some(key) = open_key(mut w, s, f)? else { return .None }
-    let blob = key.public().blob().to_vec()
-    let sent = sign_and_send(mut w, s, key, shown, blob, source) catch { e => { key.close(); fail e } }
-    key.close()
-    if sent { .Some(w.reply()?) } else { .None }
+    if r.open.len_linear() == 0 {
+        let f: view KeyFile = r.files[o.file ?? 0]
+        let .Some(key) = open_key(mut w, s, f)? else { return .None }
+        r.open.push_linear(move key)
+    }
+    let blob = r.open[0].public().blob().to_vec()
+    if sign_and_send(mut w, s, r.open[0], shown, blob, source)? { .Some(w.reply()?) } else { .None }
 }
 priv fn sign_and_send(mut w: Way, s: bssh.plan.Settings, key: keys.PrivateKey, shown: Option<Vec<u8>>, blob: Vec<u8>, source: str) -> bool
     needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong }

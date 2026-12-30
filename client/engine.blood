@@ -26,10 +26,12 @@ enum Event {
     Banner(str),
     KeyWelcome,
     Questions(Dialog),
-    /// `why`: what the server says about it, if anything.
-    LoginFailed { partial: bool, methods: ssh2.Methods, why: str },
+    /// `why`: what the server says about it, if anything. `again`: the key was right, and only the code after it was not.
+    LoginFailed { last: bssh.plan.Outcome, methods: ssh2.Methods, why: str },
     PasswordExpired,
     LoggedIn,
+    /// The same, but all that this login may do is to set up a second factor: [[Engine.change_factor]].
+    MayEnrol,
     /// A connection through the server is there, or refused. Also a session can be refused.
     Opened(u32),
     Refused { ch: u32, why: str },
@@ -69,7 +71,14 @@ enum Event {
     Left(Fate),
     /// The answer to [[Engine.register_key]] or [[Engine.remove_key]], from auth.md A6.1.
     KeyAnswer { status: u8, text: str },
+    /// The answers to [[Engine.change_factor]], with a status of auth.md A10.
+    FactorIs(bssh.plan.Factor),
+    NewApp { status: u8, app: App },
+    RecoveryCodes { status: u8, codes: Vec<Vec<u8>> },
+    FactorGone(u8),
 }
+/// What an app needs for its codes, as raw as it came. Whoever gets it wipes the seed.
+struct App { seed: Vec<u8>, label: Vec<u8>, issuer: Vec<u8> }
 /// A terminal that was there before this client. `term` can be printed.
 struct Shared { ch: u32, term: str, history: u32 }
 @derive(Copy, Eq, Show)
@@ -80,7 +89,16 @@ enum Fate {
     /// The connection was lost before the server said so.
     Unknown,
 }
-struct Dialog { name: str, instruction: str, prompts: Vec<Prompt> }
+struct Dialog { name: str, instruction: str, prompts: Vec<Prompt>, about: About }
+/// An ordinary server does not say it.
+@derive(Copy, Eq, Show)
+enum About {
+    Anything,
+    /// A code of the app or a recovery code.
+    Code,
+    /// The administrator's enrolment code.
+    Ticket,
+}
 struct Prompt { text: str, echo: bool }
 
 /// Whether the key of [[Event.HostKey]] is the right one.
@@ -99,6 +117,8 @@ struct Screen { term: str, size: ssh2.Size, modes: Vec<u8> }
 
 priv const MAX_BANNER: u64 = 65536
 priv const MAX_LINE: u64 = 1024
+/// Some servers put a whole page into a question: all recovery codes, for example.
+priv const MAX_QUESTION: u64 = 8192
 /// Of the engine for ordinary SSH.
 priv const MAX_CHANNELS: u64 = 64
 
@@ -108,6 +128,16 @@ priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
     e.native.push_linear(new_native(s, algorithms, mode))
     move e
 }
+/// For the server of this machine: see [[enter]].
+priv fn local_engine(s: bssh.plan.Settings, move client: native.Client) -> Engine {
+    let e = Engine { native: Vec.new_linear<Native>(), ordinary: Vec.new_linear<Ordinary>(), line: 0, settings: s.clone(), algorithms: s.algorithms.clone(), early: new_queue() }
+    let c = native_with(move client, s.user, "")
+    c.here = true
+    e.native.push_linear(move c)
+    move e
+}
+/// Whether the session goes on when the connection ends, whatever the reason, unless the user has said that it is to end.
+fn Engine.is_here(e: Engine) -> bool { e.is_native() && e.native[0].here }
 fn Engine.close(move e: Engine) needs { crypto.Sys } {
     let Engine { native, ordinary, .. } = move e
     native.drain_with { move x => x.close() }
@@ -262,6 +292,8 @@ fn Engine.register_key(mut e: Engine, alg: keys.UserAlg, blob: [u8], comment: st
 }
 /// Takes it back, unless somebody has logged in with it.
 fn Engine.remove_key(mut e: Engine, blob: [u8]) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } { e.native[0].change_keys(.KeyRemove { pubkey: blob })? }
+/// Asks a server with bssh's own protocol about the account's second factor: one of its messages for that, and one at a time. Each has its event.
+fn Engine.change_factor(mut e: Engine, m: native.SessionMsg) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } { e.native[0].change_factor(m)? }
 /// The server's name for this session, or nothing.
 fn Engine.handle(e: Engine) -> [u8] from { e } { if e.is_native() { e.native[0].handle.view_of() } else { "" } }
 /// The session goes on without this client: [[Event.Left]]. False if that cannot be said now, because there is no connection.

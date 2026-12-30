@@ -1086,7 +1086,7 @@ aliases    = ["web"]
 # secret_host_keys = ["SHA256:..."]   # server keys that may get the saved password or code (10.1)
 ```
 
-The list of hosts (`bssh` without arguments, [cli.md](cli.md) section 12) reads and writes this file today, without vaults. It knows these
+The list of hosts (`bssh` without arguments, [cli.md](cli.md) section 13) reads and writes this file today, without vaults. It knows these
 keys more, all optional: `group = "prod"` and `tags = ["eu", "db"]` to find hosts by, and `jump = "[user@]host[:port]"`, which is `-J` for
 this host. It writes `address`, `port`, `user`, `jump`, `group`, `tags` and `aliases`, and keeps every other line of an entry as it is, comments
 too. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
@@ -1513,7 +1513,7 @@ The server issues SHA-1, 6 digits, 30 s. The other formats in 11.1 are for codes
 **Enrolment**
 
 ```
-$ bssh mfa enrol web1
+$ bssh mfa setup web1
 Enrolment ticket from the server's administrator (hidden):
 [QR code]
 Secret (if you cannot scan): JBSW Y3DP EHPK 3PXP

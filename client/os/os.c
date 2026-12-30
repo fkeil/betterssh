@@ -40,7 +40,7 @@ static struct termios before, during;
 static int terminal = -1;
 static volatile sig_atomic_t changed;
 
-static volatile sig_atomic_t catching, resized, ended;
+static volatile sig_atomic_t catching, resized, ended, covered;
 static int wake[2] = {-1, -1};
 
 /* At once: waiting for the output would be for ever while Ctrl-S holds it, and a signal handler cannot be interrupted. */
@@ -60,6 +60,21 @@ void bssh_os_restore(void) {
     put_back();
     sigprocmask(SIG_SETMASK, &was, NULL);
 }
+/* What was on the screen comes back, and what a question has shown is gone. */
+static void uncover(void) {
+    int fd;
+    if (!covered) return;
+    covered = 0;
+    fd = open("/dev/tty", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) return;
+    if (write(fd, "\033[?1049l", 8) < 0) {}
+    close(fd);
+}
+int32_t bssh_os_cover(int32_t on) {
+    int was = covered;
+    covered = on != 0;
+    return was;
+}
 /* Puts the default action back and lets it happen, inside the handler. */
 static void let_happen(int sig) {
     sigset_t one;
@@ -77,6 +92,7 @@ static void on_deadly(int sig) {
         errno = was;
         return;
     }
+    uncover();
     put_back();
     let_happen(sig);
 }
@@ -99,6 +115,7 @@ static void listen_for(int sig, void (*handler)(int)) {
 }
 static void on_stop(int sig) {
     int was = errno, again = changed;
+    uncover();
     put_back();
     let_happen(sig);
     listen_for(sig, on_stop);
@@ -447,6 +464,37 @@ int32_t bssh_os_agent(const uint8_t *path, size_t n) {
     if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return MISSING; }
     fcntl(fd, F_SETFL, O_NONBLOCK);
     return fd;
+}
+int32_t bssh_os_local_server(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
+#ifdef __linux__
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (pn == 0 || pn >= sizeof a.sun_path || memchr(path, 0, pn)) return MISSING;
+    memcpy(a.sun_path, path, pn);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return FAILED;
+    /* For the connection, too. */
+    struct timeval most = {.tv_sec = 10};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof most);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        int why = errno;
+        close(fd);
+        return why == EAGAIN || why == EINTR ? FAILED : MISSING;
+    }
+    struct ucred who;
+    socklen_t size = sizeof who;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size) != 0 || (who.uid != 0 && who.uid != geteuid())) { close(fd); return INSECURE; }
+    for (size_t at = 0; at < n;) {
+        ssize_t r = read(fd, out + at, n - at);
+        if (r <= 0) { close(fd); return FAILED; }
+        at += (size_t)r;
+    }
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    return fd;
+#else
+    (void)path, (void)pn, (void)out, (void)n;
+    return MISSING;
+#endif
 }
 
 uint64_t bssh_os_now(void) {

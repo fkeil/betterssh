@@ -6,6 +6,8 @@ pub struct Visit {
     pub handle: Vec<u8>
     /// A client is in it.
     pub used: bool
+    /// This program runs in it. Only on the server itself.
+    pub here: bool = false
     /// Seconds since it began, and since the last client left.
     pub age: u32
     pub left: u32
@@ -40,9 +42,10 @@ pub enum Choice {
     /// It may be more than one.
     Unclear
 }
-/// `all` has the newest first. Without a name it is the only one, or the newest that nobody is in, if that is also the one that was left last.
+/// `all` has the newest first. Without a name it is the only one, or the newest that nobody is in, if that is also the one that was left last; never
+/// the one that this program runs in.
 pub fn choose_session(all: Vec<Visit>, name: str) -> Choice {
-    let fits = if name.len() > 0 { [i for i in 0..all.len() if std.enc.hex_str(all[i].handle).starts_with(name)] } else { [i for i in 0..all.len()] }
+    let fits = if name.len() > 0 { [i for i in 0..all.len() if std.enc.hex_str(all[i].handle).starts_with(name)] } else { [i for i in 0..all.len() if !all[i].here] }
     if fits.len() == 0 { return .Missing }
     if fits.len() == 1 { return .One(fits[0]) }
     if name.len() > 0 { return .Unclear }
@@ -58,7 +61,7 @@ pub fn session_table(all: Vec<Visit>) -> str {
     let rows: Vec<[str; 4]> = [["SESSION", "STARTED", "LAST USED", "TERMINAL"]]
     for i in 0..all.len() {
         let more = if all[i].terminals > 1 { " and ${all[i].terminals - 1} more" } else { "" }
-        rows.push([names[i].clone(), "${span(all[i].age)} ago", if all[i].used { "in use now" } else { "${span(all[i].left)} ago" }, "${all[i].cols}x${all[i].rows}$more"])
+        rows.push([names[i].clone(), "${span(all[i].age)} ago", if all[i].here { "you are here" } else if all[i].used { "in use now" } else { "${span(all[i].left)} ago" }, "${all[i].cols}x${all[i].rows}$more"])
     }
     let out = ""
     for r in rows {
@@ -79,9 +82,13 @@ priv fn span(seconds: u32) -> str {
 }
 
 /// `bssh WHAT` for the same server, with what the user typed to get there. `way`: the words after WHAT.
-pub fn again(what: str, way: Vec<str>) -> str { "bssh $what ${std.text.join([shell_word(w) for w in way], " ")}" }
+pub fn again(what: str, way: Vec<str>) -> str {
+    let words: Vec<str> = ["bssh", what.clone()]
+    for w in way { words.push(shell_word(w)) }
+    std.text.join(words, " ")
+}
 /// For a shell of this computer. Most words need nothing. On Windows `""` between quotes is one `"`, for PowerShell and for the program.
-priv fn shell_word(w: str) -> str {
+pub fn shell_word(w: str) -> str {
     let plain = w.len() > 0 && std.bytes.of_str(w).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '-' | '_' | '.' | '/' | ':' | '@' | '=' | ',' | '+' })
     if plain { w.clone() } else if std.os.windows() { "\"${std.text.replace(w, "\"", "\"\"")}\"" } else { quoted(w) }
 }

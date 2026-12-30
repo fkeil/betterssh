@@ -10,6 +10,7 @@ bssh -p 2222 user@server uptime       one command, exit status passed on
 bssh                                  no arguments, in a terminal: the host list
 bssh sessions user@server             what goes on there without you
 bssh attach user@server               back into it
+bssh mfa setup user@server            a second factor for the account there
 ```
 
 ## 1. Servers you already use
@@ -117,6 +118,8 @@ hosts.toml keeps its place: command line first, then hosts.toml, then ssh_config
   status line, no offers of a key (section 11). Only the remote program's bytes go to stdout.
 - Questions go to the terminal device, messages to stderr. With `BatchMode=yes` or without a terminal nothing is
   asked: bssh fails with a message.
+- A server that wants a code of a second factor cannot let a program in without a person. bssh says so and ends with 255. The administrator can
+  exempt an account (auth.md A7.2).
 - Exit status: that of the remote command, or 255 if bssh itself failed.
 - A message with text from the server takes one line of at most 1024 characters, so on a narrow terminal it can wrap.
 
@@ -186,9 +189,11 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Algorithm lists that leave one algorithm, none, or only unknown ones, for both protocols.
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
-  the Windows client.
+  the Windows client. On the server itself (10.1): `client/here.py`.
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
+- The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
+  for codes and secrets in the client's memory. What passwords have to do with it is in `client/passwords.py`.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
 
@@ -212,7 +217,10 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - The server's name is looked up again for every try. bssh does not wait for that: the last address is tried at once, and a new
   one after it. A name server that is slow or fails stops nothing.
 - A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
-- It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
+- With a second factor and `MfaMaxAge` on the server, a session cannot come back by itself after that time, only with another login. bssh asks for the code in the
+  same window and goes on with the session (section 12). A jump host that is lost for good is logged in to again in the same way.
+- It ends with status 255 when the server has ended or forgotten the session, and when the time is over that the server keeps it. Behind a jump host the time of
+  the target counts, however long the jump host would wait. If the server had not yet confirmed the command,
   bssh says that **nobody can tell whether it was started**; look before you repeat it.
 - `-N` survives a lost connection only while a forwarded connection is open. Without one there is no session to come back to, and
   bssh ends, as `ssh` does.
@@ -229,12 +237,12 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
 | Accounts never to ask about (section 11) | `%APPDATA%\bssh\no_key_offer` |
-| The hosts of the list (section 12) | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
+| The hosts of the list (section 13) | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
 | `TERM` | `xterm-256color`, unless the variable is set |
 
-**The window.** bssh does not clear the screen, has no screen of its own, and leaves the mouse to the terminal: selecting, copying, pasting,
+**The window.** bssh does not clear the screen, has no screen of its own but for the pages of section 12, and leaves the mouse to the terminal: selecting, copying, pasting,
 the wheel and scrolling back work as with `ssh`. A remote program that asks for the mouse gets it. If the connection dies while such a
 program runs, bssh switches off what the program had switched on.
 
@@ -307,6 +315,16 @@ of the session only when it knows:
 
 In a shell on the server, after a login with any SSH program, the same two commands work **without HOST**: `bssh sessions` and
 `bssh attach [SESSION]`. There is no network and no login: the server gives them the rights of the login that the shell belongs to (protocol.md 8.8.8).
+
+- `bssh attach WORD` means a session on the server itself if WORD has at least six digits as in the names that `sessions` shows (`0` to `9`, `a` to `f`), no
+  option leads to a server, and WORD is no host in ssh_config. For a host with such a name: `bssh attach -- WORD`.
+- ssh_config does not count here. Of the options `-v`, `-q`, `-E`, `-e` and `-o` have a meaning; `-L` is refused.
+- The session that the command runs in is "you are here" in the list. Without a name it is never taken, and it does not count as one of several.
+- **`~d`** detaches as always. In a session that is shown in another bssh the outer one takes the first `~` at the beginning of a line, so it is `~~d`
+  there, and then `~d` as bssh says. `~~.` ends the session that is shown.
+- Only that and the end of its program **end the session**. If the terminal goes away, the login ends, somebody ends bssh with a signal, or nobody reads
+  its output any more, the session goes on. (Over the network the client ends the session in these cases, as `ssh` does.)
+- Without a server, and on Windows and macOS, bssh says so in one sentence that also names the form with a HOST: 255.
 
 How a client does it (`native.Client.local` has the protocol):
 
@@ -381,7 +399,64 @@ again, deletes the new key, says that the password works as before, and goes on 
 | The first connection is lost later, and the key does not work | bssh says that the key is still on the server, and keeps the file |
 | The disk here is full, or nobody may write to `~/.ssh` | Says so. The server has seen nothing |
 
-## 12. The list of hosts
+## 12. A second factor
+
+A server can want a code besides the password or key: six digits from an app on the phone, or a recovery code. Rules and messages are in auth.md A7 to A13.
+
+**At the login** bssh asks for it, for jump hosts too, and says which host asks:
+
+```
+(anna@web1) Verification code:
+```
+
+| What happens | What bssh does |
+| --- | --- |
+| The code is wrong, or was used before | Says so and asks again, up to `NumberOfPasswordPrompts` times for a key. The key's passphrase is not needed again |
+| After a password | The server never tells whether the password or the code was wrong. bssh says that, and asks for both again |
+| Too many wrong codes with this key | Says that the server takes none for a while, and what the administrator can do: `bssh-server mfa unlock USER` |
+| A second factor is required, and none is set up | Asks for the enrolment code, if the administrator has made one (`bssh-server mfa ticket USER`), and otherwise says that one is needed |
+| `BatchMode=yes`, or no terminal | Asks nothing: a message and 255 |
+| The key is on a security key | "Touch the security key when it blinks". With a PIN the server may want no code (auth.md A11.3) |
+
+What is typed is not shown. Codes, secrets and recovery codes are wiped from memory once they are used, and never written to a log or with `-v`.
+
+**Setting one up.** After an enrolment code at the login, or with `bssh mfa setup`, bssh shows a page with a QR code, the same as an address (`otpauth://`),
+and the secret in groups of four for typing. It asks for the first code of the app, and only a right one makes it count. Then it shows ten recovery
+codes, once. Enter goes on; the name of a new file writes them there, for the user only (0600), and never over another file. After a login that was only for
+this, the shell begins, or the command runs.
+
+- The page is on the terminal's other screen, like that of a full-screen program, so nothing of it stays in the scrollback.
+- The QR code needs a terminal with UTF-8 and about 25 rows, or 35 together with the text. If there is no room for both, Enter changes between the two. If there is
+  no room for the QR code at all, bssh says so and shows the text.
+- bssh draws the QR code itself. The secret goes to no other program and no other computer.
+- If the server's answer to the first code is lost, bssh logs in again: that shows whether the new app counts. Then it gets new recovery codes, because the
+  first ones were in that answer.
+
+**`bssh mfa status|setup|codes|remove [option ...] HOST`**
+
+| | |
+| --- | --- |
+| `status` | One line on stdout, such as `anna@web1: set up, 8 recovery codes left`. If the server cannot say it now: a message and status 1 |
+| `setup` | Sets one up, or puts another app in the place of the one there is |
+| `codes` | Ten new recovery codes. The old ones are worth nothing then |
+| `remove` | Takes it away, after a question. Not where the server requires one |
+
+Status 0: done. 1: nothing has changed, and bssh has said why. 255: no login, or the connection was lost. With an ordinary SSH server they say in one sentence
+that it cannot do this.
+
+A change needs a code of the last 10 minutes. If the login had none, or it is too old, bssh logs in once more with a code and goes on; `bssh key add` does the same. A
+server with `MfaAfter password` asks for a code only after a password. If it takes no passwords from this account any more either, only an enrolment code helps:
+`bssh mfa setup`.
+
+**In the middle of a session.** With `MfaMaxAge` a server lets nobody back into a session without another login, once the last one is too old. After a lost connection
+bssh then asks for the code on a page of its own, in the same window, and waits with that until nobody types. Afterwards the screen is as it was, with what
+the program has written meanwhile. A full-screen program is told to paint itself again. What was typed while there was no connection never reached that session: bssh says so on that
+page, and does not send it later. Forwarded connections end, and `-L` takes new ones. Whoever answers with Ctrl-D leaves the session on the server and gets the command that brings it back.
+
+**With ordinary SSH**, also to a bssh server that only speaks that, the server asks everything in words of its own, and bssh shows them without control
+characters, each line with the name of the host. There is no QR code then.
+
+## 13. The list of hosts
 
 `bssh` without arguments, with a terminal on stdin and stdout and a `TERM` that is not `dumb`, shows a list of hosts to choose from. Called as
 `ssh`, without a terminal or with arguments nothing changes: `bssh user@server` is `ssh user@server`, and does not load the code that paints.
@@ -470,4 +545,3 @@ way out. hosts.toml and the list's own files (section 9) are written into direct
 can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
 
 **Not there yet.** A status line while a session is connected, a side panel, and `Ctrl+]` as the key for both.
-

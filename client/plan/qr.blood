@@ -1,0 +1,251 @@
+/// A QR code (ISO/IEC 18004) of a short text, for a terminal. Only what bssh needs of it: bytes, the lowest level of error correction, since
+/// a screen has no stains, and sizes that fit on one.
+namespace bssh.plan
+
+/// Error correction bytes in each block, and the number of blocks, of versions 1 to 20 at level L.
+priv const CHECKS: [u8; 20] = [7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28]
+priv const BLOCKS: [u8; 20] = [1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8]
+/// Light modules on every side. The standard wants four; readers are content with two, and a window of 24 lines has no room for more.
+pub const QUIET: u64 = 2
+
+/// The code can be read by whoever has this. [[Qr.close]] wipes it.
+pub linear struct Qr {
+    pub size: u64
+    /// 1 is dark.
+    priv dark: Vec<u8>
+    /// Patterns that every code of this size has.
+    priv fixed: Vec<bool>
+}
+pub fn Qr.close(move q: Qr) { let Qr { dark, .. } = move q; dark.zeroize() }
+/// Nothing at all.
+pub fn Qr.none() -> Qr { Qr { size: 0, dark: [], fixed: [] } }
+pub fn Qr.is_dark(q: Qr, x: u64, y: u64) -> bool { x < q.size && y < q.size && q.dark[y * q.size + x] == 1 }
+
+/// `.None`: the text is too long, which is more than 858 bytes.
+pub fn Qr.of(text: [u8]) -> Option<Qr> {
+    let version: u64 = 1
+    while version <= 20 && data_len(version) * 8 < 4 + count_bits(version) + 8 * text.len() { version += 1 }
+    if version > 20 { return .None }
+    let words = code_words(text, version)
+    let best: u64 = 0
+    let least: Option<u64> = .None
+    for mask in 0..8u64 {
+        let q = Qr.drawn(words, version, mask)
+        let cost = q.cost()
+        q.close()
+        if cost < (least ?? cost + 1) { least = .Some(cost); best = mask }
+    }
+    let q = Qr.drawn(words, version, best)
+    words.zeroize()
+    .Some(move q)
+}
+
+// The bytes.
+
+priv fn count_bits(version: u64) -> u64 { if version < 10 { 8 } else { 16 } }
+/// Bytes that fit in all, those for error correction as well.
+priv fn all_len(version: u64) -> u64 {
+    let n = (16 * version + 128) * version + 64
+    if version >= 2 { let a = version / 7 + 2; n -= (25 * a - 10) * a - 55 }
+    if version >= 7 { n -= 36 }
+    n / 8
+}
+priv fn data_len(version: u64) -> u64 { all_len(version) - CHECKS[version - 1].to_u64() * BLOCKS[version - 1].to_u64() }
+
+/// The text with its header, padding and error correction, in the order in which it is drawn.
+priv fn code_words(text: [u8], version: u64) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(data_len(version))
+    defer data.zeroize()
+    // Mode and length are 4 bits off the bytes, and so is all that follows.
+    if version >= 10 { data.push(0x40 | (text.len() >> 12).to_u8()); data.push(((text.len() >> 4) & 255).to_u8()) } else { data.push(0x40 | (text.len() >> 4).to_u8()) }
+    let carry = ((text.len() & 15) << 4).to_u8()
+    for c in text { data.push(carry | (c >> 4)); carry = (c & 15) << 4 }
+    data.push(carry)
+    let pad: u8 = 0xec
+    while data.len() < data_len(version) { data.push(pad); pad = pad ^ 0xec ^ 0x11 }
+
+    let checks = CHECKS[version - 1].to_u64()
+    let blocks = BLOCKS[version - 1].to_u64()
+    // The last ones may be a byte longer.
+    let start = [b * (data.len() / blocks) + (b + data.len() % blocks).saturating_sub(blocks) for b in 0..blocks + 1]
+    let out = Vec.with_capacity<u8>(all_len(version))
+    for i in 0..data.len() / blocks + 1 { for b in 0..blocks { if start[b] + i < start[b + 1] { out.push(data[start[b] + i]) } } }
+    let made = Vec.with_capacity<u8>(checks * blocks)
+    for b in 0..blocks { made.append_copy(check_bytes(data.view_range(start[b], start[b + 1]), checks)) }
+    for i in 0..checks { for b in 0..blocks { out.push(made[b * checks + i]) } }
+    out
+}
+/// Multiplication in the field with 256 elements that the code uses.
+priv fn times(a: u8, b: u8) -> u8 {
+    let out: u32 = 0
+    for i in 0..8u32 { out = (out << 1) ^ ((out >> 7) * 0x11d) ^ (((b.to_u32() >> (7 - i)) & 1) * a.to_u32()) }
+    out.to_u8()
+}
+/// Reed and Solomon's `n` bytes for `data`.
+priv fn check_bytes(data: [u8], n: u64) -> Vec<u8> {
+    // The product of (x - 2^i), without its first factor, which is 1.
+    let by = Vec.filled<u8>(n, 0)
+    by[n - 1] = 1
+    let root: u8 = 1
+    for _ in 0..n {
+        for k in 0..n { by[k] = times(by[k], root) ^ (if k + 1 < n { by[k + 1] } else { 0 }) }
+        root = times(root, 2)
+    }
+    let rest = Vec.filled<u8>(n, 0)
+    for c in data {
+        let first = c ^ rest[0]
+        for k in 0..n { rest[k] = (if k + 1 < n { rest[k + 1] } else { 0 }) ^ times(by[k], first) }
+    }
+    rest
+}
+
+// The picture.
+
+fn Qr.drawn(words: Vec<u8>, version: u64, mask: u64) -> Qr {
+    let size = 4 * version + 17
+    let q = Qr { size, dark: Vec.filled<u8>(size * size, 0), fixed: Vec.filled<bool>(size * size, false) }
+    for i in 0..size { q.fix(6, i, i % 2 == 0); q.fix(i, 6, i % 2 == 0) }
+    q.square(3, 3, 4)
+    q.square(size - 4, 3, 4)
+    q.square(3, size - 4, 4)
+    let at = marks(version)
+    for i in 0..at.len() {
+        for k in 0..at.len() {
+            // Three corners are taken.
+            if !((i == 0 && k == 0) || (i == 0 && k + 1 == at.len()) || (k == 0 && i + 1 == at.len())) { q.square(at[i], at[k], 2) }
+        }
+    }
+    q.describe(version, mask)
+    let i: u64 = 0
+    let right = size - 1
+    while true {
+        // The column with the clock pattern counts for nothing.
+        if right == 6 { right = 5 }
+        for n in 0..size {
+            for x in [right, right - 1] {
+                let y = if (right + 1) & 2 == 0 { size - 1 - n } else { n }
+                if q.fixed[y * size + x] { continue }
+                let bit = i < words.len() * 8 && (words[i / 8] >> (7 - i % 8).to_u8()) & 1 == 1
+                q.dark[y * size + x] = if bit != is_masked(mask, x, y) { 1 } else { 0 }
+                i += 1
+            }
+        }
+        if right == 1 { break }
+        right -= 2
+    }
+    move q
+}
+priv fn Qr.fix(mut q: Qr, x: u64, y: u64, dark: bool) {
+    q.dark[y * q.size + x] = if dark { 1 } else { 0 }
+    q.fixed[y * q.size + x] = true
+}
+/// Squares inside each other around a module, as far as they are inside the code.
+priv fn Qr.square(mut q: Qr, x: u64, y: u64, reach: u64) {
+    for dy in 0..2 * reach + 1 {
+        for dx in 0..2 * reach + 1 {
+            if x + dx < reach || y + dy < reach || x + dx - reach >= q.size || y + dy - reach >= q.size { continue }
+            let far = std.num.max(std.num.max(dx, reach) - std.num.min(dx, reach), std.num.max(dy, reach) - std.num.min(dy, reach))
+            q.fix(x + dx - reach, y + dy - reach, if reach == 4 { far != 2 && far != 4 } else { far != 1 })
+        }
+    }
+}
+/// Where the small squares are, in both directions.
+priv fn marks(version: u64) -> Vec<u64> {
+    if version == 1 { return [] }
+    let n = version / 7 + 2
+    let step = (version * 4 + n * 2 + 1) / (n * 2 - 2) * 2
+    let out: Vec<u64> = [6]
+    for i in 1..n { out.push(4 * version + 10 - (n - 1 - i) * step) }
+    out
+}
+/// Says next to the big squares which level of error correction, mask and version this is.
+priv fn Qr.describe(mut q: Qr, version: u64, mask: u64) {
+    let n = q.size
+    let kind = (8 | mask).to_u32()
+    let rest = kind
+    for _ in 0..10 { rest = (rest << 1) ^ ((rest >> 9) * 0x537) }
+    let bits = ((kind << 10) | rest) ^ 0x5412
+    for i in 0..15u64 {
+        let dark = (bits >> i.to_u32()) & 1 == 1
+        if i < 6 { q.fix(8, i, dark) } else if i < 8 { q.fix(8, i + 1, dark) } else if i == 8 { q.fix(7, 8, dark) } else { q.fix(14 - i, 8, dark) }
+        if i < 8 { q.fix(n - 1 - i, 8, dark) } else { q.fix(8, n - 15 + i, dark) }
+    }
+    q.fix(8, n - 8, true)
+    if version < 7 { return }
+    let v = version.to_u32()
+    let rest = v
+    for _ in 0..12 { rest = (rest << 1) ^ ((rest >> 11) * 0x1f25) }
+    for i in 0..18u64 {
+        let dark = (((v << 12) | rest) >> i.to_u32()) & 1 == 1
+        q.fix(n - 11 + i % 3, i / 3, dark)
+        q.fix(i / 3, n - 11 + i % 3, dark)
+    }
+}
+priv fn is_masked(mask: u64, x: u64, y: u64) -> bool {
+    let n = match mask {
+        0 => (x + y) % 2,
+        1 => y % 2,
+        2 => x % 3,
+        3 => (x + y) % 3,
+        4 => (x / 3 + y / 2) % 2,
+        5 => x * y % 2 + x * y % 3,
+        6 => (x * y % 2 + x * y % 3) % 2,
+        _ => ((x + y) % 2 + x * y % 3) % 2,
+    }
+    n == 0
+}
+/// How hard a reader would find it, by the rules of the standard: long runs, blocks, what looks like a big square, and too much of one colour.
+priv fn Qr.cost(q: Qr) -> u64 {
+    let n = q.size
+    let cost: u64 = 0
+    let dark: u64 = 0
+    for i in 0..n {
+        for across in [true, false] {
+            let run: u64 = 0
+            // The last eleven modules. Outside there is nothing but light.
+            let last: u32 = 0
+            for k in 0..n {
+                let on = if across { q.is_dark(k, i) } else { q.is_dark(i, k) }
+                run = if k > 0 && on == (last & 1 == 1) { run + 1 } else { 1 }
+                if run == 5 { cost += 3 } else if run > 5 { cost += 1 }
+                last = ((last << 1) | (if on { 1 } else { 0 })) & 0x7ff
+                if k >= 10 && (last == 0x05d || last == 0x5d0) { cost += 40 }
+                if across && on { dark += 1 }
+            }
+        }
+    }
+    for y in 1..n {
+        for x in 1..n {
+            let c = q.is_dark(x, y)
+            if c == q.is_dark(x - 1, y) && c == q.is_dark(x, y - 1) && c == q.is_dark(x - 1, y - 1) { cost += 3 }
+        }
+    }
+    let half = std.num.max(dark * 20, n * n * 10) - std.num.min(dark * 20, n * n * 10)
+    cost + half / (n * n) * 10
+}
+
+// In a terminal.
+
+/// How many columns and lines [[Qr.shown]] takes.
+pub fn Qr.width(q: Qr) -> u64 { q.size + 2 * QUIET }
+pub fn Qr.height(q: Qr) -> u64 { (q.size + 2 * QUIET + 1) / 2 }
+/// The same as [[Qr.is_dark]], with the light border.
+priv fn Qr.is_dark_at(q: Qr, column: u64, row: u64) -> bool { column >= QUIET && row >= QUIET && q.is_dark(column - QUIET, row - QUIET) }
+/// Two modules in one character. The colours are named, black on white, or a reader would see a negative on a dark terminal; they are those of
+/// the table with 256, since many people change what the first 16 look like.
+pub fn Qr.shown(q: Qr) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(q.height() * (3 * q.width() + 32))
+    for line in 0..q.height() {
+        out.push_bytes(std.bytes.of_str("\x1b[38;5;16;48;5;231m"))
+        for column in 0..q.width() {
+            out.push_bytes(std.bytes.of_str(match (q.is_dark_at(column, 2 * line), q.is_dark_at(column, 2 * line + 1)) {
+                (true, true) => "█",
+                (true, false) => "▀",
+                (false, true) => "▄",
+                _ => " ",
+            }))
+        }
+        out.push_bytes(std.bytes.of_str("\x1b[0m\n"))
+    }
+    out
+}

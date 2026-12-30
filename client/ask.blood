@@ -15,7 +15,16 @@ priv const LONGEST: u64 = 1024
 priv const PAUSE: u64 = 1000
 
 /// `.None`: there is no terminal, or the answer was the end of input. `hidden`: what is typed is not shown.
-priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+priv fn ask(mut w: Way, prompt: [u8], hidden: bool) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } { put_question(mut w, prompt, How { hidden })? }
+@derive(Copy)
+struct How {
+    hidden: bool = false
+    /// It takes the whole screen, and nothing of it stays there: see [[Way.turn_back]].
+    page: bool = false
+    /// It stays there even if the connection does not.
+    stays: bool = false
+}
+priv fn put_question(mut w: Way, prompt: [u8], how: How) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let tty = bssh.os.Os.open_terminal()
     if tty < 0 { return .None }
     defer bssh.os.Os.close(tty)
@@ -23,27 +32,64 @@ priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bss
     let raw = w.mending.on && w.mending.person.terminal
     if raw { w.let_type()? }
     w.mending.asking = true
-    if raw { put(tty, "\r\n"); bssh.os.Os.restore() }
+    // What a program shows is none of this question's business, so there is a page of its own for it, and for the next ones.
+    let own = raw && w.mending.person.tells
+    if how.page || (own && !w.mending.paged) { w.turn_page(tty) } else if raw && !own { put(tty, "\r\n") }
+    if raw { bssh.os.Os.restore() }
     if w.mending.on { bssh.os.Os.forget_typed(tty) }
     defer {
         w.mending.asking = false
         if raw { let _ = bssh.os.Os.raw(0) }
     }
-    if hidden && bssh.os.Os.quiet(tty) != 0 { return .None }
+    if how.hidden && bssh.os.Os.quiet(tty) != 0 { return .None }
     defer bssh.os.Os.restore()
     put(tty, prompt)
     let s = Secret { typed: Vec.filled<u8>(LONGEST, 0), len: 0 }
     // The Enter key was not shown either.
-    let end = if hidden { "\n" } else { "" }
-    let done = read_line(mut w, tty, mut s) catch { e => { s.close(); put(tty, "\n"); fail e } }
+    let end = if how.hidden { "\n" } else { "" }
+    let done = read_line(mut w, tty, how.stays, mut s) catch { e => { s.close(); put(tty, "\n"); fail e } }
     put(tty, end)
     if done { return .Some(move s) }
     s.close()
     .None
 }
+/// An empty page on the terminal's other screen, or on the only one if a program is on the other one already.
+fn Way.turn_page(mut w: Way, tty: i32) needs { bssh.os.Os } {
+    if w.mending.on && w.mending.person.elsewhere { w.mending.wiped = true; put(tty, "\x1b[0m") } else if bssh.os.Os.cover(1) == 0 { put(tty, "\x1b[?1049h") }
+    put(tty, "\x1b[H\x1b[2J")
+    if w.mending.on && !w.mending.paged {
+        // The first line is where it says that a host does not answer.
+        put(tty, "\r\n")
+        if w.mending.why.len() > 0 {
+            put(tty, "${w.mending.why}\r\n")
+            if w.mending.person.pressed_at >= w.mending.unheard { put(tty, "What you typed after the connection was lost did not get there. Type it again afterwards.\r\n") }
+            // The first part of it is lost already.
+            w.mending.person.typed = new_queue()
+            put(tty, "\r\n")
+        }
+    }
+    w.mending.paged = w.mending.on
+}
+/// The screen as it was before.
+fn Way.turn_back(mut w: Way) needs { bssh.os.Os } {
+    w.mending.paged = false
+    if bssh.os.Os.cover(0) == 0 { return }
+    let tty = bssh.os.Os.open_terminal()
+    put(tty, "\x1b[?1049l")
+    bssh.os.Os.close(tty)
+}
+/// Something to read that comes before a question or has to do with one.
+fn Way.tell(mut w: Way, text: str) needs { bssh.os.Os, Say } {
+    if w.mending.on && w.mending.person.terminal && w.mending.person.tells && !w.mending.paged && Say.shows(.Info) {
+        let tty = bssh.os.Os.open_terminal()
+        w.turn_page(tty)
+        bssh.os.Os.close(tty)
+    }
+    info(text)
+}
 /// A question in the middle of a session comes as a surprise. Until the person has seen it, their keys are for the program on the server,
 /// and not half of them for a jump host that wants a password.
-priv fn Way.let_type(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+fn Way.let_type(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let none: Vec<i32> = []
     w.wait([], mut none, .Some(0))?
     while true {
@@ -56,14 +102,20 @@ priv fn Way.let_type(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Sa
 /// Goes before a question that does not say who asks. At the start of bssh there is only one it can be.
 fn Way.asker(w: Way, host: str) -> str { if w.mending.on { "($host) " } else { "" } }
 /// False at the end of input. What is longer than the buffer is cut off.
-priv fn read_line(mut w: Way, tty: i32, mut s: Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+priv fn read_line(mut w: Way, tty: i32, stays: bool, mut s: Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     // For what is cut off. It may be the end of a secret.
     let more: [u8; 256] = [0u8; 256]
     defer crypto.cleanse(mut more)
+    let alone = false
     while true {
-        w.idle()?
         let events: Vec<i32> = [bssh.os.READ]
-        w.wait([tty], mut events, .None)?
+        if alone { bssh.os.Os.poll([tty], mut events, -1) } else {
+            try { w.idle()?; w.wait([tty], mut events, .None)? } catch { bssh.plan.Wrong { text, passing } => {
+                if !stays { fail bssh.plan.Wrong { text, passing } }
+                alone = true
+                continue
+            } }
+        }
         if events[0] == 0 { continue }
         let full = s.len == s.typed.len()
         let at = s.len

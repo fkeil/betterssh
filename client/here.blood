@@ -1,0 +1,36 @@
+/// The way into the bssh server of this machine from a shell in one of its own logins: no network, no host key and no login. The server finds
+/// out by itself which login that is (protocol.md 8.8.8, docs/cli.md section 10.1).
+namespace bssh
+
+priv const SOCKET: str = "/run/bssh/attach.sock"
+/// The server's name, for messages.
+priv const HERE: str = "this server"
+
+priv fn enter(mut w: Way, s: bssh.plan.Settings) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong } {
+    let elsewhere = "For another computer: bssh sessions HOST"
+    if !std.os.linux() { fail wrong("Without a HOST this works only on a Linux server, in a login to its bssh server. $elsewhere") }
+    let path = std.sys.Env.var("BSSH_ATTACH") ?? SOCKET
+    let greeting = Vec.zeroed_u8(native.LOCAL_GREETING)
+    defer greeting.zeroize()
+    let fd = bssh.os.Os.local_server(path, mut greeting)
+    match fd.to_i64() {
+        bssh.os.MISSING => fail wrong("No bssh server with this feature runs on this machine. $elsewhere"),
+        bssh.os.INSECURE => fail wrong("The program behind $path belongs to another user. It was told nothing."),
+        n if n < 0 => fail wrong("The bssh server of this machine does not answer."),
+        _ => {}
+    }
+    debug("connected to $path")
+    let client = native.Client.local(client_config(.Auto { cached: false }), greeting, now()) catch {
+        e => {
+            bssh.os.Os.close(fd)
+            fail wrong(match e {
+                .NoLogin => "This works only in a login to the bssh server of this machine, and not after su or sudo or inside tmux or screen. $elsewhere",
+                .NotAllowed => "This login may not go to another session: its key is restricted, or its second factor is too long ago. Log in again.",
+                .Busy => "The bssh server of this machine has too many of these at a time. Try again in a few seconds.",
+                .Nonsense => "The program behind $path is no bssh server, or one of another version.",
+            })
+        }
+    }
+    w.hops.push_linear(Hop { engine: local_engine(s, move client), name: s.host.clone(), lines: [Line { id: 1, fd, up: true, inbox: new_queue() }] })
+    let .LoggedIn = w.event(.Some(now() + ANSWER))? else { fail wrong("internal error (no login)") }
+}

@@ -23,7 +23,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns,
     }
 }
 
-/// `list`: `main` shows the host list (docs/cli.md section 12) and has the exit status.
+/// `list`: `main` shows the host list (docs/cli.md section 13) and has the exit status.
 priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
@@ -47,11 +47,13 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
             255
         }
         .Connect(c) => {
-            match c.task { .Run => {}, .Sessions => tell_namesake("sessions", me)?, .Attach(_) => tell_namesake("attach", me)?, .AddKey => tell_namesake("key", me)? }
+            match c.task { .Run => {}, .Sessions => tell_namesake("sessions", me)?, .Attach(_) => tell_namesake("attach", me)?, .AddKey => tell_namesake("key", me)?, .SecondFactor(_) => tell_namesake("mfa", me)? }
+            let here = c.host.len() == 0
             let o = c.options.clone()
-            o.read_files(c.file, c.host, me)?
+            if !here { o.read_files(c.file, c.host, me)? }
             if c.through is .Some(_) { o.imply_through() }
-            let s = o.settle(c.host, me)?
+            let s = o.settle(if here { "localhost" } else { c.host }, me)?
+            if here { s.host = HERE }
             let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
             provide { Say.To(s.level, log, if bssh.os.Os.is_terminal(log) != 0 { "\r\n" } else { "\n" }) } {
                 if has_test_home() { debug("BSSH_TEST_HOME is set, so the home directory is ${me.home}") }
@@ -102,22 +104,30 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
         s.no_input = false
     }
     if c.task is .AddKey && !can_ask(s) { fail wrong("bssh key add asks questions, so it needs a terminal and no BatchMode.") }
+    if c.task is .SecondFactor(wish) { if wish != .Status && !can_ask(s) { fail wrong("bssh mfa asks questions, so it needs a terminal and no BatchMode.") } }
     if c.task is .Run { program = bssh.plan.program(s, c.command, c.through)? }
     if program is .Some(p) {
         let (gets, misses) = bssh.plan.wants_terminal(s, p, bssh.os.Os.is_terminal(0) != 0)
         terminal = gets
         if misses { info("Pseudo-terminal will not be allocated because stdin is not a terminal.") }
     }
-    let route = route_to(c, s.clone(), me)?
+    let here = c.host.len() == 0
+    let route: Vec<bssh.plan.Settings> = if here { [] } else { route_to(c, s.clone(), me)? }
     let w = new_way()
     defer w.close()
     let trip = Trip { route, home: me.home.clone(), way: c.way.clone() }
-    let typed = reach(mut w, trip.route, trip.home, c.task is .Sessions | .Attach(_))?
+    if here { enter(mut w, s)? }
+    let entry = if here { Entry {} } else { reach(mut w, trip.route, trip.home, match c.task {
+        .Sessions | .Attach(_) => .Some("where a session ends with its connection, so there is none to come back to."),
+        .SecondFactor(_) => .Some("so bssh cannot tell or change what it wants besides a key or a password. Its administrator can."),
+        _ => .None,
+    })? }
     match c.task {
-        .Run => { if program is .Some(.Shell) && terminal && typed { offer_key(mut w, s, me, c)? } }
-        .AddKey => { return if add_key(mut w, s, me, c, typed)? { 0 } else { 1 } }
+        .Run => { if program is .Some(.Shell) && terminal && entry.typed { offer_key(mut w, s, me, c)? } }
+        .AddKey => { return if add_key(mut w, s, me, c, entry.typed)? { 0 } else { 1 } }
+        .SecondFactor(wish) => { return if second_factor(mut w, s, me.home, wish, entry)? { 0 } else { 1 } }
         .Sessions => { show_sessions(mut w, s.host)?; return 0 }
-        .Attach(name) => { program = .Some(attach(mut w, s, name, bssh.plan.again("attach", c.way))?) }
+        .Attach(name) => { program = .Some(attach(mut w, s, me.home, name, bssh.plan.again("attach", c.way))?) }
     }
     run_session(mut w, s, program, terminal, trip)?
 }

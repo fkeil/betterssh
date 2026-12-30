@@ -1,0 +1,249 @@
+/// The second factor from the user's side (docs/cli.md section 12, auth.md A10.1): setting one up, new recovery codes, and taking it away.
+namespace bssh
+
+/// What became of setting one up.
+@derive(Copy, Eq, Show)
+enum SetUp {
+    Done,
+    /// Nothing has changed, and the user knows why.
+    Not,
+    /// The answer to the first code is missing.
+    Unknown,
+}
+
+/// The answer to a message about the second factor, or why there is none.
+fn Way.ask_factor(mut w: Way, m: native.SessionMsg) -> Result<Event, bssh.plan.Wrong> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
+    let i = w.last()
+    if (try w.hops[i].engine.change_factor(m)) is .Err(e) { return .Err(e) }
+    let end = now() + ONE_STEP
+    while true {
+        match move try w.event(.Some(end)) {
+            .Ok(e) => { if e is .FactorIs(_) | .NewApp { .. } | .RecoveryCodes { .. } | .FactorGone(_) { return .Ok(move e) } }
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Err(wrong("unreachable"))
+}
+fn Way.factor(mut w: Way) -> bssh.plan.Factor needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    if w.ask_factor(.MfaStatus)? is .FactorIs(f) { f } else { fail strange_answer() }
+}
+priv fn strange_answer() -> bssh.plan.Wrong { wrong("the server gave an answer that does not fit") }
+
+/// `bssh mfa`. True if there is nothing left to do.
+priv fn second_factor(mut w: Way, s: bssh.plan.Settings, home: str, wish: bssh.plan.FactorWish, entry: Entry) -> bool
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    let account = bssh.plan.account_name(s)
+    // The login has led through it already.
+    if entry.enrolled && wish is .SetUp | .NewCodes { return true }
+    let f = w.factor()?
+    if f.policy > 2 { info("The second factor of $account is ${f.words()}."); return false }
+    if wish == .Status {
+        put(1, "$account: ${f.words()}\n")
+        if f.runs_low() { info("For new recovery codes: bssh mfa codes") }
+        return true
+    }
+    if f.policy == 0 { info("${s.host} asks ${s.user} for no second factor, so there is nothing to change."); return false }
+    if wish != .SetUp && !f.set_up { info("No second factor is set up for $account."); return wish == .Remove }
+    if wish == .Remove {
+        if f.policy == 2 { info(bssh.plan.factor_refused(4, wish, s.user, s.host)); return false }
+        if !confirm(mut w, "Without a second factor ${if entry.typed { "a password" } else { "a password or a key" }} alone is enough to log in to $account. To set one up again you need an enrolment code of the administrator. Remove it?")? { return false }
+    }
+    if f.set_up && !f.fresh && !become_fresh(mut w, s, home, entry.coded)? {
+        info(bssh.plan.factor_refused(1, wish, s.user, s.host))
+        if wish != .SetUp { return false }
+        // An enrolment code does it, too.
+        f.set_up = false
+    }
+    match wish {
+        .Remove => match move w.ask_factor(.MfaRemove)? {
+            .FactorGone(0) => { info("The second factor of $account is removed."); true }
+            .FactorGone(status) => { info(bssh.plan.factor_refused(status, wish, s.user, s.host)); false }
+            _ => fail strange_answer(),
+        },
+        .NewCodes => new_codes(mut w, s, home)?,
+        _ => {
+            let done = if f.set_up { set_up(mut w, s, home, "")? } else {
+                let .Some(ticket) = ask(mut w, "Enrolment code from the administrator (${bssh.plan.admin_command("ticket", s.user)}): ", true)? else { return false }
+                let done = try set_up(mut w, s, home, ticket.bytes())
+                ticket.close()
+                done?
+            }
+            if done == .Unknown { let _ = find_out(mut w, s, home, entry)?; return true }
+            done == .Done
+        }
+    }
+}
+
+/// Logs in once more, so that the server asks for a code, which it wants to have seen lately before it changes anything. The new connection takes the
+/// place of the old one. False: that did not lead to a code. `coded`: the last login did.
+priv fn become_fresh(mut w: Way, s: bssh.plan.Settings, home: str, coded: bool) -> bool
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    if coded {
+        info("${s.host} wants to see a new code for that. Logging in again.")
+        log_in_beside(mut w, s, home)?
+        return w.factor()?.fresh
+    }
+    // A key alone was enough here, so it always will be. After a password a code is always asked for.
+    let t = s.clone()
+    t.methods.retain { m => m != .Key }
+    if t.methods.len() == 0 { return false }
+    info("${s.host} wants to see a code for that, and asks for one only after a password. Logging in again with it. If ${s.host} takes none from ${s.user} any more, press Ctrl-D.")
+    log_in_beside(mut w, t, home) catch { bssh.plan.Wrong { text, .. } => { info(text); return false } }
+    w.factor()?.fresh
+}
+priv fn log_in_beside(mut w: Way, s: bssh.plan.Settings, home: str)
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    let same = w.hops[w.last()].key.clone()
+    w.step_aside()
+    let done = try { meet(mut w, s, home, same)?; let _ = log_in(mut w, s, home)? }
+    if done is .Ok(_) { w.stay() } else { w.step_back() }
+    done?
+}
+
+/// The login is good only for this. Afterwards it is one like any other.
+priv fn enrol_now(mut w: Way, s: bssh.plan.Settings, home: str, entry: Entry) -> Entry
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    match set_up(mut w, s, home, "")? {
+        .Done => Entry { typed: entry.typed, coded: true, enrolled: true },
+        .Unknown => find_out(mut w, s, home, entry)?,
+        .Not => fail wrong("${s.host} lets ${s.user} in only with a second factor, and none was set up."),
+    }
+}
+/// The server may have set it up or not, and only a new login can tell: it asks for a code of the new app, or for the enrolment code again.
+priv fn find_out(mut w: Way, s: bssh.plan.Settings, home: str, entry: Entry) -> Entry
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    let again = "${s.host} did not say whether the new app counts now. Logging in again shows it: if a code is asked for, take one of the new app."
+    w.tell(again)
+    let same = w.hops[w.last()].key.clone()
+    w.hang_up()
+    meet(mut w, s, home, same)?
+    let e = log_in(mut w, s, home)?
+    if e.enrolled { return e }
+    // The recovery codes were in the answer that is missing.
+    if w.factor()?.fresh { let _ = new_codes(mut w, s, home)? } else { info("The recovery codes got lost on the way. For new ones: bssh mfa codes") }
+    Entry { typed: entry.typed, coded: e.coded, enrolled: true }
+}
+
+/// Leads the person through it. `ticket`: the enrolment code, or empty if the login has shown one or is fresh.
+priv fn set_up(mut w: Way, s: bssh.plan.Settings, home: str, ticket: [u8]) -> SetUp
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let note = ""
+    while true {
+        if ticket.len() > 255 { w.tell(bssh.plan.factor_refused(2, .SetUp, s.user, s.host)); return .Not }
+        let .NewApp { status, app } = w.ask_factor(.MfaEnrolStart { ticket })? else { fail strange_answer() }
+        if status != 0 { w.tell(bssh.plan.factor_refused(status, .SetUp, s.user, s.host)); return .Not }
+        let got = try first_code(mut w, s, app, note)
+        crypto.cleanse(mut app.seed)
+        w.turn_back()
+        match move got? {
+            .Codes(codes) => {
+                defer wipe(mut codes)
+                show_codes(mut w, s, home, codes)?
+                w.tell("The second factor is set up. ${s.host} asks for a code of the app from now on.")
+                return .Done
+            }
+            // Its secret is good for nothing any more, so there is a new one.
+            .Again => { note = "That took too long, or there were too many wrong codes. This is a new secret: remove the one before from the app.\n" }
+            .End(e) => { return e }
+        }
+    }
+    .Not
+}
+/// What the first code of a new app has led to.
+enum First { Codes(Vec<Vec<u8>>), Again, End(SetUp) }
+priv fn first_code(mut w: Way, s: bssh.plan.Settings, app: App, before: str) -> First
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let account = bssh.plan.account_name(s)
+    let note = before.clone()
+    let address = bssh.plan.app_address(app.seed, app.label, app.issuer)
+    defer crypto.cleanse(mut address)
+    let window = here_is()
+    let qr = match move bssh.plan.Qr.of(address) { .Some(q) => q, .None => { window.able = false; bssh.plan.Qr.none() } }
+    defer qr.close()
+    let view = bssh.plan.first_view(window, qr, address.len())
+    while true {
+        let page = bssh.plan.app_page(view, qr, address, app.seed, account, note)
+        let .Some(code) = show_page(mut w, move page, false)? else { return .End(.Not) }
+        note = ""
+        if code.len == 0 {
+            code.close()
+            view = match view { .Picture => .Words, .Words => .Picture, v => v }
+            continue
+        }
+        if code.len > 255 { code.close(); note = bssh.plan.wrong_first_code(s.host); continue }
+        let got = w.ask_factor(.MfaEnrolConfirm { code: code.bytes() })
+        code.close()
+        let (status, codes): (u8, Vec<Vec<u8>>) = match move got {
+            .Ok(.RecoveryCodes { status, codes }) => (status, move codes),
+            .Ok(_) => fail strange_answer(),
+            .Err(e) => { debug(e.text); return .End(.Unknown) }
+        }
+        match status {
+            0 => { return .Codes(move codes) }
+            2 => { return .Again }
+            3 => { note = bssh.plan.wrong_first_code(s.host) }
+            4 => { w.turn_back(); w.tell(bssh.plan.factor_refused(4, .SetUp, s.user, s.host)); return .End(.Not) }
+            _ => { return .End(.Unknown) }
+        }
+    }
+    .End(.Not)
+}
+priv fn wipe(mut codes: Vec<Vec<u8>>) needs { crypto.Sys } { for i in 0..codes.len() { crypto.cleanse(mut codes[i]) } }
+
+/// New recovery codes in the place of the old ones. The login has to be fresh.
+priv fn new_codes(mut w: Way, s: bssh.plan.Settings, home: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong } {
+    let .RecoveryCodes { status, codes } = w.ask_factor(.MfaNewRecovery)? else { fail strange_answer() }
+    defer wipe(mut codes)
+    if status != 0 { w.tell(bssh.plan.factor_refused(status, .NewCodes, s.user, s.host)); return false }
+    show_codes(mut w, s, home, codes)?
+    w.tell("These recovery codes are good from now on, and older ones are not.")
+    true
+}
+/// Shows them once, until the person says that they have them.
+priv fn show_codes(mut w: Way, s: bssh.plan.Settings, home: str, codes: Vec<Vec<u8>>) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong } {
+    let account = bssh.plan.account_name(s)
+    let note = ""
+    let kept = ""
+    while true {
+        let page = bssh.plan.recovery_page(codes, account, note)
+        // Whatever becomes of the connection, nobody can show them again.
+        let .Some(name) = show_page(mut w, move page, true)? else { break }
+        let path = std.text.trim(name.text())
+        name.close()
+        if path.len() == 0 { break }
+        if path.starts_with("~/") || (std.os.windows() && path.starts_with("~\\")) { path = "$home${path[1..path.len()]}" }
+        let text = bssh.plan.recovery_file(codes, account)
+        let done = bssh.os.Os.create_private(path, text)
+        crypto.cleanse(mut text)
+        if done == 0 { kept = path; break }
+        note = if done == bssh.os.EXISTS { "There is a file $path already.\n" } else { "$path cannot be written.\n" }
+    }
+    w.turn_back()
+    if kept.len() > 0 { w.tell("The recovery codes are in $kept, which only you can read. Whoever has that file does not need the app.") }
+}
+
+/// Shows a page with a secret in it and the question at its end.
+priv fn show_page(mut w: Way, move page: Vec<u8>, stays: bool) -> Option<Secret> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong } {
+    defer crypto.cleanse(mut page)
+    put_question(mut w, page, How { page: has_pages(), stays })?
+}
+/// Whether the terminal understands more than text.
+priv fn has_pages() -> bool needs { std.sys.Env } { !((terminal_here() ?? "dumb") is "dumb" | "") }
+priv fn here_is() -> bssh.plan.Window needs { bssh.os.Os, std.sys.Env } {
+    let tty = bssh.os.Os.open_terminal()
+    let n: [u32; 4] = [0u32; 4]
+    let known = bssh.os.Os.size(tty, mut n) == 0 && n[0] > 0 && n[1] > 0
+    bssh.os.Os.close(tty)
+    // The first one that says something counts.
+    let locale = ""
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] { if locale.len() == 0 { locale = std.text.ascii_lower_str(std.sys.Env.var(name) ?? "") } }
+    let letters = std.os.windows() || locale.contains("utf-8") || locale.contains("utf8")
+    bssh.plan.Window { cols: n[0].to_u64(), rows: n[1].to_u64(), able: known && letters && has_pages() }
+}
