@@ -46,7 +46,7 @@ def vm(command):
 def there(path):
     """Where far.py puts a file of a home in the VM."""
     rel = str(path.relative_to(dir)).replace(".config/bssh/", "AppData/Roaming/bssh/").replace(".cache/bssh/", "AppData/Local/bssh/")
-    return f"C:/Users/bssh/AppData/Local/Temp/{dir.name}/{rel}"
+    return f"{os.environ['FAR_THERE']}/{dir.name}/{rel}"
 
 
 def text_of(path):

@@ -578,8 +578,6 @@ def a_key_with_a_passphrase_and_one_of_two_vaults():
 @case
 def a_key_from_a_vault_and_a_second_factor():
     """The vault is asked once per login, and not again when the code is due."""
-    if WINDOWS:
-        return print("     skip: factor.py sets one up there, and the rest is the same code")
     for make in (infisical, vaultwarden):
         s, store = make(), pathlib.Path(tempfile.mkdtemp(dir=dir, prefix="mfa-"))
         port, _ = real_server(f"Mfa required\nMfaStore {store}\n")
