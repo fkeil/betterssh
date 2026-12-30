@@ -34,7 +34,7 @@ struct Life {
     /// Where its client is, or was last.
     address: str = ""
     port: u32 = 0
-    /// How often its client has changed the account's keys, as far as the log has it.
+    /// How often its client has changed the account's keys since the login, as far as the log has it.
     news: u32 = 0
     /// Somebody wants to attach to it. `asks`: it waits for the answer of another session itself. `refused`: how often that was a no.
     visit: Option<Visit> = .None
@@ -356,15 +356,14 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
 }
 priv const NEW_ID_PARCEL: u8 = 10
 
-/// What the session says that its client has done. Nothing depends on it, and the log stays short.
+/// What the session says that its client has done. Nothing depends on it, and the log has no more of it than one login can do.
 fn Helper.on_key_news(mut h: Helper, k: u64, blob: [u8], added: bool) needs { crypto.Sys, std.sys.Stdio } {
-    if h.lives[k].news >= MOST_NEWS { return }
+    if h.lives[k].news >= CHANGES { return }
     h.lives[k].news += 1
     let v = h.lives[k]
     // Its fingerprint, without a look at what it is.
     log("Key SHA256:${std.enc.base64_str(hash_of(blob), .StandardNoPad)} ${if added { "registered" } else { "taken back" }} for ${v.held.user} from ${v.at()}")
 }
-priv const MOST_NEWS: u32 = 20
 
 /// The sessions that count.
 fn Helper.held(h: Helper) -> Vec<server.rules.Held> { [v.held.clone() for v in h.lives if v.listed && !v.ending] }

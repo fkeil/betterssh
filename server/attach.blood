@@ -187,6 +187,7 @@ fn Helper.move_in(mut h: Helper, k: u64, id: [u8; 16]) -> bool needs { server.os
     h.lives[k].port = v.pass.port
     log("Attached to session ${short(h.lives[k].handle)} of ${h.lives[k].held.user} from ${h.lives[k].at()} bssh$out")
     h.lives[k].pass = v.pass
+    h.lives[k].news = 0
     h.lives[k].papers.forget_seed()
     h.lives[k].papers = Papers {}
     h.lives[k].current = if taken { .None } else { .Some(id) }

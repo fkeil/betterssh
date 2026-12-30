@@ -112,3 +112,17 @@ test "a net process that says anything again and again, at any time, costs the h
         }
     }
 }
+
+test "a session that talks about keys without end fills no log" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let (t, a) = (h.settle(1), h.begin())
+        for _ in 0..30 { assert h.say(0, t, .KeyNews { blob: b"key", added: true }) }
+        assert h.lives[0].news == CHANGES
+        // Another login has its own four.
+        assert h.wants(1, a, name(1), true) && h.say(0, t, .Welcome { reason: 0 }) && h.say(0, t, new_id(5)) && h.lives[0].news == 0
+        for _ in 0..30 { assert h.say(0, t, .KeyNews { blob: b"key", added: false }) }
+        assert h.lives[0].news == CHANGES
+        h.end_all([t, a])
+    }
+}
