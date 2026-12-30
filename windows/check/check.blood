@@ -142,13 +142,22 @@ priv fn state_of(path: str) -> str needs { keys.Files } {
     match try keys.read_private_file(path, mut buf) { .Ok(_) => "good", .Err(.BadMode) => "open to others", .Err(e) => "$e" }
 }
 /// `S-1-1-0` is everybody, and `S-1-3-4` whoever owns the file.
-priv fn key_file(dir: str) -> str needs { Win, keys.Files, std.sys.Fs } fails { Bad } {
+priv fn key_file(dir: str) -> str needs { bssh.os.Os, Win, keys.Files, std.sys.Fs } fails { Bad } {
     let path = "$dir\\key"
     std.sys.write_text(path, smoke.both.HOST_KEY) catch { _ => fail Bad { why: "cannot write a file" } }
     want(quietly("icacls \"$path\" /inheritance:r /grant:r *S-1-3-4:F") == 0, "icacls does not work")?
     want(state_of(path) == "good", "a private file: ${state_of(path)}")?
     want(quietly("icacls \"$path\" /grant *S-1-1-0:R") == 0, "icacls does not work")?
     want(state_of(path) == "open to others", "a file for everybody: ${state_of(path)}")?
+    // A new key takes nothing over from a directory that everybody may read.
+    want(quietly("icacls \"$dir\" /grant *S-1-1-0:(OI)(CI)R") == 0, "icacls does not work")?
+    let made = "$dir\\new"
+    let first = bssh.os.Os.create_private(made, smoke.both.HOST_KEY)
+    let state = state_of(made)
+    let second = bssh.os.Os.create_private(made, "x")
+    want(quietly("icacls \"$dir\" /remove *S-1-1-0") == 0, "icacls does not work")?
+    want(first == 0 && state == "good", "a new private file: $first, $state")?
+    want(second == bssh.os.EXISTS && state_of(made) == "good", "a file that is there already: $second")?
     ""
 }
 

@@ -1,0 +1,26 @@
+/// Where bssh keeps the keys that it makes. So far these are files in ~/.ssh; a vault that the user chooses (docs/vaults.md section 7.4)
+/// gets its place behind the same three functions.
+namespace bssh
+
+/// Makes a key for an account and keeps it. Returns where: for [[load]], and for people. `passphrase`: empty for none.
+priv fn keep_new_key(s: bssh.plan.Settings, home: str, passphrase: [u8]) -> str needs { bssh.os.Os, crypto.Sys, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+    let text = Vec.filled<u8>(keys.NEW_KEY_FILE, 0)
+    defer crypto.cleanse(mut text)
+    let n = keys.write_ed25519(passphrase, "${s.user}@${s.host}", mut text) catch { e => fail wrong("bssh cannot make a key ($e)") }
+    std.sys.Fs.create_dir_mode("$home/.ssh", 448) catch { e => debug("$home/.ssh: ${e.kind.message()}") }
+    for i in 1..bssh.plan.MOST_KEYS + 1 {
+        let path = "$home/.ssh/${bssh.plan.key_file(s.user, s.host, s.port, i)}"
+        match bssh.os.Os.create_private(path, text.view_range(0, n)) {
+            0 => { return path }
+            bssh.os.EXISTS => {}
+            _ => fail wrong("The new key cannot be written to $path. Is the disk full?")
+        }
+    }
+    fail wrong("There are ${bssh.plan.MOST_KEYS} keys for ${bssh.plan.account_name(s)} in $home/.ssh already")
+}
+/// Reads the key back, which also shows that it is really there.
+priv fn stored_key(place: str, passphrase: [u8]) -> keys.PrivateKey needs { crypto.Sys, keys.Files } fails { bssh.plan.Wrong } {
+    load(place, if passphrase.len() > 0 { .Some(passphrase) } else { .None }) catch { _ => fail wrong("The new key in $place cannot be read back") }
+}
+/// Only for a key that was made a moment ago and that no server knows.
+priv fn throw_away_key(place: str) needs { std.sys.Fs, Say } { std.sys.Fs.remove(place) catch { e => info("$place: ${e.kind.message()}") } }

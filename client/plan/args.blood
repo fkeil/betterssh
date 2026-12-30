@@ -42,6 +42,8 @@ pub enum Task {
     Sessions
     /// Go back to one of them, by its name or without one.
     Attach(str)
+    /// Give the account there a key.
+    AddKey
 }
 
 priv const OWN_WORDS: [str; 4] = ["vault", "mfa", "scp", "sftp"]
@@ -61,6 +63,7 @@ pub const USAGE: str = """
                 destination [command [argument ...]]
            bssh sessions [option ...] destination
            bssh attach [option ...] destination [session]
+           bssh key add [option ...] destination
     """
 
 /// `name` is how the program was called, `args` what follows it.
@@ -77,6 +80,12 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
         for w in OWN_WORDS { if first == w { return .Own(w.clone()) } }
         if first == "sessions" { task = .Sessions; i = 1 }
         if first == "attach" { task = .Attach(""); i = 1 }
+        if first == "key" {
+            // One day there may be more to do with them.
+            if args.len() < 2 || !std.bytes.eq(args[1], "add") { return .Usage("") }
+            task = .AddKey
+            i = 2
+        }
     }
 
     let c = Command { options: Options.new(), file: .None, host: "", command: .None, print: false, log: .None, through: .None, task: .Run, way: [], warnings: [] }
@@ -93,7 +102,7 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
                 if letter == 'V' { return .Version }
                 let option = "-${std.text.from_utf8_lossy([letter])}"
                 if has(REFUSED, letter) { fail wrong("bssh does not support $option") }
-                if task != .Run && has(FOR_RUNNING, letter) || task == .Sessions && has("Le", letter) { fail wrong("$option means nothing here: nothing new is started on the server") }
+                if task != .Run && (has(FOR_RUNNING, letter) || !(task is .Attach(_)) && has("Le", letter)) { fail wrong("$option means nothing here: nothing new is started on the server") }
                 if !has(WITH_VALUE, letter) {
                     if has(FOR_THE_WAY, letter) { c.way.push(option.clone()) }
                     if !letter_alone(mut c, letter)? { return .Usage("unknown option -- ${harmless_line([letter], 1)}") }
@@ -123,7 +132,7 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
     if c.host.len() == 0 { return .Usage("") }
     if task != .Run {
         let words = [std.text.from_utf8_lossy(w) for w in args.view_of()[i..args.len()]]
-        if words.len() > (if task == .Sessions { 0u64 } else { 1u64 }) { return .Usage("") }
+        if words.len() > (if task is .Attach(_) { 1u64 } else { 0u64 }) { return .Usage("") }
         if words.len() == 1 {
             if !is_session_name(words[0]) { fail wrong("\"${harmless_line(words[0], 64)}\" is not the name of a session. To see them: ${again("sessions", c.way)}") }
             task = .Attach(words[0].clone())

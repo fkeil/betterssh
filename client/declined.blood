@@ -1,0 +1,27 @@
+/// The accounts that the user does not want to be asked about again: one in each line, as in `anna@web1` or `anna@[web1]:2222`. It is a file
+/// that people can change.
+namespace bssh
+
+priv fn settings_dir(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
+    if std.os.windows() { return "$home/AppData/Roaming/bssh" }
+    if std.os.macos() { return "$home/Library/Application Support/bssh" }
+    let place = "$home/.config"
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) { if x.starts_with("/") && !has_test_home() { place = x } }
+    "$place/bssh"
+}
+priv const DECLINED: str = "no_key_offer"
+
+priv fn is_declined(home: str, account: str) -> bool needs { bssh.os.Os, std.sys.Env, Say } {
+    let .Some(file) = own_file(settings_dir(home), DECLINED) else { return false }
+    let buf = Vec.filled<u8>(MAX_NATIVES, 0)
+    let n = bssh.os.Os.read_file(file, 2, mut buf)
+    if n <= 0 { return false }
+    std.text.split(std.text.from_utf8_lossy(buf.view_range(0, n.to_u64())), "\n").any({ l => std.text.trim(l) == account })
+}
+priv fn decline(home: str, account: str) needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Say } {
+    make_directories(settings_dir(home))
+    if own_file(settings_dir(home), DECLINED) is .Some(file) {
+        if bssh.os.Os.append(file, account, 1) == 0 { info("bssh does not ask about $account again. If you change your mind: bssh key add"); return }
+    }
+    info("bssh cannot write to ${settings_dir(home)}/$DECLINED, so it will ask again.")
+}

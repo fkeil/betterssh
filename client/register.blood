@@ -1,0 +1,430 @@
+/// A key instead of the password (docs/cli.md section 11): which one, how it gets to the server, and whether it works there.
+namespace bssh
+
+/// The key that the account is to get, ready to sign.
+linear struct NewKey {
+    ring: Keyring
+    /// From a file, or none if the agent signs.
+    key: Vec<keys.PrivateKey>
+    in_agent: bool
+    blob: Vec<u8>
+    source: str
+    /// Its file, or nothing.
+    path: str
+    /// It was made a moment ago.
+    made: bool
+}
+fn NewKey.close(move k: NewKey) needs { bssh.os.Os, crypto.Sys } {
+    let NewKey { ring, key, .. } = move k
+    ring.close()
+    key.drain_with { move x => x.close() }
+}
+/// `.None`: the agent does not want to, or cannot.
+fn NewKey.sign(mut k: NewKey, mut w: Way, alg: keys.UserAlg, message: [u8]) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    if k.in_agent { return bssh.plan.read_signature(k.ring.talk(mut w, bssh.plan.ask_to_sign(k.blob, alg, message))? ?? [], alg) }
+    let .Plain(plain) = alg else { return .None }
+    try k.key[0].sign(plain, message)
+}
+
+/// What became of the key on the server.
+enum Placed {
+    /// `mine`: bssh has written the line. `loose`: what others may write to there, which may be too much for sshd.
+    There { mine: bool, loose: Vec<str> },
+    /// There was no answer. The connection is over, for this reason, if there is one.
+    Unknown(Option<bssh.plan.Wrong>),
+    /// Everything is as before, and the user knows why.
+    Not,
+    /// The user has to do it, and knows what.
+    ByHand,
+}
+/// How bssh talks to an ordinary server about the key: the line for the file, a word that nobody else says, and which kind of system it is.
+struct Talk { line: str, mark: str, id: str, windows: bool }
+
+/// So long may the server take for each step.
+priv const ONE_STEP: u64 = 20000
+/// On a busy computer Windows needs many seconds only to start PowerShell.
+priv const POWER_STEP: u64 = 60000
+
+/// After a login with a password, before the shell: one question at most, and only if a person is there to answer it.
+priv fn offer_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command)
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let i = w.last()
+    let closes = w.hops[i].engine.wants_key()
+    if w.hops[i].engine.is_native() && !closes { return }
+    if bssh.os.Os.sits_here() == 0 || !can_ask(s) || s.level < .Info || !s.methods.contains(.Key) { return }
+    let account = bssh.plan.account_name(s)
+    if is_declined(me.home, account) { return }
+    // What was typed for the shell is no answer to this.
+    bssh.os.Os.forget_typed(0)
+    let prompt = bssh.plan.offer(s, closes)
+    while true {
+        let .Some(typed) = ask(mut w, prompt, false)? else { return }
+        let reply = bssh.plan.read_reply(typed.text())
+        typed.close()
+        match reply {
+            .Some(.Yes) => { break }
+            .Some(.No) => { return }
+            .Some(.Never) => { decline(me.home, account); return }
+            .None => { prompt = "Please type yes, no or never: " }
+        }
+    }
+    if !give_key(mut w, s, me, c, true)? { info("The login with your password goes on.") }
+}
+/// `bssh key add`. True if the key works.
+priv fn add_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command, typed: bool) -> bool
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    if !w.hops[w.last()].engine.takes_keys() { info("${s.host} does not let this login add a key."); return false }
+    if !s.methods.contains(.Key) { info("PubkeyAuthentication or PreferredAuthentications keeps bssh from using a key for ${s.host}."); return false }
+    give_key(mut w, s, me, c, typed)?
+}
+
+/// `typed`: the login took only what the user typed, so none of their keys is on the server.
+priv fn give_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command, typed: bool) -> bool
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let .Some(k) = choose_key(mut w, s, me, typed)? else { return false }
+    let works = try place_and_prove(mut w, s, me, mut k, typed)
+    let (path, in_agent) = (k.path.clone(), k.in_agent)
+    k.close()
+    if !works? { return false }
+    look_ahead(mut w, s, me, c, path, in_agent)?
+    true
+}
+
+/// One of the user's keys, or a new one. `.None`: none, and the user knows why.
+priv fn choose_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, typed: bool) -> Option<NewKey>
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    let ring = new_keyring(mut w, s)?
+    let picked = pick(mut w, s, ring, typed) catch { e => { ring.close(); fail e } }
+    let .Some(n) = picked else { ring.close(); return .None }
+    if n == ring.offers.len() {
+        let made = try make_key(mut w, s, me.home)
+        match move made {
+            .Ok(.Some((path, key))) => {
+                let k = NewKey { ring: move ring, key: Vec.new_linear<keys.PrivateKey>(), in_agent: false, blob: key.public().blob().to_vec(), source: path.clone(), path, made: true }
+                k.key.push_linear(move key)
+                return .Some(move k)
+            }
+            .Ok(.None) => { ring.close(); return .None }
+            .Err(e) => { ring.close(); fail e }
+        }
+    }
+    let o = ring.offers[n]
+    let path = match o.file { .Some(f) => ring.files[f].path.clone(), .None => "" }
+    if o.agent is .Some(a) {
+        let blob = ring.held[a].blob.clone()
+        let source = if path.len() > 0 { path.clone() } else { bssh.plan.harmless_line(ring.held[a].comment, 200) }
+        return .Some(NewKey { ring: move ring, key: Vec.new_linear<keys.PrivateKey>(), in_agent: true, blob, source, path, made: false })
+    }
+    let f = ring.files[o.file ?? 0].clone()
+    f.asked = true
+    match move try open_key(mut w, s, f) {
+        .Ok(.Some(key)) => {
+            let k = NewKey { ring: move ring, key: Vec.new_linear<keys.PrivateKey>(), in_agent: false, blob: key.public().blob().to_vec(), source: path.clone(), path, made: false }
+            k.key.push_linear(move key)
+            .Some(move k)
+        }
+        .Ok(.None) => { ring.close(); .None }
+        .Err(e) => { ring.close(); fail e }
+    }
+}
+/// The number of a key in the ring, or how many there are for a new one.
+priv fn pick(mut w: Way, s: bssh.plan.Settings, ring: Keyring, typed: bool) -> Option<u64>
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+{
+    let fits: Vec<u64> = []
+    let list = ""
+    for i in 0..ring.offers.len() {
+        let o = ring.offers[i]
+        let public: Option<Vec<u8>> = match o.agent { .Some(a) => .Some(ring.held[a].blob.clone()), .None => ring.files[o.file ?? 0].public.clone() }
+        let name = match o.file { .Some(f) => ring.files[f].path.clone(), .None => "${bssh.plan.harmless_line(ring.held[o.agent ?? 0].comment, 200)} (in the agent)" }
+        if public is .Some(blob) {
+            if usable(w, s, blob, name) is .None { continue }
+            let .Ok(k) = try keys.UserKey.from_blob(blob) else { continue }
+            name = "$name  ${k.type_name()} ${k.fingerprint() ?? ""}"
+        }
+        fits.push(i)
+        list.push("  ${fits.len()}  $name\n")
+    }
+    if fits.len() == 0 { return .Some(ring.offers.len()) }
+    // After a login with a key the user has one there already.
+    let usual: u64 = if typed { 1 } else { 0 }
+    let prompt = "You have ${if fits.len() == 1 { "a key" } else { "keys" }} that could be used:\n${list}Which one? The number, or \"new\" for a new key only for ${bssh.plan.account_name(s)} [${if typed { "1" } else { "new" }}]: "
+    while true {
+        let .Some(answer) = ask(mut w, prompt, false)? else { return .None }
+        let choice = bssh.plan.read_choice(answer.text(), fits.len(), usual)
+        answer.close()
+        if choice is .Some(n) { return .Some(if n == 0 { ring.offers.len() } else { fits[n - 1] }) }
+        prompt = "Please type a number from 1 to ${fits.len()}, or new: "
+    }
+    .None
+}
+priv fn make_key(mut w: Way, s: bssh.plan.Settings, home: str) -> Option<(str, keys.PrivateKey)>
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    for _ in 0..3u32 {
+        let .Some(first) = ask(mut w, "Passphrase for the new key, or nothing for none: ", true)? else { return .None }
+        if first.len > 0 {
+            let again = try ask(mut w, "The same again: ", true)
+            let same = match move again {
+                .Ok(.Some(x)) => { let same = std.bytes.eq(x.bytes(), first.bytes()); x.close(); same }
+                .Ok(.None) => { first.close(); return .None }
+                .Err(e) => { first.close(); fail e }
+            }
+            if !same { first.close(); info("These were not the same."); continue }
+        }
+        let made = try kept_and_read(s, home, first.bytes())
+        first.close()
+        match move made { .Ok(k) => { info("The new key is in ${k.0}."); return .Some(move k) }, .Err(e) => { info(e.text); return .None } }
+    }
+    .None
+}
+priv fn kept_and_read(s: bssh.plan.Settings, home: str, passphrase: [u8]) -> (str, keys.PrivateKey) needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+    let place = keep_new_key(s, home, passphrase)?
+    let key = stored_key(place, passphrase) catch { e => { throw_away_key(place); fail e } }
+    (place, move key)
+}
+
+/// True if the key works, and then the way leads through a login with it.
+priv fn place_and_prove(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, mut k: NewKey, typed: bool) -> bool
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let native = w.hops[w.last()].engine.is_native()
+    let closes = w.hops[w.last()].engine.wants_key()
+    let id = random_id()?
+    let public = keys.UserKey.from_blob(k.blob) catch { _ => fail wrong("internal error (key)") }
+    let talk = Talk { line: "${public.to_text()} bssh:${bssh.plan.key_comment(me)}:$id", mark: "bssh-$id", id, windows: false }
+    let placed = match move (if native { try register(mut w, s, me, mut k) } else { try install(mut w, s, mut talk) }) { .Ok(p) => p, .Err(e) => { forget_new(k); fail e } }
+    let (mine, loose): (bool, Vec<str>) = match placed {
+        .Not => { forget_new(k); return false }
+        .ByHand => { return false }
+        .Unknown(_) => (false, [])
+        .There { mine, loose } => (mine, loose.clone())
+    }
+    info("Trying the key on a connection of its own.")
+    let why = prove(mut w, s, me.home, mut k)
+    if why is .Some(_) && loose.len() > 0 {
+        if confirm(mut w, "sshd does not trust the key file as long as others may write to ${std.text.join(loose, " and ")}. Take that right away from them (chmod go-w)?")? {
+            let _ = w.run_there(bssh.plan.SHELL, bssh.plan.shell_script(.Close, talk.line, talk.mark, talk.id), ONE_STEP)?
+            why = prove(mut w, s, me.home, mut k)
+        }
+    }
+    let .Some(reason) = why else {
+        let where = if k.path.len() > 0 { k.path.clone() } else { "the agent" }
+        info(if closes { "The key works. From now on ${s.host} takes no password for ${s.user} any more, only the key in $where. Take good care of it: without it only the administrator of ${s.host} can let you in." }
+            else { "The key works, and the next login uses it.${if typed { " ${s.host} still takes the password as well." } else { "" }}" })
+        return true
+    }
+    info(reason)
+    if placed is .Unknown(lost) {
+        info("Nobody can tell whether ${s.host} has the key now. If so, it does no harm, and the next login uses it. The password still works.")
+        if lost is .Some(e) { fail bssh.plan.Wrong { text: e.text.clone() } }
+        return false
+    }
+    if native || mine {
+        let gone = match move (if native { try unregister(mut w, k) } else { try uninstall(mut w, talk) }) { .Ok(gone) => gone, .Err(e) => { info("The key is still in the key file on ${s.host}, where it does no harm. The password still works."); fail e } }
+        if gone { info("The key was taken off ${s.host} again. The password works as before."); forget_new(k) }
+        else { info("The key is still in the key file on ${s.host}, where it does no harm. The password works as before.") }
+    } else { info("The key was on ${s.host} before, and nothing was changed there.") }
+    false
+}
+/// No server has it, so it is good for nothing.
+priv fn forget_new(k: NewKey) needs { std.sys.Fs, Say } { if k.made { throw_away_key(k.path); info("The new key was deleted.") } }
+priv fn random_id() -> str needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    let b: [u8; 8] = [0u8; 8]
+    crypto.random(mut b) catch { e => fail wrong("internal error ($e)") }
+    std.enc.hex_str(b)
+}
+
+// A server with bssh's own protocol.
+
+/// The answer to the last request about a key, or why there is none.
+priv fn Way.key_answer(mut w: Way) -> Result<(u8, str), Option<bssh.plan.Wrong>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
+    let end = now() + ONE_STEP
+    while true {
+        match move try w.event(.Some(end)) {
+            .Ok(.KeyAnswer { status, text }) => { return .Ok((status, text)) }
+            .Ok(_) => {}
+            .Err(e) => { return .Err(if now() >= end { .None } else { .Some(e) }) }
+        }
+    }
+    .Err(.None)
+}
+priv fn register(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, mut k: NewKey) -> Placed
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+{
+    let i = w.last()
+    let .Some(alg) = usable(w, s, k.blob, k.source) else { return .Not }
+    let message = w.hops[i].engine.key_proof(alg, k.blob)
+    let .Some(signature) = k.sign(mut w, alg, message)? else { info("${k.source} does not sign."); return .Not }
+    let shared = false
+    while true {
+        w.hops[i].engine.register_key(alg, k.blob, bssh.plan.key_comment(me), signature, shared)?
+        match w.key_answer() {
+            // One that is there already may be from an earlier try. What cannot be taken back stays.
+            .Ok((0 | 1, _)) => { return .There { mine: true, loose: [] } }
+            .Ok((6, _)) if !shared => {
+                if !confirm(mut w, shared_question(s))? { return .Not }
+                shared = true
+            }
+            .Ok((status, text)) => {
+                info(bssh.plan.register_refused(status, text, s.host))
+                // Then the server is not sure itself.
+                if status == 5 && !text.contains("/") && !text.contains("\\") { let _ = unregister(mut w, k)? }
+                return .Not
+            }
+            .Err(e) => { return .Unknown(e.clone()) }
+        }
+    }
+    .Not
+}
+priv fn shared_question(s: bssh.plan.Settings) -> str { "${s.user} is an administrator, and all administrators of ${s.host} share one key file. The key will let you in as any of them. Add it?" }
+priv fn unregister(mut w: Way, k: NewKey) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    w.hops[w.last()].engine.remove_key(k.blob)?
+    match w.key_answer() {
+        .Ok((status, _)) => status == 0,
+        .Err(.Some(e)) => fail bssh.plan.Wrong { text: e.text.clone() },
+        .Err(.None) => false,
+    }
+}
+
+// An ordinary server.
+
+/// Runs a command and returns what it says on stdout. `.None`: it does not come to an end, or there is no answer.
+fn Way.run_there(mut w: Way, command: str, input: str, ms: u64) -> Option<str> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let i = w.last()
+    let ch = w.hops[i].engine.open_session(Wanted { program: .Command(std.bytes.of_str(command)), screen: .None, env: [] })?
+    let end = now() + ms
+    let out: Vec<u8> = []
+    while true {
+        let e = w.event(.Some(end)) catch {
+            e => {
+                if now() < end { fail e }
+                w.hops[i].engine.close_channel(ch)?
+                return .None
+            }
+        }
+        match move e {
+            .Started => { let _ = w.hops[i].engine.send(ch, std.bytes.of_str(input))?; w.hops[i].engine.send_eof(ch)? }
+            .NotStarted(why) => { debug(why); w.hops[i].engine.close_channel(ch)? }
+            .Refused { ch: c, why } if c == ch => { debug(why); return .Some("") }
+            .Data { ch: c, stderr } if c == ch => {
+                let n = w.hops[i].engine.data().len()
+                if !stderr && out.len() < MAX_BANNER { out.push_bytes(w.hops[i].engine.data()) }
+                w.hops[i].engine.consumed(ch, n)?
+            }
+            .Closed(c) if c == ch => { return .Some(std.text.from_utf8_lossy(out)) }
+            _ => {}
+        }
+    }
+    .None
+}
+/// Runs one of the scripts of [[bssh.plan.Chore]].
+priv fn do_there(mut w: Way, t: Talk, chore: bssh.plan.Chore) -> Option<Vec<(str, str)>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let said = if t.windows { w.run_there(bssh.plan.power_command(chore, t.mark), "${t.line}\n", POWER_STEP)? } else { w.run_there(bssh.plan.SHELL, bssh.plan.shell_script(chore, t.line, t.mark, t.id), ONE_STEP)? }
+    match said { .Some(out) => .Some(bssh.plan.answers(out, t.mark)), .None => .None }
+}
+priv fn install(mut w: Way, s: bssh.plan.Settings, mut t: Talk) -> Placed needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    // Something that does not even end this question gets no script.
+    let .Some(system) = w.run_there(bssh.plan.WHICH_SYSTEM, "", ONE_STEP)? else { info(bssh.plan.by_hand(s, t.line)); return .ByHand }
+    if !bssh.plan.is_posix(system) {
+        t.windows = true
+        info("${s.host} has no POSIX shell. Trying PowerShell, which can take a while.")
+    }
+    let all = match move try do_there(mut w, t, .Add) {
+        .Ok(.Some(all)) => all,
+        .Ok(.None) => { return .Unknown(.None) }
+        .Err(e) => { return .Unknown(.Some(e)) }
+    }
+    if bssh.plan.answer_to(all, "shared") is .Some(_) {
+        if !confirm(mut w, shared_question(s))? { return .Not }
+        all = match move try do_there(mut w, t, .AddShared) {
+            .Ok(.Some(all)) => all,
+            .Ok(.None) => { return .Unknown(.None) }
+            .Err(e) => { return .Unknown(.Some(e)) }
+        }
+    }
+    if bssh.plan.answer_to(all, "added") is .Some(_) { return .There { mine: true, loose: [x.1.clone() for x in all if x.0 == "loose"] } }
+    if bssh.plan.answer_to(all, "have") is .Some(_) { return .There { mine: false, loose: [x.1.clone() for x in all if x.0 == "loose"] } }
+    if all.len() == 0 { info(bssh.plan.by_hand(s, t.line)); return .ByHand }
+    info(bssh.plan.install_refused(all, s.host))
+    .Not
+}
+priv fn uninstall(mut w: Way, t: Talk) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    bssh.plan.answer_to(do_there(mut w, t, .Remove)? ?? [], "removed") is .Some(_)
+}
+
+// The proof.
+
+/// Logs in once more, with this key and nothing else. `.None`: it works, and the way leads through the new connection from now on. Otherwise
+/// the reason, and everything is as before.
+priv fn prove(mut w: Way, s: bssh.plan.Settings, home: str, mut k: NewKey) -> Option<str>
+    needs { bssh.os.Os, crypto.Sys, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say }
+{
+    let same = w.hops[w.last()].key.clone()
+    let t = s.clone()
+    if t.connect_timeout is .None { t.connect_timeout = .Some(ONE_STEP) }
+    w.step_aside()
+    let why: Option<str> = match move try log_in_with(mut w, t, home, same, mut k) { .Ok(why) => why, .Err(e) => .Some(e.text) }
+    if why is .None { w.stay() } else { w.step_back() }
+    why
+}
+priv fn log_in_with(mut w: Way, s: bssh.plan.Settings, home: str, same: Option<keys.PublicKey>, mut k: NewKey) -> Option<str>
+    needs { bssh.os.Os, crypto.Sys, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+{
+    meet(mut w, s, home, same)?
+    let i = w.last()
+    w.hops[i].engine.login_start(true)?
+    match w.next_step()? {
+        .LoginFailed { methods, .. } if methods.publickey => {}
+        .LoginFailed { .. } => { return .Some("${s.host} takes no keys at all.") }
+        _ => { return .Some("${s.host} lets people in without a key.") }
+    }
+    let .Some(alg) = usable(w, s, k.blob, k.source) else { return .Some("${s.host} does not take keys of this kind.") }
+    let message = w.hops[i].engine.key_message(alg, k.blob)?
+    let .Some(signature) = k.sign(mut w, alg, message)? else { return .Some("${k.source} does not sign.") }
+    w.hops[i].engine.login_key(alg, k.blob, signature)?
+    match w.next_step()? {
+        .LoggedIn => .None,
+        .LoginFailed { partial: true, .. } => .Some("${s.host} wants something else besides the key."),
+        .LoginFailed { why, .. } => .Some(if why.len() > 0 { why } else { "${s.host} does not take the key." }),
+        _ => .Some("${s.host} wants something else besides the key."),
+    }
+}
+/// What the server says to a step of the login. Its greeting was there before.
+priv fn Way.next_step(mut w: Way) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let end = now() + ONE_STEP
+    while true {
+        let e = w.event(.Some(end))?
+        if !(e is .Banner(_)) { return move e }
+    }
+    fail wrong("unreachable")
+}
+
+// The next login.
+
+/// Makes sure that the next login finds the key.
+priv fn look_ahead(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command, path: str, in_agent: bool)
+    needs { bssh.os.Os, crypto.Sys, bssh.plan.Place, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+{
+    if will_find(c, me, path, in_agent)? { return }
+    if path.len() == 0 { info("IdentitiesOnly keeps bssh from using keys that are only in the agent. An IdentityFile line with the public key changes that."); return }
+    let short = if path.starts_with("${me.home}/") { "~${path[me.home.len()..path.len()]}" } else { path.clone() }
+    let by_hand = "The next login needs -i $short, or a line in the configuration: IdentityFile $short"
+    let lines = bssh.plan.config_lines(s, short) ?? ""
+    if c.file is .Some(_) || lines.len() == 0 { info(by_hand); return }
+    if !confirm(mut w, "The next login would not find the key by itself. Add this to the end of ~/.ssh/config?\n$lines\n\n")? { info(by_hand); return }
+    if bssh.os.Os.append("${me.home}/.ssh/config", lines, 0) != 0 { info("bssh cannot write to ~/.ssh/config. $by_hand"); return }
+    if !will_find(c, me, path, in_agent)? { info("The lines are there, but something else in the configuration keeps them from working. $by_hand") }
+}
+/// Whether the same command line finds the key without naming it.
+priv fn will_find(c: bssh.plan.Command, me: bssh.plan.Local, path: str, in_agent: bool) -> bool needs { bssh.plan.Place } fails { bssh.plan.Wrong } {
+    let o = c.options.clone()
+    o.forget_keys()
+    o.read_files(c.file, c.host, me)?
+    let s = o.settle(c.host, me)?
+    (in_agent && !s.identities_only) || s.identities.any({ i => i.path == path })
+}

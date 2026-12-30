@@ -9,7 +9,8 @@ import base64, contextlib, fcntl, json, os, pathlib, re, select, signal, socket,
 THERE = os.environ.get("FAR_THERE", "C:/Users/bssh/AppData/Local/Temp")
 here, home = os.environ["FAR_DIR"], pathlib.Path(os.environ["BSSH_TEST_HOME"])
 there = f"{THERE}/{os.path.basename(here)}"
-CACHE = (".cache/bssh/", "AppData/Local/bssh/")
+# Our own files: where they are here, and where there.
+OWN_FILES = ((".cache/bssh/", "AppData/Local/bssh/"), (".config/bssh/", "AppData/Roaming/bssh/"))
 # What the console itself says at the start and the end.
 OWN = re.compile(rb"\x1b\[\?9001[hl]\x1b\[\?1004[hl]|\x1b\[\?25l\x1b\[2J\x1b\[m\x1b\[H|\x1b\]0;[^\x07]*\.exe *\x07(\x1b\[\?25h)?")
 s = None
@@ -43,7 +44,7 @@ def take(n):
 
 def split(args):
     """The arguments as they are there, and the files, the ports of servers and the ports of forwards in them."""
-    task = args[:1] if args[:1] in (["attach"], ["sessions"]) else []
+    task = args[:2] if args[:2] == ["key", "add"] else args[:1] if args[:1] in (["attach"], ["sessions"]) else []
     out, files, ports, own, host, i = [*task], [], set(), [], False, len(task)
     while i < len(args):
         a = args[i]
@@ -138,8 +139,10 @@ def main():
     files = []
     for f in home.rglob("*"):
         rel = str(f.relative_to(home))
-        if f.is_file() and f.stat().st_size < 1_000_000 and (rel.startswith((".ssh/", ".cache/")) or "/" not in rel):
-            files += content(f, f"{there}/{home.name}/{rel.replace(*CACHE)}")
+        if f.is_file() and f.stat().st_size < 1_000_000 and (rel.startswith((".ssh/", ".cache/", ".config/", "keys/")) or "/" not in rel):
+            for a, b in OWN_FILES:
+                rel = rel.replace(a, b)
+            files += content(f, f"{there}/{home.name}/{rel}")
     for f in extra:
         if not f.startswith(str(home) + "/"):
             files += content(f, f.replace(here, there)) + (content(f + ".pub", f.replace(here, there) + ".pub") if os.path.exists(f + ".pub") else [])
@@ -211,12 +214,16 @@ def main():
                     break
             if kind == b"f":
                 for f in json.loads(data):
-                    path = home / f["path"].split(f"/{home.name}/", 1)[1].replace(CACHE[1], CACHE[0])
+                    rel = f["path"].split(f"/{home.name}/", 1)[1]
+                    for a, b in OWN_FILES:
+                        rel = rel.replace(b, a)
+                    path = home / rel
                     data = base64.b64decode(f["data"])
                     if f["data"] != sent.get(f["path"]):  # Another program may have changed the one here meanwhile.
                         for d in reversed(path.relative_to(home).parents):
                             (home / d).mkdir(mode=0o700, exist_ok=True)
                         path.write_bytes(data)
+                        path.chmod(0o600)
             if kind == b"m":  # The settings of the console, in answer to SIGUSR1.
                 pathlib.Path(os.environ["FAR_NOTES"]).write_text(data.decode())
             if kind == b"x":

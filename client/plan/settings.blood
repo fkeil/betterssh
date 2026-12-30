@@ -74,7 +74,8 @@ pub struct Settings {
     pub remarks: Vec<str>
 }
 
-pub struct Identity { pub path: str, pub shown: str, pub asked: bool }
+/// `made`: bssh made it for this account, and it is tried first.
+pub struct Identity { pub path: str, pub shown: str, pub asked: bool, pub made: bool = false }
 
 /// OpenSSH's order.
 priv const USUAL_FILES: [str; 5] = ["~/.ssh/id_rsa", "~/.ssh/id_ecdsa", "~/.ssh/id_ecdsa_sk", "~/.ssh/id_ed25519", "~/.ssh/id_ed25519_sk"]
@@ -136,6 +137,14 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
     for w in written {
         if !same(w, "none") { identities.push(Identity { path: expand(w, tokens, local)?, shown: w.clone(), asked }) }
     }
+    let port = port_of(word_of(o, "port") ?? "22") ?? 22
+    // Whoever says IdentitiesOnly has a list of their own.
+    if !is_on(o, "identitiesonly", false) {
+        for path in made_keys(user, host, port, local.home) {
+            identities.retain { i => i.path != path }
+            identities.push(Identity { path: path.clone(), shown: path.clone(), asked: true, made: true })
+        }
+    }
     let revoked: Option<str> = .None
     if word_of(o, "revokedhostkeys") is .Some(f) { if !same(f, "none") { revoked = .Some(expand(f, tokens, local)?) } }
 
@@ -157,7 +166,7 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
     }
     let alias: Option<str> = match word_of(o, "hostkeyalias") { .Some(a) => .Some(std.text.ascii_lower_str(a)), .None => .None }
     Settings {
-        typed: typed.clone(), host, port: port_of(word_of(o, "port") ?? "22") ?? 22, user,
+        typed: typed.clone(), host, port, user,
         family: match word_of(o, "addressfamily") ?? "any" { "inet" => .V4, "inet6" => .V6, _ => .Any },
         bind: word_of(o, "bindaddress"),
         connect_timeout: if timeout > 0 { .Some(timeout * 1000) } else { .None },

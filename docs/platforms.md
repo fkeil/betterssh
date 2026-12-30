@@ -34,7 +34,8 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 | What | How |
 | --- | --- |
 | Unit tests | `windows/test.ps1` in the VM |
-| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py` or `attach.py` |
+| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py`, `attach.py` or `register.py` |
+| bssh on Linux puts a key on the OpenSSH server of Windows | `client/windows/enrol.py`, with an sshd of its own for each case in the VM |
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
 
 `run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of

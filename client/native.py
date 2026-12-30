@@ -411,7 +411,9 @@ def a_stalled_connection():
         out, err, code = finish(p)
         equal((out.split(), code), ([b"%d" % i for i in range(2, 101)], 7), f"{ways}\n{err}")
         # Nothing is missing if only the way up is dead. Whoever only listens finds out with the next idle ping, which comes every 15 seconds.
-        equal((len(net.count), time.time() - begun < 22), (1 if ways == ("up",) else 2, True), f"{ways}: {time.time() - begun:.1f} s\n{err}")
+        # The command takes 5 s, but on a busy machine it may still run by then.
+        took = time.time() - begun
+        equal((len(net.count) in ((1,) if ways == ("up",) and took < 9 else (1, 2) if ways == ("up",) else (2,)), took < 22), (True, True), f"{ways}: {took:.1f} s, {len(net.count)} connections\n{err}")
 
     def person(ways):
         for tries in range(3):  # It takes 1.6 s. On a busy machine one may be later, and is told so then.

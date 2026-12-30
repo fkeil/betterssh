@@ -133,8 +133,10 @@ def passwords(s):
         check("a dialog, right the second time", is_in(r, "ben") and r[3].count("Password: ") == 2, r)
     def nobody():
         a = with_password(s, "nobody-here", OLD)
-        b = with_password(s, "nobody-here", OLD, OLD, OLD, method="keyboard-interactive")
-        c = with_password(s, "ben", "wrong", "wrong", "wrong", method="keyboard-interactive")
+        # At the same moment, so that a busy computer slows down both.
+        two = {}
+        all_at_once([lambda u=u: two.update({u: with_password(s, u, "wrong", "wrong", "wrong", method="keyboard-interactive")}) for u in ("nobody-here", "ben")])
+        b, c = two["nobody-here"], two["ben"]
         check("an unknown account looks like a wrong password", is_out(a) and a[4] >= 2 and is_out(b) and b[3].replace("nobody-here", "ben") == c[3] and b[2].replace(b"nobody-here", b"ben") == c[2] and abs(b[4] - c[4]) < 2.5, (a, b, c))
     def keyed():
         r = with_password(s, "anna", OLD)

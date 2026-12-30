@@ -25,7 +25,11 @@ priv fn new_keyring(mut w: Way, s: bssh.plan.Settings) -> Keyring
         if bssh.plan.Place.exists(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: i.asked, public: public_of(i.path) }) }
         else if i.asked { info("no such identity: ${i.path}: No such file or directory") }
     }
-    r.offers = bssh.plan.arrange([f.public.clone() for f in r.files], [k.blob.clone() for k in r.held], s.identities_only)
+    let all = bssh.plan.arrange([f.public.clone() for f in r.files], [k.blob.clone() for k in r.held], s.identities_only)
+    // A key for exactly this account goes before the others, of which a server does not take many.
+    let made = [i.path.clone() for i in s.identities if i.made]
+    let is_made = [match o.file { .Some(f) => made.contains(r.files[f].path), .None => false } for o in all]
+    for first in [true, false] { for i in 0..all.len() { if is_made[i] == first { r.offers.push(all[i]) } } }
     r
 }
 fn Keyring.close(mut r: Keyring) needs { bssh.os.Os } { bssh.os.Os.close(r.agent); r.agent = -1 }

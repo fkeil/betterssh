@@ -101,8 +101,8 @@ priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
 priv fn Way.log_in_to(mut w: Way, s: bssh.plan.Settings, home: str)
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
-    meet(mut w, s, home)?
-    log_in(mut w, s)?
+    meet(mut w, s, home, .None)?
+    let _ = log_in(mut w, s)?
 }
 /// Waits until the next try is due, or somebody is in a hurry.
 priv fn Way.rest(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
