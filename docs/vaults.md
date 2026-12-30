@@ -568,7 +568,8 @@ repository. A file with a real person's many entries has not been tried.
 ### 4.7 v1 recommendation
 
 **Native read-only parser, KDBX 4.x**, AES-256-CBC and ChaCha20. Return `UnsupportedFormat` for KDBX 3.1
-and Twofish at first. Fully offline and specified. Fuzz the parser. **Built** like this, and not fuzzed yet. What is behind the HMAC can come only from somebody who knows the password.
+and Twofish at first. Fully offline and specified. Fuzz the parser. **Built** like this. What is behind the HMAC can come only from somebody who knows the password.
+Once, outside of the test suite, it got 180000 damaged headers and damaged insides made at random: each was read or refused, and nothing ended the program.
 
 ---
 
@@ -1319,6 +1320,7 @@ target that is not on its list. After success, offer to add the target.
   the vault's login is in the keychain.
 - **An item in Vaultwarden without a key of its own is refused for passwords.** Bitwarden's older clients make such items. All their texts are under the one key of the account, so a hostile server could put
   another item's password in this one's place, and bssh would send it to the wrong host. Saving it again with bssh helps, or editing it with a current client.
+  Infisical gives no such protection: its server has the values in the clear (3.5), so it could change them as it likes. A KeePass file is checked as a whole.
 - Not built: adding a target to an item (rows 1 and 2 offer it). bssh offers to save another item instead.
 
 ### 10.2 Saving after success
