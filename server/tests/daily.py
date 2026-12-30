@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What people do every day, with OpenSSH's own tools: commands, terminals, copies, git, rsync, forwarding, and the options of a
-key's line. `daily.py PROGRAM [PART...]`: as an ordinary user, for that user only. As root it is part of whole.py."""
+key's line. `daily.py PROGRAM [--client PROGRAM] [PART...]`: as an ordinary user, for that user only. As root it is part of whole.py."""
 import fcntl, hashlib, os, pty, re, select, signal, socket, struct, subprocess, sys, termios, threading, time
 from common import *
 
@@ -105,6 +105,14 @@ class Daily:
               re.fullmatch(r"127.0.0.1 \d+ 127.0.0.1 %d" % self.s.port, env.get("SSH_CONNECTION", "")) and "SSH_TTY" not in env, env)
         r = self.ssh("echo $LANG $LC_ALL-$OTHER", options=["-o", "SendEnv=LANG LC_* OTHER"], env={**os.environ, "LANG": "C.UTF-8", "LC_ALL": "C", "OTHER": "x"})
         check("variables of the client", r[1] == b"C.UTF-8 C-\n", r)
+        # What the server changes for itself is not for others: limits are those it was started with, and signals do what they
+        # always do, even if the server was started with some of them ignored.
+        look = "ulimit -aS; ulimit -aH"
+        r, here = self.ssh(look), run(["bash", "-c", look])
+        check("limits", os.getuid() == 0 or r[1] == here[1], set(r[1].splitlines()) ^ set(here[1].splitlines()))
+        r = self.ssh("grep Sig[BI] /proc/self/status")
+        check("signals", [int(x, 16) for x in re.findall(rb":\s*(\w+)", r[1])] == [0, 0], r)
+        check("nobody else may write to new files", self.ssh("umask")[1] == b"0022\n")
         check("the home directory", self.ssh("pwd")[1].decode().strip() == self.home)
         check("a file from the client does not block the server", self.ssh("exec 0<&-; echo x; sleep 0.2", input=BIG)[:2] == (0, b"x\n"))
         check("nothing of the server is open in a command", self.ssh("ls /proc/self/fd | tr '\\n' ' '")[1] in (b"0 1 2 3 ", b"0 1 2 3 4 "), self.ssh("ls -l /proc/self/fd"))
@@ -136,11 +144,11 @@ class Daily:
             check("a key of kind " + k, self.ssh("echo", k, key=k)[1].decode() == k + "\n")
         r = self.ssh("true", key="stranger")
         check("a key that is not listed", r[0] == 255 and b"Permission denied (publickey" in r[2], r)
-        r = run(["ssh", *self.s.options("stranger", "-i", self.s.dir + "/key"), "-p", str(self.s.port), self.user + "@127.0.0.1", "echo second"])
+        r = run([self.s.client, *self.s.options("stranger", "-i", self.s.dir + "/key"), "-p", str(self.s.port), self.user + "@127.0.0.1", "echo second"])
         check("the second key is the right one", r[1] == b"second\n", r)
 
     def client(self, *words, key="key", options=()):
-        return ["ssh", *self.s.options(key, *options), "-p", str(self.s.port), self.user + "@127.0.0.1", *words]
+        return [self.s.client, *self.s.options(key, *options), "-p", str(self.s.port), self.user + "@127.0.0.1", *words]
 
     def terminal(self):
         t = Terminal(self.client("-tt", "stty size; tty; echo \"$TERM $SSH_TTY\"; read x; stty size; echo got $x; exit 5"))
@@ -176,7 +184,7 @@ class Daily:
         os.mkdir(self.work + "/tree")
         for i in range(30):
             open("%s/tree/%d" % (self.work, i), "w").write("x" * i * 100)
-        scp = ["scp", "-q", *self.s.options(), "-P", str(self.s.port)]
+        scp = ["scp", "-S", self.s.client, "-q", *self.s.options(), "-P", str(self.s.port)]
         for name, more in [("scp", []), ("scp, the old protocol", ["-O"])]:
             tag = "old" if more else "new"
             quoted = self.work + "/a\\ file" if more else a
@@ -188,15 +196,15 @@ class Daily:
             check(name + " of a directory", r[0] == 0 and run(["diff", "-r", self.work + "/tree", self.work + "/copy" + tag])[0] == 0, r)
         batch = "put %s/b %s/viasftp\nls -l %s\nrename %s/viasftp %s/renamed\nget %s/renamed %s/back\n" % ((self.work,) * 7)
         open(b, "wb").write(BIG[:100000])
-        r = run(["sftp", "-q", *self.s.options(), "-P", str(self.s.port), "-b", "-", self.user + "@127.0.0.1"], batch.encode())
+        r = run(["sftp", "-S", self.s.client, "-q", *self.s.options(), "-P", str(self.s.port), "-b", "-", self.user + "@127.0.0.1"], batch.encode())
         check("sftp", r[0] == 0 and open(self.work + "/back", "rb").read() == BIG[:100000], r)
-        shell = " ".join(["ssh", *self.s.options(), "-p", str(self.s.port)])
+        shell = " ".join([self.s.client, *self.s.options(), "-p", str(self.s.port)])
         for name, words in {"there": [self.work + "/tree/", target + self.work + "/rs1/"], "back": [target + self.work + "/tree/", self.work + "/rs2/"]}.items():
             r = run(["rsync", "-a", "-e", shell, *words])
             check("rsync " + name, r[0] == 0 and run(["diff", "-r", self.work + "/tree", self.work + "/rs" + ("1" if name == "there" else "2")])[0] == 0, r)
 
     def git(self):
-        env = {**os.environ, "GIT_SSH_COMMAND": " ".join(["ssh", *self.s.options(), "-p", str(self.s.port)]), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+        env = {**os.environ, "GIT_SSH_COMMAND": " ".join([self.s.client, *self.s.options(), "-p", str(self.s.port)]), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.org"}
         bare, one, two = [self.work + "/" + x for x in ("bare.git", "one", "two")]
         url = "%s@127.0.0.1:%s" % (self.user, bare)
@@ -215,8 +223,8 @@ class Daily:
     def through(self, port, key="key", data=b"x" * 300000):
         return run(self.client(key=key, options=["-W", "127.0.0.1:%d" % port]), data)
 
-    def forwarding(self):
-        a, b = self.echo.getsockname()[1], self.other.getsockname()[1]
+    def one_forward(self, a, b):
+        """With -W, which our own client does not have yet."""
         want = b"x" * 300000 + b" the end"
         check("a forwarded connection, with its end in both directions", self.through(a)[1] == want)
         check("permitopen lets one through", self.through(a, "open")[1] == want)
@@ -227,8 +235,13 @@ class Daily:
         s.bind(("127.0.0.1", 0))
         r = self.through(s.getsockname()[1])
         check("nobody listens", r[0] == 255 and b"open failed" in r[2], r)
-        # Many at once through one connection, and a name instead of an address.
         s.close()
+
+    def forwarding(self):
+        a, b = self.echo.getsockname()[1], self.other.getsockname()[1]
+        if self.s.client == "ssh":
+            self.one_forward(a, b)
+        # Many at once through one connection, and a name instead of an address.
         s = socket.socket(); s.bind(("127.0.0.1", 0)); local = s.getsockname()[1]; s.close()
         p = subprocess.Popen(self.client("-N", options=["-L", "127.0.0.1:%d:localhost:%d" % (local, a)]), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def one(n, out):
@@ -254,7 +267,7 @@ class Daily:
 
     def options(self):
         check("command=", self.ssh("other words", key="forced")[1] == b"forced\nother words\n")
-        r = run(["sftp", "-q", *self.s.options("forced"), "-P", str(self.s.port), "-b", "/dev/null", self.user + "@127.0.0.1"])
+        r = run(["sftp", "-S", self.s.client, "-q", *self.s.options("forced"), "-P", str(self.s.port), "-b", "/dev/null", self.user + "@127.0.0.1"])
         check("command= also instead of sftp", r[0] != 0)
         for key in ["restrict", "nopty"]:
             r = self.ssh("tty", key=key, options=["-tt"])
@@ -300,15 +313,20 @@ class Daily:
             eventually(lambda: os.path.exists(mark) and os.unlink(mark) is None)
 
     def all(self):
-        return [self.commands, self.much, self.ciphers, self.keys_of_every_kind, self.terminal, self.copies, self.git, self.forwarding, self.options, self.sharing, self.signals]
+        """Our own client does not share a connection yet."""
+        return [self.commands, self.much, self.ciphers, self.keys_of_every_kind, self.terminal, self.copies, self.git, self.forwarding, self.options, self.signals] + [self.sharing] * (self.s.client == "ssh")
 
 
 def main():
-    s = Server(sys.argv[1], "PerSourceMaxStartups none\nMaxStartups 100\nPerSourcePenalties no\n")
+    parts, client = sys.argv[2:], "ssh"
+    if parts[:1] == ["--client"]:
+        client, parts = os.path.abspath(parts[1]), parts[2:]
+        os.access(client, os.X_OK) or sys.exit("there is no " + client)
+    s = Server(sys.argv[1], "PerSourceMaxStartups none\nMaxStartups 100\nPerSourcePenalties no\n", client=client)
     d = Daily(s)
     d.lines()
     s.start()
-    all_at_once([f for f in d.all() if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]])
+    all_at_once([f for f in d.all() if not parts or f.__name__ in parts])
     r = s.ssh("true", user="root")
     check("other accounts are closed", r[0] == 255 and b"Permission denied" in r[2], r)
     check("everything is gone afterwards", eventually(s.is_at_rest, 10), (s.at_rest, s.processes(), [s.descriptors(p) for p in s.processes()]))
@@ -318,7 +336,7 @@ def main():
         print(s.log())
     else:
         s.remove()
-    finish("everyday use as %s" % ("root" if os.getuid() == 0 else "a user"))
+    finish("everyday use as %s with %s" % ("root" if os.getuid() == 0 else "a user", os.path.basename(client)))
 
 
 if __name__ == "__main__":

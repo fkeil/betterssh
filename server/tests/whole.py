@@ -39,7 +39,7 @@ def accounts():
     write("/etc/environment", "FROM_PAM=yes\nSSH_CONNECTION=lies\n")
     write("/etc/motd", "Welcome to the machine\n")
     os.makedirs("/etc/security", exist_ok=True)
-    write("/etc/security/limits.conf", "ben hard nofile 777\nben soft nofile 777\n")
+    write("/etc/security/limits.conf", "ben - nofile 777\nben - core 1000\nben - memlock 640\n")
     write("/etc/record", "#!/bin/bash\necho $PAM_TYPE $PAM_USER $PAM_RHOST >> /var/log/pam\n", mode=0o755)
     write("/etc/pam.d/bssh", """auth required pam_unix.so
 account required pam_nologin.so
@@ -115,7 +115,7 @@ def passwords(s):
     def ben():
         r = with_password(s, "ben", OLD, words=("id; ulimit -n; ulimit -c; ulimit -l; echo $FROM_PAM; echo $SSH_CONNECTION; grep -E 'NoNewPrivs|Seccomp:|CapEff|CapPrm' /proc/self/status; suid-id",))
         text = r[1].decode()
-        check("a password", is_in(r, "ben") and "groups=1002(ben),2000(extra)\n777\n" in text, r)
+        check("a password", is_in(r, "ben") and "groups=1002(ben),2000(extra)\n777\n1000\n640\n" in text, r)
         check("PAM's environment", "\nyes\n127.0.3." in text, r)
         check("a command may gain privileges as usual", "euid=0" in text and re.search(r"NoNewPrivs:\s0\n", text) and re.search(r"Seccomp:\s0\n", text) and re.search(r"CapEff:\s0+\n", text), text)
     def wrong():

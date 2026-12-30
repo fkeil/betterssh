@@ -31,8 +31,11 @@ pub enum Msg {
     Signature { bytes: Vec<u8> },
     /// The signer's first message, to the listener.
     HostKeys { blobs: Vec<Vec<u8>> },
-    /// Listener to signer: with one descriptor, over which another process asks for signatures.
-    Asker,
+    /// Listener to signer: with one descriptor, over which the processes of connection `id` ask for signatures.
+    Asker { id: u32 },
+    /// Signer to helper, before the signature goes out: the first thing it signs for connection `id`. That is the session
+    /// id of SSH-2 or of the native protocol, which every login request on this connection has to begin with.
+    Signed { id: u32, input: Vec<u8> },
 
     /// Listener to helper, with the connection's socket, the net process's channel and its channel to the signer.
     Client { id: u32, address: str, port: u32 },
@@ -53,8 +56,9 @@ pub enum Msg {
     /// `text` is for the person at the client, `why` for the log.
     Refused { text: str, why: str },
 
-    /// Login process to session process.
-    Start { user: str, line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8> },
+    /// Login process to session process: who it has to become before it looks at anything else.
+    Become { user: str },
+    Start { line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8> },
 }
 
 /// How a connection's time without a login ended.
@@ -97,7 +101,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Sign { alg, hash } => { b.push(9); keys.push_string(mut b, alg); keys.push_string(mut b, hash) }
         .Signature { bytes } => { b.push(10); keys.push_string(mut b, bytes) }
         .HostKeys { blobs } => { b.push(11); push_list(mut b, blobs) }
-        .Asker => b.push(12),
+        .Asker { id } => { b.push(12); b.push_u32_be(id) }
         .Client { id, address, port } => { b.push(13); b.push_u32_be(id); keys.push_string(mut b, address); b.push_u32_be(port) }
         .Ended { id, how } => { b.push(14); b.push_u32_be(id); b.push(match how { .LoggedIn => 0, .Failed => 1, .NoTry => 2, .TooLate => 3 }) }
         .Request { address, what } => { b.push(15); keys.push_string(mut b, address); keys.push_string(mut b, what) }
@@ -115,14 +119,15 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         }
         .Ready => b.push(19),
         .Refused { text, why } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why) }
-        .Start { user, line, blob, texts, environment } => {
+        .Start { line, blob, texts, environment } => {
             b.push(21)
-            keys.push_string(mut b, user)
             keys.push_string(mut b, line)
             keys.push_string(mut b, blob)
             keys.push_string(mut b, texts)
             keys.push_string(mut b, environment)
         }
+        .Signed { id, input } => { b.push(22); b.push_u32_be(id); keys.push_string(mut b, input) }
+        .Become { user } => { b.push(23); keys.push_string(mut b, user) }
     }
     b
 }
@@ -187,7 +192,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         9 => .Sign { alg: text_at(b, mut at, false)?, hash: bytes_at(b, mut at)? },
         10 => .Signature { bytes: bytes_at(b, mut at)? },
         11 => .HostKeys { blobs: list_at(b, mut at)? },
-        12 => .Asker,
+        12 => .Asker { id: number_at(b, mut at)? },
         13 => .Client { id: number_at(b, mut at)?, address: text_at(b, mut at, false)?, port: number_at(b, mut at)? },
         14 => .Ended { id: number_at(b, mut at)?, how: match byte_at(b, mut at)? { 0 => How.LoggedIn, 1 => .Failed, 2 => .NoTry, 3 => .TooLate, _ => fail Bad.Message } },
         15 => .Request { address: text_at(b, mut at, false)?, what: bytes_at(b, mut at)? },
@@ -201,9 +206,11 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         19 => .Ready,
         20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)? },
         21 => .Start {
-            user: user_at(b, mut at)?, line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?, texts: bytes_at(b, mut at)?,
+            line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?, texts: bytes_at(b, mut at)?,
             environment: bytes_at(b, mut at)?,
         },
+        22 => .Signed { id: number_at(b, mut at)?, input: bytes_at(b, mut at)? },
+        23 => .Become { user: user_at(b, mut at)? },
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

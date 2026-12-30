@@ -1,6 +1,6 @@
 /// Decides who gets in, and keeps all counters and delays (auth.md A4.1, A5). It runs as root for as long as the server does, so
 /// it does nothing itself that could take long or that a stranger can influence much: checkers and login processes do. Its
-/// descriptors: the listener, the settings.
+/// descriptors: the listener, the signer, the settings.
 namespace server
 
 priv const GUESSES_AT_ONCE: u64 = 8
@@ -23,6 +23,8 @@ priv struct Link {
     client: i32
     net: i32
     signer: i32
+    /// The session id: what the signer signed first for this connection.
+    session: Vec<u8> = []
     until: u64
     step: Step = .Request
     /// The checker or login process at work, and the channel to it.
@@ -49,14 +51,14 @@ priv struct Link {
     passwords: u32 = 0
 }
 
-priv struct Helper { s: Shared, shared: i32, listener: i32, links: Vec<Link>, guesses: server.rules.Guesses }
+priv struct Helper { s: Shared, shared: i32, listener: i32, teller: i32, links: Vec<Link>, guesses: server.rules.Guesses }
 
 priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    let .Some(s) = read_shared(FIRST + 1) else { return 1 }
+    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
     server.os.Os.raise_files()
     let _ = crypto.harden()
     let .Some(key) = random_key() else { return 1 }
-    let h = Helper { s, shared: FIRST + 1, listener: FIRST, links: [], guesses: server.rules.Guesses.new(key) }
+    let h = Helper { s, shared: FIRST + 2, listener: FIRST, teller: FIRST + 1, links: [], guesses: server.rules.Guesses.new(key) }
     let fds: Vec<i32> = []
     let ready: Vec<i32> = []
     let tidied = server.os.Os.ms()
@@ -65,8 +67,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         if now > tidied + 3600000 { h.guesses.tidy(now); tidied = now }
         fds.clear()
         ready.clear()
-        fds.push(h.listener)
-        ready.push(1)
+        for fd in [h.listener, h.teller] { fds.push(fd); ready.push(1) }
         let next = now + 3600000
         for l in h.links {
             fds.push(l.net)
@@ -81,13 +82,15 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
         let how: i32 = 0
         while server.os.Os.reap(-1, mut how) > 0 {}
+        let old = h.links.len()
+        // Without the signer or the listener nobody can log in.
+        if ready[1] != 0 { if !h.learn() { return 0 } } else if ready[0] != 0 { if h.welcome() is .Gone { return 0 } }
         // Newest first, so that a link that goes does not move those still to come.
-        for k in 0u64..h.links.len() {
-            let i = h.links.len() - 1 - k
-            if !h.step(i, ready[2 * i + 1] != 0, ready[2 * i + 2] != 0) { h.drop(i) }
+        for k in 0u64..old {
+            let i = old - 1 - k
+            if !h.step(i, ready[2 * i + 2] != 0, ready[2 * i + 3] != 0) { h.drop(i) }
         }
         h.links.retain { l => l.id != 0 }
-        if ready[0] != 0 { if !h.welcome() { return 0 } }
     }
 }
 priv fn random_key() -> Option<std.crypto.SipKey> needs { crypto.Sys } {
@@ -96,18 +99,36 @@ priv fn random_key() -> Option<std.crypto.SipKey> needs { crypto.Sys } {
     .Some(std.crypto.SipKey.from_bytes(b))
 }
 
-/// A new connection. False if the listener is gone: sessions go on without this process, logins do not.
-priv fn Helper.welcome(mut h: Helper) -> bool needs { server.os.Os, crypto.Sys } {
+/// What the signer signed, before anybody at a net process is heard: whatever a net process has said by now, the signer had
+/// said this before. False if the signer is gone.
+priv fn Helper.learn(mut h: Helper) -> bool needs { server.os.Os, crypto.Sys } {
+    let none: [i32; 0] = []
+    loop {
+        match move hear(h.teller, mut none) {
+            .Msg(.Signed { id, input }) => {
+                // The listener spoke of this connection earlier still.
+                while h.welcome() is .New {}
+                if h.links.find_index({ l => l.id == id }) is .Some(i) { if h.links[i].session.len() == 0 { h.links[i].session = input } }
+            }
+            .Nothing => return true,
+            _ => return false,
+        }
+    }
+}
+@derive(Copy)
+priv enum News { New, Nothing, Gone }
+/// A new connection. `.Gone` if the listener is: sessions go on without this process, logins do not.
+priv fn Helper.welcome(mut h: Helper) -> News needs { server.os.Os, crypto.Sys } {
     let fds: [i32; 3] = [-1; 3]
     match move hear(h.listener, mut fds) {
         .Msg(.Client { id, address, port }) => {
-            if fds[2] < 0 || id == 0 { return false }
-            let source = match try std.sys.IpAddr.parse(address) { .Ok(ip) => server.rules.source_of(ip), .Err(_) => return false }
+            if fds[2] < 0 || id == 0 { return .Gone }
+            let source = match try std.sys.IpAddr.parse(address) { .Ok(ip) => server.rules.source_of(ip), .Err(_) => return .Gone }
             h.links.push(Link { id, address, port, source, client: fds[0], net: fds[1], signer: fds[2], until: server.os.Os.ms() + h.s.settings.login_ms })
-            true
+            .New
         }
-        .Nothing => true,
-        _ => false,
+        .Nothing => .Nothing,
+        _ => .Gone,
     }
 }
 
@@ -179,6 +200,11 @@ priv fn Helper.request(mut h: Helper, i: u64, move m: server.rules.Msg, now: u64
             h.links[i].method = "publickey"
             h.links[i].blob = blob.clone()
             h.links[i].signed = signature.len() > 0 || message.len() > 0
+            if h.links[i].signed && !server.rules.is_for_session(message, h.links[i].session) {
+                // The engine makes this request itself, so the net process is not what it was.
+                log("a login request for another connection, from ${h.links[i].address} port ${h.links[i].port}")
+                return false
+            }
             let what = server.rules.Msg.Key { user, alg, blob, message, signature }.pack()
             h.ask_checker(i, .Key, what, now)
         }

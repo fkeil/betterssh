@@ -14,12 +14,22 @@ void bssh_old_limits(void);
 
 static void woken(int s) { (void)s; }
 
-static struct rlimit old_core, old_locked;
+/* What this process may change of its limits for itself, but not for what it starts. */
+static const int own[] = {RLIMIT_CORE, RLIMIT_MEMLOCK, RLIMIT_NOFILE};
+enum { OWN = sizeof own / sizeof own[0] };
+static struct rlimit old[OWN];
+static int kept;
+void bssh_os_keep_limits(void) {
+    for (int i = 0; i < OWN; i++) getrlimit(own[i], &old[i]);
+    kept = 1;
+}
+void bssh_old_limits(void) { for (int i = 0; kept && i < OWN; i++) setrlimit(own[i], &old[i]); }
 
 /* First of all. SIGCHLD arrives only inside bssh_os_poll, which it ends, so none is missed. */
 void bssh_os_begin(void) {
-    getrlimit(RLIMIT_CORE, &old_core);
-    getrlimit(RLIMIT_MEMLOCK, &old_locked);
+    bssh_os_keep_limits();
+    /* As sshd: whatever starts it, nobody else writes to the files it makes. */
+    umask(umask(077) | 022);
     struct sigaction ignore = {.sa_handler = SIG_IGN}, wake = {.sa_handler = woken};
     sigset_t set;
     sigaction(SIGPIPE, &ignore, NULL);
@@ -56,6 +66,7 @@ int32_t bssh_os_spawn(const uint8_t *role, size_t rn, const int32_t *fds, size_t
     int null = open("/dev/null", O_RDWR);
     if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0) _exit(126);
     bssh_plain_signals();
+    bssh_old_limits();
     bssh_place(fds, n);
     execve("/proc/self/exe", argv, envp);
     _exit(127);
@@ -147,13 +158,8 @@ void bssh_os_raise_files(void) {
 /* Keeps this process out of the swap space, if it may. Only without a limit: with one, a later allocation would fail. */
 int32_t bssh_os_lock_memory(void) {
     struct rlimit all = {RLIM_INFINITY, RLIM_INFINITY};
-    if (old_locked.rlim_cur != RLIM_INFINITY && setrlimit(RLIMIT_MEMLOCK, &all) != 0) return 0;
+    if (setrlimit(RLIMIT_MEMLOCK, &all) != 0) return 0;
     return mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) == 0;
-}
-/* In a new process that runs something else: the limits that were there before this program changed them. */
-void bssh_old_limits(void) {
-    setrlimit(RLIMIT_MEMLOCK, &old_locked);
-    setrlimit(RLIMIT_CORE, &old_core);
 }
 
 /* A file whose content nobody can change any more, for the other processes. */

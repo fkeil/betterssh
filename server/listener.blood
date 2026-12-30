@@ -16,14 +16,15 @@ priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, c
 
     let first = share(text, [])
     let .Some((signer, its)) = server.os.pair() else { return 1 }
-    let signer_pid = server.os.Os.spawn("=sign", [its, first])
-    server.os.close_all([its, first])
+    let .Some((teller, told)) = server.os.pair() else { return 1 }
+    let signer_pid = server.os.Os.spawn("=sign", [its, teller, first])
+    server.os.close_all([its, teller, first])
     let .Some(.HostKeys { blobs }) = wait_for(signer, server.os.Os.ms() + 10000) else { log("the signer does not start"); return 1 }
     if blobs.len() == 0 { log("there is no host key; see HostKey in $path"); return 1 }
     let shared = share(text, blobs)
     let .Some((helper, its)) = server.os.pair() else { return 1 }
-    let helper_pid = server.os.Os.spawn("=help", [its, shared])
-    server.os.Os.close(its)
+    let helper_pid = server.os.Os.spawn("=help", [its, told, shared])
+    server.os.close_all([its, told])
     if shared < 0 || helper_pid < 0 { log("the helper does not start"); return 1 }
 
     let sockets: Vec<i32> = []
@@ -111,7 +112,7 @@ priv fn Listener.start_net(mut l: Listener, client: i32, from: server.os.Place) 
     let .Some((asker, signer_side)) = server.os.pair() else { return false }
     defer server.os.close_all([asker, signer_side])
     let hello: server.rules.Msg = .Client { id: l.last, address: from.address.text(), port: from.port.to_u32() }
-    if !tell_with(l.signer, .Asker, [signer_side]) || !tell_with(l.helper, hello, [client, helper_side, asker]) { return false }
+    if !tell_with(l.signer, .Asker { id: l.last }, [signer_side]) || !tell_with(l.helper, hello, [client, helper_side, asker]) { return false }
     let pid = server.os.Os.spawn("=net", [client, net_side, asker, l.shared])
     // Without the process its channel is closed, and the helper sees that.
     if pid < 0 { return false }

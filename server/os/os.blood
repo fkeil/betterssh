@@ -24,6 +24,10 @@ pub extern service Os {
     fn become(uid: u32, gid: u32) -> i32 = "bssh_os_become"
     fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
     fn raise_files() = "bssh_os_raise_files"
+    /// The limits this process was started with. Every program it starts gets them.
+    fn old_limits() = "bssh_old_limits"
+    /// The limits of now are to be those.
+    fn keep_limits() = "bssh_os_keep_limits"
     fn lock_memory() -> i32 = "bssh_os_lock_memory"
     /// `fds` is how many descriptors a poll may take from now on; 0 leaves that as it is.
     fn confine(fds: u32) -> i32 = "bssh_os_confine"

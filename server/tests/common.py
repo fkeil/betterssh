@@ -62,7 +62,8 @@ def eventually(f, seconds=5):
 
 
 class Server:
-    def __init__(self, exe, settings="", base=None):
+    def __init__(self, exe, settings="", base=None, client="ssh"):
+        self.client = client
         self.dir = tempfile.mkdtemp(prefix="bssh-test.", dir=base)
         # Below the home, because key files elsewhere in /tmp are refused: everybody may write there.
         self.authorized = self.dir + "/authorized"
@@ -168,7 +169,7 @@ class Server:
         return OPTIONS + ["-i", "%s/%s" % (self.dir, key), "-o", "UserKnownHostsFile=%s/known" % self.dir, "-o", "HostKeyAlias=[127.0.0.1]:%d" % self.port, *more]
 
     def ssh(self, *words, key="key", user=ME, options=(), input=None, timeout=40, **more):
-        return run(["ssh", *self.options(key, *options), "-p", str(self.port), user + "@127.0.0.1", *words], input, timeout, **more)
+        return run([self.client, *self.options(key, *options), "-p", str(self.port), user + "@127.0.0.1", *words], input, timeout, **more)
 
     def connect(self):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=30)

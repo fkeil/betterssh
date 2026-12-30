@@ -151,7 +151,7 @@ Without root all of them run as the one account, and are confined just the same.
 | | |
 | --- | --- |
 | `./test.sh` | Includes the next three, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. |
-| `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. |
+| `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. `--client out/bssh` takes our client as the `ssh` of all of them. |
 | `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session. |
 | `server/tests/attack.py out/bssh-server` | Clients that cut, damage, stall, flood and guess, and processes that get killed. Without a part's name it also runs `strangers`, which waits for time limits. |
 | `server/tests/pam/run.sh` | PAM's questions, with wrong answers. |

@@ -14,13 +14,16 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     if root { let _ = server.os.Os.lock_memory() }
     let .Some(s) = read_shared(FIRST + 4) else { return 1 }
     server.os.Os.close(FIRST + 4)
-    let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
-    server.os.Os.close(FIRST)
-    let .Some(u) = who(s, m) else { return 1 }
-    if root && server.os.Os.become(u.account.uid, u.account.gid) == 0 { return 1 }
+    let .Some(.Become { user }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    let .Some(a) = account(s, user) else { return 1 }
+    // Before anything that the account or a stranger has written.
+    if root && server.os.Os.become(a.uid, a.gid) == 0 { return 1 }
     // Now, because a change of the user takes it back. Its commands have the same.
     server.os.Os.follow_parent(HUP)
     let _ = crypto.harden()
+    let .Some(m) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
+    server.os.Os.close(FIRST)
+    let .Some(u) = who(s, a, m) else { return 1 }
 
     let .Some(parcel) = take_over(FIRST + 2) else { return 1 }
     server.os.Os.close(FIRST + 2)
@@ -36,9 +39,8 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     for t in x.tasks { t.stop() }
     if broken { 1 } else { 0 }
 }
-priv fn who(s: Shared, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
-    let .Start { user, line, blob, texts, environment } = m else { return .None }
-    let .Some(account) = account(s, user) else { return .None }
+priv fn who(s: Shared, account: server.os.Account, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
+    let .Start { line, blob, texts, environment } = m else { return .None }
     let .Some(client) = server.os.place(FIRST + 1, false) else { return .None }
     let .Some(here) = server.os.place(FIRST + 1, true) else { return .None }
     // A password allows everything the account may do.
@@ -52,7 +54,7 @@ priv fn who(s: Shared, m: server.rules.Msg) -> Option<User> needs { server.os.Os
         let .Ok(g) = try hostfiles.authorize(line, key, login) else { return .None }
         grant = g.clone()
     }
-    .Some(User { account, grant, client, here, environment: server.os.split_zero(environment), texts: std.text.from_utf8_lossy(texts) })
+    .Some(User { account: account.clone(), grant, client, here, environment: server.os.split_zero(environment), texts: std.text.from_utf8_lossy(texts) })
 }
 
 priv struct Session {

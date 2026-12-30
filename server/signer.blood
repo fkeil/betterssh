@@ -1,13 +1,18 @@
-/// Owns the host's private keys (auth.md A4.1). Its descriptors: the listener, the settings.
+/// Owns the host's private keys (auth.md A4.1). Its descriptors: the listener, the helper, the settings.
 namespace server
 
 /// Whoever may ask at the same time: every session and every connection without a login. A poll takes 8192.
 priv const ASKERS: u64 = 8000
 
+/// Somebody who may ask. `id` is the connection's until the helper knows what was signed for it, then 0.
+@derive(Copy)
+priv struct Asker { fd: i32, id: u32 }
+
 priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
     let listener = FIRST
-    let .Some(s) = read_shared(FIRST + 1) else { return 1 }
-    server.os.Os.close(FIRST + 1)
+    let helper = FIRST + 1
+    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
+    server.os.Os.close(FIRST + 2)
     server.os.Os.raise_files()
     let hosts = Vec.new_linear<keys.PrivateKey>()
     defer std.Vec.drain_with(move hosts) { move k => k.close() }
@@ -23,37 +28,46 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
     if !leave_root(s.settings.net_user) || server.os.Os.confine(0) == 0 { log("the signer cannot give up its privileges"); return 1 }
     if !tell(listener, .HostKeys { blobs: [hosts[i].public().blob().to_vec() for i in 0..hosts.len_linear()] }) { return 1 }
 
-    // The listener first, then everybody who may ask.
-    let fds: Vec<i32> = [listener]
+    let askers: Vec<Asker> = []
+    let fds: Vec<i32> = []
     let ready: Vec<i32> = []
-    while fds.len() > 1 || fds[0] >= 0 {
+    // Sessions go on without the listener, and need new keys now and then.
+    while askers.len() > 0 || listener >= 0 {
+        fds.clear()
         ready.clear()
+        fds.push(listener)
+        for a in askers { fds.push(a.fd) }
         for fd in fds { ready.push(1) }
         if server.os.Os.poll(fds, mut ready, -1) < 0 { return 1 }
         if ready[0] != 0 {
             let asker: [i32; 1] = [-1]
-            match move hear(fds[0], mut asker) {
-                .Msg(m) => if m is .Asker { if asker[0] >= 0 && fds.len() < ASKERS { fds.push(asker[0]) } else { server.os.Os.close(asker[0]) } } else { return 1 },
+            match move hear(listener, mut asker) {
+                .Msg(m) => if m is .Asker { id } { if asker[0] >= 0 && askers.len() < ASKERS { askers.push(Asker { fd: asker[0], id }) } else { server.os.Os.close(asker[0]) } } else { return 1 },
                 .Nothing => {}
-                // Sessions go on without the listener, and need new keys now and then.
-                .Gone => { server.os.Os.close(fds[0]); fds[0] = -1 }
+                .Gone => { server.os.Os.close(listener); listener = -1 }
             }
         }
-        for i in 1u64..ready.len() { if ready[i] != 0 { if !answer(fds[i], hosts) { server.os.Os.close(fds[i]); fds[i] = -2 } } }
-        fds.retain { fd => fd != -2 }
+        for i in 1u64..ready.len() { if ready[i] != 0 { if !answer(mut askers[i - 1], helper, hosts) { server.os.Os.close(fds[i]); askers[i - 1].fd = -1 } } }
+        askers.retain { a => a.fd >= 0 }
     }
     0
 }
-priv fn answer(fd: i32, hosts: Vec<keys.PrivateKey>) -> bool needs { server.os.Os, crypto.Sys } {
+priv fn answer(mut asker: Asker, helper: i32, hosts: Vec<keys.PrivateKey>) -> bool needs { server.os.Os, crypto.Sys } {
     let none: [i32; 0] = []
-    let m = match move hear(fd, mut none) { .Msg(m) => move m, .Nothing => return true, .Gone => return false }
+    let m = match move hear(asker.fd, mut none) { .Msg(m) => move m, .Nothing => return true, .Gone => return false }
     let .Sign { alg, hash } = m else { return false }
     let .Some(a) = keys.SigAlg.from_name(alg) else { return false }
     if !server.rules.may_sign(hash) { return false }
     for i in 0..hosts.len_linear() {
         if hosts[i].public().kind() != a.kind() { continue }
         let signed: Option<Vec<u8>> = try hosts[i].sign(a, hash)
-        return tell(fd, .Signature { bytes: signed ?? [] })
+        // First the helper, so that it knows before the net process can ask it anything. It always reads, so a channel that is
+        // full for a second means that something is broken.
+        if asker.id != 0 {
+            if !wait_until(helper, 2, server.os.Os.ms() + 1000) || !tell(helper, .Signed { id: asker.id, input: hash.clone() }) { return false }
+            asker.id = 0
+        }
+        return tell(asker.fd, .Signature { bytes: signed ?? [] })
     }
     false
 }

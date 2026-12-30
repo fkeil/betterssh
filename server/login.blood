@@ -25,7 +25,7 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
             // If the helper has given up on this connection meanwhile, nobody is let in.
             if tell(helper, .Ready) {
                 server.os.Os.close(helper)
-                run_session(.Start { user: order.user.clone(), line: grant.0.clone(), blob: grant.1.clone(), texts: w.texts.clone(), environment: w.environment.clone() })
+                run_session(order.user, .Start { line: grant.0.clone(), blob: grant.1.clone(), texts: w.texts.clone(), environment: w.environment.clone() })
             }
         }
     }
@@ -53,19 +53,22 @@ priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: 
     }
     // A module may change the name. The checks before this were for the name that the client gave.
     if server.os.Pam.is_for(o.user) == 0 { return refused("PAM has changed the user name") }
+    // From here on the limits are what PAM's modules make of those the server was started with.
+    server.os.Os.old_limits()
     if server.os.Os.join_groups(a.name, a.gid) == 0 { return refused("the groups of the account cannot be set") }
     if server.os.Pam.open() != server.os.PAM_SUCCESS { return refused("the PAM session does not open: ${server.os.pam_reason()}") }
+    server.os.Os.keep_limits()
     .Ok(Welcome { texts: server.os.pam_texts(), environment: server.os.pam_environment() })
 }
 priv fn refused(why: str) -> Result<Welcome, Refusal> { refused_with("", why) }
 priv fn refused_with(text: str, why: str) -> Result<Welcome, Refusal> { .Err(Refusal { text: text.clone(), why: server.rules.printable(why, false) }) }
 
 /// Starts the session with the connection and waits for its end.
-priv fn run_session(start: server.rules.Msg) needs { server.os.Os, crypto.Sys } {
+priv fn run_session(user: str, start: server.rules.Msg) needs { server.os.Os, crypto.Sys } {
     let .Some((mine, its)) = server.os.pair() else { return }
     let pid = server.os.Os.spawn("=session", [its, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4])
     server.os.close_all([its, FIRST + 1, FIRST + 2, FIRST + 3, FIRST + 4])
     if pid < 0 { return }
-    if !tell(mine, start) { server.os.Os.kill(pid, KILL) }
+    if !tell(mine, .Become { user: user.clone() }) || !tell(mine, start) { server.os.Os.kill(pid, KILL) }
     let _ = server.os.Os.wait(pid)
 }

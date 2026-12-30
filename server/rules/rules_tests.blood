@@ -9,11 +9,11 @@ priv fn every_message() -> Vec<Msg> {
         .Password { user: "ann", password: b"pass\nword" }, .Dialog { user: "ann" }, .Answers { all: some.clone() }, .Parcel { size: 70000 },
         .Yes { waive_touch: true, need_verified: false }, .No { text: "no\n\tway" },
         .Ask { name: "n", instruction: "i\n", questions: [Question { text: b"Password: ", echo: false }, Question { text: b"Code: ", echo: true }] },
-        .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker,
+        .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker { id: 5 },
         .Client { id: 9, address: "192.0.2.1", port: 4711 }, .Ended { id: 9, how: .Failed }, .Request { address: "192.0.2.1", what: b"what" },
         .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true }, .Denied { why: "wrong key", known: true },
         .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77 }, .Ready, .Refused { text: "t\n", why: "w" },
-        .Start { user: "ann", line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" },
+        .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
     ]
 }
 
@@ -28,9 +28,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 21
-    for i in 0u64..21 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([22u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 23
+    for i in 0u64..23 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([24u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 
@@ -78,8 +78,11 @@ test "the signer signs exchange hashes and session ids and nothing else" {
 }
 
 priv fn request(user: str, service: str, method: str, signed: u8, alg: str, blob: [u8], host: [u8]) -> Vec<u8> {
+    request_in(Vec.filled<u8>(32, 'h'), user, service, method, signed, alg, blob, host)
+}
+priv fn request_in(session: [u8], user: str, service: str, method: str, signed: u8, alg: str, blob: [u8], host: [u8]) -> Vec<u8> {
     let m: Vec<u8> = []
-    keys.push_string(mut m, Vec.filled<u8>(32, 'h'))
+    keys.push_string(mut m, session)
     m.push(50)
     keys.push_string(mut m, user)
     keys.push_string(mut m, service)
@@ -116,6 +119,21 @@ test "only a signed login of this user with this key at this server counts" {
     short.push_bytes(good.view_of()[36..])
     good[36] = 51
     assert !is_login_request(short, "ann", "alg", "blob", hosts) && !is_login_request(good, "ann", "alg", "blob", hosts)
+    // The native protocol: its own id, and always with the host key.
+    let id = Vec.filled<u8>(40, 'n')
+    assert !is_login_request(request_in(id, "ann", "ssh-connection", bound, 1, "alg", "blob", "host one"), "ann", "alg", "blob", hosts)
+    let _ = std.slice.copy_bytes(mut id.slice_mut(0, 8), "bssh-v1\0")
+    assert is_login_request(request_in(id, "ann", "ssh-connection", bound, 1, "alg", "blob", "host one"), "ann", "alg", "blob", hosts)
+    assert !is_login_request(request_in(id, "ann", "ssh-connection", "publickey", 1, "alg", "blob", ""), "ann", "alg", "blob", hosts)
+}
+
+test "a login request is about one session" {
+    let session = Vec.filled<u8>(32, 'h')
+    let good = request("ann", "ssh-connection", "publickey", 1, "alg", "blob", "")
+    assert is_for_session(good, session)
+    session[31] = 'i'
+    assert !is_for_session(good, session) && !is_for_session(good, "") && !is_for_session("", "") && !is_for_session("\0\0\0\0", "")
+    assert !is_for_session(good, session.view_of()[0..31]) && !is_for_session(good.view_of()[0..20], Vec.filled<u8>(32, 'h'))
 }
 
 test "settings: the defaults, every keyword, and mistakes" {
