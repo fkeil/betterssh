@@ -453,6 +453,36 @@ def giving_up_and_idle_waiting():
 
 
 @case
+def the_end_does_not_take_long():
+    """Also while the server is still sending, and with a connection inside another one."""
+    inner = server()
+    home = home_for(good, inner)
+
+    def ended(_):
+        p = begin(home, "-p", good, "127.0.0.1", "yes")
+        p.stdout.read(100000)
+        rest = threading.Thread(target=lambda: [None for _ in iter(lambda: p.stdout.read(65536), b"")])
+        rest.start()
+        time.sleep(0.2)
+        begun = time.time()
+        p.send_signal(signal.SIGTERM)
+        p.wait(10)
+        took = time.time() - begun
+        rest.join()
+        return took
+
+    def through_another(_):
+        begun = time.time()
+        equal(run(home, "-J", f"127.0.0.1:{good}", "-p", inner, "127.0.0.1", "echo in")[0], "in\n")
+        return time.time() - begun
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for way in (ended, through_another):
+            took = sorted(pool.map(way, range(16)))
+            equal(took[-1] < 1.5, True, f"{way.__name__}: {took}")
+
+
+@case
 def another_host_at_the_reconnect():
     """It gets nothing, and the session goes on once the right one is back."""
     net = Net(good)

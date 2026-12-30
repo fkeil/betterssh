@@ -222,7 +222,7 @@ fn Engine.close_channel(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bss
 fn Engine.keeps(e: Engine) -> u32 { if e.is_native() { e.native[0].client.grant().resume_timeout } else { 0 } }
 /// The session goes on without this client: [[Event.Detached]]. False if that cannot be said now, because there is no connection.
 fn Engine.detach(mut e: Engine) -> bool needs { bssh.os.Os, crypto.Sys } { e.is_native() && e.native[0].detach() }
-fn Engine.goodbye(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.leave(now(), .Normal) } else { e.ordinary[0].goodbye() } }
+fn Engine.goodbye(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].goodbye() } else { e.ordinary[0].goodbye() } }
 
 priv fn wrong(text: str) -> bssh.plan.Wrong { bssh.plan.Wrong { text: text.clone() } }
 /// Something that may work in a moment.

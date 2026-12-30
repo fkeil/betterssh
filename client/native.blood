@@ -21,6 +21,8 @@ linear struct Native {
     /// The last message of the login did not go out. If the connection is not over, that is a fault here.
     unsaid: bool
     detaching: bool
+    /// The goodbye was ours.
+    leaving: bool
     logged_in: bool
 }
 
@@ -33,7 +35,7 @@ priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
     config.offers = offers
     let c = Native {
         client: native.Client.new(move config, time), channels: bssh.plan.Channels.new(), user: s.user.clone(), events: std.VecDeque.new<Event>(), stirred: true,
-        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, detaching: false, logged_in: false,
+        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, detaching: false, leaving: false, logged_in: false,
     }
     // The caller has made the first connection already.
     let _ = c.client.next(time)
@@ -79,6 +81,8 @@ fn Native.next(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, cr
             .Reconnecting { stolen } => .Some(Event.Reconnecting { stolen }),
             .OtherHost => .Some(Event.OtherHost),
             .Resumed => .Some(Event.Resumed),
+            // Nobody is told what they said themselves, or the rest of what arrives would not be cleared away.
+            .Ended { .. } if c.leaving => .None,
             .Ended { why } => .Some(c.ended(why, name)?),
         }
         // An answer may have to go out before the next message is looked at.
@@ -292,4 +296,5 @@ fn Native.detach(mut c: Native) -> bool needs { bssh.os.Os, crypto.Sys } {
     c.detaching = c.client.send_session(now(), .Detach)
     c.detaching
 }
+fn Native.goodbye(mut c: Native) needs { bssh.os.Os, crypto.Sys } { c.leaving = true; c.client.leave(now(), .Normal) }
 fn Native.survives(c: Native) -> bool { c.logged_in && !c.detaching && c.channels.len() > 0 && c.client.grant().resume_timeout > 0 }
