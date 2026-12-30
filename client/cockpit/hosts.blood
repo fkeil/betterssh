@@ -197,9 +197,13 @@ pub fn gather(own: Vec<Host>, used: Map<str, u64>, left: Vec<Left>, me: bssh.pla
         h.used = used.get_cloned(lower(h.name)) ?? 0
         h.left = [l.clone() for l in left if lower(l.host) == lower(h.name)]
     }
-    // The last used ones on top; the others stay as the files have them.
+    // The hosts of hosts.toml first, those without a group before the groups, as the file has them; then the two files of ssh. Within
+    // each, the last used ones on top, and the others stay as the files have them.
+    let groups: Vec<str> = []
+    for h in all { if h.source == .Own && h.group.len() > 0 && !groups.contains(h.group) { groups.push(h.group.clone()) } }
+    let rank: Vec<u64> = [match h.source { .Own => if h.group.len() == 0 { 0 } else { 1 + (groups.find_index({ g => g == h.group }) ?? 0) }, .Config => groups.len() + 1, .Known => groups.len() + 2 } for h in all]
     let order: Vec<u64> = [i for i in 0..all.len()]
-    order.sort_by({ (a: u64, b: u64) -> Ordering => if all[a].used != all[b].used { all[b].used.cmp(all[a].used) } else { a.cmp(b) } })
+    order.sort_by({ (a: u64, b: u64) -> Ordering => if rank[a] != rank[b] { rank[a].cmp(rank[b]) } else if all[a].used != all[b].used { all[b].used.cmp(all[a].used) } else { a.cmp(b) } })
     [all[i].clone() for i in order]
 }
 

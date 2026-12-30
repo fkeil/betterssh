@@ -1,0 +1,80 @@
+/// The colours of the list (docs/design/tui-options.html, option A). Text and ground stay the terminal's own; these are the few colours on
+/// top. A colour never says something alone: a word or a mark says it as well, so the list reads without any.
+namespace bssh.cockpit
+
+@derive(Copy)
+pub struct Look {
+    /// The mark of bssh, of the chosen line and of the dialog that is open.
+    pub accent: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub good: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    /// Waiting, or worth a look: a session that was left, a host key that is not known.
+    pub amber: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    /// Bad news only.
+    pub bad: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub dim: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    /// The frames.
+    pub edge: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    /// Titles and keys.
+    pub strong: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub chosen_ground: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub chosen_text: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    /// The ground of the first and the last line.
+    pub bar: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub button_ground: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub button_text: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    /// Dim text and frames are the terminal's faint text. With 16 colours the grey of a scheme can be its ground.
+    pub faint: bool = true
+    /// The chosen line and the button are shown inverted, where a ground of their own cannot be relied on.
+    pub invert: bool = true
+    /// Which signs the terminal is known to show: 2 round corners and the small triangle, 1 the signs every Windows font has, 0 only + - |.
+    pub signs: u8 = 2
+}
+
+priv fn hex(c: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(c) }
+priv fn ansi(c: u8) -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(c) }
+
+/// The colours for a terminal with so many of them, on a light or a dark ground. Given as 24 bits; the encoder takes the nearest of 256 where
+/// the terminal has no more.
+pub fn look_for(depth: std.sys.ColorDepth, light: bool, signs: u8) -> Look {
+    match depth {
+        .Mono => Look { signs },
+        .C16 => if light { Look { accent: ansi(5), good: ansi(2), amber: ansi(3), bad: ansi(1), signs } }
+            else { Look { accent: ansi(13), good: ansi(10), amber: ansi(11), bad: ansi(9), signs } },
+        _ => if light {
+            // Each at least 4.5 to 1 against white.
+            Look {
+                accent: hex(0xb8233a), good: hex(0x2a7218), amber: hex(0x8a5a00), bad: hex(0xb00020), dim: hex(0x5f6673), edge: hex(0xa3a9b5), strong: hex(0x000000),
+                chosen_ground: hex(0xf9d7dc), chosen_text: hex(0x000000), bar: hex(0xe6e8ee), button_ground: hex(0xb8233a), button_text: hex(0xffffff),
+                faint: false, invert: false, signs,
+            }
+        } else {
+            Look {
+                accent: hex(0xff7b86), good: hex(0x9ed47a), amber: hex(0xefbd63), bad: hex(0xff5f5f), dim: hex(0x8b93a3), edge: hex(0x4a5160), strong: hex(0xffffff),
+                chosen_ground: hex(0x3a1d24), chosen_text: hex(0xffffff), bar: hex(0x1c202a), button_ground: hex(0xff7b86), button_text: hex(0x16080a),
+                faint: false, invert: false, signs,
+            }
+        },
+    }
+}
+
+/// What `BSSH_THEME` asks for: `.Some(true)` light, `.Some(false)` dark, `.None` as the terminal says.
+pub fn theme_named(word: str) -> Option<bool> {
+    let w = lower(std.text.trim(word))
+    if w == "light" { .Some(true) } else if w == "dark" { .Some(false) } else { .None }
+}
+
+/// What `COLORFGBG` says about the ground, where a terminal sets it: `15;0`, the ground last, 7 and 9 to 15 are light ones.
+pub fn light_by_colorfgbg(value: str) -> Option<bool> {
+    let parts = std.text.split(value, ";")
+    if parts.len() == 0 { return .None }
+    let .Some(last) = parts.get_view(parts.len() - 1) else { return .None }
+    let n = std.num.parse_u64(last) ?? 99
+    if n > 15 { return .None }
+    .Some(n == 7 || n >= 9)
+}
+
+/// Whether the names of the locale say UTF-8, as the first of them that is set decides.
+pub fn utf8_named(lc_all: str, lc_ctype: str, lang: str) -> bool {
+    let word = lower(if lc_all.len() > 0 { lc_all } else if lc_ctype.len() > 0 { lc_ctype } else { lang })
+    word.contains("utf-8") || word.contains("utf8")
+}

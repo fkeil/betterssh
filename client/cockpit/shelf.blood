@@ -131,8 +131,8 @@ priv const PATIENCE_MS: u64 = 3000
 
 pub layer Reach.Live: Reach needs { bssh.os.Os, std.sys.Dns } {
     fn reach(address: str, port: u16) -> Probed {
-        let .Ok(names) = try std.sys.Dns.resolve(address) else { return Probed { lines: ["The name $address has no address."] } }
-        let .Ok(all) = try std.sys.SocketAddr.from_dns(names, port) else { return Probed { lines: ["The name $address has a strange address."] } }
+        let .Ok(names) = try std.sys.Dns.resolve(address) else { return Probed { why: "the name $address has no address" } }
+        let .Ok(all) = try std.sys.SocketAddr.from_dns(names, port) else { return Probed { why: "the name $address has no address that can be used" } }
         let why = "no address"
         for a in all {
             let scope: u32 = match a { .V6 { scope_id, .. } => scope_id, _ => 0 }
@@ -150,10 +150,10 @@ pub layer Reach.Live: Reach needs { bssh.os.Os, std.sys.Dns } {
             let result = if ready { bssh.os.Os.connected(fd) } else { 1 }
             bssh.os.Os.close(fd)
             if result == 0 {
-                return Probed { good: true, lines: ["${a.ip()} port $port took the connection in ${took / 1000000}.${took / 100000 % 10} ms.", "That is one round trip of TCP, not a login."] }
+                return Probed { good: true, address: "${a.ip()}", port, took: "${took / 1000000}.${took / 100000 % 10} ms" }
             }
             why = if ready { (std.os.Errno { code: 0 - result }).message() } else { "no answer within ${PATIENCE_MS / 1000} seconds" }
         }
-        Probed { lines: ["$address port $port: $why"] }
+        Probed { why: "$address port $port: $why" }
     }
 }

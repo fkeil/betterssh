@@ -312,17 +312,39 @@ of the session only when it knows:
 | `~/.ssh/config` and what it includes | the names of `Host` lines without `*`, `?` or `!` | never |
 | `~/.ssh/known_hosts`, `known_hosts2` | names that are not hashed; `[name]:port`; a name before its address | never |
 
-The system's ssh_config is not searched for names: it seldom has hosts of this user. The host that was chosen last is on top; the times are in
-`recent_hosts`, next to `native_hosts`, in a directory that only the user can write to.
+The system's ssh_config is not searched for names: it seldom has hosts of this user.
+
+**The order.** First the hosts of hosts.toml: those without a group, then each group under its name, as the file has them. Then `+ Add host`,
+then the hosts of ssh_config under `From ~/.ssh/config: N`, then those of known_hosts. In each part the host that was chosen last is on top,
+and the one that was chosen last of all is the chosen one when the list opens. The times are in `recent_hosts`, next to `native_hosts`, in a
+directory that only the user can write to. On the right of a host: `session left`, or when it was last used.
 
 **What it shows.** For the chosen host: user, address, port, the way through jump hosts, the key files that are there, whether an agent is
 asked, whether the server spoke bssh's protocol the last time, and the fingerprints in known_hosts. All of it is worked out by the code that
 `bssh host` runs, with the same files, and nothing connects anywhere. If `bssh host` would stop with an error, the list says that error.
-Vaults are not there yet, and the list says so in one line. From 100 columns there are three panes, from 64 two, below that the list and
-a few lines about the chosen host, down to a few rows. Text and ground are the terminal's own colours; green and red always come with the
-word that says the same, and `NO_COLOR` switches them off.
+Vaults are not there yet, and the first line says so. From 90 columns there are three panes, from 64 two, below that the list and a frame with
+a few lines about the chosen host, down to a few rows. What is opened (the keys, the form for a host, a question, the sessions) takes the place
+of the panes beside the list; the first line names it and the last line has its keys.
 
-**Keys.** Typing filters, so the commands are Ctrl keys. Every hint at the bottom can be clicked.
+**Colours.** Text and ground are the terminal's own. On top there are the few colours of docs/design/tui-options.html: an accent for bssh, the
+chosen line and what is open; green for what is good; amber for what waits or is worth a look (a session that was left, a host key that is not
+known); red for bad news only; grey for frames and for the words beside keys. A colour never says something alone: a word or a mark says it
+too.
+
+| The terminal | What the list uses |
+| --- | --- |
+| 24 bits (`COLORTERM=truecolor`, Windows Terminal) | the colours as drawn |
+| 256 colours | the nearest of them |
+| 16 colours | the terminal's own magenta, green, yellow and red; the chosen line inverted; faint text instead of grey |
+| `NO_COLOR`, or none | no colour; the chosen line inverted, with its mark |
+
+On a light ground a second set with enough contrast is used. The list asks the terminal for its ground when it opens and does not wait for the
+answer: until it comes, or if it never does, `COLORFGBG` counts where it is set, and otherwise a dark ground. `BSSH_THEME=light` or
+`BSSH_THEME=dark` says it instead, and then the terminal's answer changes nothing. Frames have round corners where the terminal is known to
+show them (a UTF-8 locale, Windows Terminal), square ones in the older Windows console, and `+ - |` elsewhere.
+
+**Keys.** Typing filters, so the commands are Ctrl keys. Every key in the last line can be clicked, and so can `+ Add host` and the keys in
+the panes.
 
 | Key | What it does |
 | --- | --- |
@@ -335,7 +357,7 @@ word that says the same, and `NO_COLOR` switches them off.
 | Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
 | Ctrl+L | read the files again |
 | Ctrl+U, Ctrl+W | empty the search, take its last word away |
-| ? | the keys; it scrolls where the terminal is small |
+| ? | the keys; they scroll where the terminal is small |
 | Esc | empty the search, then quit. Ctrl+Q and Ctrl+C quit at once |
 
 To copy text, select it with Shift held, as in every program that uses the mouse. The list never connects by itself: not to test, and not to
@@ -347,8 +369,8 @@ wins over ssh_config, which fills in the rest. The session is the one of `bssh h
 list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. If the list is
 killed, the terminal is put back; only `kill -9` cannot be caught.
 
-**Sessions that go on.** With a server that speaks bssh's protocol, the list shows how to leave a session so that it goes on (Enter, `~`, `d`),
-how to come back, and that Ctrl+D ends it. A session that is started from the list says one line before the shell appears:
+**Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line: Enter `~` `d`
+leaves a session running, Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session, Ctrl+S shows the sessions there. A session that is started from the list says one line before the shell appears:
 `To leave this session running: Enter ~ d`. After `~d` the list says with that host that a session was left, when, and for how long the
 server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as a fact: Ctrl+S asks the server, and
 what the server does not name is forgotten. Ctrl+S runs `bssh sessions` for the host and shows its answer; Enter runs `bssh attach HOST

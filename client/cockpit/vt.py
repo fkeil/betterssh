@@ -34,6 +34,8 @@ class Cell:
 class Screen:
     def __init__(self, rows, cols, light=False):
         self.rows, self.cols, self.light = rows, cols, light
+        # The ground and the text of the terminal itself: those of the drawing (docs/design/tui-options.html), or black on white.
+        self.ground, self.ink = ("#ffffff", "#1e1e1e") if light else ("#0f1117", "#d5d9e0")
         self.main = [self.blank() for _ in range(rows)]
         self.grid = self.main
         self.other = None  # The usual screen while the other one is shown.
@@ -49,6 +51,7 @@ class Screen:
         self.pending = b""
         self.answers = b""  # What the terminal says back; the test passes it on.
         self.bells = 0
+        self.silent = False  # A terminal that does not say which colours it has.
         self.wrap = False
 
     def blank(self):
@@ -203,9 +206,9 @@ class Screen:
         n, _, rest = text.partition(";")
         if n in ("0", "2"):
             self.title = rest
-        elif n in ("10", "11") and rest == "?":
+        elif n in ("10", "11") and rest == "?" and not self.silent:
             dark = (n == "11") != self.light
-            self.answers += f"\x1b]{n};rgb:{'1e1e/1e1e/1e1e' if dark else 'ffff/ffff/ffff'}\x1b\\".encode()
+            self.answers += f"\x1b]{n};rgb:{'0f0f/1111/1717' if dark else 'ffff/ffff/ffff'}\x1b\\".encode()
 
     def csi(self, args, between, end):
         private = args[:1] if args[:1] in ("?", ">", "<", "=") else ""
@@ -358,14 +361,14 @@ class Screen:
 
     def colours(self, cell):
         palette = LIGHT_PALETTE if self.light else PALETTE
-        ground, ink = ("#ffffff", "#1e1e1e") if self.light else ("#1e1e1e", "#d4d4d4")
+        ground, ink = self.ground, self.ink
         fg = ink if cell.fg is DEFAULT else cell.fg if isinstance(cell.fg, str) else colour_of(cell.fg, palette)
         bg = ground if cell.bg is DEFAULT else cell.bg if isinstance(cell.bg, str) else colour_of(cell.bg, palette)
         return (bg, fg) if "reverse" in cell.attrs else (fg, bg)
 
     def html(self, title=""):
         """The screen as a page: one box per cell, so that wide characters and frames stay in their columns."""
-        ground = "#ffffff" if self.light else "#1e1e1e"
+        ground = self.ground
         out = [
             f"<!doctype html><meta charset=utf-8><title>{html.escape(title)}</title><style>body{{margin:0;background:{ground}}}"
             "pre{margin:12px;font:16px/20px 'DejaVu Sans Mono','Cascadia Mono',Menlo,Consolas,monospace}"
@@ -406,7 +409,7 @@ class Screen:
         plain, bold = font(["DejaVuSansMono.ttf", "LiberationMono-Regular.ttf"]), font(["DejaVuSansMono-Bold.ttf", "LiberationMono-Bold.ttf"])
         wide = font(["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc"], 16)
         w, h, edge = 9, 19, 10
-        ground = "#ffffff" if self.light else "#1e1e1e"
+        ground = self.ground
         image = Image.new("RGB", (self.cols * w + 2 * edge, self.rows * h + 2 * edge), ground)
         draw = ImageDraw.Draw(image)
         # Which ways a line leaves the middle of its cell: left, right, up, down.
@@ -423,7 +426,16 @@ class Screen:
                 cells = 2 if c + 1 < self.cols and self.grid[r][c + 1].ch == "" else 1
                 if bg != ground:
                     draw.rectangle([x, y, x + cells * w - 1, y + h - 1], fill=bg)
-                if cell.ch in lines:
+                if cell.ch in "╭╮╰╯" and cell.ch:
+                    # A quarter of a circle from the middle of one side to the middle of the next.
+                    mx, my, q = x + w // 2, y + h // 2, w // 2
+                    right, down = cell.ch in "╭╰", cell.ch in "╭╮"
+                    cx, cy = (mx + q if right else mx - q), (my + q if down else my - q)
+                    start = {(True, True): 180, (False, True): 270, (False, False): 0, (True, False): 90}[(right, down)]
+                    draw.arc([cx - q, cy - q, cx + q, cy + q], start, start + 90, fill=fg)
+                    draw.line([(mx, cy), (mx, y + h if down else y)], fill=fg)
+                    draw.line([(cx, my), (x + w if right else x, my)], fill=fg)
+                elif cell.ch in lines:
                     mx, my, ways = x + w // 2, y + h // 2, lines[cell.ch]
                     for gap in ((-1, 1) if ways.isupper() else (0,)):
                         for way in ways.lower():
