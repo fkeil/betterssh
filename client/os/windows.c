@@ -112,6 +112,8 @@ static struct flow *new_flow(HANDLE file) {
 static void free_flow(struct flow *f) {
     if (f->file) CloseHandle(f->file);
     CloseHandle(f->busy);
+    /* What went to the agent, to a pipe or to a vault. */
+    SecureZeroMemory(f->b, ROOM);
     free(f->b);
     free(f);
 }
@@ -214,6 +216,7 @@ static DWORD WINAPI write_all(void *arg) {
     if (f->ends && !dropped) { CloseHandle(f->file); f->file = NULL; f->over = GONE; }
     WakeAllConditionVariable(&f->moved);
     LeaveCriticalSection(&lock);
+    SecureZeroMemory(b, PIECE + 4);
     free(b);
     if (dropped) free_flow(f);
     return 0;
@@ -889,6 +892,97 @@ int32_t bssh_os_agent(const uint8_t *path, size_t n) {
 int32_t bssh_os_local_server(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
     (void)path, (void)pn, (void)out, (void)n;
     return MISSING;
+}
+
+/* --- bssh-ksm, the program that talks to Keeper --- */
+
+static HANDLE helper, helper_job;
+
+/* Whether somebody else may write to it. */
+static BOOL is_open(const WCHAR *file) {
+    HANDLE f = CreateFileW(file, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return TRUE;
+    BOOL r = bssh_file_acl(f, THEY_READ) != 0;
+    CloseHandle(f);
+    return r;
+}
+/* Suspended, with these three handles and no others, and nothing in its environment but where Windows is. */
+static BOOL start_helper(const WCHAR *file, HANDLE in, HANDLE out, HANDLE none, PROCESS_INFORMATION *child) {
+    STARTUPINFOEXW how = {.StartupInfo = {.cb = sizeof how, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = in, .hStdOutput = out, .hStdError = none}};
+    HANDLE these[] = {in, out, none};
+    WCHAR line[MAX_PATH + 4], env[MAX_PATH + 32] = {0}, windows[MAX_PATH], system[MAX_PATH];
+    SIZE_T n = 0;
+    UINT len = GetWindowsDirectoryW(windows, MAX_PATH), sys = GetSystemDirectoryW(system, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH || sys == 0 || sys >= MAX_PATH) return FALSE;
+    swprintf(line, MAX_PATH + 4, L"bssh-ksm");
+    /* Two zeros at the end: the array has them already. */
+    swprintf(env, MAX_PATH + 30, L"SystemRoot=%ls", windows);
+    InitializeProcThreadAttributeList(NULL, 1, 0, &n);
+    how.lpAttributeList = malloc(n);
+    if (!how.lpAttributeList || !InitializeProcThreadAttributeList(how.lpAttributeList, 1, 0, &n)) { free(how.lpAttributeList); return FALSE; }
+    BOOL good = UpdateProcThreadAttribute(how.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, these, sizeof these, NULL, NULL) &&
+        CreateProcessW(file, line, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env, system, &how.StartupInfo, child);
+    DeleteProcThreadAttributeList(how.lpAttributeList);
+    free(how.lpAttributeList);
+    return good;
+}
+int32_t bssh_os_helper_start(void) {
+    /* Everything of the program ends when bssh does, however that happens, and it starts no others. */
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {.BasicLimitInformation = {.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, .ActiveProcessLimit = 1}};
+    SECURITY_ATTRIBUTES hand_down = {sizeof hand_down, NULL, TRUE};
+    PROCESS_INFORMATION child = {0};
+    HANDLE in[2] = {0}, out[2] = {0}, none;
+    int32_t r = FAILED;
+    if (helper) return FAILED;
+    WCHAR *own = malloc(32768 * sizeof *own), *file = malloc(32768 * sizeof *file), *end;
+    DWORD n = own ? GetModuleFileNameW(NULL, own, 32768) : 0;
+    if (!file || n == 0 || n >= 32000 || !(end = wcsrchr(own, L'\\'))) { free(own); free(file); return MISSING; }
+    /* Only the one beside this program, wherever that was started from. */
+    swprintf(file, 32768, L"%.*ls\\bssh-ksm.exe", (int)(end - own), own);
+    DWORD kind = GetFileAttributesW(file);
+    if (kind == INVALID_FILE_ATTRIBUTES || (kind & FILE_ATTRIBUTE_DIRECTORY)) { free(own); free(file); return MISSING; }
+    /* It would get secrets, so nobody may change it who cannot change bssh itself. */
+    if (is_open(file) && !is_open(own)) { free(own); free(file); return INSECURE; }
+    none = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &hand_down, OPEN_EXISTING, 0, NULL);
+    helper_job = CreateJobObjectW(NULL, NULL);
+    if (none != INVALID_HANDLE_VALUE && helper_job && SetInformationJobObject(helper_job, JobObjectExtendedLimitInformation, &limit, sizeof limit) &&
+        CreatePipe(&in[0], &in[1], &hand_down, 65536) && CreatePipe(&out[0], &out[1], &hand_down, 65536) &&
+        SetHandleInformation(in[1], HANDLE_FLAG_INHERIT, 0) && SetHandleInformation(out[0], HANDLE_FLAG_INHERIT, 0) && start_helper(file, in[0], out[1], none, &child)) {
+        if (AssignProcessToJobObject(helper_job, child.hProcess) && ResumeThread(child.hThread) != (DWORD)-1) {
+            helper = child.hProcess;
+            r = keep(new_flow(out[0]), new_flow(in[1]));
+        } else {
+            TerminateProcess(child.hProcess, 1);
+            CloseHandle(child.hProcess);
+        }
+        CloseHandle(child.hThread);
+    }
+    if (r < 0) {
+        if (in[1]) CloseHandle(in[1]);
+        if (out[0]) CloseHandle(out[0]);
+        if (helper_job) CloseHandle(helper_job);
+        helper_job = NULL;
+    }
+    if (in[0]) CloseHandle(in[0]);
+    if (out[1]) CloseHandle(out[1]);
+    if (none != INVALID_HANDLE_VALUE) CloseHandle(none);
+    free(own);
+    free(file);
+    return r;
+}
+int32_t bssh_os_helper_finish(int32_t fd) {
+    DWORD code = 0;
+    if (!helper) return FAILED;
+    /* If it is about to end it may do that by itself, so that somebody hears how. */
+    BOOL ended_itself = WaitForSingleObject(helper, 100) == WAIT_OBJECT_0;
+    if (ended_itself) GetExitCodeProcess(helper, &code);
+    else { TerminateJobObject(helper_job, 1); WaitForSingleObject(helper, 5000); }
+    /* Now nothing can hold up the two threads that read and write. */
+    bssh_os_close(fd);
+    CloseHandle(helper);
+    CloseHandle(helper_job);
+    helper = helper_job = NULL;
+    return ended_itself ? (int32_t)(code & 0x7fffffff) : 256 + 9;
 }
 
 struct question { struct flow *to; WCHAR host[1025]; };

@@ -40,11 +40,11 @@ priv fn add_vault(mut w: Way, me: bssh.plan.Local) -> bool needs { bssh.os.Os, c
     let p = vault.base.Profile { name: "", kind: .Infisical, url: vault.base.Url.parse("https://localhost")?, shown: "", client_id: "", device_id: uuid(b), env: "prod", path: "/ssh", login: .Prompt }
     while true {
         if !describe(mut w, v, me, mut p)? { return false }
-        if p.kind != .Kdbx { info("Logging in to ${p.url.place()}.") }
+        if p.kind is .Infisical | .Vaultwarden { info("Logging in to ${p.url.place()}.") }
         let r: Option<bool> = .None
-        try_vault(mut w, me, mut p, mut r) catch { vault.base.Error { text, .. } => info("That does not work. $text"), _ => ? }
+        try { if p.kind == .Keeper { add_keeper(mut w, me, mut p, mut r)? } else { try_vault(mut w, me, mut p, mut r)? } } catch { vault.base.Error { text, .. } => info("That does not work. $text"), _ => ? }
         if r is .Some(done) { return done }
-        if !accept(mut w, "Change something and try again? What you typed is still there, except for the secrets.")? { info("Nothing was saved."); return false }
+        if !accept(mut w, "Change something and try again? What you typed is still there, except for the secrets.")? { info("No vault was registered."); return false }
     }
     false
 }
@@ -57,8 +57,8 @@ priv fn uuid(random: [u8; 16]) -> str {
 }
 /// Everything that is no secret. Each answer is asked for until it makes sense. False: enough.
 priv fn describe(mut w: Way, v: vault.base.Vaults, me: bssh.plan.Local, mut p: vault.base.Profile) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
-    let types = [vault.base.Kind.Infisical, vault.base.Kind.Vaultwarden, vault.base.Kind.Kdbx]
-    let prompt = "Which kind of vault is it?\n  1  Infisical\n  2  Vaultwarden\n  3  KeePass file (KDBX 4), which bssh only reads\nThe number"
+    let types = [vault.base.Kind.Infisical, vault.base.Kind.Vaultwarden, vault.base.Kind.Kdbx, vault.base.Kind.Keeper]
+    let prompt = "Which kind of vault is it?\n  1  Infisical\n  2  Vaultwarden\n  3  KeePass file (KDBX 4), which bssh only reads\n  4  Keeper (Secrets Manager)\nThe number"
     while true {
         let .Some(t) = question(mut w, prompt, if p.name.len() == 0 { "" } else { "${(types.to_vec().find_index({ k => k == p.kind }) ?? 0) + 1}" })? else { return false }
         if bssh.plan.read_choice(t, types.len(), 0) is .Some(n) && n > 0 { p.kind = types[n - 1]; break }
@@ -81,7 +81,10 @@ priv fn describe(mut w: Way, v: vault.base.Vaults, me: bssh.plan.Local, mut p: v
             match try { named.check()?; let _ = server_of(named)? } { .Ok(_) => { p.path = named.path; return true }, .Err(e) => { prompt = "${e.text}. The file" } }
         }
     }
-    // The folder may be a file from the last round.
+    // Everything else about it is in the token.
+    if p.kind == .Keeper { return true }
+    // They may be from the last round, for another kind.
+    if p.shown.len() == 0 || p.folder.len() > 0 { p.shown = ""; p.folder = "" }
     if !vault.base.is_folder(p.path) { p.path = "/ssh" }
     prompt = "Address of the server, as in https://vault.example.com"
     while true {
@@ -148,20 +151,21 @@ priv fn try_and_write(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile
 {
     let remark = o.probe(mut w)?
     if p.kind == .Kdbx { info("The password is right.$remark") } else { info("The login works, and so does reading.$remark Whether this login may save something shows when it does.") }
-    p.login = .Prompt
     let nothing: Vec<u8> = []
-    if w.keychain(IS_THERE, "bssh/test", "", mut nothing)? is bssh.os.GONE { info("There is no keychain that bssh can use here, so it asks for this login each time.") }
-    else {
-        let more = if p.kind == .Infisical { "" } else { " It is the ${if p.kind == .Kdbx { "" } else { "master " }}password for everything in that vault: whatever runs as you may be able to read it there while the keychain is open." }
-        if accept(mut w, "Keep this login in the keychain of this computer?$more")? {
-            if w.keep_login(p, secrets)? { p.login = .Keychain } else { info("The keychain does not take it, so bssh asks for this login each time.") }
-        }
-    }
+    let has_chain = !(w.keychain(IS_THERE, "bssh/test", "", mut nothing)? is bssh.os.GONE)
+    offer_keychain(mut w, mut p, secrets, has_chain, if p.kind == .Infisical { "" } else { " It is the ${if p.kind == .Kdbx { "" } else { "master " }}password for everything in that vault: whatever runs as you may be able to read it there while the keychain is open." })?
     // Somebody may have changed the file meanwhile.
     let written = try write_vault(me.own, p)
     if written is .Err(e) { if p.login == .Keychain { drop_login(mut w, p)? }; fail e }
     info(if p.is_writable() { "The vault \"${p.name}\" is registered. New keys go there if you like, and: bssh vault save" } else { "The vault \"${p.name}\" is registered. bssh only reads it, and saves nothing in it. To use its entries for logins: bssh vault link ${p.name}" })
     true
+}
+/// `more`: what whoever is asked should know.
+priv fn offer_keychain(mut w: Way, mut p: vault.base.Profile, secrets: Vec<vault.base.Secret>, has_chain: bool, more: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    p.login = .Prompt
+    if !has_chain { info("There is no keychain that bssh can use here, so it asks for this login each time."); return }
+    if !accept(mut w, "Keep this login in the keychain of this computer?$more")? { return }
+    if w.keep_login(p, secrets)? { p.login = .Keychain } else { info("The keychain does not take it, so bssh asks for this login each time.") }
 }
 priv fn write_vault(dir: str, p: vault.base.Profile) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } { write_own(dir, vault.base.VAULTS_FILE, read_vaults(dir)?.with(p))? }
 priv fn drop_login(mut w: Way, p: vault.base.Profile) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
@@ -172,7 +176,7 @@ priv fn drop_login(mut w: Way, p: vault.base.Profile) needs { bssh.os.Os, crypto
 priv fn list_vaults(v: vault.base.Vaults) needs { bssh.os.Os, Say } {
     if v.all.len() == 0 { info("There are no vaults yet. To register one: bssh vault add"); return }
     let rows: Vec<(str, str, str, str)> = [("NAME", "TYPE", "LOGIN", "ADDRESS")]
-    for p in v.all { rows.push(("${p.name}${if v.favourite == .Some(p.name.clone()) { " *" } else { "" }}", p.kind.scheme(), p.login.word(), if p.is_writable() { p.shown.clone() } else { p.path.clone() })) }
+    for p in v.all { rows.push(("${p.name}${if v.favourite == .Some(p.name.clone()) { " *" } else { "" }}", p.kind.word(), p.login.word(), if p.is_writable() { p.shown.clone() } else { p.path.clone() })) }
     let width = rows.view_of().to_vec().fold(0u64, { n, r => std.num.max(n, r.0.len()) })
     let out = ""
     for (name, kind, login, address) in rows { out.push("$name${blanks(width - name.len())}  $kind${blanks(11 - kind.len())}  $login${blanks(8 - login.len())}  ${vault.base.harmless(address, 200)}\n") }
@@ -200,7 +204,8 @@ priv fn remove_vault(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs {
     let v = read_vaults(me.own)?
     let p = find_vault(v, name)?
     let login = if p.login == .Keychain { ", and its login from the keychain" } else { "" }
-    if !confirm(mut w, "Remove \"$name\" from bssh$login? What is in the vault stays there, but bssh does not find it any more.")? { info("Everything is as it was."); return false }
+    let more = if p.kind == .Keeper && p.login == .Keychain { " For Keeper that login is there and nowhere else: to register the vault once more you would need a new one-time token." } else { "" }
+    if !confirm(mut w, "Remove \"$name\" from bssh$login? What is in the vault stays there, but bssh does not find it any more.$more")? { info("Everything is as it was."); return false }
     write_own(me.own, vault.base.VAULTS_FILE, read_vaults(me.own)?.without(name)?)?
     if p.login == .Keychain { drop_login(mut w, p)? }
     info("The vault \"$name\" is not registered any more.")

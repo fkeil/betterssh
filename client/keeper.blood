@@ -1,0 +1,177 @@
+/// `bssh vault add` for Keeper (docs/vaults.md section 7.9). It is unlike the others: a one-time token is good once, and what comes back for it exists
+/// nowhere else. So where that is to be kept is settled before the token is used, and it is kept before anything else can fail.
+namespace bssh
+
+/// Asks for everything after the name, logs in, and writes the vault down. `r` as in [[try_vault]].
+priv fn add_keeper(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile, mut r: Option<bool>)
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
+{
+    // Nobody should look for a token before it is certain that it is of use.
+    is_keeper_ready(mut w)?
+    let nothing: Vec<u8> = []
+    let has_chain = !(w.keychain(IS_THERE, "bssh/test", "", mut nothing)? is bssh.os.GONE)
+    p.login = .Prompt
+    let settled = false
+    let .Some(secrets) = configuration(mut w, mut p, has_chain, mut settled)? else { info("Nothing was saved."); r = .Some(false); return }
+    let done = register_keeper(mut w, me, mut p, secrets, has_chain, settled) catch { e => {
+        forget(move secrets)
+        if p.login == .Keychain { info("The configuration of \"${p.name}\" is in the keychain. If you use the same name again, bssh goes on with it.") }
+        fail e
+    } }
+    forget(move secrets)
+    r = .Some(done)
+}
+priv fn is_keeper_ready(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+    let broken: Option<bssh.plan.Wrong> = .None
+    match try vault.keeper.is_ready({ a, _, b => w.ask_helper(a, b, mut broken) }) { .Ok(_) => {}, .Err(e) => { if broken is .Some(x) { fail x }; fail e } }
+}
+priv fn look_at(mut w: Way, text: [u8]) -> vault.keeper.Look needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+    let broken: Option<bssh.plan.Wrong> = .None
+    match try vault.keeper.look(text, { a, _, b => w.ask_helper(a, b, mut broken) }) { .Ok(l) => l, .Err(e) => { if broken is .Some(x) { fail x }; fail e } }
+}
+
+/// The configuration, as the login of this vault. `settled`: nobody has to be asked any more whether it goes into the keychain. `.None`: they do
+/// not want to.
+priv fn configuration(mut w: Way, mut p: vault.base.Profile, has_chain: bool, mut settled: bool) -> Option<Vec<vault.base.Secret>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+    if has_chain {
+        if move from_before(mut w, mut p)? is .Some(all) { settled = true; return .Some(move all) }
+    }
+    info("In Keeper: Secrets Manager, your application, Devices, Add Device. The one-time token that it shows is good for this computer only, and once. If \"Lock external WAN IP Address\" stays on there, Keeper lets this computer in only from the address that it has now.")
+    let prompt = "One-time token, or a configuration in base64: "
+    for _ in 0..3u32 {
+        let .Some(typed) = put_question(mut w, prompt, How { hidden: true, long: true })? else { return .None }
+        if typed.len == 0 { typed.close(); return .None }
+        let text = vault.base.Secret.of(std.bytes.trim_ascii(typed.bytes()))
+        typed.close()
+        // It is no token and no configuration, and Keeper was not asked yet.
+        let bad = ""
+        let l = look_at(mut w, text.bytes()) catch {
+            vault.base.Error { why: .AuthenticationFailed, text: said } => { bad = said; vault.keeper.Look { is_token: false, host: "" } }
+            e => { text.close(); fail e }
+        }
+        if bad.len() > 0 { text.close(); info(bad); continue }
+        p.shown = "https://${l.host}"
+        p.url = vault.base.Url.parse(p.shown) catch { e => { text.close(); fail e } }
+        if l.is_token {
+            settled = true
+            let all = spend(mut w, mut p, text.bytes(), has_chain) catch { e => { text.close(); fail e } }
+            text.close()
+            return move all
+        }
+        let all = Vec.new_linear<vault.base.Secret>()
+        all.push_linear(move text)
+        return .Some(move all)
+    }
+    fail vault.base.trouble(.CredentialUnavailable, "Nobody has typed a token or a configuration")
+}
+/// What a try left behind that got no further than the token.
+priv fn from_before(mut w: Way, mut p: vault.base.Profile) -> Option<Vec<vault.base.Secret>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let .Some(all) = move w.kept_login(p)? else { return .None }
+    let good = goes_on(mut w, mut p, all[0].bytes()) catch { vault.base.Error { text, .. } => { info(text); false }, e => { forget(move all); fail e } }
+    if good { p.login = .Keychain; return .Some(move all) }
+    forget(move all)
+    .None
+}
+priv fn goes_on(mut w: Way, mut p: vault.base.Profile, config: [u8]) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+    if !accept(mut w, "The keychain has a configuration of Keeper with the name \"${p.name}\" already, from an earlier try. Go on with that?")? { return false }
+    let l = look_at(mut w, config)?
+    p.shown = "https://${l.host}"
+    p.url = vault.base.Url.parse(p.shown)?
+    !l.is_token
+}
+/// Uses up the token. Everything that can go wrong with the keychain is tried before.
+priv fn spend(mut w: Way, mut p: vault.base.Profile, token: [u8], has_chain: bool) -> Option<Vec<vault.base.Secret>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+    let keeps = has_chain && accept(mut w, "bssh makes a configuration out of the token, which uses it up. The configuration opens everything that is shared with the application: whatever runs as you may be able to read it in the keychain while that is open. Keep it in the keychain of this computer?")?
+    if keeps && !takes_it(mut w)? { info("The keychain does not keep anything now."); keeps = false }
+    if !keeps {
+        let story = if has_chain { "" } else { "There is no keychain that bssh can use here. " }
+        if !confirm(mut w, "${story}bssh makes a configuration out of the token, which uses it up, and shows that once on this screen. It is saved nowhere: you have to keep it yourself, and paste it at each login to this vault. Go on?")? { info("The token was not used, and is still good."); return .None }
+    }
+    info("Using the token at ${p.url.place()}.")
+    let broken: Option<bssh.plan.Wrong> = .None
+    let got = try vault.keeper.bind(token, { a, _, b => w.ask_helper(a, b, mut broken) })
+    crypto.scrub()
+    let all = Vec.new_linear<vault.base.Secret>()
+    match move got { .Ok(c) => all.push_linear(move c), .Err(e) => { forget(move all); if broken is .Some(b) { fail b }; fail e } }
+    // From here on there is something that nobody can get a second time.
+    let kept = keeps && (try is_kept(mut w, p, all)) is .Ok(true)
+    if kept { p.login = .Keychain; return .Some(move all) }
+    if keeps { info("The keychain has not kept it after all.") }
+    show_once(mut w, p, all[0].bytes()) catch { e => { forget(move all); fail e } }
+    .Some(move all)
+}
+/// Whether it comes back from the keychain as it was.
+priv fn is_kept(mut w: Way, p: vault.base.Profile, secrets: Vec<vault.base.Secret>) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    if !w.keep_login(p, secrets)? { return false }
+    let .Some(back) = move w.kept_login(p)? else { return false }
+    let same = std.bytes.eq(back[0].bytes(), secrets[0].bytes())
+    forget(move back)
+    same
+}
+/// Whether the keychain keeps something as long as a configuration, without one.
+priv fn takes_it(mut w: Way) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let sample = Vec.filled<u8>(1000, 'x')
+    let (back, nothing) = (Vec.filled<u8>(4096, 0), Vec.filled<u8>(0, 0))
+    // No vault has an entry with this name.
+    if w.keychain(PUT, "bssh/test", sample, mut nothing)? != 0 { return false }
+    let n = w.keychain(GET, "bssh/test", "", mut back)?
+    let _ = w.keychain(DROP, "bssh/test", "", mut nothing)?
+    n == 1000 && std.bytes.eq(back[0..1000], sample)
+}
+/// On a page that is not there any more afterwards, for whoever wants to keep it somewhere else.
+priv fn show_once(mut w: Way, p: vault.base.Profile, config: [u8]) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let page = vault.base.Secret.new(config.len() + 1000)
+    let _ = page.push("This is the configuration of the vault \"${p.name}\", and it is shown only now. Keep it where nobody else can read it, for example in a record of your own in Keeper. bssh asks for it at each login to this vault.\n\n") &&
+        page.push(config) && page.push("\n\nType yes when you have it, and it goes away from this screen: ")
+    let tty = bssh.os.Os.open_terminal()
+    // An Enter that somebody has pressed too early should not take it away.
+    bssh.os.Os.forget_typed(tty)
+    bssh.os.Os.close(tty)
+    while true {
+        let typed = put_question(mut w, page.bytes(), How { page: true }) catch { e => { page.close(); w.turn_back(); fail e } }
+        let done = match move typed { .Some(t) => { let r = bssh.plan.read_reply(t.text()) is .Some(.Yes); t.close(); r }, .None => true }
+        if done { break }
+    }
+    page.close()
+    w.turn_back()
+}
+
+/// The rest: what is shared with the application, the folder for new things, and vaults.toml.
+priv fn register_keeper(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile, secrets: Vec<vault.base.Secret>, has_chain: bool, settled: bool) -> bool
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
+{
+    let server = server_of(p)?
+    let o = match move w.enter(p, server, secrets, true)? { .Ok(o) => move o, .Err(why) => fail vault.base.trouble(.AuthenticationFailed, why) }
+    let s = o.folders(mut w) catch { e => { o.close(); fail e } }
+    o.close()
+    if s.folders.len() == 0 { fail vault.base.trouble(.NotFound, "No folder is shared with this application. In Keeper, share one with it, with \"Can Edit\" if bssh is to save something there, and try again") }
+    let .Some(folder) = choose_folder(mut w, s, p.folder)? else { fail vault.base.trouble(.Cancelled, "No folder was chosen") }
+    p.folder = folder
+    p.check()?
+    info("The login works, and so does reading.${s.remark(p.folder)} Whether bssh may save something there shows when it does.")
+    if !settled { offer_keychain(mut w, mut p, secrets, has_chain, " It opens everything that is shared with the application: whatever runs as you may be able to read it there while the keychain is open.")? }
+    write_vault(me.own, p)?
+    info("The vault \"${p.name}\" is registered. New keys go there if you like, and: bssh vault save")
+    true
+}
+priv const MOST_FOLDERS: u64 = 40
+/// `.None`: they do not want any. `last`: what they took the last time.
+priv fn choose_folder(mut w: Way, s: vault.keeper.Sights, last: str) -> Option<str> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let all = s.folders.clone()
+    let n = std.num.min(all.len(), MOST_FOLDERS)
+    let list = ""
+    for i in 0..n {
+        let f = all[i].clone()
+        list.push("  ${i + 1}  ${vault.keeper.shown_folder(all, f.uid)} (${if f.records == 1 { "one record" } else { "${f.records} records" }}${if f.is_closed() { ", only for reading" } else { "" }})\n")
+    }
+    if n < all.len() { list.push("  and ${all.len() - n} more, which can be chosen with their UID\n") }
+    let usual = match all.find_index({ f => f.uid == last }) { .Some(i) if i < n => "${i + 1}", _ => if n == 1 { "1" } else { "" } }
+    let prompt = "Which folder do new keys and passwords go into?\n${list}The number"
+    while true {
+        let .Some(t) = question(mut w, prompt, usual)? else { return .None }
+        if all.any({ f => f.uid == t }) { return .Some(t) }
+        match bssh.plan.read_choice(t, n, 0) { .Some(k) if k > 0 => { return .Some(all[k - 1].uid.clone()) }, _ => {} }
+        prompt = "Please type a number from 1 to $n"
+    }
+    .None
+}

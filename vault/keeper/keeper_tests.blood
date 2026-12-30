@@ -1,0 +1,199 @@
+namespace vault.keeper
+
+/// A `bssh-ksm` that says what the test wants, one answer after the other, and notes what it was asked.
+struct Script { answers: Vec<str>, at: u64 = 0, asked: Vec<str> = [] }
+priv fn answer(mut s: Script, a: vault.base.Ask, token: [u8], body: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    if !a.helper || token.len() > 0 { return .Err(vault.base.trouble(.Protocol, "this goes to a server")) }
+    s.asked.push(std.text.from_utf8_lossy(body))
+    if s.at == s.answers.len() { return .Err(vault.base.trouble(.Network, "one question too many")) }
+    s.at += 1
+    .Ok(vault.base.Reply.new(200, vault.base.Secret.of(s.answers[s.at - 1]), .None))
+}
+priv const OPEN: str = "{\"ok\":true,\"kind\":\"configuration\",\"host\":\"keepersecurity.eu\",\"config\":\"Q09ORg\",\"creates\":true}"
+priv const KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKGM1SqDC7dQM3oRGeow5fuxl4PCImFogJcL8eKv4I5c"
+priv const AT: str = "ksm://work/R-1_"
+priv fn work() -> vault.base.Profile fails { vault.base.Error } {
+    vault.base.Profile { name: "work", kind: .Keeper, url: vault.base.Url.parse("https://keepersecurity.eu")?, shown: "https://keepersecurity.eu", folder: "F1", login: .Prompt }
+}
+priv enum Do { Look, Read(vault.base.What, str), Find(str), Save(vault.base.What), Drop }
+/// Opens the vault and does it: what came out, or why nothing did.
+priv fn run(mut s: Script, d: Do) -> str needs { crypto.Sys } { match try go(mut s, d) { .Ok(t) => t, .Err(e) => "${e.why}: ${e.text}" } }
+priv fn go(mut s: Script, d: Do) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let v = Vault.open(work()?, "typed", { a, t, b => answer(mut s, a, t, b) })?
+    let r = try act(mut s, v, d)
+    v.close()
+    r?
+}
+priv fn act(mut s: Script, v: Vault, d: Do) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    match d {
+        .Look => v.probe({ a, t, b => answer(mut s, a, t, b) })?,
+        .Read(what, id) => {
+            let f = v.read(vault.base.ResourceId.parse(id)?, what, { a, t, b => answer(mut s, a, t, b) })?
+            let text = "${std.text.from_utf8_lossy(f.secret.bytes())}|${std.text.from_utf8_lossy(f.passphrase.bytes())}|${f.public}|${std.text.join(f.targets, ",")}"
+            f.close()
+            text
+        }
+        .Find(name) => {
+            let seen = v.find(name, { a, t, b => answer(mut s, a, t, b) })?
+            std.text.join(["${x.id.text()} for ${std.text.join(x.targets, ",")}" for x in seen], ";")
+        }
+        .Save(what) => {
+            let targets: Vec<vault.base.Target> = if what == .ApiKey { [vault.base.service("https://api.example.com", "bot")?] } else { [vault.base.Target.parse("anna@web1")?] }
+            if what != .ApiKey { targets.push(vault.base.Target.parse("bob@[::1]:2222")?) }
+            let n = vault.base.NewItem { what, secret: if what == .Key { "geheim\n" } else { "ge\"heim" }, public: KEY, fingerprint: "SHA256:x", targets }
+            v.create("a name", n, { a, t, b => answer(mut s, a, t, b) })?.text()
+        }
+        .Drop => { v.delete(vault.base.ResourceId.parse(AT)?, { a, t, b => answer(mut s, a, t, b) })?; "gone" }
+    }
+}
+priv fn field_of(kind: str, value: str) -> str { "{\"type\":\"$kind\",\"value\":[$value]}" }
+priv fn mark(value: str) -> str { "{\"type\":\"text\",\"label\":\"bssh.target\",\"value\":[$value]}" }
+priv fn record(fields: str, custom: str) -> str { "{\"ok\":true,\"uid\":\"R-1_\",\"title\":\"x\",\"fields\":[$fields],\"custom\":[$custom]}" }
+priv fn read(what: vault.base.What, r: str) -> str needs { crypto.Sys } { read_at(AT, what, r) }
+priv fn read_at(id: str, what: vault.base.What, r: str) -> str needs { crypto.Sys } { run(mut Script { answers: [OPEN.clone(), r.clone()] }, .Read(what, id.clone())) }
+
+test "which configuration opens a vault" {
+    provide { crypto.Sys } {
+        let s = Script { answers: [OPEN.clone(), "{\"ok\":true,\"folders\":[{\"uid\":\"F1\",\"parent\":\"\",\"name\":\"Servers\",\"records\":2,\"locked\":0}],\"records\":3,\"unreadable\":0}"] }
+        assert run(mut s, .Look) == " The application sees 3 records. New ones go into the folder \"Servers\"."
+        // What the program has made of it is used, and not what was typed.
+        assert s.asked == ["{\"do\":\"look\",\"text\":\"typed\"}", "{\"do\":\"folders\",\"config\":\"Q09ORg\"}"]
+        for (said, start) in [("{\"ok\":true,\"kind\":\"token\",\"host\":\"keepersecurity.eu\"}", "Why.AuthenticationFailed: This is a one-time token."),
+            (std.text.replace(OPEN, "security.eu", "security.com"), "Why.AuthenticationFailed: This configuration is for keepersecurity.com, and the vault \"work\" is at keepersecurity.eu"),
+            ("{\"ok\":false,\"why\":\"form\"}", "Why.AuthenticationFailed: This is neither"), ("{\"ok\":false,\"why\":\"region\"}", "Why.AuthenticationFailed: This is for a server that is not one of Keeper's own"),
+            ("{}", "Why.HelperFailed"), ("", "Why.HelperFailed"), ("[[[[", "Why.HelperFailed"), ("{\"ok\":\"true\"}", "Why.HelperFailed"), ("{\"ok\":false,\"why\":7}", "Why.HelperFailed")] {
+            let s = Script { answers: [said.clone()] }
+            assert run(mut s, .Look).starts_with(start) && s.asked.len() == 1
+        }
+    }
+}
+
+test "a one-time token" {
+    provide { crypto.Sys } {
+        let s = Script { answers: ["{\"ok\":true}", "{\"ok\":true,\"kind\":\"token\",\"host\":\"keepersecurity.eu\"}", "{\"ok\":true,\"config\":\"Q09ORg\"}", "{\"ok\":true}"] }
+        is_ready({ a, t, b => answer(mut s, a, t, b) })?
+        assert look("EU:x", { a, t, b => answer(mut s, a, t, b) })?.is_token
+        let c = bind("EU:x", { a, t, b => answer(mut s, a, t, b) })?
+        assert std.bytes.eq(c.bytes(), "Q09ORg") && s.asked == ["{\"do\":\"hello\"}", "{\"do\":\"look\",\"text\":\"EU:x\"}", "{\"do\":\"bind\",\"token\":\"EU:x\"}"]
+        c.close()
+        match move try bind("EU:x", { a, t, b => answer(mut s, a, t, b) }) { .Ok(c) => { c.close(); std.test.fail_msg("nothing came back") }, .Err(e) => { assert e.why == .HelperFailed } }
+        for (why, says) in [("denied", "A token is good once"), ("network", "may be used up now"), ("timeout", "may be used up now"), ("tls", "sent it nothing")] {
+            let s = Script { answers: ["{\"ok\":false,\"why\":\"$why\"}"] }
+            match move try bind("EU:x", { a, t, b => answer(mut s, a, t, b) }) { .Ok(c) => { c.close(); std.test.fail_msg("it was refused") }, .Err(e) => { assert e.text.contains(says) } }
+        }
+    }
+}
+
+test "records are read" {
+    provide { crypto.Sys } {
+        let pair = field_of("keyPair", "{\"publicKey\":\"$KEY anna@home\",\"privateKey\":\"PRIVATE\\n\"}")
+        let (pw, login) = (field_of("password", "\"ge\\\"heim\""), field_of("login", "\"anna\""))
+        let host = field_of("host", "{\"hostName\":\"web1\",\"port\":\"2222\"}")
+        let here = mark("\"ssh://anna@web1:22\"")
+        for (what, fields, custom, want) in [(vault.base.What.Key, pair.clone(), here.clone(), "PRIVATE\n||$KEY|ssh://anna@web1:22"),
+            // Its passphrase, if the vault has that.
+            (vault.base.What.Key, "$login,$pair,$pw", here.clone(), "PRIVATE\n|ge\"heim|$KEY|ssh://anna@web1:22"),
+            (vault.base.What.Password, "$login,$pw", "$here,${mark("\"ssh://b@c:22\",\"ssh://d@e:22\"")}", "ge\"heim|||ssh://anna@web1:22,ssh://b@c:22,ssh://d@e:22"),
+            // As somebody has written it in Keeper.
+            (vault.base.What.Password, "$host,$login,$pw", "", "ge\"heim|||ssh://anna@web1:2222"),
+            // What bssh wrote down counts more than that.
+            (vault.base.What.Password, "$host,$login,$pw", here.clone(), "ge\"heim|||ssh://anna@web1:22"),
+            (vault.base.What.Password, "$login,$pw", "", "ge\"heim|||"), (vault.base.What.Password, "$host,$pw", "", "ge\"heim|||"),
+            (vault.base.What.ApiKey, "$login,${field_of("url", "\"https://a.example.com\"")},$pw", here.clone(), "ge\"heim|||https://a.example.com"),
+            // An empty field is as good as none.
+            (vault.base.What.Password, "${field_of("password", "")},${field_of("password", "\"\"")},${field_of("password", "null")},$pw", "", "ge\"heim|||")] {
+            assert read(what, record(fields, custom)) == want
+        }
+        assert read_at("$AT?field=pin", .Password, record(pw, "{\"type\":\"secret\",\"label\":\"pin\",\"value\":[\"1234\"]},$here")) == "1234|||ssh://anna@web1:22"
+    }
+}
+
+test "a text is used only for what it is" {
+    provide { crypto.Sys } {
+        let pair = field_of("keyPair", "{\"publicKey\":\"\",\"privateKey\":\"PRIVATE\"}")
+        let pw = field_of("password", "\"geheim\"")
+        let here = mark("\"ssh://anna@web1:22\"")
+        for (what, fields, custom, start) in [
+            // The passphrase of a key is no password.
+            (vault.base.What.Password, "$pair,$pw", here.clone(), "Why.WrongItemType: The record is an SSH key, and no password"), (vault.base.What.ApiKey, "$pair,$pw", "", "Why.WrongItemType"),
+            (vault.base.What.Key, pw.clone(), here.clone(), "Why.WrongItemType: The record has no key in a field for key pairs"), (vault.base.What.Key, field_of("text", "\"PRIVATE\""), "", "Why.WrongItemType"),
+            (vault.base.What.Password, "$pw,$pw", "", "Why.Ambiguous"), (vault.base.What.Key, "$pair,$pair", "", "Why.Ambiguous"), (vault.base.What.Password, "", pw.clone(), "Why.NotFound"),
+            (vault.base.What.Password, field_of("password", "7"), "", "Why.NotFound"), (vault.base.What.Password, field_of("password", "{\"a\":\"geheim\"}"), "", "Why.NotFound"), (vault.base.What.Key, field_of("keyPair", "\"PRIVATE\""), "", "Why.NotFound")] {
+            let said = read(what, record(fields, custom))
+            assert said.starts_with(start) && !said.contains("geheim") && !said.contains("PRIVATE")
+        }
+        for (id, start) in [("$AT?field=bssh.target", "Why.WrongItemType"), ("$AT?field=other", "Why.NotFound"), ("ksm://work/a/b", "Why.InvalidResourceId"), ("ksm://work/a%20b", "Why.InvalidResourceId")] {
+            assert read_at(id, .Password, record(pw, here)).starts_with(start)
+        }
+        // Twice the same name.
+        let pin = "{\"type\":\"text\",\"label\":\"pin\",\"value\":[\"1\"]}"
+        assert read_at("$AT?field=pin", .Password, record(pw, "$pin,$pin")).starts_with("Why.Ambiguous")
+        // Another record than the one that was wanted, and something that is none.
+        for r in [std.text.replace(record(pw, ""), "R-1_", "R-2_"), "{\"ok\":true}", "{\"ok\":true,\"uid\":7}"] { assert read(.Password, r).starts_with("Why.Protocol") }
+        for r in ["{\"ok\":true,\"uid\":\"R-1_\"}", "{\"ok\":true,\"uid\":\"R-1_\",\"fields\":7}", "{\"ok\":true,\"uid\":\"R-1_\",\"fields\":[7,null,[],{\"type\":\"password\"},{\"type\":\"password\",\"value\":7}]}"] { assert read(.Password, r).starts_with("Why.NotFound") }
+    }
+}
+
+priv fn at(fields: str, custom: str) -> str { std.text.join(places_in("{\"fields\":[$fields],\"custom\":[$custom]}"), ",") }
+
+test "whom a record is for" {
+    let login = field_of("login", "\"anna\"")
+    for (host, want) in [("{\"hostName\":\"Web1.\",\"port\":\"\"}", "ssh://anna@web1:22"), ("{\"hostName\":\"::1\",\"port\":\" 2222 \"}", "ssh://anna@[::1]:2222"), ("{\"hostName\":\"[::1]\"}", "ssh://anna@[::1]:22"),
+        ("{\"hostName\":\"web1\",\"port\":\"x\"}", ""), ("{\"hostName\":\"web1 web2\",\"port\":\"22\"}", ""), ("{\"hostName\":\"a@b\"}", ""), ("{\"hostName\":\"\"}", ""), ("{\"port\":\"22\"}", ""), ("\"web1\"", ""), ("{\"hostName\":\"é\"}", "")] {
+        assert at("$login,${field_of("host", host)}", "") == want
+    }
+    let host = field_of("host", "{\"hostName\":\"web1\"}")
+    assert at("$login,$host,$host", "") == "" && at("$login,$login,$host", "") == "" && at(host, "") == ""
+    // Numbers and other things in between are no login.
+    assert at("", mark("7,null,\"ssh://a@b:22\",[\"ssh://c@d:22\"]")) == "ssh://a@b:22"
+    let many = std.text.join(["\"ssh://a@b:$i\"" for i in 1u64..500], ",")
+    assert places_in("{\"custom\":[${mark(many)}]}").len() == vault.base.MOST_TARGETS
+}
+
+test "records are found by their titles" {
+    provide { crypto.Sys } {
+        let s = Script { answers: [OPEN.clone(), "{\"ok\":true,\"records\":[{\"uid\":\"R1\",\"targets\":[\"ssh://a@b:22\",7]},{\"uid\":\"../x\"},7,{\"uid\":\"R2\",\"targets\":[]}],\"unreadable\":1}"] }
+        assert run(mut s, .Find("a \"name\"")) == "ksm://work/R1 for ssh://a@b:22;ksm://work/R2 for " && s.asked[1] == "{\"do\":\"list\",\"config\":\"Q09ORg\",\"title\":\"a \\\"name\\\"\"}"
+    }
+}
+
+test "records are saved" {
+    provide { crypto.Sys } {
+        let marks = "\"custom\":[{\"type\":\"text\",\"label\":\"bssh.target\",\"value\":[\"ssh://anna@web1:22\"]},{\"type\":\"text\",\"label\":\"bssh.target\",\"value\":[\"ssh://bob@[::1]:2222\"]}]"
+        let who = "{\"type\":\"login\",\"value\":[\"anna\"]},{\"type\":\"host\",\"value\":[{\"hostName\":\"web1\",\"port\":\"22\"}]}"
+        for (what, record) in [(vault.base.What.Key, "\"type\":\"sshKeys\",\"fields\":[$who,{\"type\":\"keyPair\",\"value\":[{\"publicKey\":\"$KEY\",\"privateKey\":\"geheim\\n\"}]}],$marks"),
+            (vault.base.What.Password, "\"type\":\"serverCredentials\",\"fields\":[$who,{\"type\":\"password\",\"value\":[\"ge\\\"heim\"]}],$marks"),
+            (vault.base.What.ApiKey, "\"type\":\"login\",\"fields\":[{\"type\":\"login\",\"value\":[\"bot\"]},{\"type\":\"url\",\"value\":[\"https://api.example.com\"]},{\"type\":\"password\",\"value\":[\"ge\\\"heim\"]}],\"custom\":[]")] {
+            let s = Script { answers: [OPEN.clone(), "{\"ok\":true,\"uid\":\"R9\"}"] }
+            assert run(mut s, .Save(what)) == "ksm://work/R9"
+            assert s.asked[1] == "{\"do\":\"create\",\"config\":\"Q09ORg\",\"folder\":\"F1\",\"record\":{\"title\":\"a name\",$record}}"
+        }
+        for said in ["{\"ok\":true}", "{\"ok\":true,\"uid\":\"a b\"}"] { assert run(mut Script { answers: [OPEN.clone(), said.clone()] }, .Save(.Password)).starts_with("Why.HelperFailed") }
+        let s = Script { answers: [OPEN.clone(), "{\"ok\":true}"] }
+        assert run(mut s, .Drop) == "gone" && s.asked[1] == "{\"do\":\"delete\",\"config\":\"Q09ORg\",\"uid\":\"R-1_\"}"
+    }
+}
+
+test "why something did not work" {
+    provide { crypto.Sys } {
+        for (json, start) in [("\"why\":\"denied\",\"said\":\"no\\u001b[31m\\u202e\\nmore\"", "Why.AccessDenied: Saving \"a name\" in \"work\": Keeper refuses this device. It says: no?[31m??more. Either"), ("\"why\":\"readonly\"", "Why.AccessDenied: Saving \"a name\" in \"work\": this application may only read there. In Keeper, share"),
+            ("\"why\":\"throttled\",\"wait\":11", "Why.RateLimited: Saving \"a name\" in \"work\": Keeper has had too many requests. It wants 11 seconds without any"), ("\"why\":\"nofolder\"", "Why.NotFound"), ("\"why\":\"noowner\"", "Why.ConfigInvalid"),
+            ("\"why\":\"timeout\"", "Why.Timeout"), ("\"why\":\"network\"", "Why.Network"), ("\"why\":\"tls\"", "Why.Tls"), ("\"why\":\"long\"", "Why.LimitExceeded"), ("\"why\":\"version\"", "Why.UnsupportedFormat"), ("\"why\":\"server\"", "Why.ServerError"),
+            ("\"why\":\"missing\"", "Why.NotFound"), ("\"why\":\"unreadable\"", "Why.IntegrityFailed"), ("\"why\":\"protocol\"", "Why.Protocol"), ("\"why\":\"what is this\"", "Why.HelperFailed")] {
+            let said = run(mut Script { answers: [OPEN.clone(), "{\"ok\":false,$json}"] }, .Save(.Password))
+            assert said.starts_with(start) && !said.contains("token may be")
+        }
+    }
+}
+
+priv fn f(uid: str, parent: str, name: str) -> Folder { Folder { uid: uid.clone(), parent: parent.clone(), name: name.clone() } }
+
+test "folders as people see them" {
+    let all: Vec<Folder> = [f("A", "", "Servers"), f("B", "A", "db \u{202e}x"), f("C", "B", ""), f("D", "E", "one"), f("E", "D", "two"), f("G", "gone", "alone")]
+    for (u, want) in [("A", "Servers"), ("B", "Servers/db ?x"), ("C", "Servers/db ?x/C"), ("G", "alone"), ("none", "")] { assert shown_folder(all, u) == want }
+    // One inside of the other, and that one inside of it.
+    assert shown_folder(all, "D").len() < 200
+    assert !f("A", "", "").is_closed() && Folder { uid: "A", parent: "", name: "", records: 2, locked: 2 }.is_closed() && !Folder { uid: "A", parent: "", name: "", records: 2, locked: 1 }.is_closed()
+    assert Sights { records: 1, unreadable: 2 }.remark("X") == " The application sees one record. 2 more cannot be read. The folder X is not shared with it, so bssh cannot save anything."
+    provide { crypto.Sys } { assert run(mut Script { answers: [OPEN.clone(), "{\"ok\":true,\"folders\":[],\"records\":0,\"unreadable\":3}"] }, .Look).starts_with("Why.IntegrityFailed: Nothing that is shared can be decrypted") }
+}

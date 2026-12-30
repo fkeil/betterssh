@@ -202,3 +202,15 @@ int64_t bssh_os_keychain_finish(int32_t fd, uint8_t *out, size_t cap) {
 int32_t bssh_os_keychain_start(int32_t what, const uint8_t *name, size_t n, const uint8_t *secret, size_t sn) { (void)what; (void)name; (void)n; (void)secret; (void)sn; return GONE; }
 int64_t bssh_os_keychain_finish(int32_t fd, uint8_t *out, size_t cap) { (void)fd; (void)out; (void)cap; return FAILED; }
 #endif
+
+/* What the tests of bssh give to bssh-ksm instead of Keeper's own servers, or 0 bytes. GONE: this is a test, and it has none, so that nothing may
+   go to Keeper. */
+int64_t bssh_os_helper_test(uint8_t *out, size_t n) {
+    const char *home = getenv("BSSH_TEST_HOME"), *test = getenv("BSSH_TEST_KEEPER");
+    if (!home || !*home) return 0;
+    if (!test || !*test) return GONE;
+    size_t len = strlen(test);
+    if (len > n) return FAILED;
+    memcpy(out, test, len);
+    return (int64_t)len;
+}

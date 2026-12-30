@@ -171,14 +171,18 @@ def records():
     own = s.new_record("login", "mine", [], folder=read)
     record = {"type": "login", "title": "x", "fields": [], "custom": []}
     a = ask(s, do="create", config=c, folder=read, record=record)
-    equal((why(a), "no permission" in a["said"]), ("denied", True))
-    equal(why(ask(s, do="delete", config=c, uid=own)), "denied")
+    equal((why(a), "no permission" in a["said"]), ("readonly", True))
+    equal(why(ask(s, do="delete", config=c, uid=own)), "readonly")
     equal(why(ask(s, do="delete", config=c, uid="nobody")), "missing")
     equal([r["editable"] for r in ask(s, do="list", config=c, title="mine")["records"]], [False])
     for f in ("nobody", s.new_folder("Drive", drive=True)):
         equal(why(ask(s, do="create", config=c, folder=f, record=record)), "nofolder")
     equal(why(ask(s, do="create", config=s.configuration(appOwnerPublicKey=None), folder=s.folder, record=record)), "noowner")
     equal(ask(s, do="delete", config=c, uid=made["uid"]), {"ok": True})
+    f = ask(s, do="folders", config=c)
+    equal((sorted((x["name"], x["records"], x["locked"]) for x in f["folders"]), f["records"], f["unreadable"]), ([("Read", 1, 1), ("Servers", 1, 0)], 2, 0))
+    s.new_record("login", "in the drive", [], folder=next(u for u, x in s.folders.items() if x["drive"]))
+    equal([(x["name"], x["records"], x["parent"]) for x in ask(s, do="folders", config=c)["folders"]][-1], ("Drive", 1, ""))
     # Folders that are each other's parents.
     a, b = s.new_folder("A", s.folder), s.new_folder("B", s.folder)
     s.trick("get_folders", sealed(lambda j: {"folders": [f | {"parent": {a: b, b: a}.get(f["folderUid"], "")} for f in j["folders"]]}))

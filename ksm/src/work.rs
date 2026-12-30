@@ -6,7 +6,6 @@ use keeper_secrets_manager_core::cache::KSMCache;
 use keeper_secrets_manager_core::core::{ClientOptions, SecretsManager};
 use keeper_secrets_manager_core::dto::{KeeperField, Record};
 use keeper_secrets_manager_core::dto::dtos::RecordCreate;
-use keeper_secrets_manager_core::dto::payload::FolderOptions;
 use keeper_secrets_manager_core::enums::KvStoreType;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -104,6 +103,12 @@ impl Session {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.trouble.clone().unwrap_or(trouble(if s.calls == 0 { "damaged" } else { "protocol" }))
     }
+    /// The same for something that changes a folder: whoever may read it and not write gets a word of their own.
+    fn why_not(&self) -> Trouble {
+        let t = self.why();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if t.why == "denied" && s.path != "get_folders" && s.path != "get_secret" { Trouble { why: "readonly", ..t } } else { t }
+    }
     /// The records, each once, and how many there are that nobody can read.
     fn records(&mut self, uids: Vec<String>) -> Result<(Vec<Record>, usize), Trouble> {
         let all = self.sm.get_secrets(uids).map_err(|_| self.why())?;
@@ -113,16 +118,30 @@ impl Session {
         Ok((all.into_iter().filter(|r| seen.insert(r.uid.clone())).collect(), unreadable))
     }
 
+    /// The folders that something can be saved in, and how many records there are in each. `locked`: so many of them may only be read.
     fn folders(&mut self) -> Out {
-        let all = self.sm.get_folders_with_options(FolderOptions::default().include_nsf(true)).map_err(|_| self.why())?;
-        let mut out = vec![];
-        for f in &all.classic_folders {
-            out.push(json!({"uid": f.folder_uid, "parent": f.parent_uid, "name": f.name}));
+        let classic = self.sm.get_folders().map_err(|_| self.why())?;
+        let broken = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut s.broken) + s.folders.saturating_sub(classic.len())
+        };
+        // Those of Keeper Drive are only in the other answer, which has all the records with it.
+        let all = self.sm.get_secrets_full_response(vec![]).map_err(|_| self.why())?;
+        let mut out: Vec<Value> = vec![];
+        let mut add = |uid: &str, parent: &str, name: &str| {
+            let inside = all.records.iter().filter(|r| if parent.is_empty() { r.folder_uid == uid } else { r.inner_folder_uid.as_deref() == Some(uid) });
+            let (n, locked) = inside.fold((0, 0), |(n, l), r| (n + 1, l + !r.is_editable as u32));
+            out.push(json!({"uid": uid, "parent": parent, "name": name, "records": n, "locked": locked}));
+        };
+        let drive: Vec<_> = all.folders.iter().filter(|f| f.is_drive()).collect();
+        for f in classic.iter().filter(|f| !drive.iter().any(|d| d.uid == f.folder_uid)) {
+            add(&f.folder_uid, &f.parent_uid, &f.name);
         }
-        for f in &all.nsf_folders {
-            out.push(json!({"uid": f.folder_uid, "parent": "", "name": f.name}));
+        for f in drive {
+            add(&f.uid, "", f.name());
         }
-        Ok(map(json!({"folders": out})))
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(map(json!({"folders": out, "records": all.records.len(), "unreadable": s.records.saturating_sub(all.records.len()) + s.broken + broken})))
     }
     /// Without anything secret. `title`: only the records that are called so.
     fn list(&mut self, title: Option<&str>) -> Out {
@@ -156,16 +175,16 @@ impl Session {
                     return Err(trouble(if s.path == "get_folders" && !creates { "noowner" } else { "nofolder" }));
                 }
                 drop(s);
-                Err(self.why())
+                Err(self.why_not())
             }
         }
     }
     fn delete(&mut self, uid: &str) -> Out {
-        let done = self.sm.delete_secret(vec![uid.into()]).map_err(|_| self.why())?;
+        let done = self.sm.delete_secret(vec![uid.into()]).map_err(|_| self.why_not())?;
         let code = |r: &std::collections::HashMap<String, Value>| r.get("responseCode").and_then(Value::as_str).unwrap_or("").to_string();
         match done.iter().find(|r| r.get("recordUid").and_then(Value::as_str) == Some(uid)).map(code).as_deref() {
             Some("ok") => Ok(Map::new()),
-            Some("access_denied") => Err(Trouble { said: "access_denied".into(), ..trouble("denied") }),
+            Some("access_denied") => Err(Trouble { said: "access_denied".into(), ..trouble("readonly") }),
             Some("not_found" | "doesnt_exist") => Err(trouble("missing")),
             Some(c) => Err(Trouble { said: c.chars().take(100).collect(), ..trouble("refused") }),
             None => Err(trouble("protocol")),

@@ -118,6 +118,20 @@ pub fn for_each(json: [u8], each: [u8] -> bool) {
         if !each(raw) { return }
     }
 }
+/// The first element of a list that `fits`.
+pub fn find_in(json: [u8], fits: [u8] -> bool) -> Option<[u8]> from { json } {
+    let all = std.json.Cursor.new(json).raw() ?? ""
+    let walk = std.json.Cursor.new(all)
+    while true {
+        let e = walk.next_elem() ?? .None
+        let .Some(e) = e else { return .None }
+        // 0: not this one. Nothing in JSON has no letters at all.
+        let size = match try e.raw() { .Ok(v) => if fits(v) { v.len() } else { 0 }, .Err(_) => { return .None } }
+        let end = walk.offset()
+        if size > 0 { return if size <= end { .Some(all[end - size..end]) } else { .None } }
+    }
+    .None
+}
 /// A text that is no secret, and that is not longer than `most` bytes.
 pub fn text_of(json: [u8], name: str, most: u64) -> Option<str> {
     let .Some(f) = field(json, name) else { return .None }
@@ -127,9 +141,10 @@ pub fn text_of(json: [u8], name: str, most: u64) -> Option<str> {
 pub fn number_of(json: [u8], name: str) -> Option<u64> { match field(json, name) { .Some(f) => match try std.json.Cursor.new(f).as_u64() { .Ok(n) => .Some(n), .Err(_) => .None }, .None => .None } }
 pub fn is_true(json: [u8], name: str) -> bool { match field(json, name) { .Some(f) => std.bytes.eq(f, "true"), .None => false } }
 /// A text that is a secret.
-pub fn secret_of(json: [u8], name: str) -> Option<Secret> needs { crypto.Sys } {
-    let .Some(f) = field(json, name) else { return .None }
-    let .Ok(raw) = try std.json.Cursor.new(f).as_str_raw() else { return .None }
+pub fn secret_of(json: [u8], name: str) -> Option<Secret> needs { crypto.Sys } { match field(json, name) { .Some(f) => secret_in(f), .None => .None } }
+/// The same, for the text itself.
+pub fn secret_in(json: [u8]) -> Option<Secret> needs { crypto.Sys } {
+    let .Ok(raw) = try std.json.Cursor.new(json).as_str_raw() else { return .None }
     let s = Secret.new(raw.len())
     if unescape(raw, mut s) { return .Some(move s) }
     s.close()

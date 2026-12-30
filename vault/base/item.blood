@@ -54,6 +54,12 @@ pub linear struct Found {
 }
 pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: Secret.plain(0), public: public.clone(), targets: targets.clone() } }
 pub fn Found.key(move secret: Secret, move passphrase: Secret, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: move passphrase, public: "", targets: targets.clone() } }
+/// The same with a passphrase that the vault has for the key.
+pub fn Found.with_passphrase(move f: Found, move word: Secret) -> Found needs { crypto.Sys } {
+    let Found { secret, passphrase, public, targets, unsure, is_loose } = move f
+    passphrase.close()
+    Found { secret: move secret, passphrase: move word, public, targets, unsure, is_loose }
+}
 pub fn Found.close(move f: Found) needs { crypto.Sys } { let Found { secret, passphrase, .. } = move f; secret.close(); passphrase.close() }
 
 /// Without everything else in it.

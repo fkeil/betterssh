@@ -1,9 +1,9 @@
 /// An open vault. `net` is as in vault/base/net.blood.
 namespace vault
 
-/// One of the three has one in it. An enum would not let them change anything of their own.
-pub linear struct Vault { priv infisical: Vec<vault.infisical.Vault>, priv vaultwarden: Vec<vault.vaultwarden.Vault>, priv kdbx: Vec<vault.kdbx.Vault> }
-priv fn none() -> Vault { Vault { infisical: Vec.new_linear<vault.infisical.Vault>(), vaultwarden: Vec.new_linear<vault.vaultwarden.Vault>(), kdbx: Vec.new_linear<vault.kdbx.Vault>() } }
+/// One of the four has one in it. An enum would not let them change anything of their own.
+pub linear struct Vault { priv infisical: Vec<vault.infisical.Vault>, priv vaultwarden: Vec<vault.vaultwarden.Vault>, priv kdbx: Vec<vault.kdbx.Vault>, priv keeper: Vec<vault.keeper.Vault> }
+priv fn none() -> Vault { Vault { infisical: Vec.new_linear<vault.infisical.Vault>(), vaultwarden: Vec.new_linear<vault.vaultwarden.Vault>(), kdbx: Vec.new_linear<vault.kdbx.Vault>(), keeper: Vec.new_linear<vault.keeper.Vault>() } }
 
 /// Logs in. `secrets` are those of [[vault.base.Profile.needs]], in that order.
 pub fn Vault.open(p: vault.base.Profile, secrets: Vec<vault.base.Secret>, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault
@@ -23,7 +23,13 @@ pub fn Vault.open(p: vault.base.Profile, secrets: Vec<vault.base.Secret>, net: (
             v.vaultwarden.push_linear(move x)
             move v
         }
-        _ => fail vault.base.trouble(.UnsupportedProvider, "This version of bssh cannot use a vault of the type ${p.kind.scheme()}"),
+        .Keeper => {
+            let x = vault.keeper.Vault.open(p, secrets[0].bytes(), net)?
+            let v = none()
+            v.keeper.push_linear(move x)
+            move v
+        }
+        .Kdbx => fail vault.base.trouble(.Io, "internal error (a KeePass file without its bytes)"),
     }
 }
 /// The most of a KeePass file that bssh reads.
@@ -41,21 +47,24 @@ pub fn Vault.open_file(p: vault.base.Profile, secrets: Vec<vault.base.Secret>, f
     move v
 }
 pub fn Vault.close(move v: Vault) needs { crypto.Sys } {
-    let Vault { infisical, vaultwarden, kdbx } = move v
+    let Vault { infisical, vaultwarden, kdbx, keeper } = move v
     infisical.drain_with { move x => x.close() }
     vaultwarden.drain_with { move x => x.close() }
     kdbx.drain_with { move x => x.close() }
+    keeper.drain_with { move x => x.close() }
 }
-pub fn Vault.kind(v: Vault) -> vault.base.Kind { if v.is_infisical() { .Infisical } else if v.is_kdbx() { .Kdbx } else { .Vaultwarden } }
+pub fn Vault.kind(v: Vault) -> vault.base.Kind { if v.is_infisical() { .Infisical } else if v.is_kdbx() { .Kdbx } else if v.is_keeper() { .Keeper } else { .Vaultwarden } }
 priv fn Vault.is_kdbx(v: Vault) -> bool { v.kdbx.len_linear() > 0 }
 /// bssh does not write KeePass files: a mistake in it could cost somebody everything that they have in there (docs/vaults.md section 7.6).
 priv fn Vault.must_write(v: Vault) fails { vault.base.Error } { if v.is_kdbx() { fail vault.base.trouble(.WriteUnsupported, "bssh only reads KeePass files, and changes nothing in them") } }
+priv fn Vault.is_keeper(v: Vault) -> bool { v.keeper.len_linear() > 0 }
 priv fn Vault.is_infisical(v: Vault) -> bool { v.infisical.len_linear() > 0 }
 
 pub fn Vault.read(mut v: Vault, id: vault.base.ResourceId, what: vault.base.What, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Found
     needs { crypto.Sys } fails { vault.base.Error }
 {
     if v.is_kdbx() { return v.kdbx[0].read(id, what)? }
+    if v.is_keeper() { return v.keeper[0].read(id, what, net)? }
     if v.is_infisical() { v.infisical[0].read(id, net)? } else { v.vaultwarden[0].read(id, what, net)? }
 }
 /// Everything with this name.
@@ -63,6 +72,7 @@ pub fn Vault.find(mut v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> 
     needs { crypto.Sys } fails { vault.base.Error }
 {
     if v.is_kdbx() { return v.kdbx[0].find(name)? }
+    if v.is_keeper() { return v.keeper[0].find(name, net)? }
     if v.is_infisical() { v.infisical[0].find(name, net)? } else { v.vaultwarden[0].find(name, net)? }
 }
 /// Reads a little, and says what works. Writes nothing.
@@ -72,19 +82,26 @@ pub fn Vault.probe(mut v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vau
         let all = v.kdbx[0].count()
         return " The file has ${if all == 1 { "one entry" } else { "$all entries" }}, $logins of them for logins with ssh."
     }
+    if v.is_keeper() { return v.keeper[0].probe(net)? }
     if v.is_infisical() { v.infisical[0].probe(net)? } else { v.vaultwarden[0].probe(net)? }
+}
+/// What is shared with an application of Keeper, for whoever has to choose a folder. Nothing in any other kind of vault.
+pub fn Vault.folders(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.keeper.Sights needs { crypto.Sys } fails { vault.base.Error } {
+    if v.is_keeper() { v.keeper[0].folders(net)? } else { vault.keeper.Sights {} }
 }
 /// The logins that its entries are for. Only a KeePass file is full of what people wrote themselves.
 pub fn Vault.logins(v: Vault) -> Vec<vault.base.Written> needs { crypto.Sys } fails { vault.base.Error } { if v.is_kdbx() { v.kdbx[0].logins()? } else { [] } }
 /// Only for what this run of bssh has made, or after a question.
 pub fn Vault.delete(mut v: Vault, id: vault.base.ResourceId, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } {
     v.must_write()?
+    if v.is_keeper() { v.keeper[0].delete(id, net)?; return }
     if v.is_infisical() { v.infisical[0].delete(id, net)? } else { v.vaultwarden[0].delete(id, net)? }
 }
 priv fn Vault.create(mut v: Vault, name: str, n: vault.base.NewItem, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId
     needs { crypto.Sys } fails { vault.base.Error }
 {
     v.must_write()?
+    if v.is_keeper() { return v.keeper[0].create(name, n, net)? }
     if v.is_infisical() { v.infisical[0].create(name, n, net)? } else { v.vaultwarden[0].create(name, n, net)? }
 }
 
@@ -109,7 +126,7 @@ priv fn Vault.create_once(mut v: Vault, name: str, n: vault.base.NewItem, net: (
     needs { crypto.Sys } fails { vault.base.Error }
 {
     let (why, text) = match try v.create(name, n, net) { .Ok(id) => { return id }, .Err(e) => (e.why, e.text) }
-    if !(why is .Timeout | .Network | .ServerError | .Protocol | .Tls) { fail vault.base.trouble(why, text) }
+    if !(why is .Timeout | .Network | .ServerError | .Protocol | .Tls | .HelperFailed) { fail vault.base.trouble(why, text) }
     match try v.find(name, net) {
         .Ok(all) if all.len() == 1 => all[0].id.clone(),
         .Ok(all) if all.len() == 0 => fail vault.base.trouble(why, text),

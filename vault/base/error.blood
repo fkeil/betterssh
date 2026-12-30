@@ -8,6 +8,8 @@ pub enum Why {
     InsecurePermissions, Tls, Network, Timeout, RateLimited, ServerError, Protocol, Io, Cancelled,
     TargetMissing, TargetMismatch, HostEntryInvalid,
     WriteUnsupported, AlreadyExists, PendingApproval, VerifyFailed, KeychainUnavailable, ValueNotStorable,
+    /// Keeper's own program beside bssh.
+    HelperFailed,
 }
 
 /// `text` is for people and has no secret in it, and nothing that a server said without [[harmless]].

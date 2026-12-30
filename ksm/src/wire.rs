@@ -37,6 +37,8 @@ pub struct State {
     pub trouble: Option<Trouble>,
     /// So many records came. The SDK leaves out in silence what it cannot decrypt.
     pub records: usize,
+    /// The same for the folders of `get_folders`.
+    pub folders: usize,
     /// Parts of an answer that were no records or folders at all.
     pub broken: usize,
     /// The token is spent, and the answer to it went to the SDK.
@@ -196,6 +198,7 @@ fn clean(path: &str, plain: &[u8], binds: bool, s: &mut State) -> Option<Value> 
     if path == "get_folders" {
         let good: Vec<Value> = folders.iter().filter_map(|f| texts(f, &["folderUid", "folderKey"], &["parent", "data"])).map(Value::Object).collect();
         s.broken += folders.len() - good.len();
+        s.folders = good.len();
         out.insert("folders".into(), good.into());
         return Some(out.into());
     }

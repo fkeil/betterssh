@@ -19,18 +19,23 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #define CLOCK CLOCK_BOOTTIME
 #else
+#include <mach-o/dyld.h>
 #include <net/route.h>
 #define CLOCK CLOCK_MONOTONIC /* On macOS it goes on during sleep. */
 #endif
@@ -327,6 +332,102 @@ int32_t bssh_os_quiet(int32_t fd) {
     return change(fd, TCSAFLUSH, &was, &to);
 }
 void bssh_os_forget_typed(int32_t fd) { tcflush(fd, TCIFLUSH); }
+/* --- bssh-ksm, the program that talks to Keeper --- */
+
+static pid_t helper;
+
+/* Where this program lies, without its name, and what `stat` says about it. */
+static int own_place(char *dir, struct stat *own) {
+#ifdef __APPLE__
+    char raw_path[PATH_MAX];
+    uint32_t n = sizeof raw_path;
+    if (_NSGetExecutablePath(raw_path, &n) != 0 || !realpath(raw_path, dir)) return 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", dir, PATH_MAX - 1);
+    if (n <= 0) return 0;
+    dir[n] = 0;
+#endif
+    /* After an update the file may be gone. */
+    if (stat(dir, own) != 0) { memset(own, 0, sizeof *own); own->st_uid = getuid(); }
+    char *end = strrchr(dir, '/');
+    if (!end) return 0;
+    *end = 0;
+    return 1;
+}
+/* A system call for each: between fork and exec nothing else is allowed. */
+static void close_others(void) {
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0) return;
+#endif
+    struct rlimit most;
+    int n = getrlimit(RLIMIT_NOFILE, &most) == 0 && most.rlim_cur < 1048576 ? (int)most.rlim_cur : 1048576;
+    for (int fd = 3; fd < n; fd++) close(fd);
+}
+int32_t bssh_os_helper_start(void) {
+    char p[PATH_MAX], file[PATH_MAX + 16];
+    char *const args[] = {file, NULL}, *const nothing[] = {NULL};
+    struct sigaction usual;
+    struct stat st, own;
+    sigset_t all, was;
+    int ends[2];
+    if (helper) return FAILED;
+    /* Only the one beside this program, wherever that was started from. */
+    if (!own_place(p, &own) || snprintf(file, sizeof file, "%s/bssh-ksm", p) >= (int)sizeof file) return MISSING;
+    if (stat(file, &st) != 0 || !S_ISREG(st.st_mode)) return MISSING;
+    /* It would get secrets, so nobody may change it who cannot change bssh itself. */
+    if ((st.st_uid != 0 && st.st_uid != getuid() && st.st_uid != own.st_uid) || (st.st_mode & 022 & ~own.st_mode) != 0) return INSECURE;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) return FAILED;
+    for (int i = 0; i < 2; i++) fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &was);
+    pid_t parent = getpid();
+    helper = fork();
+    if (helper == 0) {
+        int none = open("/dev/null", O_RDWR);
+        /* Away from the terminal: it cannot write there, and Ctrl+C is for bssh. */
+        setsid();
+        if (none < 0 || dup2(ends[1], 0) < 0 || dup2(ends[1], 1) < 0 || dup2(none, 2) < 0) _exit(127);
+        close_others();
+#ifdef __linux__
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent) _exit(127);
+#else
+        (void)parent;
+#endif
+        memset(&usual, 0, sizeof usual);
+        usual.sa_handler = SIG_DFL;
+        for (int i = 1; i < NSIG; i++) sigaction(i, &usual, NULL);
+        sigemptyset(&all);
+        sigprocmask(SIG_SETMASK, &all, NULL);
+        /* Nothing of what somebody has set for bssh, or for Keeper's own programs. */
+        execve(file, args, nothing);
+        _exit(127);
+    }
+    pthread_sigmask(SIG_SETMASK, &was, NULL);
+    close(ends[1]);
+    if (helper < 0) { helper = 0; close(ends[0]); return FAILED; }
+    return ends[0];
+}
+int32_t bssh_os_helper_finish(int32_t fd) {
+    int status = 0;
+    if (fd >= 0) close(fd);
+    if (helper <= 0) return FAILED;
+    /* If it is about to end it may do that by itself, so that somebody hears how. */
+    for (int i = 0; i < 20; i++) {
+        pid_t r = waitpid(helper, &status, WNOHANG);
+        if (r == helper || (r < 0 && errno != EINTR)) { helper = 0; break; }
+        nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
+    }
+    if (helper) {
+        kill(helper, SIGKILL);
+        while (waitpid(helper, &status, 0) < 0 && errno == EINTR) {}
+        helper = 0;
+        return 256 + SIGKILL;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 256 + WTERMSIG(status);
+}
+
 void bssh_os_suspend(void) {
     int again = changed;
     struct sigaction now, usual;

@@ -218,7 +218,7 @@ WARNS = "Deleting it does not make sure that the key is gone from this computer:
 
 @case
 def keys_go_from_files_into_a_vault():
-    for make in (infisical, vaultwarden):
+    for make in KINDS:
         s, home = make(), new_home(key=None)
         texts = ssh_dir(home)
         ssh = home / ".ssh"
@@ -299,7 +299,7 @@ def a_file_that_is_not_deleted():
 
 @case
 def a_password_is_kept():
-    for make, server in ((infisical, native), (vaultwarden, native), (vaultwarden, lambda: ordinary(account())), (infisical, lambda: ordinary(account()))):
+    for make, server in itertools.product(KINDS, (native, lambda: ordinary(account()))):
         s, (port, _) = make(), server()
         home = register(new_home([port], key=None), lab=s)
 
@@ -317,7 +317,7 @@ def a_password_is_kept():
         equal([x for x in SECRETS if x in text], [])
         (name, value, targets), = kept(s)
         equal((value, targets), (PASSWORD, [f"ssh://{me}@{HOST}:{port}"]))
-        id = f"infisical://lab/project-1/prod/ssh/{name}" if is_infisical(s) else f"vaultwarden://lab/{next(iter(s.items))}"
+        id = f"infisical://lab/project-1/prod/ssh/{name}" if is_infisical(s) else f"{scheme(s)}://lab/{next(iter(s.items))}"
         is_noted(home, "credential", id, [print_of()])
         for f in home.rglob("*"):
             equal(f.is_file() and PASSWORD.encode() in f.read_bytes(), False, f)
@@ -465,7 +465,7 @@ def plain_server(there_, key, *more):
 
 @case
 def a_password_that_is_wrong_now():
-    for make in (infisical, vaultwarden):
+    for make in KINDS:
         s, (port, _) = make(), native()
         home = register(new_home([port], key=None), lab=s)
         t = vault(home, "save", "password", "--target", f"{me}@{HOST}:{port}", "--name", "x").expect("The password: ").send("an old one\r").expect("again: ").send("an old one\r")
@@ -519,7 +519,7 @@ def no_password_stays_in_memory():
     with other functions, which leave other things behind. (A build for tests leaves more than one for users.)"""
     if WINDOWS:
         return
-    for make in (vaultwarden, infisical):
+    for make in KINDS:
         s, long, find = make(), native_with(PASSWORD * 3), {"password": PASSWORD.encode() * 3}
         home = register(new_home([long], key=None), lab=s)
         for typed in (True, False):

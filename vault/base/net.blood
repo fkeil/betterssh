@@ -18,6 +18,8 @@ pub struct Ask {
     /// This is no request, but work that takes long: the key that the password `token` gives with the salt `body` (see [[Stretch]]). It goes the same
     /// way, because whoever waits for the network can wait for this as well. The body of the reply is the key.
     pub work: Option<Slowly> = .None
+    /// This is no request either, but a question for bssh-ksm, which talks to Keeper: the body is the question, and that of the reply the answer.
+    pub helper: bool = false
 }
 
 /// Its body may have secrets in it.

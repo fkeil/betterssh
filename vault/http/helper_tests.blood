@@ -1,0 +1,20 @@
+namespace vault.http
+
+test "what bssh-ksm is asked" {
+    provide { crypto.Sys } {
+        for (server, want) in [("", "{\"ms\":7,\"ask\":{\"do\":\"hello\"}}"), ("{\"address\":\"x\"}", "{\"ms\":7,\"test\":{\"address\":\"x\"},\"ask\":{\"do\":\"hello\"}}")] {
+            let .Some(s) = move framed(7, server, "{\"do\":\"hello\"}") else { std.test.fail_msg("no question"); return }
+            assert size_in(s.bytes()[0..12]) == .Some(want.len()) && std.bytes.eq(s.bytes()[12..s.len()], want) && s.left() == 0
+            s.close()
+        }
+        let long = Vec.filled<u8>(70000, ' ')
+        let .Some(s) = move framed(7, "", long) else { std.test.fail_msg("no question"); return }
+        assert size_in(s.bytes()[0..12]) == .Some(s.len() - 12) && s.len() > 70012
+        s.close()
+    }
+}
+
+test "how long an answer is" {
+    assert size_in("BSSHKSM1\x01\x02\x00\x00") == .Some(513) && size_in("BSSHKSM1\x00\x00\x00\x7f") == .Some(0x7f000000)
+    for bad in ["", "BSSHKSM1", "BSSHKSM2\x01\x02\x00\x00", "BSSHKSM1\x01\x02\x00\x00\x00", "HTTP/1.1 200"] { assert size_in(bad) == .None }
+}

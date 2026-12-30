@@ -11,6 +11,8 @@ fn Secret.close(move s: Secret) needs { crypto.Sys } {
 }
 
 priv const LONGEST: u64 = 1024
+/// What nobody types, but pastes. A terminal takes no longer line.
+priv const LONG: u64 = 4096
 /// Whoever has not touched a key for so long is not in the middle of a word.
 priv const PAUSE: u64 = 1000
 
@@ -19,6 +21,8 @@ priv fn ask(mut w: Way, prompt: [u8], hidden: bool) -> Option<Secret> needs { bs
 @derive(Copy)
 struct How {
     hidden: bool = false
+    /// It may have up to 4096 letters.
+    long: bool = false
     /// It takes the whole screen, and nothing of it stays there: see [[Way.turn_back]].
     page: bool = false
     /// It stays there even if the connection does not.
@@ -44,7 +48,7 @@ priv fn put_question(mut w: Way, prompt: [u8], how: How) -> Option<Secret> needs
     if how.hidden && bssh.os.Os.quiet(tty) != 0 { return .None }
     defer bssh.os.Os.restore()
     put(tty, prompt)
-    let s = Secret { typed: Vec.filled<u8>(LONGEST, 0), len: 0 }
+    let s = Secret { typed: Vec.filled<u8>(if how.long { LONG } else { LONGEST }, 0), len: 0 }
     // The Enter key was not shown either.
     let end = if how.hidden { "\n" } else { "" }
     let done = read_line(mut w, tty, how.stays, mut s) catch { e => { s.close(); put(tty, "\n"); fail e } }
@@ -117,9 +121,9 @@ priv fn read_line(mut w: Way, tty: i32, stays: bool, mut s: Secret) -> bool need
             } }
         }
         if events[0] == 0 { continue }
-        let full = s.len == s.typed.len()
-        let at = s.len
-        let n = if full { bssh.os.Os.read(tty, mut more) } else { bssh.os.Os.read(tty, mut s.typed.slice_mut(at, LONGEST)) }
+        let (at, end) = (s.len, s.typed.len())
+        let full = at == end
+        let n = if full { bssh.os.Os.read(tty, mut more) } else { bssh.os.Os.read(tty, mut s.typed.slice_mut(at, end)) }
         if n == bssh.os.AGAIN { continue }
         if n <= 0 { return false }
         let last = if full { more[n.to_u64() - 1] } else { s.typed[at + n.to_u64() - 1] }

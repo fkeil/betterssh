@@ -1,0 +1,8 @@
+/// Keeper as a vault (docs/vaults.md sections 2 and 7.4), over Keeper Secrets Manager. Nothing here talks to Keeper: `bssh-ksm`, a program with
+/// Keeper's official SDK in it, gets every question (ksm/), and this is what the questions and the answers mean. An implementation of the protocol
+/// in Blood could take its place, once Keeper gives bssh a name of its own.
+Package {
+    name: "vault.keeper"
+    caps: []
+    deps: [Dep { name: "vault.base", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+}
