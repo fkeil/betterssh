@@ -1992,7 +1992,7 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | Password attempts per source, per account name, in total | See auth.md §A5 |
 | Wrong one-time codes per account | See auth.md §A8.2 |
 | `KeyRegister` and `KeyRemove` requests | 4 per connection |
-| Channels per session | 64, of which pty channels 8 |
+| Channels per session | 64, of which pty channels 8. A channel counts from its CH_OPEN until both sides have sent CH_CLOSE. |
 | Sessions per user (attached and detached) | 32, of which at most 8 created by any one restricted key (§8.8.5). A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
 | Detached sessions | §8.6, with the rule who gives way |
 | Resume handshakes in progress per session | 1. A newer accepted one aborts the older (§8.3). |

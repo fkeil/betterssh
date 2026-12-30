@@ -595,6 +595,21 @@ def rules():
         check("rules: a detach ends the session", d.wait("ended .*") and eventually(lambda: not s.role("=session")), d.said)
         d.quit()
 
+    def full():
+        """Programs that sleep on input that nobody reads, so something is left of a channel when both sides have closed it."""
+        d = session()
+        sleep = b"exec sleep 4".hex()
+        d.do(*["open %d exec 0 %s" % (i, sleep) for i in range(2, 65)])
+        check("rules: 64 channels", d.wait("open 64"), d.said[-5:])
+        d.do("open 65 exec 0 " + sleep)
+        check("rules: not one more", d.wait("fail 65 4"), d.said[-5:])
+        for i in range(2, 65):
+            d.do(*["data %d %s" % (i, "78" * 30000)] * 3, "close %d" % i)
+        check("rules: all but one closed by both sides", d.wait("close 64"), d.said[-5:])
+        d.do(*["open %d exec 0 %s" % (i, sleep) for i in range(66, 129)])
+        check("rules: as many again", d.wait("open 128") and not any(l.startswith("fail") and l != "fail 65 4" for l in d.said), d.said[-70:])
+        d.quit()
+
     def breaking(name, *lines):
         d = session()
         d.do(*lines)
@@ -613,6 +628,7 @@ def rules():
     try:
         requests()
         attach()
+        full()
         breaking("a channel twice", "open 1 exec 0 6c73")
         breaking("data on no channel", "data 9 00")
         breaking("a second end", "eof 1", "eof 1")

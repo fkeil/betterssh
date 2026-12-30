@@ -72,6 +72,12 @@ struct Session {
 
 fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => t.ch == ch && !t.closed } }
 
+/// Whether there may be no other channel now.
+fn Session.is_full(x: Session) -> bool {
+    let gone = x.tasks.count { t => t.closed }
+    x.tasks.len() - gone >= TASKS || gone >= LEFTOVERS
+}
+
 /// Runs a shell for an empty `command`, otherwise that, unless the key's line has its own. False if it does not start.
 fn Session.start(mut x: Session, i: u64, command: [u8], subsystem: bool) -> bool needs { server.os.Os } {
     if x.tasks[i].started || x.tasks[i].dialing { return false }
@@ -130,7 +136,7 @@ fn Session.subsystem(x: Session, name: str) -> Option<str> { if name == "sftp" &
 /// Starts with a connection to another host, or says why not.
 fn Session.connect(mut x: Session, ch: u32, host: str, port: u16) -> Option<u32> needs { server.os.Os, crypto.Sys } {
     // 1: not allowed. 4: resource shortage.
-    if x.tasks.len() >= TASKS { return .Some(4) }
+    if x.is_full() { return .Some(4) }
     if !x.s.tcp_forwarding || !x.u.grant.may_open(host, port) { return .Some(1) }
     x.tasks.push(Task { dialing: true, port, ..Task.new(ch) })
     let i = x.tasks.len() - 1

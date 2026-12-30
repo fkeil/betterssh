@@ -47,7 +47,7 @@ fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs { serv
         }
         .SignHost { alg, hash } => { if !tell(x.signer, .Sign { alg: alg.name(), hash }) { fail ssh2.Error.Backend } }
         // 4: resource shortage (RFC 4254 section 5.1).
-        .OpenSession { ch } if x.tasks.len() >= TASKS => c.refuse_channel(ch, 4)?,
+        .OpenSession { ch } if x.is_full() => c.refuse_channel(ch, 4)?,
         .OpenSession { ch } => { x.tasks.push(Task.new(ch)); c.accept_channel(ch)? }
         .OpenTcp { ch, host, port, .. } => { if x.connect(ch, host, port) is .Some(why) { c.refuse_channel(ch, why)? } }
         .Pty { ch, term, size, modes } => {

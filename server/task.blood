@@ -2,8 +2,10 @@
 /// protocols: a task answers what it has to say next, and the session says it to the client.
 namespace server
 
-/// Channels, with those that the client has closed and that are still being written out.
+/// Channels that not both sides have closed yet (protocol.md 11.3).
 priv const TASKS: u64 = 64
+/// Programs whose channel is gone and that have not read yet what the client sent before. Each holds at most a window of it.
+priv const LEFTOVERS: u64 = 64
 /// Terminals in one session (protocol.md 11.3).
 priv const TERMINALS: u64 = 8
 

@@ -219,7 +219,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
 fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode: u8, command: Vec<u8>, terminal: Option<(str, ssh2.Size, Vec<u8>)>) needs { server.os.Os, crypto.Sys } {
     let id = t.ch
     // 4: resource shortage. 1: not allowed.
-    if x.tasks.len() >= TASKS || !h.list(mut c) { return c.say(id, .Refuse(4)) }
+    if x.is_full() || !h.list(mut c) { return c.say(id, .Refuse(4)) }
     let program = command.clone()
     if mode == 2 && command.len() == 0 { return c.say(id, .Refuse(1)) }
     if mode == 3 {
