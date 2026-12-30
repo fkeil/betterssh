@@ -21,8 +21,8 @@ pub extern service Os {
     priv fn account(name: [u8], mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account"
     priv fn account_of(uid: u32, mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account_of"
     fn is_locked(name: [u8]) -> i32 = "bssh_os_is_locked"
-    fn become(uid: u32, gid: u32) -> i32 = "bssh_os_become"
-    fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
+    priv fn become(name: [u8], uid: u32, gid: u32, groups: u32) -> i32 = "bssh_os_become"
+    priv fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
     /// As many descriptors as this process may have; how many that are.
     fn raise_files() -> u32 = "bssh_os_raise_files"
     /// The limits this process was started with. Every program it starts gets them.
@@ -96,6 +96,22 @@ pub fn account_of(uid: u32) -> Option<Account> needs { Os } {
     let ids: [u32; 2] = [0u32; 2]
     read_account(Os.account_of(uid, mut out, mut ids), out, ids)
 }
+/// Which groups a process has besides the account's first one.
+@derive(Copy)
+pub enum Groups {
+    None
+    /// Those the system lists for the account.
+    Own
+    /// Those it has now. Only for a process whose parent has called [[join_groups]] for the same account, where PAM's modules
+    /// may have added some.
+    Inherited
+}
+/// Gives up root for good. Without root there is nothing to give up. False: the process must not go on.
+pub fn become(a: Account, groups: Groups) -> bool needs { Os } {
+    Os.uid() != 0 || Os.become(a.name, a.uid, a.gid, match groups { .None => 0, .Own => 1, .Inherited => 2 }) == 1
+}
+/// The account's groups for this process, which stays root.
+pub fn join_groups(a: Account) -> bool needs { Os } { Os.join_groups(a.name, a.gid) == 1 }
 priv fn read_account(n: i64, out: Vec<u8>, ids: [u32; 2]) -> Option<Account> {
     if n < 0 { return .None }
     let parts = split_zero(out.view_of()[0..n.to_u64()])

@@ -55,7 +55,8 @@ priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: 
     if server.os.Pam.is_for(o.user) == 0 { return refused("PAM has changed the user name") }
     // From here on the limits are what PAM's modules make of those the server was started with.
     server.os.Os.old_limits()
-    if server.os.Os.join_groups(a.name, a.gid) == 0 { return refused("the groups of the account cannot be set") }
+    // The session keeps these, and those that a module adds.
+    if !server.os.join_groups(a) { return refused("the groups of the account cannot be set") }
     if server.os.Pam.open() != server.os.PAM_SUCCESS { return refused("the PAM session does not open: ${server.os.pam_reason()}") }
     server.os.Os.keep_limits()
     .Ok(Welcome { texts: server.os.pam_texts(), environment: server.os.pam_environment() })

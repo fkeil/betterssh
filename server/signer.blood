@@ -78,5 +78,5 @@ priv fn answer(mut asker: Asker, helper: i32, hosts: Vec<keys.PrivateKey>) -> bo
 priv fn leave_root(user: str) -> bool needs { server.os.Os } {
     if server.os.Os.uid() != 0 { return true }
     let .Some(a) = server.os.account(user) else { return false }
-    a.uid != 0 && server.os.Os.join_groups("", a.gid) == 1 && server.os.Os.become(a.uid, a.gid) == 1
+    a.uid != 0 && server.os.become(a, .None)
 }

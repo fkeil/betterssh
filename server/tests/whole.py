@@ -20,7 +20,7 @@ def accounts():
     crypted = run(["openssl", "passwd", "-6", OLD])[1].decode().strip()
     lena = run(["openssl", "passwd", "-6", LONG])[1].decode().strip()
     today = int(time.time()) // 86400
-    users, shadow, groups = ["root:x:0:0:root:/root:/bin/bash", "bssh:x:900:900::/nonexistent:/bin/false"], ["root:%s:%d:0:99999:7:::" % (crypted, today), "bssh:!:%d::::::" % today], ["root:x:0:", "bssh:x:900:", "extra:x:2000:ben,anna", "tty:x:5:", "shadow:x:42:"]
+    users, shadow, groups = ["root:x:0:0:root:/root:/bin/bash", "bssh:x:900:900::/nonexistent:/bin/false"], ["root:%s:%d:0:99999:7:::" % (crypted, today), "bssh:!:%d::::::" % today], ["root:x:0:", "bssh:x:900:", "extra:x:2000:ben,anna", "module:x:2001:", "tty:x:5:", "shadow:x:42:"]
     for i, name in enumerate(PEOPLE):
         uid = 1001 + i
         users.append("%s:x:%d:%d::/home/%s:%s" % (name, uid, uid, name, "/bin/none" if name == "frank" else "/bin/bash"))
@@ -41,7 +41,9 @@ def accounts():
     os.makedirs("/etc/security", exist_ok=True)
     write("/etc/security/limits.conf", "ben - nofile 777\nben - core 1000\nben - memlock 640\n")
     write("/etc/record", "#!/bin/bash\necho $PAM_TYPE $PAM_USER $PAM_RHOST >> /var/log/pam\n", mode=0o755)
-    write("/etc/pam.d/bssh", """auth required pam_unix.so
+    write("/etc/security/group.conf", "*;*;ben;Al0000-2400;module\n")
+    write("/etc/pam.d/bssh", """auth optional pam_group.so
+auth required pam_unix.so
 account required pam_nologin.so
 account required pam_unix.so
 password required pam_unix.so sha512
@@ -115,7 +117,7 @@ def passwords(s):
     def ben():
         r = with_password(s, "ben", OLD, words=("id; ulimit -n; ulimit -c; ulimit -l; echo $FROM_PAM; echo $SSH_CONNECTION; grep -E 'NoNewPrivs|Seccomp:|CapEff|CapPrm' /proc/self/status; suid-id",))
         text = r[1].decode()
-        check("a password", is_in(r, "ben") and "groups=1002(ben),2000(extra)\n777\n1000\n640\n" in text, r)
+        check("a password", is_in(r, "ben") and "groups=1002(ben),2000(extra),2001(module)\n777\n1000\n640\n" in text, r)
         check("PAM's environment", "\nyes\n127.0.3." in text, r)
         check("a command may gain privileges as usual", "euid=0" in text and re.search(r"NoNewPrivs:\s0\n", text) and re.search(r"Seccomp:\s0\n", text) and re.search(r"CapEff:\s0+\n", text), text)
     def wrong():
@@ -168,6 +170,8 @@ def keys_of_accounts(s):
     check("root with a key", b"uid=0(root)" in r[1] and b"\n/root\n" in r[1], r)
     r = s.ssh("cat /etc/shadow", user="anna")
     check("a session is only the account", b"Permission denied" in r[2] and not r[1], r)
+    r = s.ssh("id -G", user="anna")
+    check("only the groups of the account", r[1] == b"1001 2000\n", r)
     r = s.ssh("id", user="eve", key="key")
     check("a key for an account without a password", b"(eve)" in r[1], r)
     for user, why in {"frank": "/bin/none is not a program", "dora": "expired", "hugo": "hugo"}.items():
@@ -287,13 +291,26 @@ def other_settings():
     s.stop()
 
     s = Server("/usr/sbin/bssh-server", QUIET + "UsePAM no\n", "/srv")
-    prepare(s, "anna", "eve")
-    s.start()
+    prepare(s, "anna", "eve", "ben")
+    s.start(root_with_groups)
+    for user, groups in {"anna": b"1001 2000\n", "ben": b"1002 2000\n"}.items():
+        r = s.ssh("id -G; cat /etc/shadow", user=user)
+        check("without PAM only the groups of " + user, r[1] == groups and b"Permission denied" in r[2], r)
+    c = s.connect()
+    eventually(lambda: s.role("=net"))
+    held = {r: open("/proc/%d/status" % p).read().split("Groups:")[1].split("\n")[0].split() for p, r in s.processes().items() if r in ("=net", "=sign")}
+    check("and none for those who own nothing", held == {"=net": [], "=sign": []}, held)
+    c.close()
     r = with_password(s, "ben", OLD)
     check("without PAM there are no passwords", is_out(r) and r[4] < 2 and b"publickey)" in r[2], r)
     check("without PAM keys work", b"uid=1001(anna)" in s.ssh("id", user="anna")[1])
     check("without PAM a locked account is closed", is_out(s.ssh("id", user="eve")))
     s.stop()
+
+
+def root_with_groups():
+    """Whoever starts the server may have groups that are nobody else's business."""
+    os.setgroups([0, 42])
 
 
 def rules_of_sshd():
@@ -330,7 +347,7 @@ def main():
     give_key("ivan", "")
     os.unlink("/home/ivan/.ssh/authorized_keys")
     os.symlink("/etc/shadow", "/home/ivan/.ssh/authorized_keys")
-    s.start()
+    s.start(root_with_groups)
     for f in (secrets, passwords, keys_of_accounts, owners, pam_sessions):
         if not parts or f.__name__ in parts:
             began = time.monotonic()

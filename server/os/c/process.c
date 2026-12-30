@@ -1,6 +1,7 @@
 /* Processes of the server itself: starting them, who they are, and when they end. */
 #include "os.h"
 #include <grp.h>
+#include <limits.h>
 #include <pwd.h>
 #include <shadow.h>
 #include <sys/mman.h>
@@ -134,19 +135,38 @@ int32_t bssh_os_is_locked(const uint8_t *name, size_t nn) {
     const struct spwd *p = getspnam(s);
     return p && p->sp_pwdp && p->sp_pwdp[0] == '!';
 }
-/* Becomes the account for good. Its groups come before that. */
-int32_t bssh_os_become(uint32_t uid, uint32_t gid) {
+static int by_number(const void *a, const void *b) {
+    gid_t x = *(const gid_t *)a, y = *(const gid_t *)b;
+    return x < y ? -1 : x > y;
+}
+/* The groups besides the first: those of an account, or none for an empty name. True only if the system says afterwards that
+   they are these. */
+static int32_t take_groups(const char *name, uint32_t gid) {
+    static gid_t want[NGROUPS_MAX], have[NGROUPS_MAX];
+    int n = NGROUPS_MAX;
+    if (*name ? getgrouplist(name, gid, want, &n) < 0 : (n = 0)) return 0;
+    if (setgroups((size_t)n, want) != 0 || getgroups(NGROUPS_MAX, have) != n) return 0;
+    qsort(want, (size_t)n, sizeof *want, by_number);
+    qsort(have, (size_t)n, sizeof *have, by_number);
+    return memcmp(want, have, (size_t)n * sizeof *want) == 0;
+}
+/* Becomes an account for good. `groups`: 0 none but `gid`, 1 those of the account, 2 those that this process has, because
+   somebody else has set them for this account. */
+int32_t bssh_os_become(const uint8_t *name, size_t nn, uint32_t uid, uint32_t gid, uint32_t groups) {
     uid_t r, e, x;
     gid_t gr, ge, gx;
+    char s[256];
+    if (nn == 0 || !text(s, sizeof s, name, nn) || groups > 2) return 0;
+    if (groups < 2 && !take_groups(groups == 1 ? s : "", gid)) return 0;
     if (setresgid(gid, gid, gid) != 0 || setresuid(uid, uid, uid) != 0) return 0;
     if (getresuid(&r, &e, &x) != 0 || getresgid(&gr, &ge, &gx) != 0) return 0;
     if (r != uid || e != uid || x != uid || gr != gid || ge != gid || gx != gid) return 0;
     return uid == 0 || (setuid(0) != 0 && seteuid(0) != 0);
 }
-/* The groups of an account, or none but `gid` for an empty name. */
+/* The groups of an account, for a process that stays root. */
 int32_t bssh_os_join_groups(const uint8_t *name, size_t nn, uint32_t gid) {
     char s[256];
-    return text(s, sizeof s, name, nn) && setgid(gid) == 0 && (nn > 0 ? initgroups(s, gid) : setgroups(0, NULL)) == 0;
+    return nn > 0 && text(s, sizeof s, name, nn) && setgid(gid) == 0 && take_groups(s, gid);
 }
 /* As many descriptors as the system lets this process have, and how many that are. */
 uint32_t bssh_os_raise_files(void) {

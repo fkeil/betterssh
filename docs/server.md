@@ -118,6 +118,7 @@ Without root all of them run as the one account, and are confined just the same.
   anything else ends the process.
 - After the login the net process packs the whole connection, hands it to the session process and ends. Root's processes never
   hold the keys of a connection, and no process that has talked to a stranger runs as the account.
+- A session has the account's groups and, with PAM, those that a module adds, but never those of whoever started the server.
 - Descriptors that a process does not need are closed. Passwords are wiped as soon as they have been checked.
 - As root, the processes with keys in them lock their memory, so that nothing reaches the swap space, if the system allows it.
 - When the server is stopped, sessions go on, and so does the signer, because they need new keys now and then.

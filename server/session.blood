@@ -19,7 +19,7 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     let .Some(.Become { user }) = wait_for(FIRST, server.os.Os.ms() + PATIENCE) else { return 1 }
     let .Some(a) = account(s, user) else { return 1 }
     // Before anything that the account or a stranger has written.
-    if root && server.os.Os.become(a.uid, a.gid) == 0 { return 1 }
+    if !server.os.become(a, if s.settings.use_pam { .Inherited } else { .Own }) { return 1 }
     // Now, because a change of the user takes it back. Its commands have the same.
     server.os.Os.follow_parent(HUP)
     let _ = crypto.harden()
