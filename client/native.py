@@ -650,7 +650,7 @@ def a_question_while_somebody_types():
         while t.more(0):
             pass
         equal(question in t.out[t.at:].decode(), False, "a question in the middle of a word")
-        t.expect(f"\r\n({me}@127.0.0.1) {question}")
+        t.expect(f"({me}@127.0.0.1) {question}")
         time.sleep(0.2)
         t.send(answer + "\r")
         # The answer was right the first time, and the shell has every key.

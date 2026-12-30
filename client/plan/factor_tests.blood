@@ -1,0 +1,57 @@
+/// The words about the second factor, and what a new one looks like on the terminal.
+namespace bssh.plan
+
+test "the state in a few words" {
+    assert Factor { policy: 0, set_up: true, recovery_left: 9, fresh: false }.words() == "not used on this server"
+    assert Factor { policy: 1, set_up: false, recovery_left: 0, fresh: false }.words() == "not set up"
+    assert Factor { policy: 2, set_up: false, recovery_left: 0, fresh: false }.words() == "required, and not set up yet"
+    assert Factor { policy: 2, set_up: true, recovery_left: 10, fresh: true }.words() == "set up, 10 recovery codes left"
+    let one = Factor { policy: 1, set_up: true, recovery_left: 1, fresh: true }
+    assert one.words() == "set up, 1 recovery code left" && one.runs_low()
+}
+
+test "the address for the app, and the secret for typing" {
+    // The secret is from RFC 6238, and its letters from RFC 4648's rules.
+    let seed: [u8] = b"12345678901234567890"
+    assert app_address(seed, "anna@web1", "web1") == std.bytes.of_str("otpauth://totp/web1:anna@web1?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=web1")
+    assert app_address([0xff], "a b&c=é\x1b", "x:/?#%") == std.bytes.of_str("otpauth://totp/x%3A%2F%3F%23%25:a%20b%26c%3D%C3%A9%1B?secret=74&issuer=x%3A%2F%3F%23%25")
+    let out: Vec<u8> = []
+    push_base32(mut out, seed, 4)
+    assert out == std.bytes.of_str("GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ")
+    for n in 1..21u64 {
+        let out: Vec<u8> = []
+        push_base32(mut out, seed[0..n], 0)
+        assert std.text.from_utf8_lossy(out) == std.enc.base32_str(seed[0..n], .StandardNoPad)
+    }
+}
+
+test "what fits into the window" {
+    let address = app_address(b"12345678901234567890", "anna@web1", "web1")
+    let .Some(q) = Qr.of(address) else { assert false; return }
+    assert q.width() == 41 && q.height() == 21
+    assert first_view(Window { cols: 80, rows: 50, able: false }, q, address.len()) == .Unable
+    assert first_view(Window { cols: 80, rows: 31, able: true }, q, address.len()) == .All
+    assert first_view(Window { cols: 80, rows: 30, able: true }, q, address.len()) == .Picture
+    assert first_view(Window { cols: 41, rows: 23, able: true }, q, address.len()) == .Picture
+    assert first_view(Window { cols: 40, rows: 60, able: true }, q, address.len()) == .Small
+    assert first_view(Window { cols: 80, rows: 22, able: true }, q, address.len()) == .Small
+    for v in [View.All, .Picture, .Words, .Small, .Unable] {
+        let page = app_page(v, q, address, b"12345678901234567890", "anna@web1", wrong_first_code("web1"))
+        let lines = std.bytes.count_byte(page, '\n') + 1
+        // It never grows, or a copy of the secret would stay behind.
+        assert page.len() < 2048 + 2 * address.len() + 3 * 9 + q.height() * (3 * q.width() + 32)
+        // With the wish to try again it is one line longer.
+        if v == .All { assert lines + address.len() / 80 == q.height() + AROUND + address.len() / 80 }
+        if v == .Picture { assert lines == q.height() + 2 }
+        let text = std.text.from_utf8_lossy(page)
+        assert text.contains("GEZD GNBV") == (v != .Picture) && text.contains("█") == (v is .All | .Picture) && text.contains("too small") == (v == .Small)
+    }
+    q.close()
+}
+
+test "recovery codes are shown in groups, and can do nothing to the terminal" {
+    let codes: Vec<Vec<u8>> = [b"ABCDEFGHIJKL".to_vec(), b"234567ABCDEF".to_vec(), b"AB\x1b[2JCD".to_vec()]
+    let page = std.text.from_utf8_lossy(recovery_page(codes, "anna@web1", ""))
+    assert page.contains("    ABCD-EFGH-IJKL    2345-67AB-CDEF\n    AB?[-2JCD\n") && !page.contains("\x1b")
+    assert std.text.from_utf8_lossy(recovery_file(codes, "anna@web1")) == "Recovery codes for anna@web1. Each one works once.\n\nABCD-EFGH-IJKL\n2345-67AB-CDEF\nAB?[-2JCD\n"
+}

@@ -81,7 +81,7 @@ priv fn span(seconds: u32) -> str {
 /// `bssh WHAT` for the same server, with what the user typed to get there. `way`: the words after WHAT.
 pub fn again(what: str, way: Vec<str>) -> str { "bssh $what ${std.text.join([shell_word(w) for w in way], " ")}" }
 /// For a shell of this computer. Most words need nothing. On Windows `""` between quotes is one `"`, for PowerShell and for the program.
-priv fn shell_word(w: str) -> str {
+pub fn shell_word(w: str) -> str {
     let plain = w.len() > 0 && std.bytes.of_str(w).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '-' | '_' | '.' | '/' | ':' | '@' | '=' | ',' | '+' })
     if plain { w.clone() } else if std.os.windows() { "\"${std.text.replace(w, "\"", "\"\"")}\"" } else { quoted(w) }
 }

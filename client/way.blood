@@ -31,6 +31,8 @@ linear struct Hop {
     lines: Vec<Line>
     /// The host key, once it is known to be the right one.
     key: Option<keys.PublicKey> = .None
+    /// The login has shown a code.
+    coded: bool = false
     /// Why it is over, while the one inside still has something to read.
     over: Option<bssh.plan.Wrong> = .None
     /// The hop before it does not answer.
@@ -52,6 +54,8 @@ linear struct Way {
     warned: bool
     /// What the user can do if the session is out of reach. Empty, or a line of its own.
     hint: str
+    /// The session can go on after another login: see [[Session.come_back]].
+    returns: bool
     mending: Mending
 }
 
@@ -60,7 +64,7 @@ priv const LAST_WORDS: u64 = 2000
 /// How long one address of several may take before the next one gets its chance.
 priv const ONE_SPOT: u64 = 4000
 
-priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), aside: Vec.new_linear<Hop>(), place: 0, spots: [], lookup: -1, network: -1, warned: false, hint: "", mending: Mending { person: nobody() } } }
+priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), aside: Vec.new_linear<Hop>(), place: 0, spots: [], lookup: -1, network: -1, warned: false, hint: "", returns: false, mending: Mending { person: nobody() } } }
 fn Way.last(w: Way) -> u64 { w.hops.len_linear() - 1 }
 fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index({ l => l.id == id }) }
 
@@ -105,6 +109,7 @@ fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys,
             .SessionLost { maybe_started: true } => fail wrong(nobody_knows(name)),
             // Nothing has begun yet.
             .SessionLost { untouched: true, .. } => { return .Some(.SessionLost { maybe_started: false, untouched: true }) }
+            .SessionLost { .. } if w.returns && i == w.last() => { return .Some(.SessionLost { maybe_started: false, untouched: false }) }
             .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not let this client back into the session: it has ended, or another client has it.${w.hint}"),
             other => if w.keep_for_aside(i, other) {} else if i == w.last() { return .Some(move other) } else { w.relay(i, other) },
         }

@@ -28,6 +28,8 @@ priv fn Traces.set(mut t: Traces, back: str, needed: bool) {
     if t.others.contains(back) == needed { return }
     if needed { t.others.push(back.clone()) } else { t.others.retain({ x => x != back }) }
 }
+/// A program is on the terminal's other screen.
+pub fn Traces.is_elsewhere(t: Traces) -> bool { t.elsewhere() == 1 }
 priv fn Traces.elsewhere(t: Traces) -> u64 { if t.modes.any({ m => is_other_screen(m) }) { 1 } else { 0 } }
 
 /// This goes to the terminal.

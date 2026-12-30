@@ -22,8 +22,8 @@ priv fn none_there(w: Way, host: str) -> str {
 }
 
 /// Goes into the session with this name, or without one into the one that is meant. Returns what runs in it.
-priv fn attach(mut w: Way, s: bssh.plan.Settings, name: str, target: str) -> bssh.plan.Program
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong }
+priv fn attach(mut w: Way, s: bssh.plan.Settings, home: str, name: str, target: str) -> bssh.plan.Program
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
 {
     let all = w.list_sessions()?
     let i = match bssh.plan.choose_session(all, name) {
@@ -59,7 +59,7 @@ priv fn attach(mut w: Way, s: bssh.plan.Settings, name: str, target: str) -> bss
             // The server says that it had not come to it (protocol.md 8.8.1).
             _ => {
                 info("The connection to ${s.host} was lost before it answered. Session $me was not touched. Logging in again.")
-                let _ = log_in(mut w, s)?
+                let _ = log_in(mut w, s, home)?
                 force = false
             }
         }

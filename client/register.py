@@ -177,12 +177,14 @@ def a_program_that_types_the_password():
 
 @case
 def what_the_server_says_to_the_key():
-    def ask(answer, *parts, more=(), shared=None):
+    def ask(answer, *parts, shared=None, again=False):
         port, log = native("flags=6", f"register={answer}")
         home = new_home([port], key=None)
         t = with_password(login(home, port)).expect(ASKS).send("yes\r").expect("for none: ").send("\r")
         if shared:
             t.expect("all administrators of 127.0.0.1 share one key file").expect("(yes/no): ").send(shared)
+        if again:
+            with_password(t.expect("wants to see a code for that, and asks for one only after a password"))
         for p in parts:
             t.expect(p)
         t.expect("The new key was deleted.").expect("The login with your password goes on.")
@@ -200,7 +202,7 @@ def what_the_server_says_to_the_key():
     ask("6", shared="no\r")
     ask("7", "does not take the key (7)")
     ask("8", "does not take keys of this kind")
-    ask("9", "wants a second factor")
+    ask("9", "adds a key only after a login with a second factor", again=True)
     ask("77", "does not take the key (7)")
 
 

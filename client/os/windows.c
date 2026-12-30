@@ -350,6 +350,13 @@ static BOOL the_keyboard(void) {
     run(read_keys, NULL);
     return TRUE;
 }
+/* What was on the screen comes back, and what a question has shown is gone. */
+static volatile LONG covered;
+static void uncover(void) {
+    DWORD n;
+    if (InterlockedExchange(&covered, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?1049l", 8, &n, NULL);
+}
+int32_t bssh_os_cover(int32_t on) { return InterlockedExchange(&covered, on != 0); }
 static BOOL WINAPI on_end(DWORD what) {
     if (catching) {
         EnterCriticalSection(&lock);
@@ -360,11 +367,13 @@ static BOOL WINAPI on_end(DWORD what) {
         if (what != CTRL_C_EVENT && what != CTRL_BREAK_EVENT) Sleep(4500);
         return TRUE;
     }
+    uncover();
     put_back();
     return FALSE;
 }
 static LONG WINAPI on_crash(EXCEPTION_POINTERS *e) {
     (void)e;
+    uncover();
     put_back();
     return EXCEPTION_CONTINUE_SEARCH;
 }

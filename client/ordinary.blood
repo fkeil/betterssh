@@ -70,9 +70,9 @@ fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { crypto.Sys
             .Some(.KeyWelcome) => .KeyWelcome,
             .Some(.Questions { name: title, instruction, prompts }) => .Questions(Dialog {
                 name: bssh.plan.harmless_line(title, MAX_LINE), instruction: bssh.plan.harmless(instruction, MAX_BANNER),
-                prompts: [Prompt { text: bssh.plan.harmless(p.text, MAX_LINE), echo: p.echo } for p in prompts],
+                prompts: [Prompt { text: bssh.plan.harmless(p.text, MAX_QUESTION), echo: p.echo } for p in prompts], about: .Anything,
             }),
-            .Some(.LoginFailed { partial, methods }) => .LoginFailed { partial, methods, why: "" },
+            .Some(.LoginFailed { partial, methods }) => .LoginFailed { last: if partial { .Half } else { .No }, methods, why: "" },
             .Some(.PasswordExpired) => .PasswordExpired,
             .Some(.LoggedIn) => { e.alive.on = true; e.alive.heard = true; Event.LoggedIn }
             .Some(.Opened { ch }) => { if e.session == .Some(ch) { e.start(ch)?; continue }; Event.Opened(ch) }

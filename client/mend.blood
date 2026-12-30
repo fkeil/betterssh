@@ -11,6 +11,11 @@ struct Mending {
     person: Person
     /// A question is on the terminal, so nothing else may read or write there.
     asking: bool = false
+    /// The first question has made a page for itself and those after it, and that was in the place of what a program shows.
+    paged: bool = false
+    wiped: bool = false
+    /// Goes before the first question.
+    why: str = ""
     /// Since when there is no connection.
     since: u64 = 0
     /// Somebody typed: see [[Way.hurry]].
@@ -56,19 +61,49 @@ fn Way.mend(mut w: Way, mut me: Person, from: u64, trip: Trip) -> bool
     // Those behind wait, and have nothing to do meanwhile.
     let rest = Vec.new_linear<Hop>()
     while w.hops.len_linear() > good { move_last(mut w.hops, mut rest) }
-    w.mending.on = true
-    w.mending.since = since
-    w.mending.over = false
-    w.mending.person = std.mem.replace(mut me, nobody())
-    if now() >= w.mending.mended + PROVEN { w.mending.wait = FIRST_WAIT; w.mending.at = 0 }
+    w.begin_mending(mut me, since, "")
     let done = try w.log_in_again(good, until, trip)
-    w.mending.on = false
-    me = std.mem.replace(mut w.mending.person, nobody())
+    w.end_mending(mut me)
     while rest.len_linear() > 0 { move_last(mut rest, mut w.hops) }
     rest.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
     if w.mending.over { return false }
     done?
     true
+}
+/// From now on the person is asked, and heard, by whatever happens on the way.
+fn Way.begin_mending(mut w: Way, mut me: Person, since: u64, why: str) {
+    w.mending.on = true
+    w.mending.since = since
+    w.mending.over = false
+    w.mending.wiped = false
+    w.mending.why = why.clone()
+    w.mending.person = std.mem.replace(mut me, nobody())
+}
+fn Way.end_mending(mut w: Way, mut me: Person) needs { bssh.os.Os } {
+    w.turn_back()
+    w.mending.on = false
+    me = std.mem.replace(mut w.mending.person, nobody())
+}
+/// The last server has a session that it does not let this client back into without a new login. Logs in and goes into it. `.None`: the user gave up.
+fn Way.return_to(mut w: Way, mut me: Person, trip: Trip) -> Option<bssh.plan.Program>
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let i = w.last()
+    let host = w.hops[i].name.clone()
+    let name = std.enc.hex_str(w.hops[i].engine.handle())
+    let until = now() + w.hops[i].engine.keeps().to_u64() * 1000
+    w.begin_mending(mut me, now(), "After a while $host wants another login with a second factor before it goes on with a session. This one is still there.")
+    w.hops[i].over = .Some(wrong("the session needs another login"))
+    let got = try w.log_in_and_attach(i, until, name, trip)
+    w.end_mending(mut me)
+    if w.mending.over { return .None }
+    match move got { .Ok(p) => .Some(move p), .Err(e) => fail wrong("${e.text}\nThe session on $host was not touched. To come back to it: ${me.back}") }
+}
+fn Way.log_in_and_attach(mut w: Way, i: u64, until: u64, name: str, trip: Trip) -> bssh.plan.Program
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    w.log_in_again(i + 1, until, trip)?
+    attach(mut w, trip.route[i], trip.home, name, bssh.plan.again("attach", trip.way))?
 }
 priv fn move_last(mut from: Vec<Hop>, mut to: Vec<Hop>) { to.push_linear(from.pop_linear() catch { std.NotFound { .. } => { return } }) }
 priv fn nobody() -> Person {
@@ -78,6 +113,7 @@ priv fn nobody() -> Person {
 priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
+    if now() >= w.mending.mended + PROVEN { w.mending.wait = FIRST_WAIT; w.mending.at = 0 }
     while true {
         // Whoever is behind a server that is lost is lost, too.
         while w.is_cut() { w.hang_up() }
@@ -102,7 +138,7 @@ priv fn Way.log_in_to(mut w: Way, s: bssh.plan.Settings, home: str)
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     meet(mut w, s, home, .None)?
-    let _ = log_in(mut w, s)?
+    let _ = log_in(mut w, s, home)?
 }
 /// Waits until the next try is due, or somebody is in a hurry.
 priv fn Way.rest(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {

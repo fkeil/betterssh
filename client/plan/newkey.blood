@@ -53,7 +53,7 @@ pub fn register_refused(status: u8, text: str, host: str) -> str {
         4 => "$host does not write to $text: it is a link, or others may write to it, too. On $host, chmod go-w takes that right from them.",
         5 => "$host could not write the key file${if text.len() > 0 { " ($text)" } else { "" }}. Is the disk full, or is it read-only?",
         8 => "$host does not take keys of this kind.",
-        9 => "$host wants a second factor for that, right after the login. This version of bssh cannot do that.",
+        9 => "$host adds a key only after a login with a second factor, within the first 10 minutes.",
         _ => "$host does not take the key (${"$status"}).",
     }
 }

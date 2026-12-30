@@ -55,6 +55,16 @@ test "bssh key add takes a server and nothing to run there" {
     }
 }
 
+test "bssh mfa says what to do, and where" {
+    provide { Files(Map.new<str, str>()) } {
+        assert connect("mfa status web1")?.task == .SecondFactor(.Status) && connect("mfa setup -p 22 me@web1")?.task == .SecondFactor(.SetUp)
+        assert connect("mfa codes web1")?.task == .SecondFactor(.NewCodes) && connect("mfa remove web1")?.task == .SecondFactor(.Remove)
+        assert connect("-- mfa status")?.host == "mfa"
+        for words in ["mfa", "mfa web1", "mfa status", "mfa add web1", "mfa setup web1 ls"] { assert call("bssh", words)? is .Usage(_) }
+        assert failure("mfa setup -N web1", "").contains("means nothing here")
+    }
+}
+
 priv fn made(words: str) -> Vec<str> needs { Place } fails { Wrong } {
     let c = connect(words)?
     [i.path[14..i.path.len()].clone() for i in c.options.settle(c.host, me())?.identities if i.made]

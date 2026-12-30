@@ -1,6 +1,9 @@
 /// A server with bssh's own protocol behind the interface of [[Engine]].
 namespace bssh
 
+/// The kind of a question about the second factor (auth.md A3.1).
+priv const ABOUT_FACTOR: u8 = 2
+
 linear struct Native {
     client: native.Client
     channels: bssh.plan.Channels
@@ -29,6 +32,10 @@ linear struct Native {
     detaching: bool
     /// The server was asked to change the account's keys, and has not answered yet.
     changing: bool
+    /// The same for its second factor.
+    changing_factor: bool
+    /// The login that is being tried is with a key, and a code was asked for.
+    given: bssh.plan.Given
     /// The goodbye was ours.
     leaving: bool
     logged_in: bool
@@ -43,7 +50,7 @@ priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
     config.offers = offers
     let c = Native {
         client: native.Client.new(move config, time), channels: bssh.plan.Channels.new(), user: s.user.clone(), events: std.VecDeque.new<Event>(), stirred: true,
-        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, handle: [], lists: 0, attaching: false, detaching: false, changing: false, leaving: false, logged_in: false,
+        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, handle: [], lists: 0, attaching: false, detaching: false, changing: false, changing_factor: false, given: bssh.plan.Given {}, leaving: false, logged_in: false,
     }
     // The caller has made the first connection already.
     let _ = c.client.next(time)
@@ -86,9 +93,12 @@ fn Native.next(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, cr
                 if session_lost && !untouched && c.channels.len() == 0 && c.session == 0 { fail passing("Connection to $name was lost") }
                 c.lists = 0
                 c.attaching = false
-                .Some(if session_lost { Event.SessionLost { maybe_started: c.asked, untouched } } else { Event.LoginReady })
+                let event = if session_lost { Event.SessionLost { maybe_started: c.asked, untouched } } else { Event.LoginReady }
+                // This is a new connection, and nobody has logged in on it.
+                if session_lost { c.channels = bssh.plan.Channels.new(); c.session = 0; c.logged_in = false }
+                .Some(move event)
             }
-            .Auth => c.hears(name)?,
+            .Auth => c.hears(name),
             .Session => c.hears_of_sessions(name)?,
             .Channel => c.takes(name)?,
             .Reconnecting { stolen } => .Some(Event.Reconnecting { stolen }),
@@ -171,6 +181,16 @@ fn Native.hears_of_sessions(mut c: Native, name: str) -> Option<Event> needs { b
             .Some(Event.Attached(all))
         }
         .KeyRegisterReply { status, text } | .KeyRemoveReply { status, text } if c.changing => { c.changing = false; .Some(Event.KeyAnswer { status, text: bssh.plan.harmless_line(text, MAX_LINE) }) }
+        .MfaStatusReply { policy, totp, recovery_left, fresh } if c.changing_factor => { c.changing_factor = false; .Some(Event.FactorIs(bssh.plan.Factor { policy, set_up: totp, recovery_left, fresh })) }
+        .MfaEnrolChallenge { status, seed, label, issuer, .. } if c.changing_factor => { c.changing_factor = false; .Some(Event.NewApp { status, app: App { seed: seed.to_vec(), label: label.to_vec(), issuer: issuer.to_vec() } }) }
+        .MfaCodes { status, codes } if c.changing_factor => {
+            c.changing_factor = false
+            let all: Vec<Vec<u8>> = []
+            let at: u64 = 0
+            while codes.code(mut at) is .Some(x) { all.push(x.to_vec()) }
+            .Some(Event.RecoveryCodes { status, codes: all })
+        }
+        .MfaReply { status } if c.changing_factor => { c.changing_factor = false; .Some(Event.FactorGone(status)) }
         .AttachFail { reason } if c.attaching => { c.attaching = false; .Some(Event.AttachRefused(reason)) }
         _ => .None,
     }
@@ -184,6 +204,11 @@ fn Native.change_keys(mut c: Native, m: native.SessionMsg) needs { bssh.os.Os, c
     c.stirred = true
     c.changing = c.client.send_session(now(), m)
     if !c.changing { fail wrong("internal error (keys)") }
+}
+fn Native.change_factor(mut c: Native, m: native.SessionMsg) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    c.stirred = true
+    c.changing_factor = c.client.send_session(now(), m)
+    if !c.changing_factor { fail wrong("internal error (second factor)") }
 }
 fn Native.attach(mut c: Native, handle: [u8], force: bool, s: ssh2.Size) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     c.stirred = true
@@ -234,26 +259,27 @@ fn Native.takes(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, c
 // The login.
 
 /// The answer to a step of the login.
-fn Native.hears(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Native.hears(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } {
     let .Some(m) = native.AuthMsg.decode(c.client.body()) else { return .None }
     let event: Event = match m {
         .KeyOk { .. } => .KeyWelcome,
-        .MethodsReply { methods } => .LoginFailed { partial: false, methods: methods_of(methods), why: "" },
+        .MethodsReply { methods } => .LoginFailed { last: .No, methods: methods_of(methods), why: "" },
         .Failure { reason: 2, .. } => .PasswordExpired,
-        .Failure { methods, reason, .. } => .LoginFailed { partial: false, methods: methods_of(methods), why: match reason {
-            1 => "$name has seen too many failed logins and lets nobody try for a while.",
-            3 => "The password was not changed.",
-            4 => "$name wants a second factor for this account, and none is set up. This version of bssh cannot do that.",
-            _ => "",
-        } },
-        .Prompt { text, n, prompts } => .Questions(Dialog {
-            name: "", instruction: bssh.plan.harmless(text, MAX_BANNER),
+        .Failure { methods, reason, .. } => .LoginFailed {
+            last: if reason == 0 && c.given.key && c.given.code { .WrongCode } else { .No },
+            methods: methods_of(methods), why: bssh.plan.login_refused(reason, c.given, c.user, name),
+        },
+        .Prompt { text, n, prompts } => {
+          let about: About = if n == 0 || prompts[0].kind != ABOUT_FACTOR { .Anything } else if text.len() == 0 { .Code } else { .Ticket }
+          c.given.code = c.given.code || about != .Anything
+          .Questions(Dialog {
+            about, name: "", instruction: bssh.plan.harmless(text, MAX_BANNER),
             prompts: [Prompt { text: "${std.text.trim_end(bssh.plan.harmless(p.label, MAX_LINE))} ", echo: p.echo } for p in prompts[0..n.to_u64()]],
-        }),
+          })
+        }
         .Success { grant } => {
-            if grant.flags & native.LOGIN_ENROL_ONLY != 0 { fail wrong("$name lets this account do nothing before a second factor is set up. This version of bssh cannot do that.") }
             c.logged_in = true
-            .LoggedIn
+            if grant.flags & native.LOGIN_ENROL_ONLY != 0 { .MayEnrol } else { .LoggedIn }
         }
         _ => { return .None }
     }
@@ -267,7 +293,7 @@ fn Native.host_answer(mut c: Native, a: Answer) needs { bssh.os.Os, crypto.Sys }
 }
 /// With a key there is no need to ask first which methods the server has: its answer to the key says it.
 fn Native.login_start(mut c: Native, keys: bool) needs { bssh.os.Os, crypto.Sys } {
-    if keys { c.events.push_back(.LoginFailed { partial: false, methods: methods_of(3), why: "" }) } else { c.say_auth(.Methods) }
+    if keys { c.events.push_back(.LoginFailed { last: .No, methods: methods_of(3), why: "" }) } else { c.say_auth(.Methods) }
 }
 fn Native.say_auth(mut c: Native, m: native.AuthMsg) needs { bssh.os.Os, crypto.Sys } {
     c.stirred = true
@@ -277,6 +303,7 @@ fn Native.say_auth(mut c: Native, m: native.AuthMsg) needs { bssh.os.Os, crypto.
 fn Native.send_key(mut c: Native, alg: keys.UserAlg, blob: [u8], signature: Option<[u8]>) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if blob.len() + (signature ?? "").len() > 3500 { fail wrong("the key is too long for bssh's own protocol") }
     let user = c.user.clone()
+    c.given = bssh.plan.Given { key: true }
     c.say_auth(.Request { ask: native.AuthRequest { user, sig_alg: alg.name(), pubkey: blob, signature } })
 }
 /// Protocol.md section 5.3.
@@ -314,6 +341,7 @@ fn Native.agent_binding(c: Native) -> Vec<u8> {
 fn Native.login_password(mut c: Native, password: [u8]) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if password.len() > 512 { fail wrong("the password is too long: 512 bytes are the limit") }
     let user = c.user.clone()
+    c.given = bssh.plan.Given {}
     c.say_auth(.Password { user, password })
 }
 fn Native.answer(mut c: Native, given: Vec<Vec<u8>>) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {

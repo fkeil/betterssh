@@ -51,7 +51,7 @@ test "the table" {
 
 priv fn asked_for(words: str) -> str {
     match move (try { provide { Files(Map.new<str, str>()) } { call("bssh", words)? } }) {
-        .Ok(.Connect(c)) => "${match c.task { .Run => "run", .Sessions => "sessions", .Attach(n) => "attach $n", .AddKey => "key add" }}: ${again("attach", c.way)}",
+        .Ok(.Connect(c)) => "${match c.task { .Run => "run", .Sessions => "sessions", .Attach(n) => "attach $n", .AddKey => "key add", .SecondFactor(_) => "mfa" }}: ${again("attach", c.way)}",
         .Ok(.Usage(_)) => "usage",
         .Ok(_) => "other",
         .Err(e) => e.text,
@@ -103,6 +103,29 @@ test "reports are on afterwards only if nobody switched them off" {
     // What was cut in two goes on with the live output, behind everything else.
     assert seen("\x1b[?2004ha\x1b[3", 0) == "a\x1b[?2004h\x1b[3"
     assert seen("a\x1b]0;ti", 0) == "a\x1b]0;ti" && seen("a\x1b", 0) == "a\x1b"
+}
+/// What a terminal that has shown `first` still needs of `all`.
+priv fn news(first: str, all: str) -> str {
+    let s = Seen {}
+    // In pieces of any size.
+    let at: u64 = 0
+    let n: u64 = 1
+    while at < first.len() { let end = std.num.min(at + n, first.len()); s.note(std.bytes.of_str(first)[at..end]); at = end; n = n * 3 + 1 }
+    let p = Past.new(all.len().to_u32())
+    let _ = p.take(all)
+    match p.news(s) { .Some(b) => std.text.from_utf8_lossy(b), .None => "lost" }
+}
+test "a terminal that was in the session before gets only what is new" {
+    let long = std.text.repeat("0123456789abcde\n", 1000)
+    assert news("a$ ", "a$ ls\na$ ") == "ls\na$ "
+    assert news("", "a$ ") == "a$ " && news("a$ ", "a$ ") == ""
+    assert news("a$ ", "b$ ") == "lost"
+    // The last place counts, as this may be a program that repeats itself.
+    assert news("x$long", "$long-new") == "-new"
+    assert news("$long+", "${long}-") == "lost" && news("$long$long", "$long") == ""
+    // Questions stay out here, too, and what was switched off is off.
+    assert news("a\x1b[?1000h", "a\x1b[?1000h\x1b[6nb\x1b[?1000l\x07c") == "bc\x1b[?1000l"
+    assert news("a\x1b[", "a\x1b[31mb") == "31mb"
 }
 test "a past without its beginning starts at a line, and not on a screen that is gone" {
     let (a, n) = seen_from("31mrest\nline\n", 5)
