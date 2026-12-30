@@ -119,6 +119,32 @@ test "the page about the session says what is known" {
     let text = std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n")
     assert !text.contains("Second factor") && !text.contains("Sessions there") && !text.contains("Latency") && !text.contains("Connected")
     assert text.contains("No answer for 1 min 15 s") && text.contains("│ Through           gate, inner")
+    // The time of the last answer, and how much the answers differ once there are enough of them. Nothing of it while the server is silent.
+    a.trips = [38]
+    assert !std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("Latency")
+    a.silent = .None
+    let link = rows_of(about_page(a, 120, 36, ROUND))
+    assert link[3].ends_with("│ │                         │") && link[4].ends_with("│ │ Latency    38 ms        │") && link[5].ends_with("│ │ Protocol   bssh         │")
+    a.trips = [38, 40, 37]
+    assert !std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("Jitter")
+    // 2, 3, 3 and 4 apart: 3 on average.
+    a.trips = [38, 40, 37, 40, 36]
+    link = rows_of(about_page(a, 120, 36, ROUND))
+    assert link[4].ends_with("│ Latency    36 ms        │") && link[5].ends_with("│ Jitter     3 ms         │")
+    a.trips = [0, 0, 1, 0]
+    link = rows_of(about_page(a, 120, 36, ROUND))
+    assert link[4].ends_with("│ Latency    under 1 ms   │") && link[5].ends_with("│ Jitter     1 ms         │")
+    a.trips = [0, 0, 0, 0]
+    assert rows_of(about_page(a, 120, 36, ROUND))[5].ends_with("│ Jitter     under 1 ms   │")
+    // An answer of long ago, as ordinary SSH has it without ServerAliveInterval, stands with its age, and is compared with nothing.
+    a.trips = [38, 40, 37, 40, 36]
+    a.trip_age = 59
+    assert rows_of(about_page(a, 120, 36, ROUND))[5].contains("Jitter")
+    a.trip_age = 14 * 60 + 2
+    link = rows_of(about_page(a, 120, 36, ROUND))
+    assert link[4].ends_with("│ Latency    36 ms, 14    │") && link[5].ends_with("│            min ago      │") && !std.text.join(link, "\n").contains("Jitter")
+    a.trip_age = 7300
+    assert std.text.join(rows_of(about_page(a, 60, 30, ROUND)), "\n").contains("Latency           36 ms, 2 h ago")
     // A key out of a vault: which one. The name is the user's own, and still only text.
     assert !text.contains("Key ")
     a.key = "work\x1b[2J"

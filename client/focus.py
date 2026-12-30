@@ -139,9 +139,9 @@ def the_two_pages():
     # What is known, and nothing else: the names, the protocol, what the server says about the account, how to leave and to come back.
     page(w.key(MENU + "s"), "Session", "● bssh  box", "Connected", "Leave it running  Ctrl+] d, or Enter ~ d", f"Come back         bssh attach {BOX} ", f"See what runs     bssh sessions {BOX}",
          "Kept for          24 hours without bssh", f"Host              {me}@127.0.0.1 port {port}", "Second factor     not used on this server", "Sessions there    this one",
-         "╭─ Link ─", "Protocol   bssh", "Here for ", "Shown ", "Typed ", "If the link drops", "shell kept for 24 hours", "d Leave it running", "? Keys", "Esc Back").shot("session")
+         "╭─ Link ─", "Latency ", "Protocol   bssh", "Here for ", "Shown ", "Typed ", "If the link drops", "shell kept for 24 hours", "d Leave it running", "? Keys", "Esc Back").shot("session")
     name = re.search(rf"bssh attach {BOX} ([0-9a-f]{{6}})\b", w.screen.text())[1]
-    equal([x for x in ("Latency", "Jitter", "Key ") if x in w.screen.text()], [], "what nobody has measured")
+    equal("Key " in w.screen.text(), False, "a key that came from no vault")
     # The time goes on while it is open.
     w.until(lambda: re.search(r"Here for +[1-9]\d* s", w.screen.text()), "the seconds")
     page(w.key("?"), "Keys", "Ctrl+] then       also Ctrl+5, where ] is hard to reach", *(() if WINDOWS else ("Ctrl+Q            lets the output go on, if Ctrl+S has stopped it",)), "  d               leave the session running", "  s               the session", "  Ctrl+]          Ctrl+] itself", "Enter then        as in ssh",
@@ -275,6 +275,43 @@ def the_connection_is_lost_and_back():
     w.screen.keeps_titles = False
     w.prompt().key("exit\r").end(0)
     equal(w.screen.title, "")
+
+
+@case
+def the_time_of_an_answer():
+    """The page says how long the last answer of the server took, and by how much the answers differ once there are four. bssh's own
+    protocol times the acknowledgements of what is typed and of its pings; ordinary SSH has the opening of the session, and the answers to
+    ServerAliveInterval where that is set. Nothing is sent for it. Here the way takes 30 ms in each direction."""
+
+    def took(w):
+        m = re.search(r"Latency +(\d+) ms", w.screen.text())
+        return int(m[1]) if m else 0
+
+    def slow(w, what):
+        # Never less than the way takes; how much more depends on how busy this computer is.
+        equal(60 <= took(w) < 2000, True, f"{what}: the answer took {took(w)} ms on a way of 60 ms:\n{w.screen.text()}")
+
+    port, _ = real_server()
+    w = Window(home_for(Net(port, delay=0.03).port), "box").prompt()
+    for n in range(4):
+        w.key(f"echo n''o {n}\r").see(f"no {n}").prompt()
+    page(w.key(MENU + "s"), "Session", "Protocol   bssh", "Latency ", "Jitter ", "Sessions there").shot("session-latency")
+    slow(w, "bssh's protocol")
+    # Not in a colour: the number says it.
+    equal(cell(w, "Latency")[0] != cell(w, re.search(r"Latency +(\d+ ms)", w.screen.text())[1])[0], True, "the label is dim, the time is not")
+    shell(w.key(ESC)).key("exit\r").end(0)
+    # Ordinary SSH: one answer, which gets older, so nothing is said about how answers differ.
+    net = Net(plain, delay=0.03)
+    w = Window(home_for(net.port), "box").prompt()
+    page(w.key(MENU + "s"), "Session", "Protocol   SSH", "Latency ")
+    slow(w, "ordinary SSH")
+    equal("Jitter" in w.screen.text(), False, "one answer is compared with nothing")
+    shell(w.key(ESC)).key("exit\r").end(0)
+    # With ServerAliveInterval the server answers a question every second, and each answer is timed.
+    w = Window(home_for(net.port, more="  ServerAliveInterval 1\n"), "box").prompt()
+    page(w.key(MENU + "s"), "Session", "Protocol   SSH", "Latency ").until(lambda: "Jitter " in w.screen.text(), "four answers", 20)
+    slow(w, "ordinary SSH with ServerAliveInterval")
+    shell(w.key(ESC)).key("exit\r").end(0)
 
 
 def cell(w, text):

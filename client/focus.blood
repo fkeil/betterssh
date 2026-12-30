@@ -36,6 +36,10 @@ struct Focus {
     /// The server answers again after so many seconds, which is still to be said; until when it stands there.
     back: Option<u64> = .None
     back_until: u64 = 0
+    /// How long the last answers of the server took, in ms, the newest last; which one that was for the engine, and when it came.
+    trips: Vec<u64> = []
+    trip: u64 = 0
+    trip_at: u64 = 0
     /// The window has a title of bssh's, and the one for a silent server.
     titled: bool = false
     silent: bool = false
@@ -104,7 +108,7 @@ priv fn Session.about(x: Session, w: Way) -> bssh.plan.About needs { bssh.os.Os 
         host: x.focus.name.clone(), account: x.focus.account.clone(), through: x.focus.through.clone(), native: w.hops[i].engine.is_native(), keeps,
         silent: match w.silent_since() { .Some(t) if time >= t + NOTICED => .Some((time - t) / 1000), _ => .None },
         here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, factor: x.focus.factor, sessions: x.focus.sessions,
-        key: w.hops[i].vault.clone(),
+        key: w.hops[i].vault.clone(), trips: x.focus.trips.clone(), trip_age: (time - std.num.min(x.focus.trip_at, time)) / 1000,
         name: if keeps > 0 { bssh.plan.session_name(w.hops[i].engine.handle()) } else { "" },
         back: x.me.back.clone(), list: x.focus.list.clone(), escape: x.me.escape,
     }
@@ -197,6 +201,7 @@ fn Session.read_page(mut x: Session, mut w: Way, typed: [u8]) -> bool needs { bs
 fn Session.attend(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os, crypto.Sys } {
     if !x.focus.on { return .None }
     let time = now()
+    x.note_trip(w, time)
     let next: Option<u64> = .None
     x.focus.menu_at = if x.me.escapes.in_menu() { .Some(x.focus.menu_at ?? time) } else { .None }
     if x.focus.menu_at is .Some(t) {
@@ -213,6 +218,22 @@ fn Session.attend(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os,
         next = sooner(next, .Some(1000 - std.num.min(now() - x.focus.painted, 999)))
     }
     next
+}
+
+/// So many answers are kept: what the page says of them is about now.
+priv const TRIPS: u64 = 8
+
+/// Keeps the time of an answer that the engine has taken since the last look. Without a connection the ones of before say nothing.
+priv fn Session.note_trip(mut x: Session, w: Way, time: u64) {
+    let .Some((took, which)) = w.hops[w.last()].engine.last_trip() else { x.focus.trips = []; x.focus.trip = 0; return }
+    if which == x.focus.trip { return }
+    // A new connection counts from one again.
+    if which < x.focus.trip { x.focus.trips = [] }
+    x.focus.trip = which
+    x.focus.trip_at = time
+    x.focus.trips.push(took)
+    if x.focus.trips.len() > TRIPS { x.focus.trips = x.focus.trips.view_of()[1..].to_vec() }
+    x.focus.stale = true
 }
 
 /// Says in the first line that the server answers again, and takes that away after a while. `busy`: not now, or it lands in the middle of

@@ -193,16 +193,17 @@ test "a server's probes: one in 2 s, 8 s of patience, a ping at 70 s, the end at
 
 test "RFC 6298: the smoothed round trip, within its limits" {
     let p = Pulse.new(.Client, 0, IDLE_PING, 0)
-    assert p.rto() == 1000
+    assert p.rto() == 1000 && p.last_trip() == .None
     p.sample(200)
     // SRTT 200, RTTVAR 100.
-    assert p.rto() == 600
+    assert p.rto() == 600 && p.last_trip() == .Some((200, 1))
     p.sample(200)
     assert p.rto() == 500
     p.sample(0)
-    assert p.srtt == 175_000 && p.rttvar == 106_249
+    // The last one as it was, for people: a round trip under a millisecond is one too.
+    assert p.srtt == 175_000 && p.rttvar == 106_249 && p.last_trip() == .Some((0, 3))
     for _ in 0..50u32 { p.sample(1) }
-    assert p.rto() == 100
+    assert p.rto() == 100 && p.last_trip() == .Some((1, 53))
 }
 
 test "the waits between attempts: doubling to 30 s, a quarter up or down" {

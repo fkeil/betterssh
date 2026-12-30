@@ -195,6 +195,10 @@ fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { bssh.os.Os, cr
     .None
 }
 
+/// How long the last answer of the server took whose time could be taken, in ms, and which one it was. bssh's own protocol times its pings
+/// and the acknowledgements of what is typed; ordinary SSH the opening of the session and the answers to `ServerAliveInterval`. Nothing is
+/// sent to measure it. `.None`: none yet, or no connection.
+fn Engine.last_trip(e: Engine) -> Option<(u64, u64)> { if e.is_native() { e.native[0].client.last_trip() } else { e.ordinary[0].last_trip() } }
 /// Since when the server is silent although it should answer.
 fn Engine.silent_since(e: Engine) -> Option<u64> needs { bssh.os.Os } { if e.is_native() { e.native[0].client.silent_since(now()) } else { .None } }
 /// When its silence starts to count.
@@ -244,7 +248,7 @@ fn Engine.answer(mut e: Engine, answers: Vec<Vec<u8>>) needs { bssh.os.Os, crypt
 }
 
 /// Opens a session and starts the program in it.
-fn Engine.open_session(mut e: Engine, move w: Wanted) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
+fn Engine.open_session(mut e: Engine, move w: Wanted) -> u32 needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if e.is_native() { e.native[0].open_session(w)? } else { e.ordinary[0].open_session(move w)? }
 }
 /// How many channels the server lets this client have at a time, and whether there can be another one now.

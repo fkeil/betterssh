@@ -45,6 +45,9 @@ pub struct Pulse {
     priv rttvar: u64,
     /// Client: the least patience before a race.
     priv floor: u64,
+    /// The last round trip in milliseconds and how many there were, for a person who asks how the connection is.
+    priv last: u64 = 0,
+    priv samples: u64 = 0,
 }
 
 pub fn Pulse.new(role: Role, now: u64, idle: u64, floor: u64) -> Pulse {
@@ -53,12 +56,16 @@ pub fn Pulse.new(role: Role, now: u64, idle: u64, floor: u64) -> Pulse {
 
 /// One round trip took `ms`. RFC 6298 section 2.
 pub fn Pulse.sample(mut p: Pulse, ms: u64) {
+    p.last = ms
+    p.samples += 1
     let r = std.num.max(ms * 1000, 1)
     if p.srtt == 0 { p.srtt = r; p.rttvar = r / 2; return }
     let off = if r > p.srtt { r - p.srtt } else { p.srtt - r }
     p.rttvar = (3 * p.rttvar + off) / 4
     p.srtt = (7 * p.srtt + r) / 8
 }
+/// How long the last answer took, in milliseconds, and which one it was on this connection. `.None`: none yet.
+pub fn Pulse.last_trip(p: Pulse) -> Option<(u64, u64)> { if p.samples == 0 { .None } else { .Some((p.last, p.samples)) } }
 pub fn Pulse.rto(p: Pulse) -> u64 {
     if p.srtt == 0 { FIRST_RTO } else { std.num.clamp((p.srtt + 4 * p.rttvar) / 1000, 100, 5000) }
 }

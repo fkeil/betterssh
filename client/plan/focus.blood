@@ -79,6 +79,9 @@ pub struct About {
     pub forwards: u64 = 0
     /// The vault that gave the key of this login, if one did.
     pub key: str = ""
+    /// How long the last answers of the server took whose time was taken, in ms, the newest last, and how many seconds ago that one came.
+    pub trips: Vec<u64> = []
+    pub trip_age: u64 = 0
     /// What the server says about the account's second factor, once it has said it.
     pub factor: Option<Factor> = .None
     /// The session's name there, and how many sessions the account has there in all.
@@ -119,10 +122,33 @@ priv fn way_out(a: About, mut facts: Vec<Fact>) {
 }
 priv fn state_of(a: About) -> (str, Tone) { match a.silent { .Some(s) => ("No answer for ${clock(s)}", .Amber), .None => ("Connected", .Good) } }
 
-/// The frame of the drawing (docs/design/tui-final.html) with what is measured here. What is not, such as the time an answer takes, is not there.
+/// An answer that is older says little about now, and stands with its age; how the answers differ is not said of it.
+priv const TRIP_FRESH: u64 = 60
+/// From so many answers on, how much they differ is said.
+priv const TRIPS_TO_COMPARE: u64 = 4
+
+/// A time of whole milliseconds, as the clock that took it has them.
+priv fn ms_words(ms: u64) -> str { if ms == 0 { "under 1 ms" } else { "$ms ms" } }
+/// How long the last answer took, with its age if it is old, and by how much one answer differs from the next on average. Empty: not known.
+priv fn latency(a: About) -> (str, str) {
+    // While the server is silent, the answers of before say nothing.
+    if a.trips.len() == 0 || a.silent is .Some(_) { return ("", "") }
+    let n = a.trips.len()
+    let old = a.trip_age >= TRIP_FRESH
+    let took = "${ms_words(a.trips[n - 1])}${if !old { "" } else if a.trip_age < 3600 { ", ${a.trip_age / 60} min ago" } else { ", ${a.trip_age / 3600} h ago" }}"
+    if old || n < TRIPS_TO_COMPARE { return (took, "") }
+    let sum: u64 = 0
+    for i in 1..n { sum += if a.trips[i] > a.trips[i - 1] { a.trips[i] - a.trips[i - 1] } else { a.trips[i - 1] - a.trips[i] } }
+    (took, ms_words((sum + (n - 1) / 2) / (n - 1)))
+}
+
+/// The frame of the drawing (docs/design/tui-final.html) with what is measured here: the time of answers to what was sent anyway.
 priv fn link(a: About, k: Ink) -> Frame {
     let state = state_of(a)
     let facts: Vec<Fact> = [Fact { label: "", text: "${sign(k, "●", "●", "*")} ${state.0}", tone: state.1 }, gap()]
+    let (took, differs) = latency(a)
+    if took.len() > 0 { facts.push(fact("Latency", took)) }
+    if differs.len() > 0 { facts.push(fact("Jitter", differs)) }
     facts.push(fact("Protocol", if a.native { "bssh" } else { "SSH" }))
     facts.push(fact("Here for", clock(a.here)))
     facts.push(fact("Shown", amount(a.shown)))

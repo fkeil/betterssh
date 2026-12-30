@@ -9,6 +9,16 @@ linear struct Ordinary {
     /// What the session should be, until the server has opened it.
     wanted: Option<Wanted>
     session: Option<u32>
+    timed: Timed
+}
+/// The answers whose time can be taken without sending anything for it (docs/cli.md section 15): the one to the opening of the session, and
+/// those to the questions of `ServerAliveInterval`. `opened` and `asked`: when the one went out that is not answered yet. `took`: how long
+/// the last answer took in ms, and `count` which one it was.
+@derive(Copy)
+struct Timed { opened: Option<u64> = .None, asked: Option<u64> = .None, took: u64 = 0, count: u64 = 0 }
+priv fn Timed.answered(mut t: Timed, since: u64, time: u64) {
+    t.took = time.saturating_sub(since)
+    t.count += 1
 }
 /// `ServerAliveInterval`: from the login on, silence is answered with a question.
 @derive(Copy)
@@ -22,7 +32,7 @@ priv fn new_ordinary(s: bssh.plan.Settings, algorithms: ssh2.Algorithms) -> Ordi
     // Whoever offers bssh's own protocol gets that or nothing (protocol.md 3.3).
     let options = ssh2.ClientOptions { version: "SSH-2.0-bssh_$NUMBER", user: s.user.clone(), algorithms: algorithms.clone(), refuse_native: true, limits }
     let conn = ssh2.Conn.client(move options, now()) catch { e => fail wrong("bssh cannot start a connection: $e") }
-    Ordinary { conn: move conn, terrapin: false, alive: Alive { every: s.alive_ms, most: s.alive_max }, wanted: .None, session: .None }
+    Ordinary { conn: move conn, terrapin: false, alive: Alive { every: s.alive_ms, most: s.alive_max }, wanted: .None, session: .None, timed: Timed {} }
 }
 fn Ordinary.close(move e: Ordinary) needs { crypto.Sys } {
     let Ordinary { conn, .. } = move e
@@ -54,10 +64,20 @@ fn Ordinary.tick(mut e: Ordinary, name: str) needs { crypto.Sys, bssh.os.Os } fa
     e.alive.asked += 1
     e.alive.since = time
     e.conn.keepalive() catch { x => fail inside(x) }
+    // The answers come in the order of the questions, so only one at a time can be timed.
+    if e.timed.asked is .None { e.timed.asked = .Some(time) }
 }
+/// How long the last answer took that could be timed, in ms, and which one it was. `.None`: none yet.
+fn Ordinary.last_trip(e: Ordinary) -> Option<(u64, u64)> { if e.timed.count == 0 { .None } else { .Some((e.timed.took, e.timed.count)) } }
 /// The way to the server does not answer, so its silence means nothing.
-fn Ordinary.pause(mut e: Ordinary, on: bool) { e.alive.paused = on; e.alive.heard = true }
-fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { crypto.Sys } fails { bssh.plan.Wrong } {
+fn Ordinary.pause(mut e: Ordinary, on: bool) {
+    e.alive.paused = on
+    e.alive.heard = true
+    // An answer that waits for the way to come back says nothing about this server.
+    e.timed.opened = .None
+    e.timed.asked = .None
+}
+fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     while true {
         let got = e.conn.next() catch { x => fail e.broken(x, name) }
         // A session that was given up may still have something to say.
@@ -75,7 +95,18 @@ fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { crypto.Sys
             .Some(.LoginFailed { partial, methods }) => .LoginFailed { last: if partial { .Half } else { .No }, methods, why: "" },
             .Some(.PasswordExpired) => .PasswordExpired,
             .Some(.LoggedIn) => { e.alive.on = true; e.alive.heard = true; Event.LoggedIn }
-            .Some(.Opened { ch }) => { if e.session == .Some(ch) { e.start(ch)?; continue }; Event.Opened(ch) }
+            .Some(.Opened { ch }) => {
+                if e.session == .Some(ch) {
+                    if std.mem.replace(mut e.timed.opened, .None) is .Some(since) { e.timed.answered(since, now()) }
+                    e.start(ch)?
+                    continue
+                }
+                Event.Opened(ch)
+            }
+            .Some(.Alive) => {
+                if std.mem.replace(mut e.timed.asked, .None) is .Some(since) { e.timed.answered(since, now()) }
+                continue
+            }
             .Some(.OpenRefused { ch, reason, text }) => .Refused { ch, why: refusal(reason, text) },
             .Some(.Reply { to: .Pty, ok, .. }) => { if ok { continue }; Event.NoTerminal }
             .Some(.Reply { to, ok, .. }) => if ok { Event.Started } else { .NotStarted("$name refused to start ${match to { .Shell => "a shell", .Exec => "the command", _ => "the subsystem" }}") },
@@ -142,8 +173,9 @@ fn Ordinary.login_dialog(mut e: Ordinary) needs { crypto.Sys } fails { bssh.plan
 fn Ordinary.answer(mut e: Ordinary, answers: Vec<Vec<u8>>) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.answer(answers) catch { x => fail inside(x) } }
 
 /// Opens a session and starts the program in it. The answers are [[Event.NoTerminal]], if the server has none, and [[Event.Started]].
-fn Ordinary.open_session(mut e: Ordinary, move w: Wanted) -> u32 needs { crypto.Sys } fails { bssh.plan.Wrong } {
+fn Ordinary.open_session(mut e: Ordinary, move w: Wanted) -> u32 needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     let ch = e.conn.open_session() catch { x => fail inside(x) }
+    e.timed.opened = .Some(now())
     e.session = .Some(ch)
     e.wanted = .Some(move w)
     ch

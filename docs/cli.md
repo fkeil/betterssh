@@ -697,13 +697,15 @@ keys and the mouse do nothing, and nothing typed there reaches the server.
 ╭─ Session ────────────────────────────────────────────────────────────╮ ╭─ Link ──────────────────╮
 │ Leave it running  Ctrl+] d, or Enter ~ d                             │ │ ● Connected             │
 │ Come back         bssh attach server 3fa9c2                          │ │                         │
-│ See what runs     bssh sessions server                               │ │ Protocol   bssh         │
-│ Kept for          24 hours without bssh, also if the connection is   │ │ Here for   14 min 22 s  │
-│                   lost: bssh connects again by itself.               │ │ Shown      142 kB       │
-│                                                                      │ │ Typed      38 bytes     │
-│ Host              me@server.example port 22                          │ │                         │
-│ Second factor     set up, 8 recovery codes left                      │ │ If the link drops       │
-│ Sessions there    this one and 2 more                                │ │ shell kept for 24 hours │
+│ See what runs     bssh sessions server                               │ │ Latency    38 ms        │
+│ Kept for          24 hours without bssh, also if the connection is   │ │ Jitter     2 ms         │
+│                   lost: bssh connects again by itself.               │ │ Protocol   bssh         │
+│                                                                      │ │ Here for   14 min 22 s  │
+│ Host              me@server.example port 22                          │ │ Shown      142 kB       │
+│ Second factor     set up, 8 recovery codes left                      │ │ Typed      38 bytes     │
+│ Sessions there    this one and 2 more                                │ │                         │
+│                                                                      │ │ If the link drops       │
+│                                                                      │ │ shell kept for 24 hours │
 ╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯
  d Leave it running   ? Keys   Esc Back
 ```
@@ -711,10 +713,28 @@ keys and the mouse do nothing, and nothing typed there reaches the server.
 Every value is one that bssh has: the names and the port it connected to, the jump hosts, the protocol, the time and the bytes since this
 bssh came into the session, and what the server answers when the page asks it about the second factor (section 12) and the sessions of the
 account. If the key that the server took at this login came out of a vault (section 14), a line `Key` says `from the vault` and its name;
-for a key from a file or the agent, and for a password, there is no such line. What is not known is not shown: there is no time that an
-answer takes, because bssh does not measure one yet, and no line about the second factor from a server that does not say. Both pages begin with how to leave the session running and how to come back, with the name
+for a key from a file or the agent, and for a password, there is no such line. What is not known is not shown: no line about the second
+factor from a server that does not say, and no time of an answer before one was taken. Both pages begin with how to leave the session running and how to come back, with the name
 of this session. The frame about the link stands beside the other one from 90 columns and 14 rows on; below that its lines are in the one
 frame, and a window that is too small for everything loses the lines that are only good to know first.
+
+**Latency** is how long the last answer of the server took, from when bssh handed its question to the system until it had the answer: the
+way there and back, and what the server and bssh needed themselves. bssh sends nothing to measure it. It takes the time of answers to what
+goes out anyway:
+
+| The server speaks | What is timed | How often |
+| --- | --- | --- |
+| bssh's protocol | the acknowledgement of what is typed, and of the ping that bssh sends after 15 seconds of silence (protocol.md 7.3) | with every answer, so the time is at most some seconds old |
+| ordinary SSH | the answer to the opening of the session | once, at the start |
+| ordinary SSH with `ServerAliveInterval` | that, and the answer to each of its questions | at that interval, while the server is quiet |
+
+The clock counts whole milliseconds, so a faster answer is `under 1 ms`. An answer that is a minute old or more stands with its age
+(`38 ms, 14 min ago`): with ordinary SSH and without `ServerAliveInterval` it is the one from the start, and says how the way was then.
+**Jitter** is by how much one answer differed from the one before it, on average over the last eight at most. It is there from four
+answers on, and not for an old one. While the server does not answer, neither line is there: the head says for how long it has been
+silent. The time has no colour of its own; whether it is good for the work is for the reader to say. In the list, Ctrl+T shows the time of
+the one TCP connection that this test opens (section 13), as `Latency` too; that is a test on request and not a session, and one time says
+nothing about jitter.
 
 The colours are those of the list (section 13), with the same rules: `NO_COLOR`, 16 or 256 colours, `BSSH_THEME=light`, and frames of
 `+ - |` where the locale is not UTF-8.
@@ -740,5 +760,4 @@ protocol, also with Caps Lock or Num Lock, and `CSI 27 ; 5 ; 93 ~` of xterm; wit
 no byte is a key. A program that asks the terminal to send *every* key as a sequence gets `d`, `s` and `?` after `Ctrl+]` itself.
 
 **Not there yet.** A line that is always there (the drawing has one at the bottom) and a panel beside the shell both need a terminal of
-bssh's own between the server and the real one, which would take scrolling back and copying away from the terminal. The time an answer
-takes is not measured yet. Files, ports and vaults from the menu of the drawing do not exist yet.
+bssh's own between the server and the real one, which would take scrolling back and copying away from the terminal. Files, ports and vaults from the menu of the drawing do not exist yet.

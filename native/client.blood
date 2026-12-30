@@ -880,6 +880,9 @@ pub fn Client.silent_since(c: Client, now: u64) -> Option<u64> {
     if (c.stalls_at() ?? now + 1) > now { return .None }
     .Some(std.num.max(c.pulse.probed_at, c.pulse.heard))
 }
+/// How long the last answer to a ping or to data took, in milliseconds, and which one it was on this connection: what the patience above is
+/// worked out from. `.None` without a connection, and before the first answer.
+pub fn Client.last_trip(c: Client) -> Option<(u64, u64)> { if c.ended || !c.is_live() { .None } else { c.pulse.last_trip() } }
 /// When the connection counts as stalled if nothing is heard until then. `.None` if nothing was asked.
 pub fn Client.stalls_at(c: Client) -> Option<u64> {
     if c.ended || !c.is_live() || c.pulse.probe is .None { return .None }
