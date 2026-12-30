@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <werapi.h>
 #include <powrprof.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -369,6 +370,7 @@ static LONG WINAPI on_crash(EXCEPTION_POINTERS *e) {
 }
 
 int32_t bssh_os_is_terminal(int32_t fd) { return fd == TERMINAL ? others[0].in != NULL : fd >= 0 && fd < 3 && is_console(std_handle(fd)); }
+int32_t bssh_os_sits_here(void) { return bssh_os_is_terminal(0) && bssh_os_is_terminal(1); }
 int32_t bssh_os_open_terminal(void) {
     /* Without a window there is nobody who could see a question, though there may be a console. */
     if (!GetConsoleWindow() || !the_keyboard() || !the_screen()) return -1;
@@ -797,6 +799,38 @@ int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *text, size
     if (locked) UnlockFileEx(f, 0, 1, 0, &behind);
     CloseHandle(f);
     return good ? 0 : FAILED;
+}
+/* Only this user and the system, as Microsoft's ssh-keygen has it, and nothing of what the directory hands down. */
+static PSECURITY_DESCRIPTOR for_me_alone(void) {
+    union { TOKEN_USER user; uint8_t room[256]; } me;
+    WCHAR *sid = NULL, rule[600];
+    HANDLE token;
+    DWORD n;
+    PSECURITY_DESCRIPTOR d = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
+    BOOL known = GetTokenInformation(token, TokenUser, &me, sizeof me, &n) && ConvertSidToStringSidW(me.user.User.Sid, &sid);
+    CloseHandle(token);
+    if (!known) return NULL;
+    swprintf(rule, 600, L"O:%lsD:P(A;;FA;;;%ls)(A;;FA;;;SY)(A;;FA;;;BA)", sid, sid);
+    LocalFree(sid);
+    return ConvertStringSecurityDescriptorToSecurityDescriptorW(rule, SDDL_REVISION_1, &d, NULL) ? d : NULL;
+}
+int64_t bssh_os_create_private(const uint8_t *path, size_t pn, const uint8_t *b, size_t n) {
+    WCHAR *w = malloc(32768 * sizeof *w);
+    SECURITY_ATTRIBUTES rule = {sizeof rule, for_me_alone(), FALSE};
+    int64_t r = FAILED;
+    DWORD done = 0;
+    if (w && rule.lpSecurityDescriptor && bssh_file_wide(path, pn, w, 32768)) {
+        HANDLE f = CreateFileW(w, GENERIC_WRITE, 0, &rule, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            if (WriteFile(f, b, (DWORD)n, &done, NULL) && done == n && FlushFileBuffers(f)) r = 0;
+            CloseHandle(f);
+            if (r != 0) DeleteFileW(w);
+        } else if (GetLastError() == ERROR_FILE_EXISTS) r = EXISTS;
+    }
+    LocalFree(rule.lpSecurityDescriptor);
+    free(w);
+    return r;
 }
 int32_t bssh_os_open_log(const uint8_t *path, size_t pn) {
     HANDLE f = open_file(path, pn, FILE_APPEND_DATA, OPEN_ALWAYS, 0);

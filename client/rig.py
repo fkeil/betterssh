@@ -56,7 +56,7 @@ def has(text, *parts):
 def private():
     """Size and time of what no test may touch."""
     seen = {}
-    for name in (".bash_history", ".ssh", ".cache/bssh", ".cache/bssh/native_hosts", *(f".ssh/{n}" for n in ("known_hosts", "config", "authorized_keys"))):
+    for name in (".bash_history", ".ssh", ".cache/bssh", ".cache/bssh/native_hosts", ".config/bssh", *(f".ssh/{n}" for n in ("known_hosts", "config", "authorized_keys"))):
         with contextlib.suppress(OSError):
             st = os.stat(os.path.join(REAL_HOME, name))
             seen[name] = (st.st_size, st.st_mtime_ns)

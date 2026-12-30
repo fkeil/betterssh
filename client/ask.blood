@@ -35,7 +35,7 @@ priv fn ask(mut w: Way, prompt: str, hidden: bool) -> Option<Secret> needs { bss
     let s = Secret { typed: Vec.filled<u8>(LONGEST, 0), len: 0 }
     // The Enter key was not shown either.
     let end = if hidden { "\n" } else { "" }
-    let done = read_line(mut w, tty, mut s) catch { e => { s.close(); put(tty, end); fail e } }
+    let done = read_line(mut w, tty, mut s) catch { e => { s.close(); put(tty, "\n"); fail e } }
     put(tty, end)
     if done { return .Some(move s) }
     s.close()
@@ -73,6 +73,19 @@ priv fn read_line(mut w: Way, tty: i32, mut s: Secret) -> bool needs { bssh.os.O
         let last = if full { more[n.to_u64() - 1] } else { s.typed[at + n.to_u64() - 1] }
         if !full { s.len += n.to_u64() }
         if last == '\n' { if !full { s.len -= 1 }; return true }
+    }
+    false
+}
+/// A question that is answered with yes or no. No answer is a no.
+priv fn confirm(mut w: Way, question: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let prompt = "$question (yes/no): "
+    while true {
+        let .Some(typed) = ask(mut w, prompt, false)? else { return false }
+        let reply = bssh.plan.read_reply(typed.text())
+        typed.close()
+        if reply is .Some(.Yes) { return true }
+        if reply is .Some(.No) { return false }
+        prompt = "Please type yes or no: "
     }
     false
 }

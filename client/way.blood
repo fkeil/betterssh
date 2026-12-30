@@ -29,6 +29,8 @@ linear struct Hop {
     /// The server's name, for messages.
     name: str
     lines: Vec<Line>
+    /// The host key, once it is known to be the right one.
+    key: Option<keys.PublicKey> = .None
     /// Why it is over, while the one inside still has something to read.
     over: Option<bssh.plan.Wrong> = .None
     /// The hop before it does not answer.
@@ -36,6 +38,10 @@ linear struct Hop {
 }
 linear struct Way {
     hops: Vec<Hop>
+    /// None or one: see [[Way.step_aside]].
+    aside: Vec<Hop>
+    /// The number of its server.
+    place: u64
     /// The addresses of the first server, the one that answered last first.
     spots: Vec<Spot>
     /// Its name is being looked up; see `Os.look_up`. -1: no.
@@ -54,7 +60,7 @@ priv const LAST_WORDS: u64 = 2000
 /// How long one address of several may take before the next one gets its chance.
 priv const ONE_SPOT: u64 = 4000
 
-priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), spots: [], lookup: -1, network: -1, warned: false, hint: "", mending: Mending { person: nobody() } } }
+priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), aside: Vec.new_linear<Hop>(), place: 0, spots: [], lookup: -1, network: -1, warned: false, hint: "", mending: Mending { person: nobody() } } }
 fn Way.last(w: Way) -> u64 { w.hops.len_linear() - 1 }
 fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index({ l => l.id == id }) }
 
@@ -100,7 +106,7 @@ fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys,
             // Nothing has begun yet.
             .SessionLost { untouched: true, .. } => { return .Some(.SessionLost { maybe_started: false, untouched: true }) }
             .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not let this client back into the session: it has ended, or another client has it.${w.hint}"),
-            other => if i == w.last() { return .Some(move other) } else { w.relay(i, other) },
+            other => if w.keep_for_aside(i, other) {} else if i == w.last() { return .Some(move other) } else { w.relay(i, other) },
         }
     }
     .None
@@ -251,6 +257,41 @@ fn Way.relay(mut w: Way, i: u64, e: Event) needs { bssh.os.Os, crypto.Sys, Say }
         .Closed(_) => { w.hops[i + 1].lines[k].ch = .None; w.hops[i + 1].lines[k].ended = true }
         _ => { w.hops[i + 1].lines[k].ended = true }
     }
+}
+
+// A second connection to the last server.
+
+/// Puts the last server's connection aside, so that another one to the same server can take its place for a moment. Meanwhile what arrives for
+/// the one that waits is kept, and nothing is sent.
+fn Way.step_aside(mut w: Way) { w.place = w.last(); move_last(mut w.hops, mut w.aside) }
+/// Ends the new connection, if there is one, and goes back to the old one.
+fn Way.step_back(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
+    while w.hops.len_linear() > w.place { w.hang_up() }
+    move_last(mut w.aside, mut w.hops)
+    let i = w.last()
+    let lost = i > 0 && w.hops[i - 1].over is .Some(_)
+    if lost { for k in 0..w.hops[i].lines.len() { w.hops[i].lines[k].ended = true; w.hops[i].lines[k].ch = .None } }
+}
+/// Ends the old connection and stays with the new one.
+fn Way.stay(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
+    let new = Vec.new_linear<Hop>()
+    move_last(mut w.hops, mut new)
+    w.step_back()
+    w.hang_up()
+    move_last(mut new, mut w.hops)
+    new.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
+}
+/// Whether this news from a jump host is about the connection that waits aside.
+priv fn Way.keep_for_aside(mut w: Way, i: u64, e: Event) -> bool needs { crypto.Sys } {
+    if w.aside.len_linear() == 0 || i + 1 != w.place { return false }
+    let about: u32 = match e { .Eof(c) | .Closed(c) => c, .Data { ch, .. } => ch, _ => { return false } }
+    let .Some(k) = w.aside[0].lines.find_index({ l => l.ch == .Some(about) }) else { return false }
+    match e {
+        .Data { .. } => w.aside[0].lines[k].inbox.push(w.hops[i].engine.data()),
+        .Closed(_) => { w.aside[0].lines[k].ch = .None; w.aside[0].lines[k].ended = true }
+        _ => { w.aside[0].lines[k].ended = true }
+    }
+    true
 }
 
 // New connections to the same server. Nobody waits for them.
@@ -466,9 +507,11 @@ fn Way.say_goodbye(mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, std.sys.D
     }
 }
 fn Way.close(move w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
+    if w.aside.len_linear() > 0 { w.step_back() }
     while w.hops.len_linear() > 0 { w.hang_up() }
     bssh.os.Os.close(w.lookup)
     bssh.os.Os.close(w.network)
-    let Way { hops, .. } = move w
+    let Way { hops, aside, .. } = move w
     hops.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
+    aside.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
 }

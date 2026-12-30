@@ -60,6 +60,8 @@ fn Ordinary.pause(mut e: Ordinary, on: bool) { e.alive.paused = on; e.alive.hear
 fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { crypto.Sys } fails { bssh.plan.Wrong } {
     while true {
         let got = e.conn.next() catch { x => fail e.broken(x, name) }
+        // A session that was given up may still have something to say.
+        if got is .Some(.Reply { ch, .. } | .Exited { ch, .. } | .Killed { ch, .. }) { if e.session != .Some(ch) { continue } }
         let event: Event = match move got {
             .None => { return .None }
             .Some(.HostKey { key, .. }) => Event.HostKey(key),
@@ -76,10 +78,7 @@ fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { crypto.Sys
             .Some(.Opened { ch }) => { if e.session == .Some(ch) { e.start(ch)?; continue }; Event.Opened(ch) }
             .Some(.OpenRefused { ch, reason, text }) => .Refused { ch, why: refusal(reason, text) },
             .Some(.Reply { to: .Pty, ok, .. }) => { if ok { continue }; Event.NoTerminal }
-            .Some(.Reply { to, ok, .. }) => {
-                if !ok { fail wrong("$name refused to start ${match to { .Shell => "a shell", .Exec => "the command", _ => "the subsystem" }}") }
-                Event.Started
-            }
+            .Some(.Reply { to, ok, .. }) => if ok { Event.Started } else { .NotStarted("$name refused to start ${match to { .Shell => "a shell", .Exec => "the command", _ => "the subsystem" }}") },
             .Some(.Exited { code, .. }) => .Exited(code),
             .Some(.Killed { signal, .. }) => .Killed(signal),
             .Some(.Data { ch, stderr }) => .Data { ch, stderr },

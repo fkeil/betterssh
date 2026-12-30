@@ -7,3 +7,4 @@
 #define MISSING (-3)
 #define INSECURE (-4)
 #define GONE (-5)
+#define EXISTS (-6)

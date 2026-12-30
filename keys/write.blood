@@ -1,0 +1,90 @@
+/// A new private key, as a file in the format that `ssh-keygen` writes (OpenSSH PROTOCOL.key).
+namespace keys
+
+/// Enough room for [[write_ed25519]].
+pub const NEW_KEY_FILE: u64 = 4096
+/// What `ssh-keygen` uses.
+priv const NEW_ROUNDS: u32 = 24
+priv const LONGEST_COMMENT: u64 = 1024
+
+/// Makes an Ed25519 key and writes its file to `out`, which the caller wipes. Returns the length. An empty passphrase leaves the key
+/// unencrypted.
+pub fn write_ed25519(passphrase: [u8], comment: [u8], mut out: [u8]) -> u64 needs { crypto.Sys } fails { Error } {
+    if comment.len() > LONGEST_COMMENT || out.len() < NEW_KEY_FILE { fail Error.Malformed }
+    let locked = passphrase.len() > 0
+    let block: u64 = if locked { 16 } else { 8 }
+    // These never grow, so no copies stay behind.
+    let seed = scratch(32)
+    defer wipe(move seed)
+    crypto.random(mut seed.bytes) catch { _ => fail Error.Backend }
+    let public = {
+        let k = crypto.Key.ed25519(seed.bytes, "") catch { _ => fail Error.Backend }
+        let point = try k.public_point()
+        k.close()
+        match move point { .Ok(p) => p, .Err(_) => fail Error.Backend }
+    }
+    let secret = Scratch { bytes: Vec.with_capacity<u8>(LONGEST_COMMENT + 256) }
+    defer wipe(move secret)
+    let check: [u8; 4] = [0u8; 4]
+    crypto.random(mut check) catch { _ => fail Error.Backend }
+    secret.bytes.push_bytes(check)
+    secret.bytes.push_bytes(check)
+    push_string(mut secret.bytes, "ssh-ed25519")
+    push_string(mut secret.bytes, public)
+    secret.bytes.push_u32_be(64)
+    secret.bytes.push_bytes(seed.bytes)
+    secret.bytes.push_bytes(public)
+    push_string(mut secret.bytes, comment)
+    let pad: u8 = 1
+    while secret.bytes.len() % block != 0 { secret.bytes.push(pad); pad += 1 }
+
+    let kdf: Vec<u8> = []
+    if locked {
+        let salt: [u8; 16] = [0u8; 16]
+        crypto.random(mut salt) catch { _ => fail Error.Backend }
+        push_string(mut kdf, salt)
+        kdf.push_u32_be(NEW_ROUNDS)
+        encrypt(passphrase, salt, mut secret.bytes) catch { _ => fail Error.Backend }
+    }
+    let whole = Scratch { bytes: Vec.with_capacity<u8>(LONGEST_COMMENT + 512) }
+    defer wipe(move whole)
+    whole.bytes.push_bytes(b"openssh-key-v1\0")
+    push_string(mut whole.bytes, if locked { "aes256-ctr" } else { "none" })
+    push_string(mut whole.bytes, if locked { "bcrypt" } else { "none" })
+    push_string(mut whole.bytes, kdf)
+    whole.bytes.push_u32_be(1)
+    let blob: Vec<u8> = []
+    push_string(mut blob, "ssh-ed25519")
+    push_string(mut blob, public)
+    push_string(mut whole.bytes, blob)
+    push_string(mut whole.bytes, secret.bytes)
+
+    let text = scratch(std.enc.base64_encoded_len(whole.bytes.len(), .Standard))
+    defer wipe(move text)
+    let n = std.enc.base64_encode_into(whole.bytes, .Standard, mut text.bytes)
+    let at: u64 = 0
+    put(mut out, mut at, "-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    let done: u64 = 0
+    while done < n {
+        let end = std.num.min(done + 70, n)
+        put(mut out, mut at, text.bytes.view_of()[done..end])
+        put(mut out, mut at, "\n")
+        done = end
+    }
+    put(mut out, mut at, "-----END OPENSSH PRIVATE KEY-----\n")
+    at
+}
+/// AES-256 in counter mode, with the key and the first counter from the passphrase.
+priv fn encrypt(passphrase: [u8], salt: [u8], mut b: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    let made: [u8; 48] = [0u8; 48]
+    defer crypto.cleanse(mut made)
+    crypto.bcrypt_pbkdf(passphrase, salt, NEW_ROUNDS, mut made)?
+    let c = crypto.Ctr.new(made[0..32], made[32..])?
+    let done = try c.apply(mut b)
+    c.close()
+    done?
+}
+priv fn put(mut out: [u8], mut at: u64, b: [u8]) {
+    let _ = std.slice.copy_bytes(mut out[at..at + b.len()], b)
+    at += b.len()
+}
