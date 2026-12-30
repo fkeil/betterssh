@@ -57,13 +57,18 @@ fn Helper.on_list(mut h: Helper, k: u64, serial: u32, now: u64) -> bool needs { 
 }
 priv fn seconds(from: u64, to: u64) -> u32 { std.num.min(to.saturating_sub(from) / 1000, 0xffff_ffff).to_u32() }
 
-/// What session `k` says about itself. Its name stays the same, and is nobody else's.
+/// What session `k` says about itself. Its name stays the same, and is nobody else's. It says that before it is listed and before
+/// anybody else hears it, so who learns of a name cannot have it first.
 fn Helper.on_about(mut h: Helper, k: u64, handle: [u8], terminals: u8, size: (u16, u16)) -> bool {
-    if !h.lives[k].listed || handle.len() != native.HANDLE_LEN { return false }
-    if h.lives[k].handle.len() == 0 {
+    if !h.lives[k].listed {
+        if handle.len() != native.HANDLE_LEN || terminals != 0 { return false }
+        // It had no room before, and tries again.
+        if h.lives[k].handle.len() > 0 { return std.bytes.eq(h.lives[k].handle, handle) }
         if h.lives.any({ v => std.bytes.eq(v.handle, handle) }) { return false }
         h.lives[k].handle = handle.to_vec()
+        return true
     }
+    if h.lives[k].handle.len() == 0 { return false }
     h.lives[k].terminals = terminals
     h.lives[k].cols = size.0
     h.lives[k].rows = size.1

@@ -391,6 +391,8 @@ def limits():
         d.login()
         d.run("cat")
         check("limits: not one more", d.wait("fail 1 4"), d.said)
+        d.run("cat", 2)
+        check("limits: also not at a second try", d.wait("fail 2 4") and s.log().count("has too many sessions") == 2, d.said)
         check("limits: the log says why", "has too many sessions" in s.log())
         d.quit()
         for x in ds[:8]:

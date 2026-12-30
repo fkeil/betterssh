@@ -7,7 +7,7 @@ priv fn about(b: u8, terminals: u8) -> server.rules.Msg { server.rules.Msg.About
 fn Helper.settle(mut h: Helper, b: u8) -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let its = h.begin()
     let k = h.lives.len() - 1
-    assert h.say(k, its, new_id(b)) && next_parcel(its) == [11u8, 0] && h.say(k, its, about(b, 1))
+    assert h.say(k, its, about(b, 0)) && h.say(k, its, new_id(b)) && next_parcel(its) == [11u8, 0] && h.say(k, its, about(b, 1))
     its
 }
 /// What waits on a channel, and whether a descriptor came with it.
@@ -34,16 +34,26 @@ fn Helper.lists(mut h: Helper, k: u64, its: i32) -> Vec<u8> needs { server.os.Os
 
 test "a session has one name, its own, and says nothing before it is known" {
     provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
-        for how in 0u32..5 {
+        for how in 0u32..7 {
             let h = empty_helper()?
             let (a, b) = (h.settle(1), h.settle(2))
             let c = h.begin()
             match how {
+                // It has no terminal yet.
                 0 => { assert !h.say(2, c, about(3, 1)) }
                 // Another's name, instead of the own and as the first one.
                 1 => { assert !h.say(1, b, about(1, 1)) }
-                2 => { assert h.say(2, c, new_id(3)); assert !h.say(2, c, about(1, 1)) }
+                2 => { assert !h.say(2, c, about(1, 0)) }
                 3 => { assert !h.say(1, b, about(7, 1)) }
+                // Too late: by now somebody may have heard of another's name.
+                4 => { assert h.say(2, c, new_id(3)) && next_parcel(c) == [11u8, 0]; assert !h.say(2, c, about(3, 1)) }
+                // The name of a session that says nothing more yet, and a second one.
+                5 => {
+                    let d = h.begin()
+                    assert h.say(3, d, about(4, 0)) && !h.say(2, c, about(4, 0))
+                    assert h.say(3, d, about(4, 0)) && !h.say(3, d, about(5, 0)) && h.lives[3].handle == name(4)
+                    server.os.Os.close(d)
+                }
                 _ => { assert !h.say(1, b, .About { handle: b"short", terminals: 1, cols: 1, rows: 1 }) }
             }
             // The one with that name still has it.

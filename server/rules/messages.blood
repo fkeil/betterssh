@@ -93,7 +93,8 @@ pub enum Msg {
     /// the client may have another connection by then.
     List { serial: u32 },
     Sessions { serial: u32, entries: Vec<u8> },
-    /// Session to helper, whenever it changes: its handle, how many terminals it has, and the size of the first one.
+    /// Session to helper, before it is listed and then whenever it changes: its handle, how many terminals it has, and the size of
+    /// the first one.
     About { handle: Vec<u8>, terminals: u8, cols: u16, rows: u16 },
     Attach { handle: Vec<u8>, force: bool },
     Visit { granted: Vec<u8>, force: bool },

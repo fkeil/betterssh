@@ -281,7 +281,9 @@ fn Session.answer_session(mut x: Session, mut c: Channels, mut h: Stay, now: u64
 fn Stay.list(mut h: Stay, mut c: Channels) -> bool needs { server.os.Os, crypto.Sys } {
     if h.listed || h.helper < 0 { return true }
     let .Some(id) = c.s.resumption.id() else { return true }
-    if !tell_parcel(h.helper, native.pack_id(id)) { return h.leave_helper() }
+    // First its name, which the client does not know yet.
+    let name: server.rules.Msg = .About { handle: c.s.handle().to_vec(), terminals: 0, cols: 0, rows: 0 }
+    if !tell(h.helper, name) || !tell_parcel(h.helper, native.pack_id(id)) { return h.leave_helper() }
     match h.wait_word() {
         .Some(.NoRoom) => false,
         .Some(.Step { parcel }) => {
