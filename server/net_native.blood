@@ -72,16 +72,18 @@ priv fn late_main() -> i32 needs { server.os.Os, crypto.Sys } {
     // The client has had the banner.
     let n = c.output().len()
     c.wrote(n)
-    if give(mut c, ask.hello()) {
+    if give(mut c, ask.hello(), config, now) {
         let x = Native { config, settings: s.settings.clone(), asked: true, fd: FIRST, helper: FIRST + 1, signer: -1 }
         let _ = x.talk(mut c)
     }
     c.close()
     0
 }
-priv fn give(mut c: native.ServerConn, bytes: [u8]) -> bool {
+/// Gives it bytes that were read before. It takes a whole frame only after a look at the first bytes.
+priv fn give(mut c: native.ServerConn, bytes: [u8], config: native.ServerConfig, now: u64) -> bool needs { crypto.Sys } {
     let at: u64 = 0
     while at < bytes.len() {
+        if at > 0 { if c.next(now, config) is .Some(_) { return false } }
         let room = c.room()
         let n = std.num.min(room.len(), bytes.len() - at)
         if n == 0 { return false }
