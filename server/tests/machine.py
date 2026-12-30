@@ -7,7 +7,7 @@ import concurrent.futures, glob, os, re, shutil, subprocess, sys, sysconfig, tem
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ["bash", "python3", "ssh", "scp", "sftp", "ssh-keygen", "git", "rsync", "openssl", "diff"]
 MODULES = ["unix", "permit", "deny", "env", "limits", "exec", "motd", "nologin", "faildelay"]
-SHARES = ["passwords keys_of_accounts owners pam_sessions", "other secrets", "daily"]
+SHARES = ["passwords keys_of_accounts owners pam_sessions", "other secrets sshd", "daily"]
 KERNELS = [os.environ.get("BSSH_TEST_KERNEL", ""), "/boot/vmlinuz", *glob.glob(os.path.expanduser("~/go/pkg/mod/github.com/u-root/u-root@*/pkg/boot/bzimage/testdata/bzImage-debian-signed-*"))]
 
 INIT = """#!/bin/busybox sh
@@ -62,7 +62,12 @@ def pack(root, exe):
         if p != "git" and not os.path.lexists(root + "/usr/bin/" + p):
             os.symlink("git", root + "/usr/bin/" + p)
     modules = [d for d in glob.glob("/usr/lib/*/security") + ["/usr/lib/security", "/usr/lib64/security"] if os.path.exists(d + "/pam_unix.so")][0]
-    for m in MODULES:
+    # The rules of this machine's sshd, for docs/server.md says that they fit.
+    wanted = set(MODULES)
+    for f in glob.glob("/etc/pam.d/common-*") + glob.glob("/etc/pam.d/sshd"):
+        shutil.copy(f, root + "/etc/pam.d")
+        wanted |= set(re.findall(r"^[^#\n]*\bpam_(\w+)\.so", open(f).read(), re.M))
+    for m in sorted(m for m in wanted if os.path.exists("%s/pam_%s.so" % (modules, m))):
         copy("%s/pam_%s.so" % (modules, m), root)
     for lib in glob.glob(os.path.dirname(modules) + "/libpam.so.0") + glob.glob(os.path.dirname(modules) + "/libgcc_s.so.1"):
         copy(lib, root)

@@ -296,6 +296,21 @@ def other_settings():
     s.stop()
 
 
+def rules_of_sshd():
+    if not os.path.exists("/etc/pam.d/sshd"):
+        return
+    s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName sshd\n", "/srv")
+    prepare(s, "anna")
+    s.start()
+    r = s.ssh("id", user="anna")
+    check("sshd's rules let a key in", b"(anna)" in r[1], (r, s.log()))
+    r = with_password(s, "ben", OLD)
+    check("sshd's rules let a password in", is_in(r, "ben"), (r, s.log()))
+    check("sshd's rules keep a wrong one out", is_out(with_password(s, "ben", "wrong")))
+    check("everything is gone afterwards, with sshd's rules", eventually(s.is_at_rest, 10), s.processes())
+    s.stop()
+
+
 def prepare(s, *users):
     for user in users:
         give_key(user, s.key)
@@ -330,6 +345,8 @@ def main():
     check("no process is left", eventually(lambda: not s.processes()), s.processes())
     if common.failures:
         print(s.log())
+    if not parts or "sshd" in parts:
+        rules_of_sshd()
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")

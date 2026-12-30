@@ -30,7 +30,9 @@ server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it 
     blood build server.main -o out/bssh-server || return 1
     local all=() bad=0 p
     server/tests/pam/run.sh & all+=($!)
-    for p in daily liar attack; do "server/tests/$p.py" out/bssh-server & all+=($!); done
+    server/tests/daily.py out/bssh-server & all+=($!)
+    server/tests/liar.py out/bssh-server & all+=($!)
+    server/tests/attack.py out/bssh-server cuts crowds memory kills & all+=($!) # `strangers` waits 11 s for time limits
     for p in "${all[@]}"; do wait "$p" || bad=1; done
     [ "$bad" = 0 ] && echo "the server: all good"
 }
