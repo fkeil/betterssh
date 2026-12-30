@@ -190,6 +190,25 @@ pub fn Stream.resumed(mut s: Stream, upto: u64) fails { StateLost } {
     s.pressed = false
 }
 
+/// Another client process gets the session (section 8.8.4): everything begins at 0 again, and what was kept is wiped.
+pub fn Stream.restart(mut s: Stream) needs { crypto.Sys } {
+    crypto.cleanse(mut s.ring)
+    s.scratch.truncate_zeroize(0)
+    s.kept = 0
+    s.kept_at = 0
+    s.sent = 0
+    s.sent_at = 0
+    s.next = 0
+    s.next_at = 0
+    s.high = 0
+    s.recv_next = 0
+    s.got_bytes = 0
+    s.got_frames = 0
+    s.got_since = .None
+    s.ack_now = false
+    s.pressed = false
+}
+
 /// The login that the frames so far were sent behind did not succeed: they were never sent (section 5.2).
 pub fn Stream.unsend(mut s: Stream) {
     s.sent = s.kept
