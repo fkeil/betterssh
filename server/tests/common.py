@@ -2,10 +2,14 @@
 nothing else has, so that its processes can be found afterwards. Without root the account is that of whoever runs the test, so
 the server gets an empty home for it (HomeDirectory), and nothing starts before that has been seen to work. Everything it
 writes is in one directory, which goes at the end, also after a failure and at a SIGTERM; with KEEP=1 it stays."""
-import atexit, concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback
 
 OPTIONS = ["-F", "none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
 ME = pwd.getpwuid(os.getuid()).pw_name
+
+# A thread that computes makes every system call of the others wait this long for its turn, and looking for the processes of a
+# server takes thousands: 2 s with the usual 5 ms, which is too late for what lives for 3 s.
+sys.setswitchinterval(0.0001)
 
 REAL_HOME = os.path.expanduser("~")
 if os.getuid() != 0:
@@ -227,7 +231,8 @@ def all_at_once(functions, workers=8):
                 said.append(r.result())
             except Exception as e:
                 said.append(None)
-                check("%s raised %s: %s" % (getattr(f, "__name__", f), type(e).__name__, e), False)
+                where = [(os.path.basename(x.filename), x.lineno) for x in traceback.extract_tb(e.__traceback__)]
+                check("%s raised %s: %s" % (getattr(f, "__name__", f), type(e).__name__, e), False, where)
     return said
 
 

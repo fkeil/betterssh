@@ -250,6 +250,8 @@ def at_once():
         f.close()
         check("at once: the line is in the new file", d.wait("register .*") == "register 0 " and content(s) == "# edited\n" + line + " bssh-new:x\n", (d.said, content(s)))
 
+        # The process of the one before has answered, but may still be there.
+        idle()
         f, old = hold(), content(s)
         b, _ = new_key(s)
         d.do("register %s/%s x" % (s.dir, b))
