@@ -347,6 +347,42 @@ def guesses():
         s.clear()
 
 
+def tickets():
+    """Where an enrolment code is asked for, nothing else is one: a login that has shown no second factor may only say that it has a
+    ticket, and must not find out there whether it has guessed a code."""
+    s = server("Mfa available\nMfaAfter password\n")
+    try:
+        seed, codes = enrol(login(s), ticket(s))
+        rewind(s.file)
+
+        def start(d, text):
+            return ask(d, "enrol " + text.encode().hex(), "challenge").split()[1]
+
+        def padded(text):
+            return [text, text + " " * (16 - len(text)), "-" * (16 - len(text)) + text, " " * 30 + text]
+
+        d = login(s)
+        check("tickets: a login without a code", is_in(d.last) and ask(d, "mfa", "mfa") == "mfa 1 1 10 0", d.said)
+        before = open(s.file).read()
+        for name, text in (("a wrong code", "000000"), ("the code of the app", totp(seed)), ("a recovery code", codes[0])):
+            # One login may begin five times.
+            x = login(s)
+            said = [start(x, p) for p in padded(text)]
+            check("tickets: %s is none" % name, said == ["2"] * 4, said)
+            check("tickets: nor does %s begin anything" % name, ask(x, "confirm " + totp(seed).encode().hex(), "codes") == "codes 2", x.said)
+            x.quit()
+        # The same while there is one.
+        t = ticket(s)
+        waiting = open(s.file).read()
+        check("tickets: a code is none while one waits either", [start(d, p) for p in (padded(totp(seed))[1], padded(codes[0])[1], "A" * 16)] == ["2"] * 3, d.said)
+        check("tickets: nothing was used up or counted", waiting.startswith(before[:-len("end\n")]) and open(s.file).read() == waiting, (before, waiting, open(s.file).read()))
+        check("tickets: the ticket is one", start(d, t) == "0", d.said)
+        d.quit()
+        check("tickets: and it all still counts at a login", again(s, "Mfa available\n") is None and is_in(ends(s, totp(seed))) and is_in(ends(s, codes[0])))
+    finally:
+        s.clear()
+
+
 def sessions():
     """What goes on without a code, and what does not."""
     s = server("Mfa available\n")
@@ -560,6 +596,6 @@ def fido():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (life, required, policy, guesses, sessions, broken, commands, fido)}
+PARTS = {f.__name__: f for f in (life, required, policy, guesses, tickets, sessions, broken, commands, fido)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 8)
 finish("factor")

@@ -714,7 +714,12 @@ target does not matter for HMAC.
   per lock period, and each lock is logged.
 - Recovery codes and enrolment tickets at the code prompt fall under the same counter. What is sent with the messages of A10 does
   not, because a mistyped first code of a new app must not lock the owner out: there the limits are 5 seeds per login and 5 wrong
-  first codes per seed, and a ticket has 80 bits.
+  first codes per seed.
+- **Only the code prompt of a login takes a code.** `MfaEnrolStart` takes the ticket and nothing else: whatever is in its field is
+  compared with the ticket alone, never with a code of the app or a recovery code, and every other text gets the same answer
+  (status 2 of A10), also when there is no ticket. Otherwise a login that has shown no second factor could try codes there, where
+  nothing is used up or counted. Wrong tickets are not counted: nobody guesses 80 bits, and a count would only be a way to lock the
+  owner out. The first code of a new app is compared with the new seed alone, which its sender knows.
 - A wrong code is on the disk before the answer goes out. An empty answer counts for nothing.
 - **While the second factor is locked,** the dialog looks exactly as it does otherwise: the code
   prompt is shown, and every code counts as wrong. After a **password** the answer is `AuthFailure`

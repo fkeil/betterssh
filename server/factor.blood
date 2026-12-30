@@ -261,7 +261,7 @@ priv fn change_factor(s: Shared, m: server.rules.Msg) -> server.rules.Msg needs 
             // The first one takes a ticket, also after a FIDO key or whatever else there may be: nothing that is in the account's own hands
             // tells its owner from a thief (A7.3).
             if text.len() > 0 {
-                if !x.f.judge("ticket", text, true, now).is_good() || text.len() < server.rules.TICKET_LEN { return factor_answer(BAD_TICKET) }
+                if !x.f.is_ticket(text, now) { return factor_answer(BAD_TICKET) }
                 mark = x.f.ticket_mark(now)
             } else if mark.len() > 0 {
                 if !x.f.has_mark(mark, now) { return factor_answer(BAD_TICKET) }
