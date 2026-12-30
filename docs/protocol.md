@@ -770,8 +770,9 @@ Three rules keep this free of races:
   even CH_CLOSE. It has no window before that (§6.4), and after a CH_OPEN_FAIL the id is unknown to
   the server, so a message sent early would be a protocol error and end the session. A client that
   no longer wants the channel waits for the answer and closes it then.
-- The server answers every CH_OPEN with exactly one CH_OPEN_OK or CH_OPEN_FAIL, in the order the
-  requests arrived.
+- The server answers every CH_OPEN with exactly one CH_OPEN_OK or CH_OPEN_FAIL. The answers may come in
+  another order than the requests, because the id says which one is meant: a forwarded connection to a
+  host that does not answer may take minutes, and must not keep a new terminal waiting.
 
 The server's own messages are covered by the same table: a CH_GAP, CH_EXIT or history data that
 reaches a client which already sent CH_CLOSE is ignored.
