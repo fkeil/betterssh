@@ -190,6 +190,7 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - **In scripts** nothing is shown without `-v`; the command only takes longer.
 - A second connection is tried as soon as the first one looks dead, and the first that works carries on. After suspend, or when
   this computer's address changes, that happens at once. Tries come after 0.5, 1, 2, 4 and up to 30 seconds.
+  In a terminal **a key brings the next try forward**, at most one try every 2 seconds.
 - A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
 - It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
   bssh says that **nobody can tell whether it was started**; look before you repeat it.

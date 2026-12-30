@@ -380,6 +380,32 @@ def a_long_pause():
 
 
 @case
+def a_person_who_waits():
+    """A key brings the next try forward. Keys that are held down do not make a storm of tries."""
+    net = Net(good)
+    t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ")
+    time.sleep(2.1)
+    net.cut(closed=True)
+    ticks = lambda: sum(map(int, pathlib.Path(f"/proc/{t.p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+    tries, begun, before = len(net.count), time.time(), ticks()
+    while time.time() - begun < 9:
+        t.send("x")
+        time.sleep(0.02)
+    equal(4 <= len(net.count) - tries <= 6, True, f"{len(net.count) - tries} tries in 9 s")
+    equal(ticks() - before < 150, True, f"{ticks() - before} ticks of the processor")
+    # By now a wait takes 8 s and more. Nobody types for a while, and then the network is back.
+    time.sleep(2.5)
+    tries = len(net.count)
+    net.open()
+    time.sleep(1)
+    equal(len(net.count), tries, "tries without a key")
+    begun = time.time()
+    t.send("\x15echo ba''ck\r").expect("back\r\n")
+    equal(time.time() - begun < 1.5, True, f"{time.time() - begun:.1f} s after the key")
+    t.send("exit\r").end(0)
+
+
+@case
 def giving_up_and_idle_waiting():
     """Without a server the client waits without work, can be stopped, and ends when the server has given the session up."""
     port = server("resume=4")

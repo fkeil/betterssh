@@ -240,7 +240,7 @@ fn Session.read_in(mut x: Session, mut w: Way) -> bool needs { bssh.os.Os, crypt
     if most == 0 { return true }
     let got = new_queue()
     let .Some(n) = got.read_from(0, most) else { return true }
-    if n <= 0 { x.reading = false; x.ended = true }
+    if n <= 0 { x.reading = false; x.ended = true } else if x.terminal { w.hurry() }
     let at: u64 = 0
     while at < got.len() {
         match x.escapes.read(got.bytes(), mut at, mut x.typed.b) {

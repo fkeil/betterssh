@@ -149,6 +149,8 @@ fn Engine.silent_since(e: Engine) -> Option<u64> needs { bssh.os.Os } { if e.is_
 fn Engine.stalls_at(e: Engine) -> Option<u64> { if e.is_native() { e.native[0].client.stalls_at() } else { .None } }
 /// Whether the session lives on without a connection.
 fn Engine.survives(e: Engine) -> bool { e.is_native() && e.native[0].survives() }
+/// Somebody waits at the keyboard.
+fn Engine.hurry(mut e: Engine) needs { bssh.os.Os } { if e.is_native() { e.native[0].client.hurry(now()) } }
 /// The way to the server does not answer, so that nothing can be said about the server itself.
 fn Engine.pause(mut e: Engine) { if e.is_native() { e.native[0].client.pause() } else { e.ordinary[0].pause(true) } }
 fn Engine.unpause(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.unpause(now()) } else { e.ordinary[0].pause(false) } }

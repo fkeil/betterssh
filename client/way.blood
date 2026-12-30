@@ -117,6 +117,8 @@ fn Way.pause_inner(mut w: Way) needs { bssh.os.Os, crypto.Sys } {
         down = down || w.hops[i].engine.silent_since() is .Some(_)
     }
 }
+/// Somebody waits at the keyboard, so a lost connection is tried again soon.
+fn Way.hurry(mut w: Way) needs { bssh.os.Os } { for i in 0..w.hops.len_linear() { w.hops[i].engine.hurry() } }
 /// Since when the server, or one on the way to it, does not answer although it should.
 fn Way.silent_since(w: Way) -> Option<u64> needs { bssh.os.Os } {
     let since: Option<u64> = .None
