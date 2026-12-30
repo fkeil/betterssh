@@ -100,9 +100,11 @@ fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.pla
     let said = bssh.plan.harmless_line(c.client.last_words(), MAX_LINE)
     let more = if said.len() > 0 { ": $said" } else { "" }
     match why {
+        // The engine means anything that was sent.
+        .Lost { maybe_started: true } | .SessionGone | .Expired if c.asked => fail wrong(nobody_knows(name)),
+        .Lost { maybe_started: true } => fail passing("Connection to $name was lost, and this server does not keep a session without one"),
         .Closed { code } => fail closed(code, name, more),
         .Hint { code } => fail passing("$name refused the connection: ${bssh.plan.reason_of(code)}. This answer could be anybody's, as it came before the connection was secure"),
-        .Lost { maybe_started: true } => fail wrong(nobody_knows(name)),
         .Lost { .. } => fail passing("Connection closed by $name"),
         .NotNative => fail wrong("$name does not speak SSH-2"),
         .HandshakeFailed => {

@@ -452,6 +452,35 @@ def giving_up_and_idle_waiting():
     has(err, "nobody can tell whether the command was started")
 
 
+@case
+def lost_without_resume():
+    """Only a command that the server has not confirmed is one that nobody knows about."""
+    unsure = "nobody can tell whether the command was started"
+
+    def go(which):
+        net = Net(server("resume=0", *(["bad=silent"] if which == "silent" else [])))
+        home = home_for(net.port)
+        own = free_port()
+        more = {"runs": ["echo go; sleep 60"], "silent": ["echo go"], "forward": []}[which]
+        p = begin(home, *(["-N", "-L", f"{own}:127.0.0.1:{good}"] if which == "forward" else []), "-v", "-p", net.port, "127.0.0.1", *more)
+        if which == "runs":
+            equal(p.stdout.readline(), b"go\n")
+        elif which == "silent":
+            time.sleep(1)
+        else:
+            wait_for(lambda: listens(own), "the listener")
+            with socket.create_connection(("127.0.0.1", own)) as s:
+                has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
+                net.cut()
+        net.cut()
+        out, err, code = finish(p)
+        equal((out, code), (b"", 255), err)
+        equal((unsure in err, "this server does not keep a session" in err), (which == "silent", which != "silent"), f"{which}: {err}")
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        list(pool.map(go, ("runs", "silent", "forward")))
+
+
 def lines(n):
     """n numbered lines of 100 bytes, as they are typed."""
     return b"".join(b"%099d\r" % i for i in range(n))
