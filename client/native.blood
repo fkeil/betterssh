@@ -20,6 +20,12 @@ linear struct Native {
     asked: bool
     /// The last message of the login did not go out. If the connection is not over, that is a fault here.
     unsaid: bool
+    /// The server's name for the session.
+    handle: Vec<u8>
+    /// How many lists were asked for and not answered.
+    lists: u32
+    /// The server was asked for a session that is there already, and has not answered yet.
+    attaching: bool
     detaching: bool
     /// The goodbye was ours.
     leaving: bool
@@ -35,7 +41,7 @@ priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
     config.offers = offers
     let c = Native {
         client: native.Client.new(move config, time), channels: bssh.plan.Channels.new(), user: s.user.clone(), events: std.VecDeque.new<Event>(), stirred: true,
-        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, detaching: false, leaving: false, logged_in: false,
+        foreign: .None, lacking: lacking.clone(), asks: false, session: 0, asked: false, unsaid: false, handle: [], lists: 0, attaching: false, detaching: false, leaving: false, logged_in: false,
     }
     // The caller has made the first connection already.
     let _ = c.client.next(time)
@@ -73,10 +79,14 @@ fn Native.next(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, cr
                 let key = keys.PublicKey.from_blob(c.client.host_key()) catch { e => { c.client.host_answer(now(), .Refused); fail wrong("$name has a host key that bssh cannot read ($e)") } }
                 .Some(Event.HostKey(key))
             }
-            .Ready { session_lost } => .Some(if session_lost { Event.SessionLost { maybe_started: c.asked } } else { Event.LoginReady }),
+            .Ready { session_lost } => {
+                let untouched = c.attaching
+                c.lists = 0
+                c.attaching = false
+                .Some(if session_lost { Event.SessionLost { maybe_started: c.asked, untouched } } else { Event.LoginReady })
+            }
             .Auth => c.hears(name)?,
-            // The rest answers what this client does not ask.
-            .Session => .None,
+            .Session => c.hears_of_sessions(name)?,
             .Channel => c.takes(name)?,
             .Reconnecting { stolen } => .Some(Event.Reconnecting { stolen }),
             .OtherHost => .Some(Event.OtherHost),
@@ -95,7 +105,9 @@ fn Native.next(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, cr
 
 /// Why the connection is over, unless that is no fault.
 fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.plan.Wrong } {
-    if c.detaching && why is .Closed { code: .Detached } | .Lost { .. } { return .Detached }
+    if c.detaching {
+        match why { .Closed { code: .Detached } => { return .Left(.Kept) }, .Closed { code: .Normal } => { return .Left(.Ended) }, .Lost { .. } => { return .Left(.Unknown) }, _ => {} }
+    }
     if why == .HostUnknown { return .HostProven }
     let said = bssh.plan.harmless_line(c.client.last_words(), MAX_LINE)
     let more = if said.len() > 0 { ": $said" } else { "" }
@@ -113,7 +125,7 @@ fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.pla
             fail passing("The secure connection to $name could not be made. bssh does not go on with ordinary SSH by itself, because $name offers bssh's own protocol")
         }
         .HostRefused => fail wrong("Host key verification failed."),
-        .SessionGone => fail wrong("Connection to $name was lost, and the server does not let this client back into the session"),
+        .SessionGone => .SessionLost { maybe_started: false, untouched: false },
         .Expired => fail wrong("Connection to $name was lost for so long that the server has ended the session"),
         .HostUnknown => .HostProven,
     }
@@ -122,12 +134,53 @@ fn nobody_knows(name: str) -> str { "Connection to $name was lost, and nobody ca
 priv fn closed(code: native.Code, name: str, more: str) -> bssh.plan.Wrong {
     match code {
         .Normal => passing("Connection closed by $name$more"),
-        .Busy => passing("$name is busy: try again later$more"),
+        // This one comes after the login, and whoever logs in again by themselves only makes it worse (protocol.md 11.3).
+        .Busy => wrong("$name has too many connections of this account that do nothing: try again later$more"),
         .AuthLimit => wrong("Received disconnect from $name: Too many authentication failures"),
         .ServerShutdown => passing("$name was shut down, and the session with it$more"),
         .TakenOver => wrong("The session on $name goes on in another client$more"),
         _ => wrong("Connection to $name ended: ${bssh.plan.reason_of(code)}$more"),
     }
+}
+
+/// A message about sessions that need no client. What this client did not ask for is a repeat that it does not need (protocol.md 8.8.1).
+fn Native.hears_of_sessions(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let .Some(m) = native.SessionMsg.decode(c.client.body()) else { return .None }
+    match m {
+        .Opened { handle } => { c.handle = handle.to_vec(); .None }
+        .ListReply { entries } if c.lists > 0 => {
+            c.lists -= 1
+            let all: Vec<bssh.plan.Visit> = []
+            for i in 0..entries.n {
+                if entries.entry(i) is .Some(e) { all.push(bssh.plan.Visit { handle: e.handle.to_vec(), used: e.state != 0, age: e.age, left: e.detached, terminals: e.ptys, cols: e.cols, rows: e.rows }) }
+            }
+            .Some(Event.Sessions(all))
+        }
+        .AttachOk { next_channel, ptys } if c.attaching => {
+            c.attaching = false
+            let all: Vec<Shared> = []
+            let at: u64 = 0
+            while ptys.pty(mut at) is .Some(p) {
+                if all.any({ x => x.ch == p.channel }) { c.client.leave(now(), .ProtocolError); fail wrong("Connection to $name: the server broke the rules of the protocol") }
+                c.channels.adopt(p.channel, p.window, next_channel)
+                all.push(Shared { ch: p.channel, term: bssh.plan.harmless_line(p.term, 64), history: p.history })
+            }
+            .Some(Event.Attached(all))
+        }
+        .AttachFail { reason } if c.attaching => { c.attaching = false; .Some(Event.AttachRefused(reason)) }
+        _ => .None,
+    }
+}
+fn Native.list_sessions(mut c: Native) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    c.stirred = true
+    if !c.client.send_session(now(), .List) { fail wrong("internal error (list)") }
+    c.lists += 1
+}
+fn Native.attach(mut c: Native, handle: [u8], force: bool, s: ssh2.Size) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    c.stirred = true
+    c.handle = handle.to_vec()
+    c.attaching = c.client.send_session(now(), .Attach { handle, force, window: bssh.plan.WINDOW, cols: small(s.cols), rows: small(s.rows), xpixel: small(s.width), ypixel: small(s.height) })
+    if !c.attaching { fail wrong("internal error (attach)") }
 }
 
 /// Hands the engine what the channels have to say.
@@ -299,5 +352,9 @@ fn Native.detach(mut c: Native) -> bool needs { bssh.os.Os, crypto.Sys } {
     c.detaching = c.client.send_session(now(), .Detach)
     c.detaching
 }
-fn Native.goodbye(mut c: Native) needs { bssh.os.Os, crypto.Sys } { c.leaving = true; c.client.leave(now(), .Normal) }
+fn Native.goodbye(mut c: Native) needs { bssh.os.Os, crypto.Sys } {
+    c.leaving = true
+    // It would end the session if this client has it by now. Without a goodbye the session goes on.
+    if !c.attaching { c.client.leave(now(), .Normal) }
+}
 fn Native.survives(c: Native) -> bool { c.logged_in && !c.detaching && c.channels.len() > 0 && c.client.grant().resume_timeout > 0 }

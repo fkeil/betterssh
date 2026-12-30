@@ -1,12 +1,14 @@
 /// From the first byte to the end of the login, for every server on the way.
 namespace bssh
 
-/// Connects to the servers one after the other, each through the one before.
-priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str)
+/// Connects to the servers one after the other, each through the one before. `native`: only bssh's own protocol has what is wanted there.
+priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str, native: bool)
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say } fails { bssh.plan.Wrong }
 {
-    for s in route {
+    for i in 0..route.len() {
+        let s = route[i].clone()
         meet(mut w, s, home)?
+        if native && i == route.len() - 1 && !w.hops[i].engine.is_native() { fail wrong("${s.host} speaks ordinary SSH only, where a session ends with its connection, so there is none to come back to.") }
         log_in(mut w, s)?
     }
     if w.hops[0].engine.is_native() { w.watch_network() }

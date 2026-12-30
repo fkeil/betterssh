@@ -13,7 +13,7 @@ only = re.compile(sys.argv[1] if len(sys.argv) > 1 else ".")
 blood = {**os.environ, "PATH": f"{os.environ['HOME']}/.blood/bin:{os.environ['PATH']}"}
 me = subprocess.check_output(["id", "-un"], text=True).strip()
 dir = pathlib.Path(tempfile.mkdtemp(prefix="bssh-e2e-"))
-bssh, drive, hostile = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver"))
+bssh, drive, hostile, real, native_drive = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver", "server-for-client", "drive-for-client"))
 # In the Windows VM: see client/windows/run.py.
 bssh = os.environ.get("BSSH_PROGRAM", bssh)
 look, names = str(dir / "look.so"), str(dir / "names.so")
@@ -88,6 +88,12 @@ def wait_for(f, what, seconds=10):
     raise Wrong(f"waited too long for {what}")
 
 
+def connect(port):
+    """None if nobody listens yet."""
+    with contextlib.suppress(ConnectionRefusedError):
+        return socket.create_connection(("127.0.0.1", port))
+
+
 def listens(port):
     with socket.socket() as s:
         return s.connect_ex(("127.0.0.1", port)) == 0
@@ -122,6 +128,24 @@ Subsystem sftp {SFTP}
     start(name, [shutil.which("sshd") or "/usr/sbin/sshd", "-e", "-D", "-f", conf])
     wait_for(lambda: listens(port), f"sshd {name}")
     return port
+
+
+real_servers = itertools.count()
+
+
+def real_server(settings=""):
+    """The bssh-server of this repository, with a home of its own. Returns its port and that home."""
+    there, port, n = new_home(key=None), free_port(), next(real_servers)
+    for name in (".bash_profile", ".bashrc", ".profile", ".zshenv"):
+        (there / name).write_text("unset HISTFILE\nPS1='$ '\n")
+    # Others may write into the directory for everybody that this is in.
+    (there / "authorized").write_bytes((dir / "authorized").read_bytes())
+    (there / "authorized").chmod(0o600)
+    conf = dir / f"real{n}.conf"
+    conf.write_text(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/host-ed25519\nAuthorizedKeysFile {there}/authorized\nHomeDirectory {there}\nPerSourcePenalties no\n{settings}")
+    start(f"real{n}", [real, "-f", conf])
+    wait_for(lambda: listens(port), "bssh-server")
+    return port, there
 
 
 def with_port_file(name, argv):
@@ -428,8 +452,8 @@ def nothing_left():
 def main(setup):
     """Runs all cases at the same time. `setup` starts the servers that they share."""
     try:
-        for target, mode in (("bssh.main", "--dev"), ("ssh2drive.main", "--release"), ("bssh.testserver.main", "--dev")):
-            name = {"bssh.main": bssh, "ssh2drive.main": drive, "bssh.testserver.main": hostile}[target]
+        for target, mode in (("bssh.main", "--dev"), ("ssh2drive.main", "--release"), ("bssh.testserver.main", "--dev"), ("server.main", "--dev"), ("nativedrive.main", "--dev")):
+            name = {"bssh.main": bssh, "ssh2drive.main": drive, "bssh.testserver.main": hostile, "server.main": real, "nativedrive.main": native_drive}[target]
             if os.environ.get("BUILT") != "yes":
                 subprocess.run(["blood", "build", target, mode, "-o", name], check=True, cwd=root, env=blood, stdout=subprocess.DEVNULL)
         for out, source in ((look, "memtest/look.c"), (names, "client/names.c")):

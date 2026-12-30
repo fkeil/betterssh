@@ -1,0 +1,87 @@
+/// The sessions on a server that go on without a client, and which of them somebody means (docs/cli.md section 10).
+namespace bssh.plan
+
+/// What the server says about one of them.
+pub struct Visit {
+    pub handle: Vec<u8>
+    /// A client is in it.
+    pub used: bool
+    /// Seconds since it began, and since the last client left.
+    pub age: u32
+    pub left: u32
+    pub terminals: u8
+    pub cols: u16
+    pub rows: u16
+}
+
+/// How much of a handle people get to see and type.
+priv const SHORT: u64 = 6
+pub fn session_name(handle: [u8]) -> str { std.enc.hex_str(handle)[0..std.num.min(SHORT, 2 * handle.len())].clone() }
+/// A name for each, all of the same length and none twice.
+pub fn session_names(all: Vec<Visit>) -> Vec<str> {
+    let full = [std.enc.hex_str(v.handle) for v in all]
+    for n in SHORT..32 {
+        let names = [f[0..std.num.min(n, f.len())].clone() for f in full]
+        if !has_twins(names) { return names }
+    }
+    full
+}
+priv fn has_twins(names: Vec<str>) -> bool {
+    for i in 0..names.len() { for k in 0..i { if names[i] == names[k] { return true } } }
+    false
+}
+/// Whether this could be the name of a session, or its beginning.
+pub fn is_session_name(s: str) -> bool { s.len() > 0 && s.len() <= 32 && std.bytes.of_str(s).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }) }
+
+@derive(Copy)
+pub enum Choice {
+    One(u64)
+    Missing
+    /// It may be more than one.
+    Unclear
+}
+/// `all` has the newest first. Without a name it is the only one, or the newest that nobody is in, if that is also the one that was left last.
+pub fn choose_session(all: Vec<Visit>, name: str) -> Choice {
+    let fits = if name.len() > 0 { [i for i in 0..all.len() if std.enc.hex_str(all[i].handle).starts_with(name)] } else { [i for i in 0..all.len()] }
+    if fits.len() == 0 { return .Missing }
+    if fits.len() == 1 { return .One(fits[0]) }
+    if name.len() > 0 { return .Unclear }
+    let free = [i for i in fits if !all[i].used]
+    if free.len() == 0 { return .Unclear }
+    let newest = free[0]
+    if free.view_of()[1..].any({ i => all[i].left <= all[newest].left || all[i].age <= all[newest].age }) { .Unclear } else { .One(newest) }
+}
+
+/// The newest first, one in each line.
+pub fn session_table(all: Vec<Visit>) -> str {
+    let names = session_names(all)
+    let rows: Vec<[str; 4]> = [["SESSION", "STARTED", "LAST USED", "TERMINAL"]]
+    for i in 0..all.len() {
+        let more = if all[i].terminals > 1 { " and ${all[i].terminals - 1} more" } else { "" }
+        rows.push([names[i].clone(), "${span(all[i].age)} ago", if all[i].used { "in use now" } else { "${span(all[i].left)} ago" }, "${all[i].cols}x${all[i].rows}$more"])
+    }
+    let out = ""
+    for r in rows {
+        for k in 0..3u64 {
+            let width: u64 = 0
+            for x in rows { width = std.num.max(width, x[k].len()) }
+            out.push("${r[k]}${std.text.repeat(" ", width + 2 - r[k].len())}")
+        }
+        out.push("${r[3]}\n")
+    }
+    out
+}
+priv fn span(seconds: u32) -> str {
+    if seconds < 60 { return "$seconds s" }
+    let m = seconds / 60
+    if m < 60 { return "$m min" }
+    if m < 1440 { "${m / 60} h ${m % 60} min" } else { "${m / 1440} d ${m / 60 % 24} h" }
+}
+
+/// `bssh WHAT` for the same server, with what the user typed to get there. `way`: the words after WHAT.
+pub fn again(what: str, way: Vec<str>) -> str { "bssh $what ${std.text.join([shell_word(w) for w in way], " ")}" }
+/// For a shell of this computer. Most words need nothing. On Windows `""` between quotes is one `"`, for PowerShell and for the program.
+priv fn shell_word(w: str) -> str {
+    let plain = w.len() > 0 && std.bytes.of_str(w).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '-' | '_' | '.' | '/' | ':' | '@' | '=' | ',' | '+' })
+    if plain { w.clone() } else if std.os.windows() { "\"${std.text.replace(w, "\"", "\"\"")}\"" } else { quoted(w) }
+}

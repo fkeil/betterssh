@@ -117,3 +117,14 @@ test "a server that breaks the rules" {
     let late = try c.take(1, .Data { stderr: false, bytes: "x" })
     assert twice is .Err(_) && late is .Err(_)
 }
+
+test "a terminal that was there before this client: it has its room, and new numbers come after it" {
+    let c = Channels.new()
+    c.adopt(4, 0, 9)
+    assert c.len() == 1 && c.room(4) == 0
+    let _ = c.take(4, .Window { add: 50 })?
+    assert c.room(4) == 50 && c.add(false) == 9
+    let .Some(.Gap(7)) = c.take(4, .Gap { lost: 7 })? else { assert false; return }
+    let .Some(.Data { ch: 4, .. }) = c.take(4, .Data { stderr: false, bytes: "x" })? else { assert false; return }
+    let .Some(.Closed(4)) = c.take(4, .Close)? else { assert false; return }
+}

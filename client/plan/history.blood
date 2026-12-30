@@ -1,0 +1,134 @@
+/// What a terminal of a session has shown before this client came, made fit for this one (protocol.md 8.8.6). It is what programs wrote
+/// for a terminal that was there at the time. So whatever is a question to the terminal has had its answer, and another one would land in
+/// the program as if it had been typed.
+namespace bssh.plan
+
+/// The output of the past as the server sends it.
+pub struct Past {
+    /// Nothing was shown yet.
+    pub waits: bool = false
+    /// So many bytes are still to come.
+    pub left: u64 = 0
+    /// So many the server did not have any more.
+    pub lost: u64 = 0
+    priv kept: std.bytes.Bytes
+}
+/// More than any server keeps.
+priv const MOST_PAST: u64 = 8388608
+/// So far the end of the first line is looked for.
+priv const FIRST_LINE: u64 = 4096
+
+pub fn Past.none() -> Past { Past { kept: std.bytes.Bytes.new() } }
+pub fn Past.new(size: u32) -> Past { Past { waits: true, left: std.num.min(size.to_u64(), MOST_PAST), kept: std.bytes.Bytes.new() } }
+/// Takes what belongs to it from the start of `out`, and returns how much that was.
+pub fn Past.take(mut p: Past, out: [u8]) -> u64 {
+    if !p.waits { return 0 }
+    let n = std.num.min(p.left, out.len())
+    p.kept.push_bytes(out[0..n])
+    p.left -= n
+    n
+}
+pub fn Past.is_empty(p: Past) -> bool { p.kept.len() == 0 }
+
+/// Reports of the mouse, the focus, pasting, the size and the colours, and what the keys send. A terminal may answer at once when they are
+/// switched on, so only those that are on at the end are.
+priv fn is_report(n: u64) -> bool { n is 1 | 9 | 1000 | 1002 | 1003 | 1004 | 1005 | 1006 | 1015 | 1016 | 2004 | 2031 | 2048 | 9001 }
+
+/// What to show of it, and how many bytes at its start are not worth it.
+pub fn Past.shown(p: Past) -> (Vec<u8>, u64) {
+    let raw = p.kept.view_range(0, p.kept.len())
+    let out: Vec<u8> = []
+    let on: Vec<u64> = []
+    // The start may be in the middle of anything.
+    let skipped: u64 = 0
+    if p.lost > 0 {
+        let end = std.bytes.find_byte(raw, 0, std.num.min(raw.len(), FIRST_LINE), '\n')
+        if end < std.num.min(raw.len(), FIRST_LINE) { skipped = end + 1 }
+    }
+    let i = skipped
+    // Whether the other screen was seen to begin. If it only ends, all before that was on it, and is gone.
+    let other = p.lost == 0
+    while i < raw.len() {
+        if raw[i] != 0x1b {
+            // A bell has rung, and an enquiry was answered.
+            if !(raw[i] is 0x05 | 0x07) { out.push(raw[i]) }
+            i += 1
+            continue
+        }
+        let end = end_of_sequence(raw, i)
+        // The rest of it is still to come.
+        let .Some(e) = end else { break }
+        let s = raw[i..e]
+        i = e
+        match s[1] {
+            '[' => {
+                let last = s[s.len() - 1]
+                let args = std.text.from_utf8_lossy(s[2..s.len() - 1])
+                if args.starts_with("?") && (last is 'h' | 'l') {
+                    let rest: Vec<str> = []
+                    for w in std.text.split(args[1..args.len()].clone(), ";") {
+                        let n = whole(w, 65535) ?? 0
+                        if is_report(n) { on.retain({ x => x != n }); if last == 'h' { on.push(n) }; continue }
+                        // An update that never ends would leave the screen as it is.
+                        if n == 2026 { continue }
+                        if is_other_screen(n) {
+                            if last == 'l' && !other { out.clear(); skipped = i }
+                            other = true
+                        }
+                        rest.push(w.clone())
+                    }
+                    if rest.len() > 0 { out.push_bytes(std.bytes.of_str("\x1b[?${std.text.join(rest, ";")}")); out.push(last) }
+                } else if !is_question(args, last) { out.push_bytes(s) }
+            }
+            // Links stay. Titles, colours, and what was copied do not.
+            ']' => { if std.bytes.starts_with(s, "\x1b]8;") { out.push_bytes(s) } }
+            'P' | '_' | '^' | 'X' | 'Z' => {}
+            // It would also wipe what can be scrolled back to.
+            'c' => { out.push_bytes(std.bytes.of_str("\x1b[!p\x1b[H\x1b[2J")); on.clear() }
+            _ => out.push_bytes(s),
+        }
+    }
+    for n in on { out.push_bytes(std.bytes.of_str("\x1b[?${n}h")) }
+    out.push_bytes(raw[i..])
+    (out, skipped)
+}
+/// Whether the terminal answers to `CSI args last`, prints it on paper, or loses the lines that can be scrolled back to.
+priv fn is_question(args: str, last: u8) -> bool {
+    match last {
+        'n' | 'c' | 'x' | 't' | 'i' => true,
+        'J' => args.contains("3"),
+        'p' => args.ends_with("$"),
+        'q' => args.starts_with(">"),
+        'u' | 'm' => args.starts_with("?"),
+        'y' => args.ends_with("*"),
+        _ => false,
+    }
+}
+/// Where the control sequence at `from` is over. `.None`: not within `b`.
+priv fn end_of_sequence(b: [u8], from: u64) -> Option<u64> {
+    let i = from + 1
+    if i >= b.len() { return .None }
+    match b[i] {
+        '[' => {
+            i += 1
+            while i < b.len() && b[i] >= ' ' && b[i] < '@' { i += 1 }
+        }
+        ']' | 'P' | '_' | '^' | 'X' => {
+            while i < b.len() {
+                if b[i] is 0x07 | 0x18 | 0x1a { return .Some(i + 1) }
+                if b[i] == 0x1b && i > from + 1 { return if i + 1 < b.len() { .Some(if b[i + 1] == '\\' { i + 2 } else { i }) } else { .None } }
+                i += 1
+            }
+            return .None
+        }
+        _ => while i < b.len() && b[i] >= ' ' && b[i] < '0' { i += 1 },
+    }
+    if i < b.len() { .Some(i + 1) } else { .None }
+}
+
+/// Goes before it: the lines on the screen move up to where they can be scrolled back to, and the past begins on a clean page.
+pub fn clean_page(rows: u64) -> str { "\x1b[!p${std.text.repeat("\n", rows)}\x1b[H" }
+pub fn missing_line(bytes: u64) -> str { "[bssh: ${amount(bytes)} of earlier output are missing: the server keeps only the newest]" }
+priv fn amount(bytes: u64) -> str {
+    if bytes < 10000 { "$bytes bytes" } else if bytes < 10000000 { "${bytes / 1000} kB" } else { "${bytes / 1000000} MB" }
+}

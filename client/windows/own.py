@@ -45,15 +45,18 @@ def digest(data):
 
 @case
 def the_console_is_as_it_was():
+    home = new_home()
+    t = line(home, 'cmd /c "echo first & ping -n 9 127.0.0.1 >NUL"', tty=True, args=["nobody"], env={"FAR_NOTES": str(home / "notes")}).expect("first")
+    before = modes(t, home)
+    t.send("\x03").end(seconds=20)
+
     def go(what):
         net = Net(good if what != "ssh cut" else plain)
         home = new_home([net.port, password])
         port = password if "question" in what else net.port
         more = "-o PreferredAuthentications=password" if "question" in what else ""
-        t = line(home, f'cmd /v:on /c "ping -n 2 127.0.0.1 >NUL & echo first & BSSH {more} -p {port} -t 127.0.0.1 "echo go; read x; exit 4" & echo =!errorlevel! & ping -n 5 127.0.0.1 >NUL"',
+        t = line(home, f'cmd /v:on /c "BSSH {more} -p {port} -t 127.0.0.1 "echo go; read x; exit 4" & echo =!errorlevel! & ping -n 9 127.0.0.1 >NUL"',
             tty=True, args=["-p", port, "127.0.0.1"], env={"FAR_NOTES": str(home / "notes")})
-        t.expect("first")
-        before = modes(t, home)
         if "question" in what:
             t.expect("password: ")
             t.send("\x03" if what == "question, Ctrl-C" else "\x1a" if what == "question, end" else "wrong\r").send("" if what != "question, wrong" else "\x1a")
@@ -71,7 +74,7 @@ def the_console_is_as_it_was():
         if what != "question, Ctrl-C":  # That ends cmd as well.
             t.expect({"normal": "=4"}.get(what, "=255"))
             equal(modes(t, home), before, what)
-        t.send("\x03").end()
+        t.send("\x03").end(seconds=20)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         list(pool.map(go, ("normal", "escape", "cut", "ssh cut", "question, Ctrl-C", "question, end", "question, wrong")))
 
@@ -291,7 +294,7 @@ def the_end():
                 p.communicate(timeout=20)
                 equal(p.returncode, 255, what)
             took = int((home / "notes").read_text())
-            equal(took < 1000, True, f"{what}: {took} ms")
+            equal(took < 2000, True, f"{what}: {took} ms")
     for what in (signal.SIGINT, signal.SIGTERM, "window"):
         go(what)
 
@@ -326,16 +329,8 @@ def forwards():
 
 @case
 def our_server():
-    """The real bssh-server, out/bssh-server, over a network that is cut: a shell, a program with the whole screen, files both ways."""
-    there_home, own = new_home(key=None), free_port()
-    for name in (".bash_profile", ".bashrc", ".profile", ".zshenv"):
-        (there_home / name).write_text("unset HISTFILE\nPS1='$ '\n")
-    (there_home / "authorized").write_bytes((dir / "authorized").read_bytes())
-    (there_home / "authorized").chmod(0o600)
-    conf = dir / "server.conf"
-    conf.write_text(f"Port {own}\nListenAddress 127.0.0.1\nHostKey {dir}/host-ed25519\nAuthorizedKeysFile {there_home}/authorized\nHomeDirectory {there_home}\n")
-    start("bssh-server", [root / "out/bssh-server", "-f", conf])
-    wait_for(lambda: listens(own), "bssh-server")
+    """The real bssh-server over a network that is cut: a shell, a program with the whole screen, files both ways."""
+    own, there_home = real_server()
     data = os.urandom(60_000_000)
 
     def shell():

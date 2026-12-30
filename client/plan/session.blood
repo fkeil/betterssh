@@ -7,6 +7,8 @@ pub enum Program {
     Subsystem(str),
     /// No program, but a connection from there to this place (`-W`).
     Through { host: str, port: u16 },
+    /// A program that runs there already, on this channel. `history`: so much of its output comes again.
+    Attached { ch: u32, history: u32 },
 }
 
 /// `command` is the one of the command line. `.None`: no session at all (`-N`).

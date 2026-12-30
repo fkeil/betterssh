@@ -65,6 +65,11 @@ pub fn Channels.add(mut c: Channels, session: bool) -> u32 {
     c.all.push(Channel { id: c.last, session, grant: WINDOW })
     c.last
 }
+/// A terminal of the session that this client got in the middle: the server takes `credit` bytes, and new channels have numbers from `next` on.
+pub fn Channels.adopt(mut c: Channels, id: u32, credit: u32, next: u32) {
+    c.all.push(Channel { id, session: true, open: true, grant: WINDOW, credit })
+    c.last = next - 1
+}
 /// Asks the server to connect to a place.
 pub fn Channels.add_tcp(mut c: Channels, host: str, port: u16, from: str, from_port: u16) -> u32 {
     let id = c.add(false)

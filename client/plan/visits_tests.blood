@@ -1,0 +1,121 @@
+/// Lists of sessions, which of them is meant, the command line for them, and what of a session's past is shown.
+namespace bssh.plan
+
+/// Sessions as `first two digits of the handle`, `u`sed or seconds since it was left, age.
+priv fn visits(all: Vec<(u8, i64, u32)>) -> Vec<Visit> {
+    [Visit { handle: [v.0, 0x11, 0x22, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v.0], used: v.1 < 0, left: std.num.max(v.1, 0).to_u32(), age: v.2, terminals: 1, cols: 80, rows: 24 } for v in all]
+}
+priv fn chosen(all: Vec<(u8, i64, u32)>, name: str) -> str { match choose_session(visits(all), name) { .One(i) => "$i", .Missing => "missing", .Unclear => "unclear" } }
+
+test "without a name it is the only session, or the newest one that nobody is in if that was left last" {
+    assert chosen([], "") == "missing"
+    assert chosen([(1, -1, 5)], "") == "0"
+    assert chosen([(1, 9, 50)], "") == "0"
+    assert chosen([(1, -1, 5), (2, 9, 50)], "") == "1"
+    assert chosen([(1, -1, 5), (2, -1, 50)], "") == "unclear"
+    assert chosen([(1, 3, 5), (2, 9, 50)], "") == "0"
+    // The older one was used later, or it cannot be told.
+    assert chosen([(1, 9, 50), (2, 3, 60)], "") == "unclear"
+    assert chosen([(1, 9, 50), (2, 9, 60)], "") == "unclear"
+    assert chosen([(1, 3, 50), (2, 9, 50)], "") == "unclear"
+}
+test "a name is the beginning of a handle" {
+    assert chosen([(1, 0, 5), (2, 0, 6)], "0211") == "1"
+    assert chosen([(1, 0, 5), (2, 0, 6)], "0") == "unclear"
+    assert chosen([(1, 0, 5), (2, 0, 6)], "03") == "missing"
+    assert chosen([(1, 0, 5)], "02") == "missing"
+    for s in ["a", "0f3", "0123456789abcdef0123456789abcdef"] { assert is_session_name(s) }
+    for s in ["", "A", "g", "0x1", " 1", "0123456789abcdef0123456789abcdef0"] { assert !is_session_name(s) }
+}
+test "names are short, and long enough to be told apart" {
+    let all = visits([(1, 0, 5), (2, 0, 6)])
+    assert session_names(all) == ["011122", "021122"] && session_name(all[0].handle) == "011122"
+    all[1].handle = all[0].handle.clone()
+    all[1].handle[4] = 0x70
+    assert session_names(all) == ["011122330", "011122337"]
+    all[1].handle = all[0].handle.clone()
+    assert session_names(all)[1].len() == 32
+}
+test "the table" {
+    let all = visits([(1, -1, 5), (2, 100, 8000), (3, 90000, 200000)])
+    all[2].terminals = 3
+    let rows = [
+        "SESSION  STARTED         LAST USED    TERMINAL",
+        "011122   5 s ago         in use now   80x24",
+        "021122   2 h 13 min ago  1 min ago    80x24",
+        "031122   2 d 7 h ago     1 d 1 h ago  80x24 and 2 more",
+        "",
+    ]
+    assert std.text.split(session_table(all), "\n") == [r.clone() for r in rows]
+}
+
+priv fn asked_for(words: str) -> str {
+    match move (try { provide { Files(Map.new<str, str>()) } { call("bssh", words)? } }) {
+        .Ok(.Connect(c)) => "${match c.task { .Run => "run", .Sessions => "sessions", .Attach(n) => "attach $n" }}: ${again("attach", c.way)}",
+        .Ok(.Usage(_)) => "usage",
+        .Ok(_) => "other",
+        .Err(e) => e.text,
+    }
+}
+test "the command line of sessions and attach, and the way back to a server" {
+    let table = [
+        ("sessions h", "sessions: bssh attach h"),
+        ("attach h", "attach : bssh attach h"),
+        ("attach -p 22 me@h 0a1b", "attach 0a1b: bssh attach -p 22 me@h"),
+        ("attach h -v -p22 0a", "attach 0a: bssh attach h -p 22"),
+        ("attach -L 1:a:2 h", "attach : bssh attach h"),
+        ("-tt -v -p 22 -l me -J a,b -4 -L 1:a:2 -o SetEnv=A=1 h ls -l", "run: bssh attach -p 22 -l me -J a,b -4 -o SetEnv=A=1 h"),
+        ("-- sessions", "run: bssh attach sessions"),
+        ("sessions", "usage"),
+        ("attach", "usage"),
+        ("sessions h 0a", "usage"),
+        ("attach h 0a 0b", "usage"),
+    ]
+    for (words, want) in table { let got = asked_for(words); if got != want { fail wrong("$words: $got") } }
+    assert asked_for("attach -p 22 h ls").contains("\"ls\" is not the name of a session. To see them: bssh sessions -p 22 h")
+    for bad in ["attach -N h", "attach -t h", "sessions -L 1:a:2 h", "sessions -T h", "attach -W a:1 h"] { assert asked_for(bad).contains("means nothing here") }
+    if !std.os.windows() { assert again("attach", ["-o", "A=b c", "it's"]) == "bssh attach -o 'A=b c' 'it'\\''s'" }
+}
+
+priv fn seen(raw: str, lost: u64) -> str { seen_from(raw, lost).0 }
+priv fn seen_from(raw: str, lost: u64) -> (str, u64) {
+    let p = Past.new(raw.len().to_u32())
+    p.lost = lost
+    let more = "$raw+later"
+    let n = p.take(more)
+    if n != raw.len() || p.left != 0 { return ("take: $n", 0) }
+    let (out, skipped) = p.shown()
+    (std.text.from_utf8_lossy(out), skipped)
+}
+test "the past asks the terminal nothing, takes nothing from it, and rings no bell" {
+    for keep in ["a\r\nb", "\x1b[1;31mred\x1b[0m", "\x1b[2J\x1b[H", "\x1b[J\x1b[2K", "\x1b(B", "\x1b[?25l", "\x1b[?7l", "\x1b]8;;http://a\x1b\\a\x1b]8;;\x07", "\x1b7\x1b8", "é😀", "\x1b[?1049hx\x1b[?1049l", "\x1b[ q", "\x1b[!p", "\x1b[s\x1b[u", "\x1b[>1u"] {
+        if seen(keep, 0) != keep { assert keep == seen(keep, 0) }
+    }
+    for drop in ["\x07", "\x05", "\x1b[6n", "\x1b[?6n", "\x1b[c", "\x1b[>c", "\x1b[0c", "\x1bZ", "\x1b[18t", "\x1b[?2004$$p", "\x1b[>q", "\x1b[?u", "\x1b[?4m", "\x1b[3J", "\x1b[?2026h", "\x1b]0;title\x07", "\x1b]52;c;YQ==\x1b\\",
+        "\x1b]11;?\x1b\\", "\x1bP$$qm\x1b\\", "\x1b_Gi=1\x1b\\", "\x1b[5i", "\x1b[1;1;1;1;1;1*y", "\x1b[x"] {
+        if seen("a${drop}b", 0) != "ab" { assert drop == seen("a${drop}b", 0) }
+    }
+    assert seen("a\x1bcb", 0) == "a\x1b[!p\x1b[H\x1b[2Jb"
+}
+test "reports are on afterwards only if nobody switched them off" {
+    assert seen("\x1b[?2004ha\x1b[?2004l\x1b[?1000;25h\x1b[?1006hb", 0) == "a\x1b[?25hb\x1b[?1000h\x1b[?1006h"
+    assert seen("\x1b[?1000h\x1bcx", 0).ends_with("x")
+    // What was cut in two goes on with the live output, behind everything else.
+    assert seen("\x1b[?2004ha\x1b[3", 0) == "a\x1b[?2004h\x1b[3"
+    assert seen("a\x1b]0;ti", 0) == "a\x1b]0;ti" && seen("a\x1b", 0) == "a\x1b"
+}
+test "a past without its beginning starts at a line, and not on a screen that is gone" {
+    let (a, n) = seen_from("31mrest\nline\n", 5)
+    assert a == "line\n" && n == 8
+    assert seen("31mrest\nline\n", 0) == "31mrest\nline\n" && seen("no line end", 5) == "no line end"
+    let (b, m) = seen_from("x\n\x1b[5;1Hdrawn\x1b[?1049l$$ ls\r\n", 5)
+    assert b == "\x1b[?1049l$$ ls\r\n" && m == 21
+    assert seen("x\n$$ vi\x1b[?1049hdrawn\x1b[?1049l$$ ", 5) == "$$ vi\x1b[?1049hdrawn\x1b[?1049l$$ "
+}
+test "numbers for people" {
+    assert missing_line(300).contains("300 bytes of") && missing_line(1900000).contains("1900 kB") && missing_line(25000000).contains("25 MB")
+    assert clean_page(2) == "\x1b[!p\n\n\x1b[H"
+    let (p, none) = (Past.new(10), Past.none())
+    assert none.take("abc") == 0
+    assert p.take("abc") == 3 && p.left == 7
+}

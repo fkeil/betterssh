@@ -1,0 +1,98 @@
+/// Sessions that are on the server already: the list of them, and the way back into one (protocol.md 8.8, docs/cli.md section 10).
+namespace bssh
+
+/// The server may need 10 s for an attach, and gives one list per second.
+priv const ANSWER: u64 = 30000
+priv const NOT_FOUND: u8 = 1
+priv const IN_USE: u8 = 2
+
+/// The sessions of this account that this login may have, the newest first.
+fn Way.list_sessions(mut w: Way) -> Vec<bssh.plan.Visit> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    w.hops[w.last()].engine.list_sessions()?
+    let end = now() + ANSWER
+    while true { if w.event(.Some(end))? is .Sessions(all) { return move all } }
+    fail wrong("unreachable")
+}
+priv fn show_sessions(mut w: Way, host: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let all = w.list_sessions()?
+    if all.len() == 0 { info(none_there(w, host)) } else { put(1, bssh.plan.session_table(all)) }
+}
+priv fn none_there(w: Way, host: str) -> str {
+    "There is no session on $host to come back to.${if w.hops[w.last()].engine.keeps() == 0 { " This server keeps none that nobody is in." } else { "" }}"
+}
+
+/// Goes into the session with this name, or without one into the one that is meant. Returns what runs in it.
+priv fn attach(mut w: Way, s: bssh.plan.Settings, name: str, target: str) -> bssh.plan.Program
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let all = w.list_sessions()?
+    let i = match bssh.plan.choose_session(all, name) {
+        .One(i) => i,
+        .Missing => fail wrong(if name.len() == 0 || all.len() == 0 { none_there(w, s.host) } else { "There is no session \"$name\" on ${s.host}, or this login may not have it. These are there:\n${bssh.plan.session_table(all)}" }),
+        .Unclear => fail wrong("${bssh.plan.session_table(all)}Which one? $target SESSION"),
+    }
+    let me = bssh.plan.session_names(all)[i].clone()
+    if all[i].terminals != 1 { fail wrong(several(me)) }
+    if all.len() > 1 && name.len() == 0 { info("Session $me, the one that was used last. There are others: ${std.text.replace(target, "bssh attach", "bssh sessions")}") }
+    let force = false
+    while true {
+        match w.ask_for(all[i].handle, force)? {
+            .Attached(terminals) => {
+                let t = terminals[0].clone()
+                if terminals.len() != 1 {
+                    // Somebody has opened more of them just now.
+                    let _ = w.hops[w.last()].engine.detach()
+                    while !(w.event(.Some(now() + ANSWER))? is .Left(_)) {}
+                    fail wrong(several(me))
+                }
+                let here = bssh.plan.terminal_name(s, terminal_here())
+                if t.term != here { info("The programs in session $me write for a terminal of the type \"${t.term}\", and this one is \"$here\".") }
+                return .Attached { ch: t.ch, history: t.history }
+            }
+            .AttachRefused(NOT_FOUND) => fail wrong("Session $me on ${s.host} is not there any more, or it does not answer."),
+            .AttachRefused(why) => {
+                // Two who both insist get their turn once a second.
+                if why != IN_USE { info("Session $me has gone to another client a moment ago."); w.pass_time(1000)? }
+                if !may_take(mut w, s, me)? { fail wrong("Session $me on ${s.host} is in use by another client. bssh leaves it there.") }
+                force = true
+            }
+            // The server says that it had not come to it (protocol.md 8.8.1).
+            _ => {
+                info("The connection to ${s.host} was lost before it answered. Session $me was not touched. Logging in again.")
+                log_in(mut w, s)?
+                force = false
+            }
+        }
+    }
+    fail wrong("unreachable")
+}
+priv fn several(name: str) -> str { "Session $name has more than one terminal, and this version of bssh can show only one." }
+/// Sends the wish, and waits until it is clear what became of it.
+fn Way.ask_for(mut w: Way, handle: [u8], force: bool) -> Event needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    w.hops[w.last()].engine.attach(handle, force, window() ?? ssh2.Size { cols: 80, rows: 24, width: 0, height: 0 })?
+    let end = now() + ANSWER
+    while true {
+        let e = w.event(.Some(end))?
+        if e is .Attached(_) | .AttachRefused(_) | .SessionLost { .. } { return move e }
+    }
+    fail wrong("unreachable")
+}
+fn Way.pass_time(mut w: Way, ms: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let none: Vec<i32> = []
+    let end = now() + ms
+    while now() < end { w.idle()?; w.wait([], mut none, .Some(end.saturating_sub(now())))? }
+}
+/// Whether the user wants a session that somebody is in.
+priv fn may_take(mut w: Way, s: bssh.plan.Settings, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    if !can_ask(s) { return false }
+    let prompt = "Another client is in session $name on ${s.host}. Take it over? It goes on here, and ends there (yes/no): "
+    while true {
+        let .Some(typed) = ask(mut w, prompt, false)? else { return false }
+        let answer = std.text.ascii_lower_str(std.text.trim(typed.text()))
+        typed.close()
+        if answer is "yes" | "y" { return true }
+        if answer is "no" | "n" | "" { return false }
+        prompt = "Please type yes or no: "
+    }
+    false
+}
