@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""From a password to a key with real accounts, their passwords, and the real servers: bssh-server and sshd, both as root, in a small virtual
+"""From a password to a key, and a second factor after a password, with real accounts, their passwords, and the real servers: bssh-server and sshd, both as root, in a small virtual
 machine of server/tests/machine.py. client/passwords.py [PATTERN ...]. It takes the programs that
 test.sh leaves in out/, needs what machine.py needs, and runs for a minute."""
-import concurrent.futures, os, pty, re, select, shutil, subprocess, sys, tempfile, time
+import base64, concurrent.futures, glob, hashlib, hmac, os, pty, re, select, shutil, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SSHD = "/usr/sbin/sshd"
@@ -42,7 +42,7 @@ def outside():
             subprocess.run(["cpio", "-o", "-0", "-H", "newc", "-R", "0:0", "--quiet"], input=names, stdout=out, cwd=root, check=True)
         # A machine for each at the same time, because they are slow without /dev/kvm.
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            good = list(pool.map(lambda part: machine.boot(kernel, t + "/image", part), sys.argv[1:] or ["our_server", "sshd_and_bash", "sshd_and_other", "others_may", "disk"]))
+            good = list(pool.map(lambda part: machine.boot(kernel, t + "/image", part), sys.argv[1:] or ["our_server", "sshd_and_bash", "sshd_and_other", "others_may", "disk", "only_after", "after_both", "for_a_change"]))
         sys.exit(0 if all(good) else 1)
 
 
@@ -81,13 +81,17 @@ def servers():
     os.makedirs("/etc/ssh", exist_ok=True)
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/etc/ssh/host"], check=True)
     write("/etc/ssh/ours", "Port 2201\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nPerSourcePenalties no\n")
+    # One server where a key alone is enough, and one that lets nobody in without a second factor.
+    for port, mfa in ((2203, "Mfa available\nMfaAfter password"), (2204, "Mfa required"), (2205, "Mfa available\nMfaAfter password\nPasswordLogin always")):
+        os.makedirs(f"/var/mfa{port}", mode=0o700)
+        write(f"/etc/ssh/ours{port}", f"Port {port}\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nPerSourcePenalties no\n{mfa}\nMfaStore /var/mfa{port}\n")
     write("/etc/ssh/theirs", "Port 2202\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nUsePAM yes\nPasswordAuthentication yes\nStrictModes yes\nPerSourcePenalties no\nPidFile none\n")
     env = {"PATH": os.environ["PATH"]}
-    for argv in (["/usr/sbin/bssh-server", "-f", "/etc/ssh/ours"], [SSHD, "-D", "-e", "-f", "/etc/ssh/theirs"]):
+    for argv in (*(["/usr/sbin/bssh-server", "-f", f] for f in ("/etc/ssh/ours", "/etc/ssh/ours2203", "/etc/ssh/ours2204", "/etc/ssh/ours2205")), [SSHD, "-D", "-e", "-f", "/etc/ssh/theirs"]):
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=open(f"/var/log/{os.path.basename(argv[0])}", "ab"), stderr=subprocess.STDOUT, env=env)
     os.makedirs("/home/me/.ssh", mode=0o700)
     public = open("/etc/ssh/host.pub").read()
-    write("/home/me/.ssh/known_hosts", "".join(f"[{h}]:{p} {public}" for h in ("web1", "web2") for p in (2201, 2202)))
+    write("/home/me/.ssh/known_hosts", "".join(f"[{h}]:{p} {public}" for h in ("web1", "web2") for p in (2201, 2202, 2203, 2204, 2205)))
     write("/home/me/.ssh/config", "Host web1\n    Port 2201\nHost web2\n    Port 2202\n")
     subprocess.run(["chown", "-R", "me:me", "/home/me"], check=True)
     time.sleep(1)
@@ -228,11 +232,89 @@ def a_full_disk():
         equal(os.listdir("/home/hugo/.ssh"), ["authorized_keys"], host)
 
 
+CODE, APP, KEPT = "erification code: ", "The first code that the app shows: ", "type the name of a new file for them: "
+
+
+class Factor:
+    """What the app knows, and the administrator."""
+
+    def __init__(self, name, port):
+        self.name, self.port, self.seed = name, port, None
+
+    def ticket(self):
+        out = subprocess.run(["/usr/sbin/bssh-server", "-f", f"/etc/ssh/ours{self.port}", "mfa", "ticket", self.name], capture_output=True, text=True, check=True).stdout
+        return re.search(r"\n    ([A-Z2-7-]{19})\n", out)[1]
+
+    def shown(self, t):
+        """On the page with the new app. Goes on to the recovery codes."""
+        groups = re.search(r"\r\n    ((?:[A-Z2-7]{4} ){7}[A-Z2-7]{4})\r\n", t.expect(APP).out.decode())[1]
+        self.seed = base64.b32decode(groups.replace(" ", ""))
+        return t.send(self.code() + "\r").expect(KEPT)
+
+    def code(self):
+        b = hmac.new(self.seed, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
+        at = b[19] & 15
+        return "%06d" % ((struct.unpack(">I", b[at:at + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+    def fresh_code(self):
+        """The server takes no code twice, so it has to forget the last one."""
+        for f in glob.glob(f"/var/mfa{self.port}/[0-9]*"):
+            text = open(f).read()
+            with open(f, "w") as out:
+                out.write(re.sub(r"(?m)^used .*$", "used 0", text))
+        return self.code()
+
+    def client(self, *args):
+        return Terminal(*args[:2] if args[:1] == ("mfa",) else (), "-p", str(self.port), *args[2 if args[:1] == ("mfa",) else 0:], f"{self.name}@web1")
+
+
+def a_code_only_after_a_password():
+    f = Factor("anna", 2203)
+    ticket = f.ticket()
+    t = f.shown(f.client("mfa", "setup").expect("assword: ").send(PASSWORD + "\r").expect("Enrolment code").expect("): ").send(ticket + "\r"))
+    equal(t.send("\r").expect("The second factor is set up").end()[0], 0)
+    # Nobody hears which of the two was wrong.
+    t = f.client()
+    for password, code in (("wrong", f.fresh_code()), (PASSWORD, "000000")):
+        t.expect("assword: ").send(password + "\r").expect(CODE).send(code + "\r").expect("The password is wrong, or the code is, or the code was used before.")
+    t.expect("assword: ").send(PASSWORD + "\r").expect(CODE).send(f.fresh_code() + "\r")
+    # The login was a good one, so there is no need for another code, and with the key there is none either.
+    t.expect(ASKS).send("yes\r").expect("for none: ").send("\r").expect("The key works").send("exit 5\r").end()
+    equal(f.client("mfa", "status").end(), (0, "anna@[web1]:2203: set up, 10 recovery codes left\r\n"))
+    # The password is closed now, and with it the way to a code. Then only an enrolment code helps.
+    t = f.client("mfa", "codes").expect("asks for one only after a password").expect("assword: ").send("\x04").expect("wants to see a code first").expect("bssh mfa setup, with an enrolment code")
+    equal(t.end()[0], 1)
+    ticket, before = f.ticket(), f.seed
+    f.shown(f.client("mfa", "setup").expect("assword: ").send("\x04").expect("): ").send(ticket + "\r")).send("\r").expect("The second factor is set up").end()
+    equal(f.seed != before, True)
+
+
+def a_code_for_a_change():
+    """With a key that needs none, where the password is good for something still."""
+    f = Factor("gina", 2205)
+    f.shown(f.client("mfa", "setup").expect("assword: ").send(PASSWORD + "\r").expect("): ").send(f.ticket() + "\r")).send("\r").end()
+    t = Terminal("key", "add", "-p", "2205", "gina@web1").expect("assword: ").send(PASSWORD + "\r").expect(CODE).send(f.fresh_code() + "\r").expect("for none: ").send("\r")
+    equal(t.expect("The key works").end()[0], 0)
+    t = f.client("mfa", "codes").expect("asks for one only after a password").expect("assword: ").send(PASSWORD + "\r").expect(CODE).send(f.fresh_code() + "\r").expect(KEPT)
+    equal(t.send("\r").expect("good from now on").end()[0], 0)
+
+
+def a_code_after_both():
+    f = Factor("ben", 2204)
+    ticket = f.ticket()
+    # The server says nothing about it to somebody with a wrong password.
+    t = f.client().expect("assword: ").send("wrong\r").expect(CODE).send(ticket + "\r").expect("does not take that").expect("assword: ").send(PASSWORD + "\r").expect(CODE).send(ticket + "\r")
+    f.shown(t).send("\r").expect("The second factor is set up").expect(ASKS).send("yes\r").expect("for none: ").send("\r")
+    out = t.expect("takes the key, and asks for something else after it").send("exit 5\r").end()[1]
+    t = f.client("-oPasswordAuthentication=no").expect(CODE).send(f.fresh_code() + "\r").expect("$ ").send("exit 6\r")
+    equal(t.end()[0], 6, out)
+
+
 def inside():
     accounts()
     servers()
     failed = 0
-    for f in (our_server_closes_the_password, sshd_and_bash, sshd_and_other_shells, others_may_write, a_full_disk):
+    for f in (our_server_closes_the_password, sshd_and_bash, sshd_and_other_shells, others_may_write, a_full_disk, a_code_only_after_a_password, a_code_after_both, a_code_for_a_change):
         if not re.search(sys.argv[1], f.__name__):
             continue
         try:

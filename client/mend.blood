@@ -16,6 +16,8 @@ struct Mending {
     wiped: bool = false
     /// Goes before the first question.
     why: str = ""
+    /// What was typed from then on is lost, if `why` says something.
+    unheard: u64 = 0
     /// Since when there is no connection.
     since: u64 = 0
     /// Somebody typed: see [[Way.hurry]].
@@ -84,8 +86,9 @@ fn Way.end_mending(mut w: Way, mut me: Person) needs { bssh.os.Os } {
     w.mending.on = false
     me = std.mem.replace(mut w.mending.person, nobody())
 }
-/// The last server has a session that it does not let this client back into without a new login. Logs in and goes into it. `.None`: the user gave up.
-fn Way.return_to(mut w: Way, mut me: Person, trip: Trip) -> Option<bssh.plan.Program>
+/// The last server has a session that it does not let this client back into without a new login. Logs in and goes into it. `silent`: when it stopped
+/// hearing what is typed. `.None`: the user gave up.
+fn Way.return_to(mut w: Way, mut me: Person, silent: u64, trip: Trip) -> Option<bssh.plan.Program>
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
@@ -93,6 +96,7 @@ fn Way.return_to(mut w: Way, mut me: Person, trip: Trip) -> Option<bssh.plan.Pro
     let name = std.enc.hex_str(w.hops[i].engine.handle())
     let until = now() + w.hops[i].engine.keeps().to_u64() * 1000
     w.begin_mending(mut me, now(), "After a while $host wants another login with a second factor before it goes on with a session. This one is still there.")
+    w.mending.unheard = silent
     w.hops[i].over = .Some(wrong("the session needs another login"))
     let got = try w.log_in_and_attach(i, until, name, trip)
     w.end_mending(mut me)

@@ -338,12 +338,14 @@ class Old:
         t.expect(CODE).send(totp(self.seed) + "\r").expect("$ ").send("x=4\"\"2; " + program + "\r").expect(waits)
         self.cut()
 
-    def cut(self):
+    def cut(self, typed=""):
         time.sleep(2.1)
         self.s.rewind()
         self.net.cut(closed=True)
-        time.sleep(1)
         self.at = len(self.t.out)
+        time.sleep(0.3)
+        self.t.send(typed)
+        time.sleep(0.7)
         self.net.open()
 
     def asked(self):
@@ -369,11 +371,15 @@ def a_code_in_the_middle_of_a_session():
     t = o.asked().send(wrong(o.seed) + "\r").expect("does not take that code").expect(CODE).send(totp(o.seed) + "\r").expect("\x1b[?1049l").expect("between")
     t.send("echo $x\r").expect("42").expect("$ ")
     text = o.after()
+    equal("What you typed" in t.out.decode(), False)
     equal((text.count("|"), text.count("between"), "begin" in text, "\x1b[2J" in text), (1, 1, False, False), text)
     equal(forwarded(), True)
     # And once more, a while after that.
-    o.cut()
-    o.asked().send(totp(o.seed) + "\r").expect("\x1b[?1049l").send("echo $((x + 1))\r").expect("43").expect("$ ").send("exit 6\r").end(6)
+    o.cut("echo la''te\r")
+    o.t.expect("What you typed after the connection was lost did not get there")
+    o.t.expect(CODE).send(totp(o.seed) + "\r").expect("\x1b[?1049l").send("echo $((x + 1))\r").expect("43").expect("$ ")
+    equal("late" in t.out.decode(), False)
+    t.send("exit 6\r").end(6)
 
 
 @case

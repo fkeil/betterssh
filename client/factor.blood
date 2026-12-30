@@ -88,7 +88,7 @@ priv fn become_fresh(mut w: Way, s: bssh.plan.Settings, home: str, coded: bool) 
     let t = s.clone()
     t.methods.retain { m => m != .Key }
     if t.methods.len() == 0 { return false }
-    info("${s.host} wants to see a code for that, and asks for one only after a password. Logging in again.")
+    info("${s.host} wants to see a code for that, and asks for one only after a password. Logging in again with it. If ${s.host} takes none from ${s.user} any more, press Ctrl-D.")
     log_in_beside(mut w, t, home) catch { bssh.plan.Wrong { text, .. } => { info(text); return false } }
     w.factor()?.fresh
 }

@@ -29,6 +29,8 @@ struct Session {
     /// What it has shown, to find its place in the past after another login.
     seen: bssh.plan.Seen
     returned: bool = false
+    /// Since when the server has not heard anything, the last time that this was so.
+    silent: u64 = 0
     /// Others were in this session before.
     joined: bool = false
 }
@@ -142,6 +144,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
             if x.out.len() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
+        if w.silent_since() is .Some(t) { x.silent = t }
         let through = x.me.typed.len() == 0 && w.silent_since() is .None
         let next = sooner(sooner(f.patience(), x.me.find_again(through)), x.tell_silence(mut w)?)
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
@@ -157,8 +160,10 @@ fn Session.come_back(mut x: Session, mut w: Way, mut f: Forwards, trip: Trip) ->
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
     f.lose_all()
+    // The engine had what was typed first, so the rest would be a text with a hole.
+    x.me.typed = new_queue()
     x.me.elsewhere = x.out.traces.is_elsewhere()
-    let .Some(.Attached { ch, history }) = w.return_to(mut x.me, trip)? else { return false }
+    let .Some(.Attached { ch, history }) = w.return_to(mut x.me, x.silent, trip)? else { return false }
     x.ch = ch
     x.joined = true
     x.returned = true

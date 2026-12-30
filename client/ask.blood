@@ -60,7 +60,13 @@ fn Way.turn_page(mut w: Way, tty: i32) needs { bssh.os.Os } {
     if w.mending.on && !w.mending.paged {
         // The first line is where it says that a host does not answer.
         put(tty, "\r\n")
-        if w.mending.why.len() > 0 { put(tty, "${w.mending.why}\r\n\r\n") }
+        if w.mending.why.len() > 0 {
+            put(tty, "${w.mending.why}\r\n")
+            if w.mending.person.pressed_at >= w.mending.unheard { put(tty, "What you typed after the connection was lost did not get there. Type it again afterwards.\r\n") }
+            // The first part of it is lost already.
+            w.mending.person.typed = new_queue()
+            put(tty, "\r\n")
+        }
     }
     w.mending.paged = w.mending.on
 }

@@ -1507,7 +1507,7 @@ The server issues SHA-1, 6 digits, 30 s. The other formats in 11.1 are for codes
 **Enrolment**
 
 ```
-$ bssh mfa enrol web1
+$ bssh mfa setup web1
 Enrolment ticket from the server's administrator (hidden):
 [QR code]
 Secret (if you cannot scan): JBSW Y3DP EHPK 3PXP

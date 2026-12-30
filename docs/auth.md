@@ -997,6 +997,19 @@ keys followed by a code.
 | Windows | The system WebAuthn API (`webauthn.dll`). Ordinary programs cannot talk to FIDO devices directly on current Windows, so this is the only route there. It also reaches Windows Hello. | Later. **Unconfirmed:** that the API signs an arbitrary caller-supplied message for application `ssh:` in the way Win32-OpenSSH relies on. |
 | Any | Creating `sk-*` keys | v1: with OpenSSH's `ssh-keygen -t ed25519-sk` (add `-O verify-required` for A11.3). bssh does not create them in v1. |
 
+What talking to the devices directly would take, once it is wanted:
+
+- **Linux and macOS, libfido2** (with libcbor, and libudev on Linux). It would be loaded only when a key file of type `sk-*` is used and no agent has the key, so that
+  bssh still starts without it. The key file holds the key handle, the application and the flags; `fido_dev_get_assert` with the SHA-256 of the message as the
+  client data hash gives the signature, flags and counter for the blob of A11.1. On Linux the user needs access to `/dev/hidraw*`, which udev rules of systemd or of
+  libfido2 give. The call blocks until the touch, so it needs a thread or a process of its own while the connection is kept alive. For a key with
+  `verify-required`, or a device that wants it, bssh asks for the PIN, hidden, and wipes it. Several devices: ask which one has the handle, without a touch.
+- **Windows, `webauthn.dll`**: `WebAuthNAuthenticatorGetAssertion` with a window handle (that of the console or of the terminal), the application as the relying party,
+  and the key handle in the allow list. Windows shows its own dialog for touch and PIN. It takes the client data as a whole and hashes it, so the message of
+  protocol.md §5.3 has to fit in there unchanged: the point marked as unconfirmed above. Also to be tried: Ed25519 keys, and sessions without a desktop, such as a login over
+  SSH, where no dialog can appear.
+- Neither changes the wire format or the server. The place in the client is `client/keyring.blood`, where an agent's key signs today.
+
 ## A12. Passkeys
 
 A passkey is a FIDO2 credential that can be found without a key file and is usually synced by a

@@ -49,7 +49,7 @@ pub enum FactorWish { Status, SetUp, NewCodes, Remove }
 pub fn factor_refused(status: u8, wish: FactorWish, user: str, host: str) -> str {
     let ask = "Ask the administrator for an enrolment code: ${admin_command("ticket", user)}"
     match status {
-        1 => "$host wants to see a code first, in a login of the last 10 minutes.",
+        1 => "$host wants to see a code first, in a login of the last 10 minutes.${if wish == .NewCodes || wish == .Remove { " Without one, a new app with new recovery codes can take the place of the old one: bssh mfa setup, with an enrolment code of the administrator (${admin_command("ticket", user)})." } else { "" }}",
         2 => "$host does not take that enrolment code: it is wrong, has expired, or was used already. $ask",
         4 => if wish == .Remove { "$host requires a second factor for $user, so it cannot be removed. A new one can take its place: bssh mfa setup" }
             else { "$host does not let this login change the second factor." },
