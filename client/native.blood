@@ -106,7 +106,8 @@ fn Native.ended(c: Native, why: native.End, name: str) -> Event fails { bssh.pla
         .Closed { code } => fail closed(code, name, more),
         .Hint { code } => fail passing("$name refused the connection: ${bssh.plan.reason_of(code)}. This answer could be anybody's, as it came before the connection was secure"),
         .Lost { .. } => fail passing("Connection closed by $name"),
-        .NotNative => fail wrong("$name does not speak SSH-2"),
+        // Only a client that saw the offer insists on it.
+        .NotNative => fail wrong("$name offered bssh's own protocol a moment ago, and now it does not. Somebody may be in between, so bssh does not go on"),
         .HandshakeFailed => {
             if c.lacking.len() > 0 { fail wrong("Unable to negotiate with $name: no matching ${c.lacking} found for bssh's own protocol") }
             fail passing("The secure connection to $name could not be made. bssh does not go on with ordinary SSH by itself, because $name offers bssh's own protocol")

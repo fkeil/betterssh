@@ -156,6 +156,14 @@ def middleman(change, target=None):
 
 
 @case
+def the_offer_is_gone_after_the_question():
+    port, count = relay(lambda n: good if n == 1 else plain)
+    t = Terminal(home_for(), "-p", port, "127.0.0.1", "echo in").expect("(yes/no/[fingerprint])? ").send("yes\r")
+    t.expect(f"[127.0.0.1]:{port} offered bssh's own protocol a moment ago, and now it does not. Somebody may be in between").end(255)
+    equal(len(count), 2)
+
+
+@case
 def unknown_and_changed_hosts():
     port, count = relay(lambda n: good)
     home = home_for()
