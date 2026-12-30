@@ -290,10 +290,25 @@ priv fn use_handover(alg: crypto.Alg, seed: u64, how: u32) -> u64 needs { crypto
     let asked = s.next(0) == .Some(.Session)
     let from_session = passed(.Attach, s.hand_over(0), 0)
     defer from_session.close()
+    let target: Option<native.session.ServerSession> = try asked_for(app, alg, th, grant)
+    let .Some(target) = move target else { return 0 }
+    defer target.close()
     let got = native.session.open_attach(from_session.content() ?? "", grant, 0)
     let .Some(a) = move got else { return 0 }
-    a.close()
-    if sent == .Some(true) && asked { seen } else { 0 }
+    let before = target.attach(move a, 0, .AttachOk { next_channel: 1, ptys: native.List { n: 0, raw: "" } })
+    let moved = before is .Some(_)
+    if move before is .Some(old) { old.close() }
+    if sent == .Some(true) && asked && moved { seen } else { 0 }
+}
+/// The session that somebody attaches to has a connection and a pair of its own, which nobody needs from then on.
+priv fn asked_for(app: native.AppSecrets, alg: crypto.Alg, th: [u8], grant: native.AuthSuccess) -> native.session.ServerSession needs { crypto.Sys } fails { crypto.Error } {
+    let own = native.Link.new(.Server)
+    errdefer own.close()
+    own.open_up()
+    own.read_with(.Open, app.traffic(alg, .Client, false)?)
+    own.write_with(0, app.traffic(alg, .Server, true)?)
+    let pair = app.pair(th)?
+    native.session.ServerSession.new(native.Admitted.new(move own, move pair, grant, 0, native.session_id(th)), 0, 0)
 }
 /// `how` 1: the channel ends before the last bytes.
 priv fn passed(kind: native.Parcel, move parcel: Option<native.Secret>, how: u32) -> native.Inbox needs { crypto.Sys } {
