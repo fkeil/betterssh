@@ -109,3 +109,35 @@ priv fn damage(file: [u8], seed: u64) needs { crypto.Sys } fails { Error } {
     for _round in 0u64..100 { let _ = parse_error(armour(label, mutate(d, mut s)), .None) }
     for cut in 0u64..60 { assert parse_error(armour(label, d.view_of()[0..n * cut / 60]), .None) == .Some(.Malformed) }
 }
+
+@tag("keygen") @target(os: "linux", os: "macos")
+test "ssh-keygen reads a new key, and so does bssh" {
+    provide { crypto.Sys, Files, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bssh-new-key")?
+        defer dir.close()?
+        let seen: Vec<str> = []
+        // Comments of every length up to a block, for the padding.
+        for n in 0u64..18 {
+            for pass in ["", "correct horse"] {
+                let comment = std.text.repeat("x", n)
+                let buf: [u8; 4096] = [0u8; 4096]
+                let len = write_ed25519(pass, comment, mut buf)?
+                let path = "${dir.path()}/k$n${pass.len()}"
+                std.sys.Fs.write(path, buf[0..len].to_vec())?
+                let _ = sh("chmod 600 '$path'")?
+                assert pass.len() == 0 || parse_error(buf[0..len].to_vec(), .None) == .Some(.NeedPassphrase)
+                let k = PrivateKey.load(path, if pass.len() > 0 { .Some(std.bytes.of_str(pass)) } else { .None })?
+                let line = k.public().to_text()
+                let own = std.text.from_utf8_lossy(k.comment())
+                k.close()
+                assert own == comment
+                assert std.text.trim(sh("ssh-keygen -y -P '$pass' -f '$path'")?) == std.text.trim("$line $comment")
+                assert !seen.contains(line)
+                seen.push(line)
+            }
+        }
+        let buf: [u8; 4096] = [0u8; 4096]
+        assert (try write_ed25519("", std.text.repeat("x", 1025), mut buf)) is .Err(_)
+        assert write_ed25519("p", std.text.repeat("x", 1024), mut buf)? < 4096
+    }
+}
