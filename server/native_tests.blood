@@ -1,0 +1,236 @@
+/// Sessions of the native protocol in one process: with the engine's client, and with a helper or a session that lies.
+namespace server
+
+/// The client's end: its number for the connection, the socket, and what came back on channel 1.
+@derive(Copy)
+struct Mate { id: u32 = 0, fd: i32, back: u64 = 0, logged_in: bool = false }
+
+/// What the client has to do now, except for events of the login, which it gets back.
+priv fn Mate.turn(mut m: Mate, mut c: native.Client) needs { server.os.Os, crypto.Sys } {
+    let now = server.os.Os.ms()
+    c.tick(now)
+    loop {
+        while c.next(now) is .Some(e) {
+            match e {
+                .Connect { id } => { m.id = id; c.connected(id, now) }
+                .HostKey => c.host_answer(now, .Known),
+                .Ready { .. } => { assert c.send_auth(now, .Password { user: "ann", password: "x" }) }
+                .Auth => { m.logged_in = native.AuthMsg.decode(c.body()) is .Some(.Success { .. }) }
+                .Channel => if native.ChannelMsg.decode(.Server, c.body()) is .Some((id, .Data { bytes, .. })) {
+                    let n = bytes.len()
+                    m.back += n
+                    assert c.send(id, .Window { add: n.to_u32() })
+                }
+                .Session => {}
+                _ => { assert false }
+            }
+        }
+        let n = server.os.Os.write(m.fd, c.output(m.id))
+        if n > 0 { c.wrote(m.id, n.to_u64()) }
+        let got = { let room = c.room(m.id); server.os.Os.read(m.fd, mut room) }
+        if got <= 0 { return }
+        c.filled(m.id, got.to_u64())
+    }
+}
+/// The login, as net process, signer and helper do it together.
+priv fn admit(mut m: Mate, mut c: native.Client, wire: i32) -> Option<native.Admitted> needs { server.os.Os, crypto.Sys } fails { keys.Error } {
+    let host = keys.PrivateKey.parse(HOST_KEY, .None)?
+    defer host.close()
+    let config = native.ServerConfig { banner: b"SSH-2.0-x native=1\r\n".to_vec(), suites: [crypto.Alg.ChaCha20Poly1305], groups: [crypto.Group.X25519], host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }] }
+    let grant = native.AuthSuccess { max_channels: 64, resume_timeout: 3600, replay_buffer: native.MIN_REPLAY.to_u32(), idle_timeout: 90, flags: 0, failed_logins: 0 }
+    let s = native.ServerConn.new(config, server.os.Os.ms())
+    loop {
+        m.turn(mut c)
+        let now = server.os.Os.ms()
+        while s.next(now, config) is .Some(e) {
+            match e {
+                .Sign { .. } => { let id = s.session_id(); let sig: Vec<u8> = host.sign(.Ed25519, id) ?? []; s.signed(now, sig) }
+                .Auth => return s.admit(now, grant),
+                .Ready => {}
+                _ => { assert false }
+            }
+        }
+        while s.output().len() > 0 { let n = server.os.Os.write(wire, s.output()); assert n > 0; s.wrote(n.to_u64()) }
+        let n = { let room = s.room(); server.os.Os.read(wire, mut room) }
+        if n > 0 { s.filled(n.to_u64()) }
+    }
+}
+
+test "a native session's data allocates nothing: to a program and back" {
+    provide { server.os.Os, crypto.Sys } {
+        server.os.Os.begin()
+        let (near, far) = wires()
+        let m = Mate { fd: near.fd }
+        let c = native.Client.new(native.ClientConfig.default(.Native, 1), server.os.Os.ms())
+        defer c.close()
+        let .Some(a) = admit(mut m, mut c, far.fd)? else { assert false; return }
+        let s = Channels.new(native.session.ServerSession.new(move a, native.MIN_REPLAY, server.os.Os.ms()))
+        defer s.close()
+        let .Some(me) = server.os.account_of(server.os.Os.uid()) else { assert false; return }
+        let .Some(place) = server.os.place(far.fd, true) else { assert false; return }
+        let .Some((helper, its)) = server.os.pair() else { assert false; return }
+        let grant = hostfiles.Grant { command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
+        let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
+        let x = Session { s: server.rules.Settings.parse("")?, u, signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
+        let h = Stay { helper: its, wire: far.fd, resume_ms: 1000, listed: true }
+        assert c.send(1, .OpenSession { window: 1 << 30, mode: 2, command: "exec cat", pty: .None, env: native.List.empty() })
+        let data = Vec.filled<u8>(32768, 'x')
+        let sent: u64 = 0
+        let before: u64 = 0
+        for total in [6000000u64, 18000000] {
+            // The first time the buffers get their size.
+            before = std.perf.heap_allocs()
+            while m.back < total {
+                if sent < total && sent < m.back + 500000 { if c.send(1, .Data { stderr: false, bytes: data }) { sent += data.len() } }
+                m.turn(mut c)
+                assert x.round(mut s, mut h, 0)
+            }
+        }
+        assert m.logged_in
+        assert before > 0
+        // On a busy machine a buffer may double once more. Several hundred packets went each way.
+        assert std.perf.heap_allocs() <= before + 4
+        for t in x.tasks { t.stop() }
+        server.os.close_all([near.fd, far.fd, helper, its])
+    }
+}
+
+// The helper against a session that lies.
+
+priv fn empty_helper() -> Helper needs { server.os.Os } fails { server.rules.Mistake } {
+    Helper {
+        s: Shared { settings: server.rules.Settings.parse("")?, host_keys: [] }, shared: -1, listener: -1, teller: -1, links: [], guesses: server.rules.Guesses.new(std.crypto.SipKey.from_bytes([1u8; 16])), over: [], most: 100,
+        binders: server.rules.Binders.new(), reserve: -1,
+    }
+}
+/// A session after a login with a password. Its end of the channel.
+priv fn Helper.begin(mut h: Helper) -> i32 needs { server.os.Os } {
+    let .Some((mine, its)) = server.os.pair() else { return -1 }
+    h.last += 1
+    h.lives.push(Life { held: server.rules.Held { id: h.last, user: "ann", key: [], restricted: false, alone: .None }, steady: mine, alg: "", line: [0u8; 32], stamp: [] })
+    its
+}
+/// A connection. The net process's end of its channel.
+priv fn Helper.connect(mut h: Helper, id: u32) -> i32 needs { server.os.Os } {
+    let .Some((mine, its)) = server.os.pair() else { return -1 }
+    // Something that can be handed on.
+    let .Some((client, other)) = server.os.pair() else { return -1 }
+    server.os.Os.close(other)
+    h.links.push(Link { id, address: "10.0.0.$id", port: 1, source: "10.0.0.$id", client, net: mine, signer: -1, until: server.os.Os.ms() + 60000 })
+    its
+}
+/// What the session `k` says, and whether the helper goes on with it.
+priv fn Helper.say(mut h: Helper, k: u64, its: i32, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    assert tell(its, m)
+    h.live(k, Woken { other: true, child: false })
+}
+priv fn step(move parcel: Option<native.Secret>) -> server.rules.Msg needs { crypto.Sys } {
+    let .Some(p) = move parcel else { return .Left }
+    let m: server.rules.Msg = .Step { parcel: p.bytes().to_vec() }
+    p.close()
+    m
+}
+/// The content of the parcel that waits on a channel; its kind comes first.
+priv fn next_parcel(fd: i32) -> Vec<u8> needs { server.os.Os, crypto.Sys } {
+    let fds: [i32; 2] = [-1; 2]
+    let got: Vec<u8> = match move hear(fd, mut fds) { .Msg(.Step { parcel }) => { let b: Vec<u8> = [parcel[1]]; b.push_bytes(parcel.view_of()[6..]); b }, .Nothing => [0u8], _ => [] }
+    server.os.close_all(fds)
+    got
+}
+/// A net process's question about the session `id`.
+priv fn ask_for(id: u8) -> server.rules.Msg needs { crypto.Sys } {
+    let hello: Vec<u8> = [1u8, 0, 0, 0, 0, 150]
+    for _ in 0..98 { hello.push(7) }
+    for _ in 0..16 { hello.push(id) }
+    for _ in 0..36 { hello.push(0) }
+    let share: [u8; 32] = [0u8; 32]
+    let .Some(ask) = native.ResumeAsk.new("SSH-2.0-x", hello, 1, .X25519, share, .ChaCha20Poly1305) else { return .Left }
+    step(ask.pack())
+}
+priv fn Helper.asks(mut h: Helper, i: u64, net: i32, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    assert tell(net, m)
+    h.step(i, Woken { other: true, child: false })
+}
+priv fn new_id(b: u8) -> server.rules.Msg needs { crypto.Sys } { let id: [u8; 16] = [b; 16]; step(native.pack_id(id)) }
+
+test "a session cannot say an id that is another's, nor change its own without a connection that takes over" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let (a, b) = (h.begin(), h.begin())
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0] && h.lives[0].listed
+        // Taken: the owner keeps it.
+        assert h.say(1, b, new_id(1)) && next_parcel(b) == [11u8, 2] && !h.lives[1].listed
+        assert h.lives[0].current == [1u8; 16] && h.lives.count({ v => v.listed }) == 1
+        // Another id than at the start, with nobody there who could have taken over.
+        assert !h.say(0, a, new_id(3)) && h.lives[0].current == [1u8; 16]
+        h.bury(0)
+        assert h.lives[0].steady == -1 && h.life_of(1) is .None && next_parcel(a) == []
+        server.os.close_all([a, b])
+    }
+}
+test "a session that says what has no place now is over" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let garbage: Vec<u8> = [1u8, 10, 0, 0, 0, 16, 1]
+        let all: Vec<server.rules.Msg> = [
+            server.rules.Msg.Left, server.rules.Msg.NoRoom, server.rules.Msg.GiveWay, server.rules.Msg.Ready { stamp: [] }, server.rules.Msg.Ended { id: 1, how: .LoggedIn }, server.rules.Msg.Step { parcel: garbage }, server.rules.Msg.Step { parcel: [] },
+            step(native.Verdict.Unknown.pack()), step(native.Verdict.Good { index: 0 }.pack()), step(native.Recheck.Allowed.pack()), step(native.Decision.GoOn.pack()), step(native.pack_result(true)),
+        ]
+        for listed in [false, true] {
+            for m in all {
+                let h = empty_helper()?
+                let a = h.begin()
+                if listed { assert h.say(0, a, new_id(1)) }
+                assert !h.say(0, a, m)
+                h.bury(0)
+                server.os.Os.close(a)
+            }
+        }
+        let h = empty_helper()?
+        let a = h.begin()
+        assert !h.say(0, a, .Alone)
+        h.bury(0)
+        server.os.Os.close(a)
+    }
+}
+test "what a session says about a connection counts for that one only, one after the other" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+        let (one, two, three) = (h.connect(1), h.connect(2), h.connect(3))
+        // Nobody has this one, and the session does not hear of it.
+        assert h.asks(2, three, ask_for(9)) && next_parcel(three) == [6u8, 0, 0] && next_parcel(a) == [0u8]
+        assert h.asks(0, one, ask_for(1)) && h.asks(1, two, ask_for(1))
+        // The second one waits for its turn.
+        assert next_parcel(a).len() > 100 && next_parcel(a) == [0u8] && h.links[0].step == .Asked && h.links[1].step == .Turn
+        assert h.say(0, a, step(native.Verdict.Unknown.pack())) && next_parcel(one) == [6u8, 0, 0]
+        assert next_parcel(a).len() > 100 && h.links[1].step == .Asked && next_parcel(two) == [0u8]
+        assert h.say(0, a, step(native.Verdict.Repeated.pack())) && next_parcel(two) == [6u8, 1, 0]
+        // One more answer than questions.
+        assert !h.say(0, a, step(native.Verdict.Unknown.pack()))
+        h.bury(0)
+        server.os.close_all([a, one, two, three])
+    }
+}
+test "a session gets the connection only for an offer that was made to it, and whoever waits for one that ends hears that it is gone" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        for (index, good) in [(0u8, true), (1u8, false)] {
+            let h = empty_helper()?
+            let a = h.begin()
+            assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+            let (one, two) = (h.connect(1), h.connect(2))
+            assert h.asks(0, one, ask_for(1)) && h.asks(1, two, ask_for(1)) && next_parcel(a).len() > 100
+            assert h.say(0, a, step(native.Verdict.Good { index }.pack())) == good
+            if good {
+                assert next_parcel(a) == [5u8, 0] && h.links[0].id == 0 && h.over.len() == 1 && h.lives[0].coming is .Some(_)
+            } else {
+                assert h.links[0].id == 1 && h.lives[0].coming is .None
+            }
+            h.bury(0)
+            // Those who are left go on with a full handshake.
+            assert next_parcel(two) == [6u8, 0, 0]
+            if !good { assert next_parcel(one) == [6u8, 0, 0] }
+            server.os.close_all([a, one, two])
+        }
+    }
+}

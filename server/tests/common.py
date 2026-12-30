@@ -1,12 +1,17 @@
 """A bssh-server of its own for tests: throwaway keys, 127.0.0.1, a high port, and a copy of the program under a path that
 nothing else has, so that its processes can be found afterwards. Without root the account is that of whoever runs the test, so
-the server gets an empty home for it (HomeDirectory), and nothing starts before that has been seen to work."""
-import concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+the server gets an empty home for it (HomeDirectory), and nothing starts before that has been seen to work. Everything it
+writes is in one directory, which goes at the end, also after a failure and at a SIGTERM; with KEEP=1 it stays."""
+import atexit, concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 OPTIONS = ["-F", "none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
 ME = pwd.getpwuid(os.getuid()).pw_name
 
 REAL_HOME = os.path.expanduser("~")
+if os.getuid() != 0:
+    # For bssh as the client, which would otherwise keep its list of native servers in the real home.
+    os.environ["BSSH_TEST_HOME"] = tempfile.mkdtemp(prefix="bssh-test.")
+    atexit.register(shutil.rmtree, os.environ["BSSH_TEST_HOME"], True)
 
 
 def private():
@@ -14,7 +19,7 @@ def private():
     seen = {}
     if os.getuid() == 0:
         return seen
-    for name in (".bash_history", ".ssh", ".ssh/known_hosts", ".ssh/authorized_keys", ".profile", ".bashrc"):
+    for name in (".bash_history", ".ssh", ".ssh/known_hosts", ".ssh/authorized_keys", ".profile", ".bashrc", ".cache/bssh", ".cache/bssh/native_hosts"):
         try:
             st = os.stat(os.path.join(REAL_HOME, name))
             seen[name] = (st.st_size, st.st_mtime_ns)
@@ -24,6 +29,7 @@ def private():
 
 
 before = private()
+signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended"))
 
 checks, failures, lock = 0, [], threading.Lock()
 
@@ -52,6 +58,15 @@ def keygen(path, *more):
     return open(path + ".pub").read().strip()
 
 
+def reserved():
+    """A port for somebody else to listen on, which nobody else gets for as long as the socket is there: it does not listen itself,
+    and with SO_REUSEADDR on both sides Linux lets the other one in."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    return s, s.getsockname()[1]
+
+
 def eventually(f, seconds=5):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -65,6 +80,7 @@ class Server:
     def __init__(self, exe, settings="", base=None, client="ssh"):
         self.client = client
         self.dir = tempfile.mkdtemp(prefix="bssh-test.", dir=base)
+        atexit.register(self.clear)
         # Below the home, because key files elsewhere in /tmp are refused: everybody may write there.
         self.authorized = self.dir + "/authorized"
         if os.getuid() == 0:
@@ -80,10 +96,7 @@ class Server:
         self.key = keygen(self.dir + "/key")
         # Only for the look at the home, whatever the test makes of the others.
         self.lines = [self.key, keygen(self.dir + "/first")]
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        self.port = s.getsockname()[1]
-        s.close()
+        self.place, self.port = reserved()
         self.settings = settings
         self.write_known(self.host)
 
@@ -117,7 +130,11 @@ class Server:
             if r[1].decode() != self.home + "\n":
                 self.stop()
                 sys.exit("a shell of this test would see the real home: %r" % (r,))
-        self.at_rest = {p: self.descriptors(p) for p in self.processes()}
+        # Its processes start in their own time.
+        self.at_rest = None
+        while self.at_rest is None or not self.is_at_rest():
+            self.at_rest = {p: self.descriptors(p) for p in self.processes()}
+            time.sleep(0.1)
         return self
 
     def log(self):
@@ -183,8 +200,15 @@ class Server:
         self.process.send_signal(signal.SIGTERM)
         self.process.wait()
 
-    def remove(self):
-        shutil.rmtree(self.dir)
+    def clear(self):
+        """At the end of the test, whatever became of it."""
+        if hasattr(self, "process") and self.process.poll() is None:
+            self.stop()
+        self.place.close()
+        if os.environ.get("KEEP"):
+            print("kept:", self.dir)
+        else:
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def all_at_once(functions, workers=8):

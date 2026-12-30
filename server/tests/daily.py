@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """What people do every day, with OpenSSH's own tools: commands, terminals, copies, git, rsync, forwarding, and the options of a
-key's line. `daily.py PROGRAM [--client PROGRAM] [PART...]`: as an ordinary user, for that user only. As root it is part of whole.py."""
+key's line. `daily.py PROGRAM [--client PROGRAM [--ssh2]] [PART...]`: as an ordinary user, for that user only. Our client speaks the native
+protocol, unless the server has none (`--ssh2`). As root this is part of whole.py."""
 import fcntl, hashlib, os, pty, re, select, signal, socket, struct, subprocess, sys, termios, threading, time
 from common import *
 
 # As root this runs in a slow machine.
 BIG = os.urandom(1 << 20) * (24 if os.getuid() else 5)
-FAST = ["-o", "Ciphers=aes128-gcm@openssh.com"]
 
 
 class Terminal:
@@ -54,6 +54,10 @@ class Terminal:
 class Daily:
     def __init__(self, server, user=ME, home=None):
         self.s, self.user = server, user
+        # The native protocol has fewer ciphers, and refuses a channel whole.
+        self.native = server.client != "ssh" and "NativeProtocol no" not in server.settings
+        self.fast = [] if self.native else ["-o", "Ciphers=aes128-gcm@openssh.com"]
+        self.no_terminal = b"refused a session" if self.native else b"PTY allocation request failed"
         self.home = home or server.home
         self.keys = {}
         self.work = server.dir + "/work"
@@ -123,13 +127,13 @@ class Daily:
 
     def much(self):
         want = hashlib.sha256(BIG).hexdigest()
-        r = self.ssh("sha256sum", input=BIG, options=FAST)
+        r = self.ssh("sha256sum", input=BIG, options=self.fast)
         check("much in", r[1].split()[0].decode() == want, r[2])
         path = self.s.dir + "/work/big"
         open(path, "wb").write(BIG)
-        r = self.ssh("cat " + path, options=FAST)
+        r = self.ssh("cat " + path, options=self.fast)
         check("much out", hashlib.sha256(r[1]).hexdigest() == want, r[2])
-        r = self.ssh("cat", input=BIG, options=FAST + ["-o", "RekeyLimit=2M"])
+        r = self.ssh("cat", input=BIG, options=self.fast + ["-o", "RekeyLimit=2M"])
         check("much there and back, with new keys every 2 MiB", hashlib.sha256(r[1]).hexdigest() == want, r[2])
 
     def new_keys(self):
@@ -153,7 +157,7 @@ class Daily:
         check("there were new keys", self.s.client != "ssh" or said.count("rekeying in progress") + said.count("set_newkeys: rekeying") + said.count("SSH2_MSG_NEWKEYS received") >= 3, said[-3000:])
 
     def ciphers(self):
-        for c in ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes128-ctr"]:
+        for c in ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"] + ["aes256-ctr", "aes128-ctr"] * (not self.native):
             for m in ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512"] if c.endswith("ctr") else ["-"]:
                 more = [] if m == "-" else ["-o", "MACs=" + m]
                 r = self.ssh("cat", input=BIG[:2000000], options=["-o", "Ciphers=" + c, "-o", "RekeyLimit=1M", *more])
@@ -262,7 +266,7 @@ class Daily:
         if self.s.client == "ssh":
             self.one_forward(a, b)
         # Many at once through one connection, and a name instead of an address.
-        s = socket.socket(); s.bind(("127.0.0.1", 0)); local = s.getsockname()[1]; s.close()
+        place, local = reserved()
         p = subprocess.Popen(self.client("-N", options=["-L", "127.0.0.1:%d:localhost:%d" % (local, a)]), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def one(n, out):
             for _ in range(100):
@@ -291,7 +295,7 @@ class Daily:
         check("command= also instead of sftp", r[0] != 0)
         for key in ["restrict", "nopty"]:
             r = self.ssh("tty", key=key, options=["-tt"])
-            check(key + " gives no terminal", b"PTY allocation request failed" in r[2], r)
+            check(key + " gives no terminal", self.no_terminal in r[2], r)
         r = self.ssh("tty", key="restrictpty", options=["-tt"])
         check("restrict,pty gives one", b"/dev/pts/" in r[1], r)
         for key, good in {"fromhere": True, "fromthere": False, "expired": False, "later": True, "unknown": False, "authority": False}.items():
@@ -322,7 +326,7 @@ class Daily:
         master.wait()
 
     def signals(self):
-        # No client of OpenSSH's sends a signal by itself, but a connection that ends does.
+        # No client of OpenSSH's sends a signal by itself, but a connection that ends does, or a session that nobody comes back to.
         mark = self.work + "/mark"
         for name, how in {"with a terminal": ["-tt"], "without one": []}.items():
             p = subprocess.Popen(self.client(*how, "exec 2>/dev/null; trap 'echo hup > %s; exit' HUP; echo ready; while true; do sleep 0.1; done" % mark), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -333,17 +337,19 @@ class Daily:
             eventually(lambda: os.path.exists(mark) and os.unlink(mark) is None)
 
     def all(self):
-        """Our own client does not share a connection yet, and in this branch it cuts an upload short when the keys change (fixed in
-        a40ee6d)."""
-        return [self.commands, self.much, self.ciphers, self.keys_of_every_kind, self.terminal, self.copies, self.git, self.forwarding, self.options, self.signals] + [self.sharing, self.new_keys] * (self.s.client == "ssh")
+        """Our own client does not share a connection yet."""
+        return [self.commands, self.much, self.ciphers, self.keys_of_every_kind, self.terminal, self.copies, self.git, self.forwarding, self.options, self.signals, self.new_keys] + [self.sharing] * (self.s.client == "ssh")
 
 
 def main():
-    parts, client = sys.argv[2:], "ssh"
+    parts, client, more = sys.argv[2:], "ssh", ""
     if parts[:1] == ["--client"]:
         client, parts = os.path.abspath(parts[1]), parts[2:]
         os.access(client, os.X_OK) or sys.exit("there is no " + client)
-    s = Server(sys.argv[1], "PerSourceMaxStartups none\nMaxStartups 100\nPerSourcePenalties no\n", client=client)
+        more = "ResumeTimeout 1\n"
+        if parts[:1] == ["--ssh2"]:
+            more, parts = "NativeProtocol no\n", parts[1:]
+    s = Server(sys.argv[1], "PerSourceMaxStartups none\nMaxStartups 100\nPerSourcePenalties no\n" + more, client=client)
     d = Daily(s)
     d.lines()
     s.start()
@@ -355,9 +361,7 @@ def main():
     check("no process is left", eventually(lambda: not s.processes()), s.processes())
     if failures:
         print(s.log())
-    else:
-        s.remove()
-    finish("everyday use as %s with %s" % ("root" if os.getuid() == 0 else "a user", os.path.basename(client)))
+    finish("everyday use as %s with %s" % ("root" if os.getuid() == 0 else "a user", os.path.basename(client) + (", native" if d.native else ", SSH-2")))
 
 
 if __name__ == "__main__":

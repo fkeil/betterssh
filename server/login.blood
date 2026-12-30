@@ -1,10 +1,12 @@
 /// Lets one person in: the account's side of a login (auth.md A4.2), and then the parent of the session, as root, until that
-/// ends. Its descriptors: the helper, the connection, the net process, the way to the signer, the settings.
+/// ends. Its descriptors: the helper, the connection, the net process, the way to the signer (or, for a session of the native
+/// protocol, which needs no signature, a channel to the helper for as long as it lives), the settings.
 namespace server
 
 /// A yes, with what the session has to know.
 priv struct Welcome { texts: Vec<u8>, environment: Vec<u8> }
-priv struct Refusal { text: str, why: str }
+/// `reason`: that of protocol.md 5.1.
+priv struct Refusal { text: str, why: str, reason: u8 = 0 }
 
 priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
     let helper = FIRST
@@ -12,20 +14,20 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
     let .Some(s) = read_shared(FIRST + 4) else { return 1 }
     let _ = crypto.harden()
     let .Some(m) = wait_for(helper, server.os.Os.ms() + 5000) else { return 1 }
-    let .Login { user, address, line, blob, password, dialog, until } = m else { return 1 }
+    let .Login { user, address, line, blob, password, dialog, until, grant } = m else { return 1 }
     let .Some(a) = account(s, user) else { return 1 }
     let order = Order { user: user.clone(), address: address.clone(), key: blob.len() > 0, dialog, until: server.os.Os.ms() + until.to_u64() }
     let result: Result<Welcome, Refusal> = .Ok(Welcome { texts: [], environment: [] })
-    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) }
-    let grant = (line.clone(), blob.clone())
+    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) } else if a.uid != 0 { result = ask_nologin() }
+    let start: server.rules.Msg = .Start { line: line.clone(), blob: blob.clone(), texts: [], environment: [], grant: grant.clone() }
     wipe(move m)
     match result {
-        .Err(r) => { let _ = tell(helper, .Refused { text: r.text.clone(), why: r.why.clone() }) }
+        .Err(r) => { let _ = tell(helper, .Refused { text: r.text.clone(), why: r.why.clone(), reason: r.reason }) }
         .Ok(w) => {
             // If the helper has given up on this connection meanwhile, nobody is let in.
-            if tell(helper, .Ready) {
+            if tell(helper, .Ready { stamp: if order.key { [] } else { stamp_of(order.user) } }) {
                 server.os.Os.close(helper)
-                run_session(order.user, .Start { line: grant.0.clone(), blob: grant.1.clone(), texts: w.texts.clone(), environment: w.environment.clone() })
+                if start is .Start { line, blob, grant, .. } { run_session(order.user, .Start { line: line.clone(), blob: blob.clone(), texts: w.texts.clone(), environment: w.environment.clone(), grant: grant.clone() }) }
             }
         }
     }
@@ -34,6 +36,16 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
 }
 
 priv struct Order { user: str, address: str, key: bool, dialog: bool, until: u64 }
+
+/// What pam_nologin does with PAM, and sshd itself without: while the file is there, only root gets in. Whoever has come this
+/// far has proven who he is, so he may read why.
+priv fn ask_nologin() -> Result<Welcome, Refusal> needs { server.os.Os } {
+    match try server.os.read_file("/etc/nologin", 4096) {
+        .Err(.Missing) => .Ok(Welcome { texts: [], environment: [] }),
+        .Err(.Unreadable) => refused("/etc/nologin exists"),
+        .Ok(text) => refused_with(server.rules.printable(text, true), "/etc/nologin exists", 0),
+    }
+}
 
 priv const EXPIRED: str = "Your password has expired."
 
@@ -44,12 +56,12 @@ priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: 
     if !o.key && server.os.Pam.authenticate(password) != server.os.PAM_SUCCESS { return refused(server.os.pam_reason()) }
     let rc = server.os.Pam.account()
     if rc == server.os.PAM_NEW_PASSWORD {
-        if !s.settings.password_change { return refused_with("$EXPIRED\n", "the password has expired, and PasswordChange is no") }
+        if !s.settings.password_change { return refused_with("$EXPIRED\n", "the password has expired, and PasswordChange is no", 2) }
         // A key login has no dialog in SSH-2, and neither has the plain password method (protocol.md 13).
-        if !o.dialog { return refused_with("$EXPIRED Log in with keyboard-interactive to change it.\n", "the password has expired") }
-        if server.os.Pam.new_password() != server.os.PAM_SUCCESS { return refused_with("$EXPIRED It was not changed.\n", server.os.pam_reason()) }
+        if !o.dialog { return refused_with("$EXPIRED Log in with keyboard-interactive to change it.\n", "the password has expired", 2) }
+        if server.os.Pam.new_password() != server.os.PAM_SUCCESS { return refused_with("$EXPIRED It was not changed.\n", server.os.pam_reason(), 3) }
     } else if rc != server.os.PAM_SUCCESS {
-        return refused_with(server.rules.printable(server.os.pam_texts(), true), server.os.pam_reason())
+        return refused_with(server.rules.printable(server.os.pam_texts(), true), server.os.pam_reason(), 0)
     }
     // A module may change the name. The checks before this were for the name that the client gave.
     if server.os.Pam.is_for(o.user) == 0 { return refused("PAM has changed the user name") }
@@ -57,12 +69,22 @@ priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: 
     server.os.Os.old_limits()
     // The session keeps these, and those that a module adds.
     if !server.os.join_groups(a) { return refused("the groups of the account cannot be set") }
+    // What PAM opens has to be closed, so from here on this process does not end before that.
+    server.os.Os.end_with_child()
     if server.os.Pam.open() != server.os.PAM_SUCCESS { return refused("the PAM session does not open: ${server.os.pam_reason()}") }
     server.os.Os.keep_limits()
     .Ok(Welcome { texts: server.os.pam_texts(), environment: server.os.pam_environment() })
 }
-priv fn refused(why: str) -> Result<Welcome, Refusal> { refused_with("", why) }
-priv fn refused_with(text: str, why: str) -> Result<Welcome, Refusal> { .Err(Refusal { text: text.clone(), why: server.rules.printable(why, false) }) }
+priv fn refused(why: str) -> Result<Welcome, Refusal> { refused_with("", why, 0) }
+priv fn refused_with(text: str, why: str, reason: u8) -> Result<Welcome, Refusal> { .Err(Refusal { text: text.clone(), why: server.rules.printable(why, false), reason }) }
+/// Changes when the password does. Empty if the system does not say.
+priv fn stamp_of(user: str) -> Vec<u8> needs { server.os.Os, crypto.Sys } {
+    let record = server.os.password_record(user)
+    let sum: [u8; 32] = [0u8; 32]
+    let good = record.len() > 0 && (try crypto.digest(.Sha256, record, mut sum)) is .Ok(_)
+    crypto.cleanse(mut record)
+    if good { sum.to_vec() } else { [] }
+}
 
 /// Starts the session with the connection and waits for its end.
 priv fn run_session(user: str, start: server.rules.Msg) needs { server.os.Os, crypto.Sys } {

@@ -2,7 +2,7 @@
 /// account. Its descriptors: the helper, the settings.
 namespace server
 
-priv fn checker_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Clock } {
+priv fn checker_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, keys.Files, std.sys.Clock } {
     let .Some(s) = read_shared(FIRST + 1) else { return 1 }
     let _ = crypto.harden()
     let .Some(.Request { address, what }) = wait_for(FIRST, server.os.Os.ms() + 5000) else { return 1 }
@@ -13,6 +13,7 @@ priv fn checker_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.
             check_key(s, from, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: message.clone(), signature: signature.clone() })
         }
         .Password { user, .. } => check_password_door(s, user),
+        .Again { user, alg, blob, stamp } => check_again(s, from, address, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }, stamp),
         _ => return 1
     }
     if tell(FIRST, said) { 0 } else { 1 }
@@ -26,7 +27,9 @@ priv fn usable(s: Shared, user: str) -> Result<server.os.Account, server.rules.M
     // Whoever runs this server for himself alone can start nothing as somebody else.
     if me != 0 && a.uid != me { return .Err(no("this server is only for the account that runs it")) }
     if server.os.Os.is_program(a.shell) == 0 { return .Err(no("the shell ${a.shell} is not a program")) }
-    if me == 0 && !s.settings.use_pam && server.os.Os.is_locked(user) == 1 { return .Err(no("the account is locked")) }
+    if me == 0 && !s.settings.use_pam {
+        match server.os.Os.is_closed(user) { 0 => {}, 2 => return .Err(no("the account has expired")), _ => return .Err(no("the account is locked")) }
+    }
     if a.uid == 0 && me == 0 && s.settings.root_login == .No { return .Err(no("PermitRootLogin no")) }
     .Ok(a)
 }
@@ -36,7 +39,7 @@ priv struct Offer { user: str, alg: str, blob: Vec<u8>, message: Vec<u8>, signat
 priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Clock } {
     let a = match usable(s, o.user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
     // Before anything else that a stranger has written is read.
-    if !server.os.become(a, .Own) { return no("the server cannot become the account") }
+    if !turn_into(a, .Own) { return no("the server cannot become the account") }
     let .Some(alg) = keys.UserAlg.from_name(o.alg) else { return no("an unknown algorithm") }
     let .Ok(key) = try keys.UserKey.from_blob(o.blob) else { return no("a damaged key") }
     if !key.fits(alg) { return no("the algorithm does not fit the key") }
@@ -67,21 +70,21 @@ priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg
             let .Some(p) = proof else { return no("a wrong signature") }
             if !g.accepts(p) { return no("the key's line asks for a touch or a PIN") }
         }
-        return .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required }
+        return .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted() }
     }
     no(why)
 }
 priv fn server_time() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
 
 /// Whether the account may log in with a password at all (auth.md A2).
-priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { server.os.Os, std.sys.Clock } {
+priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { server.os.Os, crypto.Sys, std.sys.Clock } {
     let a = match usable(s, user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
     if a.uid == 0 && (!s.settings.password_login_privileged || s.settings.root_login != .WithoutPassword) { return no("no passwords for root") }
     match s.settings.password_login {
         .Never => return no("PasswordLogin never"),
         .Always => {}
         .UntilKey => {
-            if !server.os.become(a, .Own) { return no("the server cannot become the account") }
+            if !turn_into(a, .Own) { return no("the server cannot become the account") }
             // A home directory that is not there now may have a key in it.
             if server.os.Os.is_directory(a.home) == 0 { return no("the home directory cannot be examined for keys") }
             for path in s.settings.key_files(a.name, a.home, a.uid) {
@@ -97,5 +100,27 @@ priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { se
             }
         }
     }
-    .Allowed { line: [], waive_touch: false, need_verified: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false }
+}
+
+/// Whether a session may go on on another connection (protocol.md 8.3 item 4). For a password this does not ask whether the
+/// account has a key by now: that key most likely came from this session.
+priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, stamp: [u8]) -> server.rules.Msg needs { server.os.Os, server.os.Pam, crypto.Sys, keys.Files, std.sys.Clock } {
+    let a = match usable(s, o.user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
+    if s.settings.use_pam {
+        let t = server.os.Transaction { service: s.settings.pam_service.clone(), user: o.user.clone(), from: address.clone() }
+        // Nobody can be asked here, so a password that has expired since counts as a no.
+        if !server.os.pam_begin(t, .None) { return no("PAM does not start") }
+        let good = server.os.Pam.account() == server.os.PAM_SUCCESS
+        let why = server.os.pam_reason()
+        server.os.Pam.end()
+        if !good { return no(server.rules.printable(why, false)) }
+    }
+    if o.blob.len() > 0 { return check_key(s, from, o) }
+    if s.settings.password_login == .Never { return no("PasswordLogin never") }
+    if a.uid == 0 && (!s.settings.password_login_privileged || s.settings.root_login != .WithoutPassword) { return no("no passwords for root") }
+    // The system may not say; then this part is left out.
+    let now = stamp_of(o.user)
+    if stamp.len() > 0 && now.len() > 0 && !std.bytes.eq(stamp, now) { return no("the password has changed") }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false }
 }

@@ -1,12 +1,12 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import os, pwd, re, socket, subprocess, sys, threading, time
+import os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
-import daily, liar
+import daily, drive, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
-PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate", "lena"]
+PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate", "lena", "mona"]
 
 
 def write(path, text, owner=0, mode=0o644):
@@ -25,7 +25,7 @@ def accounts():
         uid = 1001 + i
         users.append("%s:x:%d:%d::/home/%s:%s" % (name, uid, uid, name, "/bin/none" if name == "frank" else "/bin/bash"))
         groups.append("%s:x:%d:" % (name, uid))
-        changed, ends = (0 if name in ("carl", "jack") else today), (str(today - 5) if name in ("dora", "kate") else "")
+        changed, ends = (0 if name in ("carl", "jack") else today), ({"dora": str(today - 5), "kate": str(today - 5), "mona": str(today)}.get(name, ""))
         shadow.append("%s:%s%s:%d:0:99999:7::%s:" % (name, "!" if name == "eve" else "", lena if name == "lena" else crypted, changed, ends))
         os.mkdir("/home/" + name, 0o700)
         os.chown("/home/" + name, uid, uid)
@@ -198,11 +198,17 @@ def owners(s):
         if role in ("=sign", "=net", "=session"):
             check(role + " is locked in memory", int(x["VmLck"][0]) > 1000, x["VmLck"])
         if role == "=session":
-            check("nobody but root looks into a session", os.stat("/proc/%d/fd" % s.role(role)[0]).st_uid == 0)
+            closed_to_the_account(s, role)
     tty = [x for x in os.listdir("/dev/pts") if x != "ptmx"]
     check("the terminal belongs to the account", tty and all(os.stat("/dev/pts/" + x).st_uid == 1001 for x in tty), tty)
     p.communicate(b"\n", timeout=10)
     c.close()
+
+
+def closed_to_the_account(s, role):
+    pid = s.role(role)[0]
+    check("nobody but root looks into " + role, os.stat("/proc/%d/fd" % pid).st_uid == 0)
+    check("no way from %s into the log" % role, os.readlink("/proc/%d/fd/2" % pid) == "/dev/null", os.readlink("/proc/%d/fd/2" % pid))
 
 
 def pam_sessions(s):
@@ -233,6 +239,7 @@ def names(s):
     c = socket.create_connection(("127.0.0.1", 7001))
     check("the name server is asked", deaf.recv(512) != b"")
     time.sleep(0.5)
+    closed_to_the_account(s, "=find")
     p.stdin.write(b"x\n")
     p.stdin.flush()
     good = p.stdout.readline() == b"x\n"
@@ -272,7 +279,7 @@ def secrets(s):
         check("a session to look at", eventually(lambda: s.role("=session"), 10))
         time.sleep(1)
         seen = {r: finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
-        check("no password in memory after " + method, len(seen) == 5 and not any(seen.values()), seen)
+        check("no password in memory after " + method, len(seen) == 6 and not any(seen.values()), seen)
         # The search itself must work: every process has the server's own version in it.
         check("the search finds what is there", finds(s.role("=session")[0], b"SSH-2.0-bssh_") > 0)
         t.join()
@@ -284,7 +291,7 @@ def secrets(s):
     check("a wrong password", eventually(lambda: "Failed keyboard-interactive/pam for lena" in s.log(), 10))
     time.sleep(3)
     seen = {r: finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
-    check("no wrong password in memory", len(seen) == 4 and "=net" in seen and not any(seen.values()), seen)
+    check("no wrong password in memory", len(seen) == 5 and "=net" in seen and not any(seen.values()), seen)
     t.join()
 
 
@@ -326,7 +333,7 @@ def other_settings():
     s.stop()
 
     s = Server("/usr/sbin/bssh-server", QUIET + "UsePAM no\n", "/srv")
-    prepare(s, "anna", "eve", "ben")
+    prepare(s, "root", "anna", "eve", "ben", "dora", "mona")
     s.start(root_with_groups)
     for user, groups in {"anna": b"1001 2000\n", "ben": b"1002 2000\n"}.items():
         r = s.ssh("id -G; cat /etc/shadow", user=user)
@@ -339,7 +346,53 @@ def other_settings():
     r = with_password(s, "ben", OLD)
     check("without PAM there are no passwords", is_out(r) and r[4] < 2 and b"publickey)" in r[2], r)
     check("without PAM keys work", b"uid=1001(anna)" in s.ssh("id", user="anna")[1])
-    check("without PAM a locked account is closed", is_out(s.ssh("id", user="eve")))
+    for user, why in {"eve": "the account is locked", "dora": "the account has expired"}.items():
+        r = s.ssh("id", user=user)
+        check("without PAM there is no way in: " + why, is_out(r) and why in s.log() and b"xpired" not in r[2], (r, s.log()[-600:]))
+    check("the last day of an account counts", b"(mona)" in s.ssh("id", user="mona")[1])
+    write("/etc/nologin", "Closed for today\n")
+    r = s.ssh("id", user="anna")
+    check("/etc/nologin without PAM", is_out(r) and b"Closed for today" in r[2] and "/etc/nologin exists" in s.log(), r)
+    r = s.ssh("id", user="anna", key="first")
+    check("its text is only for those who prove who they are", is_out(r) and b"Closed" not in r[2], r)
+    check("/etc/nologin is not for root", b"uid=0(root)" in s.ssh("id", user="root")[1])
+    os.unlink("/etc/nologin")
+    s.stop()
+
+
+def slow_pam():
+    """PAM's session takes long to open, and is closed all the same."""
+    write("/etc/slow", "#!/bin/bash\n[ $PAM_TYPE = open_session ] && sleep 1.5\necho $PAM_TYPE >> /var/log/slow\n", mode=0o755)
+    write("/etc/pam.d/slow", "auth required pam_permit.so\naccount required pam_permit.so\nsession required pam_exec.so quiet /etc/slow\n")
+    def one(seconds, stop):
+        s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\nLoginGraceTime %d\n" % seconds, "/srv")
+        prepare(s, "anna")
+        s.start()
+        write("/var/log/slow", "")
+        said = []
+        t = threading.Thread(target=lambda: said.append(s.ssh("echo in", user="anna")))
+        t.start()
+        check("a login process", eventually(lambda: s.role("=login")))
+        if stop:
+            os.kill(s.role("=help")[0], signal.SIGSTOP)
+            time.sleep(seconds + 0.5)
+            os.kill(s.role("=help")[0], signal.SIGCONT)
+        t.join()
+        check("nothing is left", eventually(s.is_at_rest), s.processes())
+        s.stop()
+        return said[0], open("/var/log/slow").read().split(), s.log()
+    r, sessions, log = one(1, False)
+    check("too late while PAM opens the session, which is closed again", is_out(r) and "Timeout before" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
+    r, sessions, log = one(2, True)
+    check("a login that is ready in time, but that the helper sees late, is closed, too", "Accepted" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
+    s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\n", "/srv")
+    prepare(s, "anna")
+    s.start()
+    write("/var/log/slow", "")
+    p = subprocess.Popen(["ssh", *s.options("key"), "-p", str(s.port), "anna@127.0.0.1", "echo in; sleep 20"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p.stdout.readline()
+    os.kill(s.role("=login")[0], signal.SIGTERM)
+    check("a login process that is told to end ends the session first", p.wait(5) == 255 and eventually(s.is_at_rest) and open("/var/log/slow").read().split()[-1] == "close_session")
     s.stop()
 
 
@@ -360,6 +413,137 @@ def rules_of_sshd():
     check("sshd's rules let a password in", is_in(r, "ben"), (r, s.log()))
     check("sshd's rules keep a wrong one out", is_out(with_password(s, "ben", "wrong")))
     check("everything is gone afterwards, with sshd's rules", eventually(s.is_at_rest, 10), s.processes())
+    s.stop()
+
+
+def native_protocol():
+    """Logins, resumes and who does what in bssh's own protocol."""
+    drive.PROGRAM = "/test/nativedrive"
+    s = Server("/usr/sbin/bssh-server", QUIET, "/srv", client="/test/bssh")
+    prepare(s, "root", "anna", "eve")
+    s.start(root_with_groups)
+    r = s.ssh("id; cat /etc/shadow", user="anna")
+    check("our own client", b"uid=1001(anna) gid=1001(anna) groups=1001(anna),2000(extra)" in r[1] and b"Permission denied" in r[2] and " bssh: " in s.log(), r)
+    check("root with our own client", b"uid=0(root)" in s.ssh("id", user="root")[1])
+    text = lambda x: x.encode().hex()
+
+    def begin(user, port=None, password=None, command="cat"):
+        d = drive.Drive(s, port, user=user)
+        if password:
+            d.wait("ready 0")
+            d.do("password " + text(password))
+            check("%s: a password" % user, d.wait("success .*"), d.said)
+        else:
+            check("%s: a key" % user, d.login().startswith("success"), d.said)
+        d.run(command)
+        d.wait("open 1")
+        return d
+
+    def goes_on(d, name):
+        d.do("cut")
+        check("%s: comes back" % name, d.wait("resumed"), (d.said, s.log()[-1500:]))
+        d.type(1, "back")
+        check("%s: and has the session" % name, d.has(1, b"back"), d.said)
+
+    def lena():
+        d = drive.Drive(s, user="lena")
+        d.wait("ready 0")
+        began = time.monotonic()
+        d.do("password " + text("wrong"))
+        check("native: a wrong password", d.wait("failure 5 3 .*") and time.monotonic() - began >= 2, d.said)
+        d.do("password " + text(LONG))
+        check("native: then the right one", d.wait("success .*"), d.said)
+        d.run("cat")
+        d.wait("open 1")
+        goes_on(d, "native, with a password")
+        seen = {(r, p): finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
+        check("native: no password in memory", len(seen) >= 6 and not any(seen.values()), seen)
+        return d
+
+    def unknown():
+        d = drive.Drive(s, user="nobody-here")
+        d.wait("ready 0")
+        for left in (5, 4):
+            d.do("password " + text(OLD))
+            check("native: an unknown account is a wrong password", d.wait("failure %d 3 .*" % left), d.said)
+        d.do("password " + text(OLD))
+        check("native: three passwords and no more", d.wait("ended .*AuthLimit.*"), d.said)
+
+    def carl():
+        d = drive.Drive(s, user="carl")
+        d.wait("ready 0")
+        d.do("password " + text(OLD))
+        asked = []
+        for answer in (OLD, NEW, NEW):
+            q = d.wait("prompt .*|failure .*|ended .*|success .*") or ""
+            asked.append(" ".join(bytes.fromhex(x).decode() for x in q.split()[1:] if x != "-") if q.startswith("prompt") else q)
+            d.do("answer " + text(answer))
+        check("native: a new password for an expired one", d.wait("success .*") and "New password" in asked[1], (asked, d.said, s.log()[-1000:]))
+        d.quit()
+
+    # Alone, because it looks at all processes.
+    lena().quit()
+    all_at_once([unknown, carl])
+
+    def account_closed():
+        d = begin("ben", password=OLD)
+        goes_on(d, "native, ben")
+        d.at = len(d.said)
+        d.do("offline", "cut")
+        d.wait("reconnecting .*")
+        shadow = open("/etc/shadow").read()
+        today = int(time.time()) // 86400
+        write("/etc/shadow", re.sub(r"(?m)^(ben:.*:)([^:]*):$", r"\g<1>%d:" % (today - 3), shadow), mode=0o640)
+        d.do("online", "wake")
+        check("native: an account that expired meanwhile: its session ends", d.wait("ended .*AccessRevoked.*") and "ends: User account has expired" in s.log(), (d.said, s.log()[-1500:]))
+        write("/etc/shadow", shadow, mode=0o640)
+        d.quit()
+
+    def password_changed():
+        d = begin("ben", password=OLD)
+        d.do("offline", "cut")
+        d.wait("reconnecting .*")
+        shadow = open("/etc/shadow").read()
+        other = run(["openssl", "passwd", "-6", NEW])[1].decode().strip()
+        write("/etc/shadow", re.sub(r"(?m)^ben:[^:]*:", lambda _: "ben:%s:" % other, shadow), mode=0o640)
+        d.do("online", "wake")
+        check("native: a password that changed meanwhile: its session ends", d.wait("ended .*AccessRevoked.*") and "the password has changed" in s.log(), (d.said, s.log()[-1500:]))
+        write("/etc/shadow", shadow, mode=0o640)
+        d.quit()
+
+    account_closed()
+    password_changed()
+    check("native: nothing is left", eventually(s.is_at_rest, 10), (s.at_rest, {(p, r): [os.readlink("/proc/%d/fd/%s" % (p, f)) for f in os.listdir("/proc/%d/fd" % p)] for p, r in s.processes().items()}))
+    opened = lambda what: len(re.findall(what + "_session", open("/var/log/pam").read()))
+    check("native: PAM's sessions are closed", eventually(lambda: opened("open") == opened("close"), 10), open("/var/log/pam").read())
+    s.stop()
+
+    # Who is who, when the ordinary places are taken.
+    s = Server("/usr/sbin/bssh-server", QUIET.replace("MaxStartups 200", "MaxStartups 2"), "/srv", client="/test/bssh")
+    prepare(s, "anna")
+    s.start(root_with_groups)
+    way = drive.Way(s.port, source="127.0.0.9")
+    d = begin("anna", way.port)
+    crowd = [s.connect() for _ in range(2)]
+    check("native: all places are taken", eventually(lambda: len(s.role("=net")) == 2), s.processes())
+    # The client stops in the middle of its resume, so that there is time for a look.
+    way.stalls, way.budgets = True, [2100]
+    way.cut()
+    d.do("wake")
+    check("native: a process for a client from the reserve", eventually(lambda: s.role("=late")), (s.processes(), d.said))
+    for role in ("=reserve", "=late"):
+        pid = s.role(role)[0]
+        x = {l.split(":")[0]: l.split(":")[1].split() for l in open("/proc/%d/status" % pid).read().splitlines()}
+        check("%s is nobody, confined, and locked in memory" % role, set(x["Uid"]) == {"900"} and x["Groups"] == [] and x["NoNewPrivs"] == ["1"] and x["Seccomp"] == ["2"] and int(x["CapEff"][0], 16) == 0 and int(x["VmLck"][0]) > 1000, x)
+        check("no way from %s into the log" % role, os.readlink("/proc/%d/fd/2" % pid) == "/dev/null")
+    way.cut()
+    d.do("wake")
+    d.type(1, "back")
+    check("native: it gets in then", d.has(1, b"back"), (d.said, s.log()[-1500:]))
+    d.quit()
+    for c in crowd:
+        c.close()
+    check("native: nothing is left of the crowd", eventually(s.is_at_rest, 10), s.processes())
     s.stop()
 
 
@@ -399,6 +583,10 @@ def main():
         print(s.log())
     if not parts or "sshd" in parts:
         rules_of_sshd()
+    if not parts or "slow" in parts:
+        slow_pam()
+    if not parts or "native" in parts:
+        native_protocol()
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")

@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <pwd.h>
 #include <shadow.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -26,7 +27,7 @@ void bssh_os_keep_limits(void) {
 }
 void bssh_old_limits(void) { for (int i = 0; kept && i < OWN; i++) setrlimit(own[i], &old[i]); }
 
-/* First of all. SIGCHLD arrives only inside bssh_os_poll, which it ends, so none is missed. */
+/* First of all, but Blood's own start has already opened /dev/null for what was closed of 0 to 2. SIGCHLD arrives only inside bssh_os_poll, which it ends, so none is missed. */
 void bssh_os_begin(void) {
     bssh_os_keep_limits();
     /* As sshd: whatever starts it, nobody else writes to the files it makes. */
@@ -86,10 +87,19 @@ int32_t bssh_os_reap(int32_t pid, int32_t *how) {
     *how = WIFSIGNALED(st) ? 256 + WTERMSIG(st) : WEXITSTATUS(st);
     return r;
 }
+/* From now on SIGTERM ends not this process, but the child that it waits for, if there is one. */
+static volatile sig_atomic_t child;
+static void pass_on(int s) { if (child > 1) kill(child, s); }
+void bssh_os_end_with_child(void) {
+    struct sigaction a = {.sa_handler = pass_on};
+    sigaction(SIGTERM, &a, NULL);
+}
 int32_t bssh_os_wait(int32_t pid) {
     int st;
     pid_t r;
+    child = pid;
     while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    child = 0;
     return r < 0 ? 0 : WIFSIGNALED(st) ? 256 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 void bssh_os_kill(int32_t pid, int32_t sig) { if (pid > 1) kill(pid, sig); }
@@ -128,12 +138,24 @@ int64_t bssh_os_account_of(uint32_t uid, uint8_t *out, size_t n, uint32_t *ids, 
     const struct passwd *p = in < 2 ? NULL : getpwuid(uid);
     return p ? describe(p, out, n, ids) : GONE;
 }
-/* Whether the password field is locked, as `passwd -l` does it. For servers that do not ask PAM. */
-int32_t bssh_os_is_locked(const uint8_t *name, size_t nn) {
+/* For servers that do not ask PAM, as OpenSSH's platform_locked_account. 1: the password is locked, as `passwd -l` does it.
+   2: the day after which the account ends is over. */
+int32_t bssh_os_is_closed(const uint8_t *name, size_t nn) {
     char s[256];
     if (!text(s, sizeof s, name, nn)) return 1;
     const struct spwd *p = getspnam(s);
-    return p && p->sp_pwdp && p->sp_pwdp[0] == '!';
+    if (p && p->sp_expire != -1 && p->sp_expire < time(NULL) / 86400) return 2;
+    const struct passwd *u = p ? NULL : getpwnam(s);
+    const char *password = p ? p->sp_pwdp : u ? u->pw_passwd : NULL;
+    return password && password[0] == '!';
+}
+/* The password's hash, as the system keeps it, and the day of its last change. */
+int64_t bssh_os_password_record(const uint8_t *name, size_t nn, uint8_t *out, size_t on) {
+    char s[256];
+    if (!text(s, sizeof s, name, nn)) return GONE;
+    const struct spwd *p = getspnam(s);
+    int n = p && p->sp_pwdp ? snprintf((char *)out, on, "%s %ld", p->sp_pwdp, p->sp_lstchg) : -1;
+    return n < 0 || (size_t)n >= on ? GONE : n;
 }
 static int by_number(const void *a, const void *b) {
     gid_t x = *(const gid_t *)a, y = *(const gid_t *)b;

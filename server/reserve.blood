@@ -1,0 +1,100 @@
+/// Room for those who come back while the server refuses everybody else (protocol.md 11.3). This process holds what the listener
+/// would have closed, for 3 s each, and reads one frame: only a ClientHello that offers a resume goes to the helper, with its
+/// connection. Everything else is closed without an answer, and without a key exchange. Its descriptors: the listener, the helper,
+/// the settings.
+namespace server
+
+priv const PLACES: u64 = 16
+priv const PLACES_PER_SOURCE: u64 = 4
+priv const HELLO_TIME: u64 = 3000
+
+priv linear struct Waiting { fd: i32, source: str, until: u64, conn: native.ServerConn }
+
+priv fn reserve_main() -> i32 needs { server.os.Os, crypto.Sys } {
+    let (listener, helper) = (FIRST, FIRST + 1)
+    server.os.Os.be_silent()
+    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
+    server.os.Os.close(FIRST + 2)
+    // Its own five descriptors, the places, and the next one that comes.
+    if !shut_in(s, PLACES.to_u32() + 6) { return 1 }
+    // Without a host key no other handshake than that of a resume gets anywhere.
+    let config = native_config(s)
+    config.host_keys = []
+    let all = Vec.new_linear<Waiting>()
+    let code = hold(listener, helper, config, mut all)
+    all.drain_with { move w => let_go(move w) }
+    code
+}
+priv fn let_go(move w: Waiting) needs { server.os.Os, crypto.Sys } {
+    let Waiting { fd, conn, .. } = move w
+    conn.close()
+    server.os.Os.close(fd)
+}
+priv fn hold(listener: i32, helper: i32, config: native.ServerConfig, mut all: Vec<Waiting>) -> i32 needs { server.os.Os, crypto.Sys } {
+    let fds: Vec<i32> = []
+    let ready: Vec<i32> = []
+    loop {
+        let now = server.os.Os.ms()
+        fds.clear()
+        ready.clear()
+        fds.push(listener)
+        let next: u64 = now + 3600000
+        for i in 0..all.len_linear() { fds.push(all[i].fd); next = std.num.min(next, all[i].until) }
+        for _ in fds { ready.push(1) }
+        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
+        let now = server.os.Os.ms()
+        // The last first, so that one that goes moves none of those still to come.
+        for k in 1u64..fds.len() {
+            let i = fds.len() - 1 - k
+            let goes_on = now < all[i].until && (ready[i + 1] == 0 || read_hello(mut all[i], config, helper, now))
+            if !goes_on { leave(mut all, i) }
+        }
+        if ready[0] != 0 {
+            let fd: [i32; 1] = [-1]
+            match move hear(listener, mut fd) {
+                .Msg(.Client { address, .. }) if fd[0] >= 0 => arrive(mut all, fd[0], address, config, now),
+                .Nothing => {}
+                .Msg(_) => server.os.Os.close(fd[0]),
+                .Gone => return 0,
+            }
+        }
+    }
+}
+priv fn leave(mut all: Vec<Waiting>, i: u64) needs { server.os.Os, crypto.Sys } {
+    let w = all.swap_remove(i) catch { std.NotFound { .. } => { return } }
+    let_go(move w)
+}
+/// The newest one takes the place of whoever has waited longest: of the same address, if that has its share already.
+priv fn arrive(mut all: Vec<Waiting>, fd: i32, source: str, config: native.ServerConfig, now: u64) needs { server.os.Os, crypto.Sys } {
+    let conn = native.ServerConn.new(config, now)
+    // The banner. A new connection always has room for it.
+    let n = server.os.Os.write(fd, conn.output())
+    if n < 0 || n.to_u64() < conn.output().len() { conn.close(); server.os.Os.close(fd); return }
+    conn.wrote(n.to_u64())
+    let (same, longest, longest_same): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..all.len_linear() {
+        if all[i].until < all[longest].until { longest = i }
+        if all[i].source != source { continue }
+        if same == 0 || all[i].until < all[longest_same].until { longest_same = i }
+        same += 1
+    }
+    if same >= PLACES_PER_SOURCE { leave(mut all, longest_same) } else if all.len_linear() >= PLACES { leave(mut all, longest) }
+    all.push_linear(Waiting { fd, source: source.clone(), until: now + HELLO_TIME, conn: move conn })
+}
+/// False as soon as this connection has nothing more to do here.
+priv fn read_hello(mut w: Waiting, config: native.ServerConfig, helper: i32, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    let room = w.conn.room()
+    let n = server.os.Os.read(w.fd, mut room)
+    if n == server.os.BLOCKED { return true }
+    if n < 0 { return false }
+    w.conn.filled(n.to_u64())
+    let .Some(e) = w.conn.next(now, config) else { return true }
+    if e != .Resume { return false }
+    let .Some(ask) = w.conn.ask(config) else { return false }
+    let .Some(p) = ask.pack() else { return false }
+    let m: server.rules.Msg = .Step { parcel: p.bytes().to_vec() }
+    p.close()
+    // A helper that has too much to do loses it. The client tries again.
+    let _ = tell_with(helper, m, [w.fd])
+    false
+}

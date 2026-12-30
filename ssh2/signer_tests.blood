@@ -1,0 +1,67 @@
+/// The session id as the process computes it that signs, from what one says that it does not trust (auth.md section A4.1).
+namespace ssh2
+
+priv const COOKIE: [u8; 16] = [0xC5u8; 16]
+
+/// A pair whose server's first KEXINIT has [[COOKIE]], up to the first signature.
+priv fn before_signature(kex: Kex) -> Duo needs { crypto.Sys, std.sys.Fs, std.test.Asserts } fails { Error, keys.Error, std.sys.IoError, std.Malformed } {
+    let o = standard()
+    o.client.kex = [kex]
+    let d = new_duo(move o)?
+    errdefer close_duo(move d)
+    d.s.kex.cookie = .Some(COOKIE)
+    while d.s.kex.step != .Caller { assert carry(mut d.c, mut d.s, 100000) || carry(mut d.s, mut d.c, 100000); let _ = d.s.next()?; let _ = d.c.next()? }
+    move d
+}
+priv fn host_of(d: Duo) -> Vec<u8> { if d.s.kex.host is .Some(h) { h.blob().to_vec() } else { [] } }
+
+test "the signer gets the same session id from the inputs of the first exchange, and only once" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        for k in Algorithms.standard().kex {
+            let d = before_signature(k)?
+            defer close_duo(move d)
+            let host = host_of(d)
+            assert std.bytes.eq(session_id(d.s.first_inputs(), host, COOKIE) ?? [], d.s.kex.hash) && d.s.kex.hash.len() >= 32
+            d.s.host_signature(d.host_keys[0].sign(.Ed25519, d.s.kex.hash)?)?
+            assert d.s.first_inputs().len() == 0
+            talk(mut d)?
+            d.c.login_password("x")?
+            talk(mut d)?
+            d.s.accept_login()?
+            talk(mut d)?
+            // New keys: a new cookie, and nothing for the signer to compute.
+            d.c.rekey()?
+            while d.s.kex.step != .Caller { assert carry(mut d.c, mut d.s, 100000) || carry(mut d.s, mut d.c, 100000); let _ = d.s.next()?; let _ = d.c.next()? }
+            assert d.s.first_inputs().len() == 0 && !std.bytes.eq(d.s.kex.own_init.view_of()[1..17], COOKIE)
+        }
+    }
+}
+
+test "other inputs, another key and another cookie give no session id, or another one" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = before_signature(.Curve25519)?
+        defer close_duo(move d)
+        let good = d.s.first_inputs().to_vec()
+        let host = host_of(d)
+        let id = d.s.kex.hash.clone()
+        assert session_id(good, host, [0xC4u8; 16]) is .None
+        // The host key is the signer's own, whatever the exchange was made with.
+        assert session_id(good, "another key", COOKIE) != .Some(id.clone())
+        for n in 0u64..good.len() { assert session_id(good.view_of()[0..n], host, COOKIE) is .None }
+        let longer = good.clone()
+        longer.push(0)
+        assert session_id(longer, host, COOKIE) is .None
+        for n in 0u64..good.len() {
+            let b = good.clone()
+            b[n] = b[n] ^ 0x81
+            assert session_id(b, host, COOKIE) != .Some(id.clone())
+        }
+        // The cookie has to stand in the server's KEXINIT, not in the client's.
+        let at: u64 = 1
+        let fields: Vec<Vec<u8>> = []
+        for i in 0u64..7 { fields.push(take_string(good, mut at)?.to_vec()) }
+        let swapped: Vec<u8> = [32u8]
+        for i in [0u64, 1, 3, 2, 4, 5, 6] { keys.push_string(mut swapped, fields[i]) }
+        assert session_id(swapped, host, COOKIE) is .None
+    }
+}

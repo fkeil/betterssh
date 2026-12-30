@@ -219,7 +219,7 @@ protocol.md §13 and the push towards a key.
 | --- | --- | --- | --- |
 | Listener | root / LocalSystem, tiny | Accepts sockets, applies connection limits, starts a net process per connection | Parses protocol bytes |
 | **Net process** (one per connection, until login; for a resume until `ClientFinished`) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login; holds `resume_psk` or a `Finished` key of a resume (protocol.md §8.2) |
-| **Signer** | Owns the host private keys | Signs exactly two kinds of input. Native: exactly 40 bytes that begin with `"bssh-v1"` and a zero byte (`session_id`, protocol.md §4.7). SSH-2: an exchange hash of exactly 32, 48 or 64 bytes that does not begin with `"SSHSIG"` (a 64-byte `sshsig` input exists, protocol.md §4.8). | Signs any other length, or 40 bytes without the prefix. Anything else. |
+| **Signer** | Owns the host private keys | For each connection first a `session_id` that it computes itself, native (protocol.md §4.7) or SSH-2, over inputs that hold its own random part (below). After that, for new keys of an SSH-2 connection, an exchange hash of exactly 32, 48 or 64 bytes that does not begin with `"SSHSIG"` (a 64-byte `sshsig` input exists, protocol.md §4.8). | Signs 40 bytes that somebody gives it, any other length, or a hash before the `session_id`. Anything else. |
 | **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), key registration (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests: from the net process over a local channel, and one 64-byte hello from a local process on the attach socket, read only after that process passed the kernel-level checks of protocol.md §8.8.8. |
 | Reserve process (one) | Unprivileged, sandboxed | Reads one `ClientHello` from each connection in the resume reserve and asks the helper about its binder (protocol.md §11.3) | Anything else; holds no secret |
 | Session process | The logged-in account | Channels, ptys, forwards (after login). Holds the session's `resume_psk`; for a resume it checks the binder, runs the key schedule and verifies `ClientFinished` (protocol.md §8.2). | Touches helper state |
@@ -231,13 +231,53 @@ Consequences:
   for this account", and the helper applies the limits of A5 to those questions as to anyone.
 - The net process does see the password it relays (it holds the connection keys). It wipes it after
   handing it on. This cannot be avoided without ending encryption in the helper.
-- The signer tells the helper, over a channel between these two, which connection it signed for and the first
-  input it signed there: the `session_id`. It does so before it answers the net process, and the helper reads
+- The signer tells the helper, over a channel between these two, which connection it signed for and the
+  `session_id` that it computed there. It does so before it answers the net process, and the helper reads
   that channel before it hears any net process, so an honest net process never meets a helper that does not
   know yet. The helper takes a login request with a signature only if the signed bytes begin with that
   `session_id` (as an SSH string), and otherwise ends the connection. So a signature that the user made for
   another connection or another server is worth nothing to one who has taken over a net process.
 - The helper is the only reader of second-factor seeds (A8.4) and the only writer of counters.
+
+**The `session_id` comes from the signer.** If the net process handed over a finished hash, one that an attacker
+has taken over could name an old `session_id`, or that of a server of the attacker's own where the user has just
+logged in, and use the signature the user made there. (The monitor of OpenSSH 10.2 has this limit. Its answer is
+`publickey-hostbound`, which only newer clients use.) So the hash of the first exchange is made like this:
+
+- *Random part.* With each new connection the signer draws 32 bytes and sends them to the net process at once, so
+  nobody waits for them. The native engine puts them into `ServerHello.random`; the SSH-2 engine puts the first 16
+  into the cookie of its first KEXINIT. The engines draw later cookies, and the random of a resume, which nobody
+  signs, needs none from here either.
+- *Inputs.* For the first exchange the net process sends the inputs instead of the hash. Native: the banner and the
+  frames of `ClientHello` and `ServerHello`. SSH-2: which hash, `V_C`, `V_S`, `I_C`, `I_S`, both shares and the
+  shared secret `K`.
+- *What the signer checks.* It parses as little as makes the hash unambiguous. Native: each frame is exactly as
+  long as its header says, `ServerHello` has its type, and the random part stands at its fixed place. SSH-2: `I_S`
+  begins with the KEXINIT number and the cookie; the signer writes the length in front of every field itself.
+- *Its own host key.* The signer puts in the key it signs with (the `HostKey` frame, or `K_S`), and never takes
+  one from the net process. Without this the random part would not help: the attacker's own server could pass it on
+  to the user's client. For the same reason the frame lengths matter: otherwise a foreign key that ends with the bytes
+  of our `HostKey` frame would fit the same hash.
+- *Once.* Only this first hash is reported to the helper, before the signature goes out. The random part is wiped
+  then. A plain hash is signed only after it, and never reported, so no login can rest on one. A native connection
+  has no second signature.
+- *The shared secret.* For native nothing secret leaves the net process, because `session_id` covers only what both
+  sides sent. SSH-2 hashes `K` last, so whoever computes the hash has to see it. The signer then knows, for a
+  moment, what the keys of an SSH-2 connection come from. It wipes the message and its copy as soon as the hash is
+  made; the net process and the engine wipe theirs once the signature is there. Later exchanges
+  send only the hash. **What this costs:** somebody who takes over the signer could
+  so far pose as the server, and can now also read SSH-2 connections that begin while it lasts.
+- *Cost per connection.* 32 random bytes, one short message, and a message of 2 to 5 KB (at most 74 KB before the
+  signer stops reading: two KEXINITs of 35000 bytes) instead of 32 bytes, with one SHA-2 over it. That is little next
+  to the signature. No round trip is added.
+
+*Considered and dropped:* a table in the signer of everything it has signed, which would refuse an old `session_id`
+of this server, but not one of another server, and would be empty after a restart; the key exchange itself in the
+signer, which would add much more code beside the host keys. **What remains:** a net process in wrong hands can
+have a signature made for a hash of its choice after the first one, and can so help somebody else pose as this
+server while that connection lasts. The same holds for OpenSSH. It cannot be helped while the net process does the
+key exchange: also with the inputs it could act for a client that talks to somebody else. A user who logs in
+through such a process has logged in through a server that was taken over.
 
 ### A4.2 Linux and macOS: PAM
 

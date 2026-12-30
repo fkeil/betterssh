@@ -4,9 +4,10 @@ namespace server
 /// Whoever may ask at the same time: every session and every connection without a login. A poll takes 8192.
 priv const ASKERS: u64 = 8000
 
-/// Somebody who may ask. `id` is the connection's until the helper knows what was signed for it, then 0.
+/// Somebody who may ask. `id` is the connection's until its session id is signed, and `random` what was drawn for that; both
+/// are 0 afterwards.
 @derive(Copy)
-priv struct Asker { fd: i32, id: u32 }
+priv struct Asker { fd: i32, id: u32, random: [u8; 32] = [0u8; 32] }
 
 priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
     let listener = FIRST
@@ -44,7 +45,8 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
             match move hear(listener, mut asker) {
                 .Msg(.Asker { id }) => {
                     // Without room for it, the channel is closed, which ends that connection and no other.
-                    if asker[0] >= 0 && askers.len() < ASKERS { askers.push(Asker { fd: asker[0], id }) } else { server.os.Os.close(asker[0]) }
+                    let a = Asker { fd: asker[0], id }
+                    if a.fd >= 0 && askers.len() < ASKERS && greet(mut a) { askers.push(a) } else { server.os.Os.close(a.fd) }
                 }
                 .Msg(_) => return 1,
                 .Nothing => {}
@@ -56,23 +58,46 @@ priv fn signer_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
     }
     0
 }
+/// Draws the random part of a new connection and tells the net process, before that asks for it.
+priv fn greet(mut a: Asker) -> bool needs { server.os.Os, crypto.Sys } {
+    if a.id == 0 { return true }
+    (try crypto.random(mut a.random)) is .Ok(_) && tell(a.fd, .Random { bytes: a.random.to_vec() })
+}
+/// False: this one asks for nothing more.
 priv fn answer(mut asker: Asker, helper: i32, hosts: Vec<keys.PrivateKey>) -> bool needs { server.os.Os, crypto.Sys } {
     let none: [i32; 0] = []
     let m = match move hear(asker.fd, mut none) { .Msg(m) => move m, .Nothing => return true, .Gone => return false }
-    let .Sign { alg, hash } = m else { return false }
-    let .Some(a) = keys.SigAlg.from_name(alg) else { return false }
-    if !server.rules.may_sign(hash) { return false }
-    for i in 0..hosts.len_linear() {
-        if hosts[i].public().kind() != a.kind() { continue }
-        let signed: Option<Vec<u8>> = try hosts[i].sign(a, hash)
-        // First the helper, so that it knows before the net process can ask it anything.
-        if asker.id != 0 {
-            if !tell_surely(helper, .Signed { id: asker.id, input: hash.clone() }, []) { return false }
-            asker.id = 0
+    let first = asker.id != 0
+    let alg = match m { .Sign { alg, .. } if !first => alg.clone(), .FirstSsh2 { alg, .. } | .FirstNative { alg, .. } if first => alg.clone(), _ => { wipe(move m); return false } }
+    let .Some((a, i)) = find_host(hosts, alg) else { wipe(move m); return false }
+    let input: Option<Vec<u8>> = match m {
+        .FirstSsh2 { inputs, .. } => {
+            let cookie: [u8; 16] = [0u8; 16]
+            for k in 0u64..16 { cookie[k] = asker.random[k] }
+            ssh2.session_id(inputs, hosts[i].public().blob(), cookie)
         }
-        return tell(asker.fd, .Signature { bytes: signed ?? [] })
+        .FirstNative { banner, client, server, .. } => {
+            let id = native.signer_session_id(banner, client, server, asker.random, native.hostkey_id(a) ?? 0, hosts[i].public().blob())
+            if id is .Some(x) { .Some(x.to_vec()) } else { .None }
+        }
+        .Sign { hash, .. } => if server.rules.may_sign(hash) { .Some(hash.clone()) } else { .None },
+        _ => .None,
     }
-    false
+    wipe(move m)
+    let .Some(x) = input else { return false }
+    let signed: Option<Vec<u8>> = try hosts[i].sign(a, x)
+    if first {
+        asker.random = [0u8; 32]
+        // First the helper, so that it knows before the net process can ask it anything.
+        if !tell_surely(helper, .Signed { id: asker.id, input: x }, []) { return false }
+        asker.id = 0
+    }
+    tell(asker.fd, .Signature { bytes: signed ?? [] })
+}
+priv fn find_host(hosts: Vec<keys.PrivateKey>, alg: str) -> Option<(keys.SigAlg, u64)> {
+    let a = keys.SigAlg.from_name(alg)?
+    for i in 0..hosts.len_linear() { if hosts[i].public().kind() == a.kind() { return .Some((a, i)) } }
+    .None
 }
 /// Becomes the account that owns nothing, if this process is root.
 priv fn leave_root(user: str) -> bool needs { server.os.Os } {

@@ -2,9 +2,12 @@
 namespace server
 
 priv const VERSION: str = "SSH-2.0-bssh_0.1"
+/// The server's first line. It announces the native protocol where that is on (protocol.md 3.1).
+priv fn version(s: server.rules.Settings) -> str { if s.native { "$VERSION native=1" } else { VERSION } }
 
 priv const HUP: i32 = 1
 priv const KILL: i32 = 9
+priv const TERM: i32 = 15
 
 /// The first own descriptor of every process; the others follow in the order in which its parent lists them.
 priv const FIRST: i32 = 3
@@ -41,6 +44,16 @@ priv fn account(s: Shared, name: str) -> Option<server.os.Account> needs { serve
     let .Some(a) = server.os.account(name) else { return .None }
     if s.settings.home.len() > 0 && server.os.Os.uid() != 0 { a.home = s.settings.home.clone() }
     .Some(a)
+}
+
+/// The process belongs to the account from here on. Still the account cannot attach to it, nor write through it into the server's
+/// log, which is the stderr of every process at its start.
+priv fn turn_into(a: server.os.Account, groups: server.os.Groups) -> bool needs { server.os.Os, crypto.Sys } {
+    if !server.os.become(a, groups) { return false }
+    server.os.Os.be_silent()
+    // Now, because a change of the user takes it back.
+    let _ = crypto.harden()
+    true
 }
 
 priv enum Heard { Msg(server.rules.Msg), Nothing, Gone }
@@ -138,7 +151,7 @@ priv fn engine_options(s: Shared) -> ssh2.ServerOptions {
     let host_keys: Vec<keys.PublicKey> = []
     for b in s.host_keys { if (try keys.PublicKey.from_blob(b)) is .Ok(k) { host_keys.push(k) } }
     ssh2.ServerOptions {
-        version: VERSION, host_keys, algorithms: ssh2.Algorithms.standard(), methods: ssh2.Methods { publickey: true, password, interactive: password },
+        version: version(s.settings), host_keys, algorithms: ssh2.Algorithms.standard(), methods: ssh2.Methods { publickey: true, password, interactive: password },
         limits: ssh2.Limits { attempts: s.settings.attempts, login_ms: s.settings.login_ms },
     }
 }

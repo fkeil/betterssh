@@ -14,7 +14,7 @@ run() { local name=$1; shift; "$@" >"out/$name.log" 2>&1 & job[$name]=$!; }
 c_warnings() { # COMPILER
     local flags=(-std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only)
     "$1" "${flags[@]}" -Icrypto/c -Icrypto/vendor/compat -Icrypto/vendor/openssh crypto/c/*.c crypto/vendor/openssh/*.c &&
-        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c client/names.c ssh2drive/os/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/os.c
+        "$1" "${flags[@]}" server/os/c/*.c keys/c/*.c memtest/look.c client/names.c ssh2drive/os/drive.c nativedrive/drive.c hostfiles/testdata/soft_key.c smoke/apart/net/os.c client/os/os.c
 }
 memory() { # NAME MODE: looks for key material left in memory
     blood build memtest.main "$2" -o "out/memtest-$1" && wait_for_fixtures && MEMTEST_DIR=$keys "out/memtest-$1" &&
@@ -27,15 +27,19 @@ fixtures() {
 wait_for_fixtures() { for _ in $(seq 300); do [ -e "$keys/.done" ] && return; sleep 0.1; done; echo "no test keys"; return 1; }
 smoke() { blood build smoke.main -o out/smoke && out/smoke; }
 apart() { blood build smoke.apart.main -o out/apart && out/apart; } # the server's processes, over socketpairs
-server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it as root, in 45 s
+server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it as root, in 90 s
     blood build server.main -o out/bssh-server || return 1
     local all=() bad=0 p
     server/tests/pam/run.sh & all+=($!)
     server/tests/daily.py out/bssh-server & all+=($!)
     # Not out/bssh, which another job builds meanwhile.
-    { blood build bssh.main -o out/bssh-for-server && server/tests/daily.py out/bssh-server --client out/bssh-for-server; } & all+=($!)
+    blood build bssh.main -o out/bssh-for-server || bad=1
+    server/tests/daily.py out/bssh-server --client out/bssh-for-server & all+=($!)
+    server/tests/daily.py out/bssh-server --client out/bssh-for-server --ssh2 & all+=($!)
+    blood build nativedrive.main -o out/nativedrive || bad=1
+    server/tests/native.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/liar.py out/bssh-server & all+=($!)
-    server/tests/attack.py out/bssh-server cuts crowds files waiting memory kills & all+=($!) # `strangers` waits 11 s for time limits
+    server/tests/attack.py out/bssh-server cuts crowds files waiting memory kills & all+=($!) # `strangers` and `stuck` wait for time limits
     for p in "${all[@]}"; do wait "$p" || bad=1; done
     [ "$bad" = 0 ] && echo "the server: all good"
 }

@@ -1,0 +1,68 @@
+/// How many sessions of the native protocol an account may have, with and without a connection, and which of them ends when that
+/// is too many (protocol.md 8.6, 11.3). Times are in milliseconds of the caller's clock.
+namespace server.rules
+
+pub const PER_USER: u64 = 32
+/// Made by one key that may not do everything.
+pub const PER_RESTRICTED_KEY: u64 = 8
+pub const ALONE_PER_USER: u64 = 8
+pub const ALONE: u64 = 256
+/// Logged in, but without a session yet.
+pub const UNDECIDED_PER_USER: u64 = 8
+
+/// A session that exists. One that has been told to end does not count any more.
+pub struct Held {
+    pub id: u32
+    pub user: str
+    /// The key that made it, or empty for a password.
+    pub key: Vec<u8>
+    pub restricted: bool
+    /// Since when it has no connection.
+    pub alone: Option<u64>
+}
+
+/// The answer to a new session.
+@derive(Copy, Eq, Show)
+pub enum Room { Yes, After(u32), No }
+
+/// Whether `user` may have one more, made with `key`: at once, after the session of this id has ended, or not at all.
+pub fn room_for(all: Vec<Held>, user: str, key: [u8], restricted: bool) -> Room {
+    let own = all.count { h => h.user == user && std.bytes.eq(h.key, key) }
+    let full = all.count { h => h.user == user } >= PER_USER
+    if !full && !(restricted && own >= PER_RESTRICTED_KEY) { return .Yes }
+    if gives_way(all, user, key, restricted, 0) is .Some(id) { .After(id) } else { .No }
+}
+/// Session `id` has just lost its connection. Which one has to end, if there are too many like that now?
+pub fn too_many_alone(all: Vec<Held>, id: u32) -> Option<u32> {
+    let i = all.find_index({ h => h.id == id })?
+    let user = all[i].user.clone()
+    let alone = all.count { h => h.alone is .Some(_) }
+    if alone <= ALONE && all.count({ h => h.alone is .Some(_) && h.user == user }) <= ALONE_PER_USER { return .None }
+    .Some(gives_way(all, user, all[i].key, all[i].restricted, id) ?? id)
+}
+/// The oldest one without a connection: of the same key, or else, unless the key is a restricted one, of the account. Nobody ends
+/// what another account has.
+priv fn gives_way(all: Vec<Held>, user: str, key: [u8], restricted: bool, not: u32) -> Option<u32> {
+    for own in [true, false] {
+        if !own && restricted { continue }
+        let oldest: Option<(u32, u64)> = .None
+        for h in all {
+            let .Some(since) = h.alone else { continue }
+            if h.id == not || h.user != user || (own && !std.bytes.eq(h.key, key)) { continue }
+            if oldest is .None || since < (oldest ?? (0, 0)).1 { oldest = .Some((h.id, since)) }
+        }
+        if oldest is .Some(o) { return .Some(o.0) }
+    }
+    .None
+}
+
+/// Resumes with a wrong binder from one source: 50 in a second, then no session is asked for that source.
+pub struct Binders { priv wrong: Vec<(str, u64)> }
+priv const WRONG_BINDERS: u64 = 50
+
+pub fn Binders.new() -> Binders { Binders { wrong: [] } }
+pub fn Binders.may_try(b: Binders, source: str, now: u64) -> bool { b.wrong.count({ w => w.0 == source && w.1 + 1000 > now }) < WRONG_BINDERS }
+pub fn Binders.failed(mut b: Binders, source: str, now: u64) {
+    b.wrong.retain { w => w.1 + 1000 > now }
+    b.wrong.push((source.clone(), now))
+}

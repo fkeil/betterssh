@@ -167,7 +167,9 @@ pub linear struct ServerConn {
     /// Credentials of this connection, for the session that may come of it.
     priv pair: Option<Pair>,
     priv session_id: [u8; 40],
-    /// The ServerHello frame of a resume, then the client's last two frames.
+    /// For the ServerHello of a full handshake, if the caller chose it.
+    priv random: Option<[u8; 32]>,
+    /// The ServerHello frame, then the client's last two frames of a resume.
     priv server_hello: Vec<u8>,
     priv state_frame: Vec<u8>,
     priv finished_frame: Vec<u8>,
@@ -184,13 +186,16 @@ pub linear struct ServerConn {
 pub fn ServerConn.new(config: ServerConfig, now: u64) -> ServerConn {
     let c = ServerConn {
         link: Link.new(.Server), stage: .FirstByte, accepted_at: now, spoke_at: now, hello: Vec.new<u8>(), transcript: Transcript.new(config.banner),
-        alg: .ChaCha20Poly1305, group: .X25519, secrets: .None, pair: .None, session_id: [0u8; 40], server_hello: Vec.new<u8>(),
+        alg: .ChaCha20Poly1305, group: .X25519, secrets: .None, pair: .None, session_id: [0u8; 40], random: .None, server_hello: Vec.new<u8>(),
         state_frame: Vec.new<u8>(), finished_frame: Vec.new<u8>(), sent_at: 0, round_trip: 0, methods_asked: false, early_frames: 0,
         early_bytes: 0, seen: .None, events: Vec.new<ServerEvent>(),
     }
     c.link.put_line(config.banner)
     move c
 }
+/// The random part of a full handshake, from the process that signs: see [[signer_session_id]]. Call it before the first
+/// [[ServerConn.next]]. Without it the connection draws its own.
+pub fn ServerConn.set_random(mut c: ServerConn, random: [u8; 32]) { c.random = .Some(random) }
 pub fn ServerConn.close(move c: ServerConn) needs { crypto.Sys } {
     let ServerConn { link, secrets, pair, .. } = move c
     link.close()
@@ -228,6 +233,8 @@ pub fn ServerConn.line(c: ServerConn) -> [u8] from { c } {
 pub fn ServerConn.rest(c: ServerConn) -> [u8] from { c } { c.link.unread()[c.line().len()..] }
 pub fn ServerConn.body(c: ServerConn) -> [u8] from { c } { if c.seen is .Some(f) { c.link.body(f) } else { "" } }
 pub fn ServerConn.session_id(c: ServerConn) -> [u8; 40] { c.session_id }
+/// The frames of ClientHello and ServerHello, for [[signer_session_id]].
+pub fn ServerConn.hellos(c: ServerConn) -> ([u8], [u8]) { (c.hello, c.server_hello) }
 pub fn ServerConn.ask(c: ServerConn, config: ServerConfig) -> Option<ResumeAsk> {
     let h = ClientHello.decode(c.hello.view_of()[HEADER_LEN..])?
     let r = h.resume?
@@ -379,7 +386,7 @@ pub fn ServerConn.resume_keys(mut c: ServerConn, now: u64, keys: [u8], flight: F
 
 priv fn ServerConn.put_server_hello(mut c: ServerConn, now: u64, hostkey_alg: u8, resume_index: u8, share: [u8]) needs { crypto.Sys } fails { crypto.Error, Fault } {
     let random: [u8; 32] = [0u8; 32]
-    crypto.random(mut random)?
+    if resume_index == NO_INDEX && c.random is .Some(r) { random = r } else { crypto.random(mut random)? }
     let b = ServerHello { random, alg: c.alg, hostkey_alg, group: c.group, share, resume_index }.encode() ?? { fail Fault.Internal }
     c.transcript.add("", c.hello)
     c.link.put_handshake(now, mut c.transcript, b)?

@@ -1,14 +1,9 @@
 /// What the signer and the checker look at before they do anything: both must assume that the net process lies.
 namespace server.rules
 
-/// The signer's rule (auth.md A4.1): the exchange hash of an SSH-2 connection, or a session id of the native protocol.
-pub fn may_sign(input: [u8]) -> bool {
-    match input.len() {
-        32 | 48 | 64 => !std.bytes.starts_with(input, "SSHSIG"),
-        40 => std.bytes.starts_with(input, "bssh-v1") && input[7] == 0,
-        _ => false,
-    }
-}
+/// The signer's rule for what it has not computed itself (auth.md A4.1): the exchange hash of an SSH-2 connection.
+pub fn may_sign(input: [u8]) -> bool { (input.len() == 32 || input.len() == 48 || input.len() == 64) && !std.bytes.starts_with(input, "SSHSIG") }
+priv fn is_session_id(b: [u8]) -> bool { may_sign(b) || (b.len() == 40 && std.bytes.starts_with(b, "bssh-v1\0")) }
 
 /// Whether a login request is about the connection whose session id is `session`. Without this a net process in wrong hands
 /// could use what a client signed for another server.
@@ -24,7 +19,7 @@ pub fn is_for_session(message: [u8], session: [u8]) -> bool {
 pub fn is_login_request(message: [u8], user: str, alg: str, blob: [u8], host_keys: Vec<Vec<u8>>) -> bool {
     let at: u64 = 0
     let .Some(session) = keys.read_string(message, mut at) else { return false }
-    if !may_sign(session) { return false }
+    if !is_session_id(session) { return false }
     let .Some(kind) = keys.read_bytes(message, mut at, 1) else { return false }
     if kind[0] != 50 { return false }
     let bound = false

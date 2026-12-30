@@ -38,6 +38,26 @@ pub fn session_id(th_hk: [u8]) -> [u8; 40] {
     id
 }
 
+/// The same for a process that signs and does not trust whoever gave it the hellos (auth.md section A4.1). `host` is its own
+/// key, whose id is `alg`, and `random` what it drew for this connection. The frames must be exactly as long as they say:
+/// otherwise the bytes could be cut up in another way, as those of a handshake with another host key. `.None` if anything is wrong.
+pub fn signer_session_id(banner: [u8], client: [u8], server: [u8], random: [u8; 32], alg: u8, host: [u8]) -> Option<[u8; 40]> needs { crypto.Sys } {
+    if banner.len() == 0 || banner.len() > MAX_LINE { return .None }
+    for (frame, receiver) in [(client, Role.Server), (server, Role.Client)] {
+        let h = Header.check(frame, .Clear, receiver)?
+        if h.kind != .Handshake || h.len.to_u64() != frame.len() - HEADER_LEN { return .None }
+    }
+    let hello = ServerHello.decode(server[HEADER_LEN..])?
+    if hello.hostkey_alg != alg || !std.bytes.eq(hello.random, random) { return .None }
+    let body = encode_blob(MSG_HOST_KEY, host)?
+    let t = Transcript.new(banner)
+    t.add("", client)
+    t.add("", server)
+    t.add(handshake_header(true, body.len()), body)
+    let th: Option<[u8; 32]> = try t.hash()
+    .Some(session_id(th?))
+}
+
 /// `Label` of section 4.5. `ctx` is empty or a hash.
 priv fn label(secret: [u8], name: str, ctx: [u8], mut out: [u8]) needs { crypto.Sys } fails { crypto.Error } {
     let info: Vec<u8> = Vec.with_capacity<u8>(64)

@@ -80,7 +80,7 @@ priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys } fails { s
         command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
     }
     let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
-    let x = Session { s: server.rules.Settings.parse("")?, u, signer: its, wire: move far, tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
+    let x = Session { s: server.rules.Settings.parse("")?, u, signer: its, wire: move far, tasks: [], scratch: Vec.filled<u8>(65536, 0) }
 
     let quiet = c.open_session()?
     let ch = c.open_session()?

@@ -17,6 +17,12 @@ class Proxy:
         self.gone = False
         threading.Thread(target=self.run, daemon=True).start()
 
+    def settled(self):
+        """The client has said all it can say without an answer."""
+        n = self.passed[0]
+        time.sleep(0.3)
+        return n > 1000 and self.passed[0] == n
+
     def run(self):
         client, _ = self.listener.accept()
         self.listener.close()
@@ -105,7 +111,6 @@ def cuts():
 def end(s):
     s.stop()
     check("no process is left", eventually(lambda: not s.processes()), s.processes())
-    s.remove()
 
 
 def is_closed(c, seconds):
@@ -163,9 +168,10 @@ def crowds():
     s = Server(EXE, "MaxStartups 6:100:6\nPerSourceMaxStartups 4\n").start()
     waiting = [s.connect() for _ in range(4)]
     eventually(lambda: len(s.role("=net")) == 4)
-    check("the fifth from one address", is_closed(s.connect(), 3))
+    # The reserve process keeps those that are refused for 3 s.
+    check("the fifth from one address", is_closed(s.connect(), 5))
     other = [socket.create_connection(("127.0.0.1", s.port), source_address=("127.0.2.%d" % n, 0)) for n in range(1, 4)]
-    check("the seventh of all", is_closed(other[2], 3) and not is_closed(other[1], 0.2) and len(s.role("=net")) == 6, s.log())
+    check("the seventh of all", is_closed(other[2], 5) and not is_closed(other[1], 0.2) and len(s.role("=net")) == 6, s.log())
     for c in waiting + other:
         c.close()
     check("room again", eventually(lambda: s.ssh("echo in")[1] == b"in\n"), s.log())
@@ -192,9 +198,9 @@ def cpu(pid):
 def files():
     """The server has few open files, or no standard ones."""
     s = Server(EXE, "PerSourcePenalties no\nPerSourceMaxStartups none\nMaxStartups 100\n").start(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128)))
-    check("MaxStartups is lowered", "MaxStartups is lowered to 28:" in s.log(), s.log())
+    check("MaxStartups is lowered", "MaxStartups is lowered to 14:" in s.log(), s.log())
     crowd = [s.connect() for _ in range(60)]
-    check("no more than that", eventually(lambda: s.log().count("too many connections without a login") == 32) and len(s.role("=net")) == 28, s.log())
+    check("no more than that", eventually(lambda: s.log().count("too many connections without a login") == 46) and len(s.role("=net")) == 14, s.log())
     for c in crowd:
         c.close()
     check("nothing is left, and the server goes on", eventually(s.is_at_rest) and s.ssh("echo in")[1] == b"in\n", s.log())
@@ -207,7 +213,15 @@ def files():
     check("without standard files", s.ssh("cat", input=b"in")[1] == b"in", s.log())
     pid = s.process.pid
     limit = resource.prlimit(pid, resource.RLIMIT_NOFILE)
-    resource.prlimit(pid, resource.RLIMIT_NOFILE, (s.descriptors(pid), limit[1]))
+    mute = Server(EXE)
+    mute.write()
+    mute.process = subprocess.Popen([mute.exe, "-f", mute.dir + "/conf"], stdin=subprocess.DEVNULL, preexec_fn=lambda: os.close(2))
+    check("without stderr", eventually(lambda: mute.ssh("echo in")[1] == b"in\n") and mute.process.poll() is None and mute.ssh("cat", input=b"x" * 1000000)[1] == b"x" * 1000000, mute.process.poll())
+    check("no other file is its stderr then", os.readlink("/proc/%d/fd/2" % mute.process.pid) == "/dev/null")
+    end(mute)
+    # The next descriptor would be the first number that is free.
+    used = {int(f) for f in os.listdir("/proc/%d/fd" % pid)}
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, (min(set(range(100)) - used), limit[1]))
     c = s.connect()
     before = cpu(pid)
     time.sleep(1)
@@ -217,9 +231,7 @@ def files():
     c.close()
     # The same for a session: a forwarded connection needs two descriptors.
     door = socket.create_server(("127.0.0.1", 0))
-    free = socket.create_server(("127.0.0.1", 0))
-    near = free.getsockname()[1]
-    free.close()
+    place, near = reserved()
     p = subprocess.Popen(["ssh", *s.options("key", "-N", "-L", "127.0.0.1:%d:127.0.0.1:%d" % (near, door.getsockname()[1])), "-p", str(s.port), "127.0.0.1"], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
     eventually(lambda: s.role("=session"))
     time.sleep(0.5)
@@ -251,17 +263,13 @@ def waiting():
     def begin(p):
         return subprocess.Popen(["ssh", *s.options(), "-p", str(p.port), "127.0.0.1", "true"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def settled(p):
-        n = p.passed[0]
-        time.sleep(0.3)
-        return n > 1000 and p.passed[0] == n
     whole = Proxy(s.port)
     first = begin(whole)
-    check("a login request without an answer", eventually(lambda: settled(whole)), whole.passed)
+    check("a login request without an answer", eventually(lambda: whole.settled()), whole.passed)
     old = s.role("=net")
     more = Proxy(s.port, there=whole.passed[0], how="flood")
     second = begin(more)
-    check("more than the engine takes", eventually(lambda: settled(more)) and more.passed[0] == whole.passed[0] + 60000, (whole.passed, more.passed))
+    check("more than the engine takes", eventually(lambda: more.settled()) and more.passed[0] == whole.passed[0] + 60000, (whole.passed, more.passed))
     pid = next(p for p in s.role("=net") if p not in old)
     before = cpu(pid)
     time.sleep(1)
@@ -271,6 +279,31 @@ def waiting():
     more.gone = True
     second.wait(10)
     check("nothing is left of them", eventually(s.is_at_rest), s.processes())
+    end(s)
+
+
+def stuck():
+    """A net process that never hands over the connection of somebody who has logged in."""
+    s = Server(EXE)
+    # ssh signs at once with a key whose public half it cannot see.
+    s.lines.append(keygen(s.dir + "/pem", "-t", "rsa", "-b", "2048", "-m", "PEM"))
+    os.unlink(s.dir + "/pem.pub")
+    s.start()
+    helper = s.role("=help")[0]
+    os.kill(helper, signal.SIGSTOP)
+    way = Proxy(s.port)
+    p = subprocess.Popen(["ssh", *s.options("pem"), "-p", str(way.port), "127.0.0.1", "true"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check("a login request to be answered", eventually(lambda: way.settled()), way.passed)
+    net = s.role("=net")[0]
+    os.kill(net, signal.SIGSTOP)
+    os.kill(helper, signal.SIGCONT)
+    check("it lets the client in", eventually(lambda: s.log().count("Accepted publickey") == 2 and s.role("=session")), s.log())
+    began = time.monotonic()
+    check("others get in meanwhile", s.ssh("echo in")[1] == b"in\n")
+    check("the net process gets 30 s", eventually(lambda: not alive(net), 35) and 29 < time.monotonic() - began < 32, time.monotonic() - began)
+    check("nothing is left of it", eventually(s.is_at_rest) and "crashed" not in s.log(), (s.processes(), s.log()))
+    p.kill()
+    p.wait()
     end(s)
 
 
@@ -324,7 +357,6 @@ def kills():
         p.stdin.close()
         check("it ends as always, without " + role, p.wait(5) == 0)
         check("no process is left, without " + role, eventually(lambda: not any(map(alive, everybody))), {p: r for p, r in everybody.items() if alive(p)})
-        s.remove()
 
 
 def memory():
@@ -354,6 +386,6 @@ def memory():
 
 if __name__ == "__main__":
     EXE = sys.argv[1]
-    parts = [f for f in (cuts, strangers, crowds, files, waiting, memory, kills) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
+    parts = [f for f in (cuts, strangers, crowds, files, waiting, stuck, memory, kills) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
     all_at_once(parts)
     finish("attacks")
