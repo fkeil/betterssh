@@ -127,17 +127,29 @@ priv fn keeper_main() -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.s
 priv const TRIES: u32 = 3
 
 /// What the account's files say about the key now, read as at a login.
-/// [[NOTHING_TO_DO]] for a line that is as good as a new one, [[RESTRICTED_KEY]] for any other.
+/// [[NOTHING_TO_DO]] for a line that is as good as a new one, [[RESTRICTED_KEY]] for any other. Each file is read once: with a second
+/// look, a line that comes in between would be one that lets nobody in.
 priv fn standing(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr) -> Option<u8> needs { server.os.Os, keys.Files, std.sys.Clock } {
-    if find_grant(s, a, key, from) is .Ok(x) { return .Some(if x.0.is_unrestricted() { NOTHING_TO_DO } else { RESTRICTED_KEY }) }
-    // A line that does not let it in now, or that nobody understands, is one all the same.
+    let from_there = login_from(s, from)
     let words = key.to_text()
     let base64 = std.text.split(words, " ")[1].clone()
+    let found: Option<u8> = .None
     for path in s.settings.key_files(a.name, a.home, a.uid) {
-        let .Ok(text) = try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) else { continue }
-        for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(line, "#") && std.text.contains(line, base64) { return .Some(RESTRICTED_KEY) } }
+        let trusted = try keys.read_trusted_file(path, a.home, a.uid, hostfiles.MAX_AUTHORIZED_KEYS)
+        // Somebody has put another file there while that one was looked at.
+        for _ in 0u32..TRIES { if trusted is .Err(.Io) { trusted = try keys.read_trusted_file(path, a.home, a.uid, hostfiles.MAX_AUTHORIZED_KEYS) } }
+        if trusted is .Ok(text) {
+            if (try hostfiles.authorize(text, key, from_there)) is .Ok(g) { if may_enter(s, a, g) { return .Some(if g.is_unrestricted() { NOTHING_TO_DO } else { RESTRICTED_KEY }) } }
+        }
+        // A line that does not let it in now, or that nobody understands, is one all the same.
+        let text: Vec<u8> = match trusted {
+            .Ok(t) => t.clone(),
+            .Err(.Io) => [],
+            .Err(_) => match try server.os.read_file(path, hostfiles.MAX_AUTHORIZED_KEYS) { .Ok(t) => t.clone(), .Err(_) => [] },
+        }
+        for line in std.text.split(std.text.from_utf8_lossy(text), "\n") { if !std.text.starts_with(line, "#") && std.text.contains(line, base64) { found = .Some(RESTRICTED_KEY) } }
     }
-    .None
+    found
 }
 priv fn failed(e: server.os.KeysError, path: str) -> (u8, str) { match e { .Unsafe(what) => (UNSAFE_PATH, what.clone()), _ => (WRITE_FAILED, path.clone()) } }
 

@@ -2,7 +2,7 @@
 """Registering a key over the connection of a login (auth.md A6): who may, what the key file looks like afterwards, and when the key
 counts as proven. `register.py PROGRAM CLIENT DRIVER [PART...]`, as an ordinary user; the arguments are those of native.py. What
 passwords have to do with it is in whole.py."""
-import fcntl, os, signal, sys
+import fcntl, itertools, os, signal, sys, threading
 from common import *
 import drive
 from drive import Drive
@@ -275,6 +275,38 @@ def at_once():
         s.clear()
 
 
+def between():
+    """Somebody else adds the same key and takes it away again, all the time. It is there or not, but never one with restrictions."""
+    s = server()
+    try:
+        a, line = new_key(s)
+        ds = all_at_once([lambda: login(s)] * 12)
+        os.mkdir(s.home + "/.ssh", 0o700)
+        over = threading.Event()
+
+        def change():
+            for text in itertools.cycle(("", line + " bssh-new:x\n")):
+                if over.is_set():
+                    return
+                with open(s.file + ".new", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+                    f.write(text)
+                os.rename(s.file + ".new", s.file)
+
+        t = threading.Thread(target=change)
+        t.start()
+        try:
+            said = [x for all in all_at_once([lambda d=d: [register(d, a) for _ in range(4)] for d in ds]) for x in all]
+        finally:
+            over.set()
+            t.join()
+        # 5: each time that it was about to write, the file was another one.
+        check("between: a key that comes and goes", len(said) == 48 and all(x.split()[1] in ("0", "1", "5") for x in said), said)
+        for d in ds:
+            d.quit()
+    finally:
+        s.clear()
+
+
 def attached():
     """The session that a login gets to is another process, which knows about the login's connection."""
     s = server()
@@ -321,6 +353,6 @@ def copied():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (life, refused, files, at_once, attached, copied)}
+PARTS = {f.__name__: f for f in (life, refused, files, at_once, between, attached, copied)}
 all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 6)
 finish("register")
