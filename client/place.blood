@@ -12,9 +12,24 @@ pub layer HerePlace: bssh.plan.Place needs { bssh.os.Os, std.sys.Env, std.sys.Fs
             n => if n < 0 || n.to_u64() == MAX_CONFIG { .Unreadable } else { buf.truncate(n.to_u64()); .Bytes(buf) }
         }
     }
+    fn own(dir: str, name: str) -> bssh.plan.Text { read_own_file(dir, name) }
     fn find(pattern: str) -> Vec<str> { find_files(pattern) }
     fn env(name: str) -> Option<str> { std.sys.Env.var(name) }
     fn exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
+}
+
+/// See [[bssh.plan.Place.own]].
+priv fn read_own_file(dir: str, name: str) -> bssh.plan.Text needs { bssh.os.Os } {
+    let real: [u8; 4096] = [0u8; 4096]
+    let n = bssh.os.Os.own_directory(dir, mut real)
+    if n == bssh.os.MISSING { return .Missing }
+    if n <= 0 { return .Insecure }
+    let buf = Vec.filled<u8>(vault.base.MAX_TOML, 0)
+    match bssh.os.Os.read_file("${std.text.from_utf8_lossy(real[0..n.to_u64()])}/$name", 2, mut buf) {
+        bssh.os.MISSING => .Missing,
+        bssh.os.INSECURE => .Insecure,
+        n => if n < 0 || n.to_u64() == vault.base.MAX_TOML { .Unreadable } else { buf.truncate(n.to_u64()); .Bytes(buf) }
+    }
 }
 
 /// The files that fit a path with patterns in any of its parts, sorted as `glob(3)` does.

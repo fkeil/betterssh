@@ -137,6 +137,12 @@ priv fn lines_of(text: str) -> Vec<str> {
     if all.len() > 0 && all[all.len() - 1].len() == 0 { all.truncate(all.len() - 1) }
     all
 }
+/// What Notepad on Windows puts in front of a text. It has to stay the first thing in the file.
+priv const MARK: str = "\u{feff}"
+/// The file with one more line at its beginning.
+priv fn with_first_line(text: str, line: str) -> str {
+    if text.starts_with(MARK) { "$MARK$line\n${text[MARK.len()..text.len()]}" } else { "$line\n$text" }
+}
 priv fn text_of_lines(l: Vec<str>) -> str { if l.len() == 0 { "" } else { "${std.text.join(l, "\n")}\n" } }
 /// The file with one more table at its end. `entries` are written as they are: see [[quoted]].
 pub fn with_table(text: str, name: Vec<str>, entries: Vec<(str, str)>) -> str {
@@ -156,6 +162,14 @@ pub fn without_table(text: str, tables: Vec<Table>, name: Vec<str>) -> str {
     while from > 0 && std.text.trim(l[from - 1]).len() == 0 { from -= 1 }
     text_of_lines([l[k].clone() for k in 0..l.len() if k < from || k >= to])
 }
+/// What is written as the value of that key, with a comment behind it if there is one.
+pub fn written_value(text: str, tables: Vec<Table>, name: Vec<str>, key: str) -> Option<str> {
+    let .Some(i) = tables.find_index({ t => t.name == name }) else { return .None }
+    let .Some(k) = tables[i].entries.find_index({ e => e.key == key }) else { return .None }
+    let line = lines_of(text)[tables[i].entries[k].line - 1].clone()
+    let cut = std.bytes.find_byte(line, 0, line.len(), '=')
+    .Some(std.text.trim(line[cut + 1..line.len()].clone()))
+}
 /// With that value in the table, in the place of an older one. `.None` takes it out. The table is there: `name` empty is the top.
 pub fn with_entry(text: str, tables: Vec<Table>, name: Vec<str>, key: str, value: Option<str>) -> str {
     let .Some(i) = tables.find_index({ t => t.name == name }) else { return text.clone() }
@@ -164,8 +178,8 @@ pub fn with_entry(text: str, tables: Vec<Table>, name: Vec<str>, key: str, value
     let old = t.entries.find_index({ e => e.key == key })
     let line: Option<str> = match value { .Some(v) => .Some("$key = $v"), .None => .None }
     let place = match old { .Some(k) => t.entries[k].line, .None => if t.entries.len() > 0 { t.entries[t.entries.len() - 1].line } else { t.line } }
+    if place == 0 { return match line { .Some(x) => with_first_line(text, x), .None => text.clone() } }
     let out: Vec<str> = []
-    if place == 0 && line is .Some(x) { out.push(x.clone()) }
     for k in 0..l.len() {
         let here = k + 1 == place
         if !(here && old is .Some(_)) { out.push(l[k].clone()) }

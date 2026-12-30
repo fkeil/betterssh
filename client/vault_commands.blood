@@ -3,13 +3,13 @@
 namespace bssh
 
 /// Returns the exit code. What a script may want goes to stdout, everything else to stderr.
-priv fn vault_command(c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> u8 needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+priv fn vault_command(c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> u8 needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong } {
     let w = new_way()
     let done = do_vault(mut w, c, me) catch { vault.base.Error { text, .. } => { error("bssh: $text"); false }, e => { w.close(); fail e } }
     w.close()
     if done { 0 } else { 1 }
 }
-priv fn do_vault(mut w: Way, c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+priv fn do_vault(mut w: Way, c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
     match c.call {
         .Add => add_vault(mut w, me)?,
         .List => { list_vaults(read_vaults(me.own)?); true }
@@ -30,7 +30,7 @@ priv fn do_vault(mut w: Way, c: bssh.plan.VaultCommand, me: bssh.plan.Local) -> 
 // The list of vaults.
 
 /// Asks for everything, logs in, looks whether it can read, and only then writes it down. What was typed is offered again after a mistake.
-priv fn add_vault(mut w: Way, me: bssh.plan.Local) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+priv fn add_vault(mut w: Way, me: bssh.plan.Local) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
     if !has_terminal() { fail wrong("bssh vault add asks questions, so it needs a terminal.") }
     let v = read_vaults(me.own)?
     let b: [u8; 16] = [0u8; 16]
@@ -114,7 +114,7 @@ priv fn ask_for(mut w: Way, mut p: vault.base.Profile, prompt: str, part: Part) 
     false
 }
 /// `r`: whether the vault is registered now. It stays empty if the user should have another look at what they typed.
-priv fn try_vault(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile, mut r: Option<bool>) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+priv fn try_vault(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile, mut r: Option<bool>) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
     let server = server_of(p)?
     for _ in 0..3u32 {
         let .Some(secrets) = type_login(mut w, p, "")? else { info("Nothing was saved."); r = .Some(false); return }
@@ -132,7 +132,7 @@ priv fn try_vault(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile, mu
     }
 }
 priv fn try_and_write(mut w: Way, me: bssh.plan.Local, mut p: vault.base.Profile, mut o: Opened, secrets: Vec<vault.base.Secret>) -> bool
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let remark = o.probe(mut w)?
     info("The login works, and so does reading.$remark Whether this login may save something shows when it does.")
@@ -169,7 +169,7 @@ priv fn list_vaults(v: vault.base.Vaults) needs { bssh.os.Os, Say } {
 }
 priv fn blanks(n: u64) -> str { std.text.from_utf8_lossy(Vec.filled<u8>(n, ' ')) }
 
-priv fn test_vaults(mut w: Way, v: vault.base.Vaults, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+priv fn test_vaults(mut w: Way, v: vault.base.Vaults, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
     if name.len() > 0 { let _ = find_vault(v, name)? } else if v.all.len() == 0 { list_vaults(v) }
     let good = true
     for p in v.all {
@@ -178,7 +178,7 @@ priv fn test_vaults(mut w: Way, v: vault.base.Vaults, name: str) -> bool needs {
     }
     good
 }
-priv fn test_vault(mut w: Way, p: vault.base.Profile) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong } {
+priv fn test_vault(mut w: Way, p: vault.base.Profile) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
     let o = open_vault(mut w, p, "", true)?
     let remark = o.probe(mut w) catch { e => { o.close(); fail e } }
     o.close()
@@ -199,7 +199,7 @@ priv fn remove_vault(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs {
 
 /// `save key`, `save password`, `save api` and `keygen`.
 priv fn save(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: vault.base.What) -> bool
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let v = read_vaults(me.own)?
     if v.all.len() == 0 { fail vault.base.trouble(.UnknownProfile, "There is no vault yet. To register one: bssh vault add") }
@@ -216,7 +216,7 @@ priv fn save(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: v
 }
 /// `secret` gets what is saved, and the caller wipes it.
 priv fn save_into(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: vault.base.What, v: vault.base.Vaults, mut secret: vault.base.Secret) -> bool
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     // A file that is no key should not cost anybody an answer.
     let from = if c.call is .Save(.Key) { read_key_file(me, c.word, mut secret)? } else { "" }
@@ -233,7 +233,7 @@ priv fn save_into(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, wh
     r
 }
 priv fn save_value(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, what: vault.base.What, p: vault.base.Profile, targets: Vec<vault.base.Target>, from: str, mut secret: vault.base.Secret,
-    mut passphrase: vault.base.Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    mut passphrase: vault.base.Secret) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let (public, print) = ("", "")
     let comment = if c.word.len() > 0 { vault.base.harmless(c.word, 100) } else { targets[0].shown() }
@@ -266,7 +266,7 @@ priv fn refer_to_new(mut w: Way, me: bssh.plan.Local, t: vault.base.Target, id: 
     if vault.base.key_for(read_own(me.own, vault.base.HOSTS_FILE)?, user, host, port)? is .Some(old) {
         if !confirm(mut w, "${t.shown()} has a key in the vault \"${old.profile}\" already. Use the new one from now on?")? { return }
     }
-    let _ = refer(me.own, t, .Some(id.clone()))?
+    let _ = refer(me.own, t, id)?
     info("bssh uses it for ${t.shown()} from now on.")
 }
 /// Whom or what it is for. Nothing is saved without that.
@@ -302,7 +302,7 @@ priv fn ask_targets(mut w: Way, c: bssh.plan.VaultCommand, what: vault.base.What
 }
 /// Saves it under a name that the user agrees with. `.None`: they do not.
 priv fn save_named(mut w: Way, mut o: Opened, item: vault.base.NewItem, passphrase: Option<[u8]>, label: str, asks: bool) -> Option<vault.base.ResourceId>
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let name = vault.base.item_name(o.p.kind, item.what, label, item.targets[0])?
     let prompt = "Name in the vault"

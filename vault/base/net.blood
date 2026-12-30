@@ -15,7 +15,11 @@ pub struct Ask {
     /// An answer may be so long, and take so many milliseconds.
     pub most: u64 = 1048576
     pub ms: u64 = 30000
+    /// This is no request, but work that takes long: the key that the password `token` gives with the salt `body` (see [[Stretch]]). It goes the same
+    /// way, because whoever waits for the network can wait for this as well. The body of the reply is the key.
+    pub work: Option<Slowly> = .None
 }
+
 /// Its body may have secrets in it.
 pub linear struct Reply {
     pub status: u32

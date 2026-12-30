@@ -56,7 +56,7 @@ priv const TURN: u64 = 64
 /// Runs until the session and all forwarded connections are over. Returns the exit status.
 /// `trip`: how to get to the servers again. `own`: the program was called as bssh, so it may show what `ssh` does not have.
 priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan.Program>, terminal: bool, trip: Trip, own: bool) -> u8
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let f = Forwards { listeners: [], pipes: [] }
     defer f.close()
@@ -128,7 +128,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
 }
 
 fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Settings, trip: Trip)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     while true {
         // Not until there are no more: output without end must not keep the keyboard waiting.
@@ -173,7 +173,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
 /// The connection is there again, but the server wants a new login before it goes on (auth.md A13). The session is the same one, and the screen shows
 /// it already: only what came in between is missing there. What was typed in between never got to the server. False: the user gave up.
 fn Session.come_back(mut x: Session, mut w: Way, mut f: Forwards, trip: Trip) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     f.lose_all()
     x.close_page(mut w)?

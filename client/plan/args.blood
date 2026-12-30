@@ -228,7 +228,7 @@ priv fn letter_with(mut c: Command, letter: u8, value: str, local: Local) needs 
         }
         'i' => {
             let path = home_path(value, local)?
-            if !Place.exists(path) { c.warnings.push("Warning: Identity file $path not accessible."); return }
+            if !Place.exists(path) { c.warnings.push(if vault.base.is_resource_id(value) { only_noted(value) } else { "Warning: Identity file $path not accessible." }); return }
             if !words_of(c.options, "identityfile").contains(value) { c.options.add("identityfile", [value.clone()], LINE) }
         }
         'F' => { c.file = .Some(value.clone()) }

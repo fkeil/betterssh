@@ -85,14 +85,13 @@ pub fn read_vault_arguments(args: Vec<str>) -> Option<VaultCommand> {
 /// The key in a vault that was saved for exactly this login, if there is one. Nobody asks a vault for that.
 priv fn vault_key(dir: str, user: str, host: str, port: u16, mut warnings: Vec<str>) -> Option<str> needs { Place } {
     if dir.len() == 0 { return .None }
-    let file = "$dir/${vault.base.HOSTS_FILE}"
-    match Place.read(file, true) {
+    match Place.own(dir, vault.base.HOSTS_FILE) {
         .Bytes(b) => match try vault.base.key_for(b, user, host, port) {
             .Ok(.Some(id)) => .Some(id.text()),
             .Ok(.None) => .None,
             .Err(e) => { warnings.push("${e.text}. Until that is put right, bssh does not know which keys are in vaults."); .None }
         }
         .Missing => .None,
-        _ => { warnings.push("$file is not used, because others may write to it or it cannot be read. So bssh does not know which keys are in vaults."); .None }
+        _ => { warnings.push("$dir/${vault.base.HOSTS_FILE} is not used: it cannot be read, or somebody else may write to it or to its directory. So bssh does not know which keys are in vaults."); .None }
     }
 }

@@ -25,7 +25,7 @@ priv fn none_there(w: Way, host: str, all: Vec<bssh.plan.Visit>) -> str {
 
 /// Goes into the session with this name, or without one into the one that is meant. Returns what runs in it.
 priv fn attach(mut w: Way, s: bssh.plan.Settings, home: str, name: str, target: str) -> bssh.plan.Program
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Env, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let all = w.list_sessions()?
     let i = match bssh.plan.choose_session(all, name) {

@@ -3,6 +3,7 @@ namespace vault.vaultwarden
 /// A server that says what the test wants, one answer after the other, and notes what it was asked.
 struct Script { answers: Vec<(u32, str)>, at: u64 = 0, asked: Vec<str> = [] }
 priv fn answer(mut s: Script, a: vault.base.Ask, token: [u8], body: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    if a.work is .Some(_) { return at_once(a, token, body) }
     s.asked.push("${a.method} ${a.path} ${std.text.from_utf8_lossy(token)} ${std.text.from_utf8_lossy(body)}")
     if s.at == s.answers.len() { return .Err(vault.base.trouble(.Network, "one request too many")) }
     s.at += 1
@@ -17,7 +18,7 @@ priv fn user_key() -> Vec<u8> { [(200 - i).to_u8() for i in 0u64..64] }
 
 /// The answer to a login of an account with the password "master" and the address a@b.c. `inner`: the names of 1.38.0 begin with small letters.
 priv fn login_answer(small: bool) -> str needs { crypto.Sys } fails { vault.base.Error } {
-    let first = password_key("master", "a@b.c", Kdf { argon2: false, rounds: 5000, mib: 0, lanes: 0 })?
+    let first = password_key("master", "a@b.c", Kdf { argon2: false, rounds: 5000, mib: 0, lanes: 0 }, { a, t, b => at_once(a, t, b) })?
     defer first.close()
     let salt = if small { "\"masterPasswordUnlock\":{\"salt\":\"a@b.c\"}" } else { "\"MasterPasswordUnlock\":{\"Salt\":\"a@b.c\"}" }
     let keys = if small { "{\"publicKeyEncryptionKeyPair\":{\"wrappedPrivateKey\":\"2.x\"},\"signatureKeyPair\":null,\"securityState\":null}" } else { "{\"publicKeyEncryptionKeyPair\":{\"wrappedPrivateKey\":\"2.x\"}}" }
@@ -155,7 +156,10 @@ test "items are found by their names" {
 }
 
 /// An encrypted field of what was sent.
-priv fn opened(json: [u8], name: str) -> str needs { crypto.Sys } { plain_field(json, name, user_key()) ?? "not readable" }
+priv fn opened(json: [u8], name: str, key: [u8]) -> str needs { crypto.Sys } { plain_field(json, name, key) ?? "not readable" }
+priv fn own_key(json: [u8]) -> Vec<u8> needs { crypto.Sys } {
+    match move try open_field(json, "key", user_key()) { .Ok(.Some(k)) => { let b = k.bytes().to_vec(); k.close(); b }, .Ok(.None) => [], .Err(_) => [] }
+}
 test "items are saved" {
     provide { crypto.Sys } {
         let good = login_answer(true)?
@@ -164,19 +168,22 @@ test "items are saved" {
             assert run(mut s, .Save(what)) == AT && s.asked[1].starts_with("POST /api/ciphers tok {\"type\":")
             assert !s.asked[1].contains("geheim") && !s.asked[1].contains("web1") && !s.asked[1].contains("a name")
             let body: [u8] = s.asked[1][22..s.asked[1].len()]
-            assert opened(body, "name") == "a name" && vault.base.text_of(body, "encryptedFor", 100) == .Some(USER)
+            // Each item has a key of its own, which only the account's opens.
+            let own = own_key(body)
+            assert own.len() == 64 && opened(body, "name", user_key()) == "not readable"
+            assert opened(body, "name", own) == "a name" && vault.base.text_of(body, "encryptedFor", 100) == .Some(USER)
             if what == .Key {
                 let k = vault.base.field(body, "sshKey") ?? ""
-                assert vault.base.number_of(body, "type") == .Some(5) && opened(k, "privateKey") == "geheim\n" && opened(k, "publicKey") == "ssh-ed25519 AAAA" && opened(k, "keyFingerprint") == "SHA256:x"
+                assert vault.base.number_of(body, "type") == .Some(5) && opened(k, "privateKey", own) == "geheim\n" && opened(k, "publicKey", own) == "ssh-ed25519 AAAA" && opened(k, "keyFingerprint", own) == "SHA256:x"
             } else {
                 let l = vault.base.field(body, "login") ?? ""
-                assert vault.base.number_of(body, "type") == .Some(1) && opened(l, "password") == "geheim\n" && opened(l, "username") == "anna"
+                assert vault.base.number_of(body, "type") == .Some(1) && opened(l, "password", own) == "geheim\n" && opened(l, "username", own) == "anna"
                 let sums = ""
-                vault.base.for_each(vault.base.field(l, "uris") ?? "", { u => sums.push("${opened(u, "uriChecksum")} "); true })
+                vault.base.for_each(vault.base.field(l, "uris") ?? "", { u => sums.push("${opened(u, "uriChecksum", own)} "); true })
                 // printf ssh://anna@web1:22 | openssl dgst -sha256 -binary | base64
                 assert sums == "VRvyDOaUBIIl0g7XfgWV2zYn/LU5+ztwziiGOw1HIo0= jjT8LMNxnxxzBYxRirb9LtGbt9VIs7UoPSS/IC9yyqQ= "
             }
-            assert std.text.join(targets_in(body, user_key()), ",") == "ssh://anna@web1:22,ssh://bob@web2:22"
+            assert std.text.join(targets_in(body, own), ",") == "ssh://anna@web1:22,ssh://bob@web2:22"
         }
         for (status, body, why) in [(400u32, "{\"message\":\"x\"}", "Why.Protocol"), (200u32, "{}", "Why.Protocol"), (500u32, "", "Why.ServerError")] {
             let s = Script { answers: [(200, good.clone()), (status, body.clone())] }

@@ -1,7 +1,8 @@
 /// A server with fixed answers: the user keys in `authorized=FILE`, which is read for every connection, the password in `password=`, or a dialog with that password
 /// and then `code=`. Commands run as this user in `/bin/sh`; the subsystem `sftp` runs `sftp=PROGRAM`.
 /// `version=` is its first line, which offers bssh's own protocol if nothing else is said, though it does not speak it.
-/// `second=yes` wants a key and then the code. `alive=yes` asks a silent client twice a second whether it is there.
+/// `second=yes` wants a key and then the code. `alive=yes` asks a silent client twice a second whether it is there,
+/// `alive=always` also when it has no session yet.
 namespace ssh2drive
 
 /// A channel with a process or a connection behind it.
@@ -174,7 +175,8 @@ priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, authorized: Vec<u8>
     let input = new_queue()
     let scratch = Vec.filled<u8>(65536, 0)
     let sftp = value(a, "sftp", "")
-    let alive = value(a, "alive", "") == "yes"
+    let always = value(a, "alive", "") == "always"
+    let alive = always || value(a, "alive", "") == "yes"
     defer { let _ = say_goodbye(mut c, fd) }
     while true {
         c.tick(ssh2drive.os.Os.ms())?
@@ -198,7 +200,10 @@ priv fn serve(fd: i32, a: Args, hosts: Vec<keys.PrivateKey>, authorized: Vec<u8>
             if t.pid > 0 && t.fds[1] < 0 { ending = true }
         }
         ssh2drive.os.Os.poll(fds, mut events, wait_ms(c, if ending { 2 } else if alive { 500 } else { 10000 }))
-        if alive && tasks.len() > 0 && events.all({ x => x == 0 }) { c.keepalive()? }
+        if alive && (always || tasks.len() > 0) && events.all({ x => x == 0 }) {
+            // Before the login nobody can be asked.
+            if (try c.keepalive()) is .Err(e) { if !(e is .Misuse) { fail e } }
+        }
     }
 }
 

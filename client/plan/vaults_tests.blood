@@ -15,6 +15,15 @@ test "bssh vault" {
     }
 }
 
+test "a place in a vault counts nowhere but in hosts.toml" {
+    provide { Files(Map.new<str, str>()) } {
+        let c = connect("-i infisical://lab/p/e/K me@web1")?
+        assert c.warnings.len() == 1 && c.warnings[0].contains("only for the logins that it was saved for")
+        let s = connect("-o IdentityFile=vaultwarden://lab/x me@web1")?.options.settle("web1", me())?
+        assert s.identities.len() == 1 && s.identities[0].asked && !s.identities[0].in_vault
+    }
+}
+
 test "a key in a vault belongs to a login" {
     let hosts = "version = 1\n[host.web1]\naddress = \"10.0.0.1\"\nuser = \"anna\"\nauth = \"key\"\ncredential = \"infisical://lab/p/e/K\"\n"
     let all: Map<str, str> = Map.new()

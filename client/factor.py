@@ -400,7 +400,8 @@ def no_code_in_the_middle_of_a_session():
     """Whoever has had enough hears how to come back, and can."""
     o = Old("echo go''ne", "gone")
     out = o.asked().send("\x04").end(255)
-    again = re.search(r"was not touched. To come back to it: bssh attach (.*?)\r?\n", out.split("\x1b[?1049l")[-1])[1]
+    # The console of Windows may erase the rest of the line in between.
+    again = re.search(r"was not touched. To come back to it: bssh attach (.*?)\r?\n", re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.split("\x1b[?1049l")[-1]))[1]
     t = Terminal(o.home, "attach", *shlex.split(again), env=TERM, size=(30, 100)).expect(CODE).send(totp(o.seed) + "\r")
     t.expect("gone").send("echo $x\r").expect("42").expect("$ ").send("exit 0\r").end(0)
 

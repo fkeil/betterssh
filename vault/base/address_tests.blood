@@ -11,7 +11,7 @@ test "logins in the form that is compared" {
         ("jos\u{e9}@web1", "ssh://jos%C3%A9@web1:22"), ("ssh://a%40b@c:23", "ssh://a%40b@c:23"),
     ] { assert login_of(typed) == uri; assert login_of(uri) == uri }
     for bad in ["", "web1", "@web1", "a@", "a@b:0", "a@b:65536", "a@b:", "a@b:2x", "a@[::1", "a@[::1]x", "a@1:2:3", "a@we b", "a@-oProxyCommand", "a\n@b", "a@b/c", "a@b\u{e9}",
-        "ssh://a%0a@b", "ssh://a%4@b"] { assert login_of(bad) == "Why.TargetMissing" }
+        "ssh://a%0a@b", "ssh://a%4@b", "a@b..", "a@.b", "a@b..c", "a@."] { assert login_of(bad) == "Why.TargetMissing" }
     assert login("anna", "Web1", 22)?.shown() == "anna@web1:22"
 }
 
@@ -65,4 +65,20 @@ test "secrets" {
         assert !big.is_locked() && big.push("x")
         big.close()
     }
+}
+
+/// Every text with a letter of two bytes, and one of four, at every place in it.
+priv fn with_letters(texts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in texts { for i in 0..t.len() + 1 { for l in ["\u{e9}", "\u{1f511}"] { out.push("${t[0..i]}$l${t[i..t.len()]}") } } }
+    out
+}
+test "letters beyond ASCII at any place are an answer, and not the end of bssh" {
+    // Whatever cuts a text by bytes ends the program if it does so inside a letter.
+    for t in with_letters(["anna@[::1]:22", "ssh://a%40b@web1:22", "a@web1.", "root@[fe80::1%eth0]", "a@:"]) { let _ = login_of(t) }
+    for t in with_letters(["infisical://lab/p/prod/K?field=a%20b", "file:///C:/x", "file:///", "vaultwarden://a/b"]) { let _ = item_of(t) }
+    for t in with_letters(["https://vault.example.com:8443/base/", "https://[::1]:1", "https://"]) { let _: Option<Url> = try Url.parse(t); let _ = try service(t, t) }
+    for t in with_letters(["version = 1\n[vault.\"a\"]\nurl = 'x' # y\nk = [\"a\", 'b']\nn = 12"]) { let _ = try Vaults.read(t); let _ = try with_key(t, t, t, 22, ResourceId.parse("vaultwarden://a/b")?) }
+    assert login_of("anna@[::1]\u{e9}") == "Why.TargetMissing"
+    assert Place.parse("file:///\u{e9}/key")? == .File("/\u{e9}/key")
 }

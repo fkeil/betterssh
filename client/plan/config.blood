@@ -6,6 +6,8 @@ namespace bssh.plan
 pub service Place {
     /// `checked`: refuse a file that somebody else could have written.
     fn read(path: str, checked: bool) -> Text from {}
+    /// A file of bssh's own, in the directory `Local.own`: neither is used unless it is this user's and nobody else may write to it.
+    fn own(dir: str, name: str) -> Text from {}
     /// The files that fit a pattern with `*` and `?`, sorted.
     fn find(pattern: str) -> Vec<str> from {}
     fn env(name: str) -> Option<str> from {}

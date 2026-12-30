@@ -4,6 +4,12 @@ priv fn vectors() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError,
     [std.text.split(l, ";") for l in std.text.split(std.sys.Fs.read_text("vault/vaultwarden/testdata/vectors.txt")?, "\n") if l.len() > 0 && !l.starts_with("#")]
 }
 
+/// Does the work of a request that is none.
+priv fn at_once(a: vault.base.Ask, password: [u8], salt: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    let .Some(how) = a.work else { return .Err(vault.base.trouble(.Network, "this is a request")) }
+    vault.base.Stretch.new(password, salt, how).reply()
+}
+
 test "what Bitwarden's clients have encrypted" {
     provide { crypto.Sys, std.sys.SystemFs } {
         let all = vectors()?
@@ -11,7 +17,7 @@ test "what Bitwarden's clients have encrypted" {
         for v in all {
             let f = std.text.split(v[3], " ")
             let k = Kdf { argon2: f[0] == "argon2", rounds: std.num.parse_u64(f[1]) ?? 0, mib: std.num.parse_u64(f[2]) ?? 0, lanes: std.num.parse_u64(f[3]) ?? 0 }
-            let first = password_key(std.enc.hex_decode_vec(v[1])?, v[2], k)?
+            let first = password_key(std.enc.hex_decode_vec(v[1])?, v[2], k, { a, t, b => at_once(a, t, b) })?
             defer first.close()
             let key = open_text(v[4], first.bytes(), "the key")?
             defer key.close()
