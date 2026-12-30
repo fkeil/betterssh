@@ -30,7 +30,7 @@ pub linear struct Peer {
 
 /// What the helper would say.
 @derive(Copy, Eq, Show)
-pub enum Policy { Allow, TooOld, OptionsChanged, Revoked }
+pub enum Policy { Allow, TooOld, OptionsChanged, Revoked, IdTaken }
 
 pub linear struct World {
     priv now: u64,
@@ -54,6 +54,11 @@ pub linear struct World {
     priv got_by_client: Vec<u8>,
     /// The session process stops between the two halves of a takeover.
     priv hold_finish: bool,
+    /// Its caller stops right after `Created`.
+    priv stop_at_created: bool,
+    /// The socket takes nothing from the client, or from the server.
+    priv stuck_up: bool,
+    priv stuck_down: bool,
 }
 
 priv fn server_config(k: keys.PrivateKey) -> native.ServerConfig {
@@ -77,7 +82,7 @@ pub fn World.new(move config: native.ClientConfig) -> World needs { crypto.Sys }
         now: 1000, config: server_config(host), host: move host, client: native.Client.new(move config, 1000), peers: Vec.new_linear<Peer>(),
         sessions: Vec.new_linear<ServerSession>(), policy: .Allow, answer: .Known, auto: true, flags: 0, resume_timeout: 3600,
         events: Vec.new<native.ClientEvent>(), server_events: Vec.new<native.ServerEvent>(), session_events: Vec.new<SessionEvent>(),
-        got_by_server: Vec.new<u8>(), got_by_client: Vec.new<u8>(), hold_finish: false,
+        got_by_server: Vec.new<u8>(), got_by_client: Vec.new<u8>(), hold_finish: false, stop_at_created: false, stuck_up: false, stuck_down: false,
     }
     move w
 }
@@ -136,7 +141,7 @@ pub fn World.log_in(mut w: World) needs { crypto.Sys } {
 /// Bytes from the client's output into the network.
 pub fn World.take_output(mut w: World, id: u32) {
     let i = w.peer(id)
-    if i == 0xFFFF { return }
+    if i == 0xFFFF || w.stuck_up { return }
     let b = w.client.output(id).to_vec()
     if !w.peers[i].up_ended { w.peers[i].up.push_bytes(b) }
     w.client.wrote(id, b.len())
@@ -222,27 +227,27 @@ pub fn World.on_resume(mut w: World, i: u64) needs { crypto.Sys } fails { crypto
     defer said.close()
     let index: Option<u8> = match native.Verdict.unpack(said.content() ?? "") {
         .Some(.Good { index }) => .Some(index),
-        .Some(.Repeated) => { w.refuse_resume(i, .Busy, ask.group); return }
+        .Some(.Repeated) => { w.refuse_resume(i, .Busy, ask.group()); return }
         _ => .None,
     }
-    let .Some(index) = index else { w.refuse_resume(i, .Declined, ask.group); return }
+    let .Some(index) = index else { w.refuse_resume(i, .Declined, ask.group()); return }
     let decision: native.Decision = match w.policy { .TooOld => .TooOld, .OptionsChanged => .OptionsChanged, _ => .GoOn }
     let decided = carried(.Decision, decision.pack())
     defer decided.close()
     if native.Decision.unpack(decided.content() ?? "") != .Some(.GoOn) {
         let gone = w.sessions[0].resumption.decline(decision == .TooOld)
         w.abort(gone)
-        w.refuse_resume(i, .Declined, ask.group)
+        w.refuse_resume(i, .Declined, ask.group())
         return
     }
 
-    let share = Vec.filled<u8>(ask.group.server_share_len(), 0)
+    let share = Vec.filled<u8>(ask.group().server_share_len(), 0)
     let got = w.sessions[0].resumption.accept(ask, mut share)?
     w.abort(got.aborted)
     w.peers[i].ticket = .Some(got.ticket)
-    let hello = carried(.Hello, w.answer_resume(i, .Accepted { index, share }, ask.group))
+    let hello = carried(.Hello, w.answer_resume(i, .Accepted { index, share }, ask.group()))
     defer hello.close()
-    let .Some(frame) = native.unpack_hello(hello.content() ?? "", ask.group) else { return }
+    let .Some(frame) = native.unpack_hello(hello.content() ?? "", ask.group()) else { return }
     let k = native.Secret.zeros(2 * native.KEY_IV_LEN)
     defer k.close()
     let next = w.sessions[0].recv_next()
@@ -283,11 +288,12 @@ pub fn World.on_finish(mut w: World, i: u64) needs { crypto.Sys } fails { crypto
     let .Some(next) = next else { w.peers[i].place = .Gone; w.peers[i].down_ended = true; return }
     let told = carried(.NewId, native.pack_id(next))
     defer told.close()
-    let checked = carried(.Recheck, native.pack_flag(.Recheck, w.policy != .Revoked))
+    let said: native.Recheck = match w.policy { .Revoked => .Revoked, .IdTaken => .IdTaken, _ => .Allowed }
+    let checked = carried(.Recheck, said.pack())
     defer checked.close()
     w.server_output(i)
     let before = w.current()
-    let got = w.sessions[0].take_over(t, w.now, round_trip, native.unpack_flag(checked.content() ?? "") ?? false)
+    let got = w.sessions[0].take_over(t, w.now, round_trip, native.Recheck.unpack(checked.content() ?? "") ?? .Revoked)
     if move got is .Some(old) {
         // The helper's table was right, unless the session is over.
         assert w.policy == .Revoked || w.sessions[0].resumption.id() is .None || w.sessions[0].resumption.id() == native.unpack_id(told.content() ?? "")
@@ -320,11 +326,16 @@ pub fn World.on_session(mut w: World, e: SessionEvent) needs { crypto.Sys } {
                 w.peers[i].down_ended = true
             }
         }
-        .Created | .Session => (),
+        .Session => if native.SessionMsg.decode(w.sessions[0].body()) is .Some(.Detach) {
+            let gone = w.sessions[0].detach(w.now)
+            w.abort(gone)
+        },
+        .Created => (),
     }
 }
 
 pub fn World.server_output(mut w: World, i: u64) {
+    if w.stuck_down { return }
     match w.peers[i].place {
         .Conn => {
             let b = w.peers[i].conn.output().to_vec()
@@ -344,7 +355,7 @@ pub fn World.run_server(mut w: World, i: u64) needs { crypto.Sys } fails { crypt
         let .Some(e) = w.peers[i].conn.next(w.now, w.config) else { break }
         w.on_server(i, e)?
     }
-    while w.peers[i].place == .Session {
+    while w.peers[i].place == .Session && !(w.stop_at_created && w.session_events.contains(.Created)) {
         let .Some(e) = w.sessions[0].next(w.now) else { break }
         w.on_session(e)
     }
@@ -506,7 +517,7 @@ pub fn World.intrude(mut w: World, b: [u8]) -> u64 needs { crypto.Sys } fails { 
 }
 /// Whether the session lets this handshake have it.
 pub fn World.takes_over(mut w: World, t: Ticket) -> bool needs { crypto.Sys } {
-    let got = w.sessions[0].take_over(t, w.now, 0, true)
+    let got = w.sessions[0].take_over(t, w.now, 0, .Allowed)
     if move got is .Some(old) { old.close(); return true }
     false
 }

@@ -135,11 +135,23 @@ pub fn push_env(mut raw: Vec<u8>, name: [u8], value: [u8]) -> bool {
     settle(mut raw, from, good)
 }
 
-/// Appends `msg`, `channel` and body. False, with `out` as it was, if a field breaks a limit or `from` may not
+/// How long the fields without a fixed size are.
+priv fn ChannelMsg.bulk(m: ChannelMsg) -> u64 {
+    match m {
+        .OpenSession { command, pty, env, .. } => command.len() + env.raw.len() + (if pty is .Some(p) { p.term.len() + p.modes.len() } else { 0 }),
+        .OpenTcp { host, origin_host, .. } => host.len() + origin_host.len(),
+        .OpenFail { text, .. } => text.len(),
+        .Data { bytes, .. } => bytes.len(),
+        .Signal { name } => name.len(),
+        .Exit { signal, text, .. } => signal.len() + text.len(),
+        .OpenOk { .. } | .Window { .. } | .Eof | .Close | .Resize { .. } | .Gap { .. } => 0,
+    }
+}
+/// Appends `msg`, `channel` and body. For how far `out` grows see [[AuthMsg.encode]]. False, with `out` as it was, if a field breaks a limit or `from` may not
 /// send this.
 pub fn ChannelMsg.encode(m: ChannelMsg, from: Role, channel: u32, mut out: Vec<u8>) -> bool {
     let at = out.len()
-    let good = m.write(channel, mut out) && ChannelMsg.decode(from, out.view_of()[at..]) is .Some(_)
+    let good = m.bulk() <= MAX_RECORD && m.write(channel, mut out) && ChannelMsg.decode(from, out.view_of()[at..]) is .Some(_)
     settle(mut out, at, good)
 }
 

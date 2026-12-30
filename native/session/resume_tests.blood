@@ -268,15 +268,88 @@ test "a net process that lies: forged frames, a second try, a foreign ticket, a 
         let hello = w.peers[n1].up.clone()
         w.up(n1)?
         let share: [u8] = if native.ClientHello.decode(hello[6..]) is .Some(h) { h.x25519 ?? "" } else { "" }
-        let ask = native.ResumeAsk { banner: w.config.banner, hello, n: 1, group: .X25519, share, alg: .ChaCha20Poly1305 }
+        let .Some(ask) = native.ResumeAsk.new(w.config.banner, hello, 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
         assert w.sessions[0].resumption.check(ask)? == .Repeated
-        // Sizes that do not add up are refused before anything is read.
-        for (n, len) in [(0u8, hello.len()), (3, hello.len()), (2, 100), (1, 58), (1, 0)] {
-            let bad = native.ResumeAsk { banner: "", hello: hello[0..len], n, group: .X25519, share, alg: .ChaCha20Poly1305 }
-            assert w.sessions[0].resumption.check(bad)? == .Unknown
+    }
+}
+
+test "only the ask that was just checked and found good can be accepted, and only once" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        let hellos: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        for _ in 0..4u32 {
+            let n = w.redial()?
+            w.down(n)
+            hellos.push(w.peers[n].up.clone())
+            w.client_loses(n)
         }
-        let short = native.ResumeAsk { banner: "", hello, n: 1, group: .X25519, share: share[1..], alg: .ChaCha20Poly1305 }
-        assert w.sessions[0].resumption.check(short)? == .Unknown
+        let share: [u8] = if native.ClientHello.decode(hellos[0][6..]) is .Some(h) { h.x25519 ?? "" } else { "" }
+        let zero = Vec.filled<u8>(32, 0)
+        let banner: [u8] = w.config.banner
+        let other_banner = w.config.banner.clone()
+        other_banner[9] = other_banner[9] ^ 1
+        let .Some(first) = native.ResumeAsk.new(banner, hellos[0], 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
+        let out: [u8; 32] = [0u8; 32]
+        // Never checked.
+        assert (try w.sessions[0].resumption.accept(first, mut out)) is .Err(.Refused)
+        // Checked, and then another banner, share, suite or hello is brought.
+        let others = [
+            native.ResumeAsk.new(other_banner, hellos[0], 1, .X25519, share, .ChaCha20Poly1305),
+            native.ResumeAsk.new(banner, hellos[1], 1, .X25519, zero, .ChaCha20Poly1305),
+            native.ResumeAsk.new(banner, hellos[2], 1, .X25519, share, .Aes256Gcm),
+            native.ResumeAsk.new(banner, hellos[0], 1, .X25519, share, .ChaCha20Poly1305),
+        ]
+        for k in 0..4u64 {
+            let .Some(ask) = native.ResumeAsk.new(banner, hellos[k], 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
+            let .Some(other) = others[k] else { assert false; return }
+            assert w.sessions[0].resumption.check(ask)? == .Good { index: 0 }
+            if k == 3 { break }
+            assert (try w.sessions[0].resumption.accept(other, mut out)) is .Err(.Refused)
+            // That was the one chance.
+            assert (try w.sessions[0].resumption.accept(ask, mut out)) is .Err(.Refused)
+        }
+        let .Some(last) = native.ResumeAsk.new(banner, hellos[3], 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
+        // A later check that is not good takes the word back.
+        assert w.sessions[0].resumption.check(first)? == .Repeated
+        assert (try w.sessions[0].resumption.accept(last, mut out)) is .Err(.Refused)
+        // A decline as well, and the end of the credentials.
+        for how in 0..3u32 {
+            let n = w.redial()?
+            w.down(n)
+            let hello = w.peers[n].up.clone()
+            w.client_loses(n)
+            let .Some(ask) = native.ResumeAsk.new(banner, hello, 1, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
+            assert w.sessions[0].resumption.check(ask)? == .Good { index: 0 }
+            match how {
+                0 => assert w.sessions[0].resumption.accept(ask, mut out)?.aborted is .None,
+                _ => { let _ = w.sessions[0].resumption.decline(how == 2) }
+            }
+            assert (try w.sessions[0].resumption.accept(ask, mut out)) is .Err(.Refused)
+        }
+    }
+}
+
+test "an ask that was good does not outlive a takeover by the handshake before it" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.hold_finish = true
+        let n1 = first_resume_on_its_way(mut w)?
+        w.up(n1)?
+        w.client_loses(n1)
+        let n2 = w.redial()?
+        w.down(n2)
+        let hello = w.peers[n2].up.clone()
+        let share: [u8] = if native.ClientHello.decode(hello[6..]) is .Some(h) { h.x25519 ?? "" } else { "" }
+        let .Some(ask) = native.ResumeAsk.new(w.config.banner, hello, 2, .X25519, share, .ChaCha20Poly1305) else { assert false; return }
+        // The old pair is the second offer, and still the session's.
+        assert w.sessions[0].resumption.check(ask)? == .Good { index: 1 }
+        w.release(true)?
+        assert w.current() == n1
+        let out: [u8; 32] = [0u8; 32]
+        assert (try w.sessions[0].resumption.accept(ask, mut out)) is .Err(.Refused)
     }
 }
 
@@ -333,6 +406,24 @@ test "access revoked at the last checks: the session ends, on the new connection
         assert w.has(.Ended { why: .Closed { code: .AccessRevoked } })
         assert w.session_events.contains(.Ended { code: .AccessRevoked })
         assert w.sessions[0].resumption.id() is .None
+    }
+}
+
+test "an id that the helper has already: the resume is dead, the old pair stays and the next try works" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        let id = w.id()
+        w.policy = .IdTaken
+        let n = w.redial()?
+        for _ in 0..4u32 { w.up(n)?; w.down(n) }
+        assert w.peers[n].place == .Gone && w.id() == id && w.sessions[0].resumption.pending is .None
+        w.policy = .Allow
+        let _ = w.redial()?
+        w.settle()?
+        assert w.id() != id && !w.has(.Ready { session_lost: true })
+        check_stream(mut w, "a", "A")?
     }
 }
 
@@ -472,7 +563,7 @@ test "a decline from a server with another host key does not count" {
         let n = stall(mut w)?
         w.settle()?
         assert w.has(.Hangup { id: w.peers[n].id })
-        assert !w.has(.Ended { why: .SessionGone })
+        assert !w.has(.Ended { why: .SessionGone }) && count(w, .OtherHost) == 1
         w.policy = .Allow
         w.config = move real
         let _ = w.redial()?
@@ -602,4 +693,209 @@ test "a computer that slept for an hour" {
         assert w.has(.Resumed) && w.current() != 0xFFFF
         check_stream(mut w, "a", "A")?
     }
+}
+
+// A host that is not the one the session is on.
+
+priv const OTHER_KEY: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n-----END PRIVATE KEY-----\n"
+/// From now on the host with this key answers.
+priv fn change_host(mut w: World, pem: str) needs { crypto.Sys } fails { keys.Error } {
+    let old = std.mem.replace(mut w.host, keys.PrivateKey.parse(pem, .None)?)
+    old.close()
+    w.config = server_config(w.host)
+}
+priv fn count(w: World, e: native.ClientEvent) -> u64 {
+    let n: u64 = 0
+    for x in w.events { if x == e { n += 1 } }
+    n
+}
+
+test "a reconnect that meets another host: the session waits, nobody is asked, and the real host has it back" {
+    provide { crypto.Sys } {
+        for answer in [native.HostAnswer.Refused, .Unknown, .Known] {
+            let w = open()?
+            defer w.close()
+            w.answer = answer
+            w.policy = .OptionsChanged
+            change_host(mut w, OTHER_KEY)?
+            w.cut(0)
+            for _ in 0..3u32 {
+                let i = w.redial()?
+                w.settle()?
+                assert w.peers[i].place == .Gone
+            }
+            assert count(w, .HostKey) == 1 && count(w, .Ready { session_lost: true }) == 0 && count(w, .OtherHost) == 3
+            change_host(mut w, HOST_KEY)?
+            w.policy = .Allow
+            let _ = w.redial()?
+            w.settle()?
+            check_stream(mut w, "a", "A")?
+        }
+        // The same host, which declines: its key is known, so again nobody is asked.
+        let w = open()?
+        defer w.close()
+        w.answer = .Refused
+        w.auto = false
+        w.policy = .OptionsChanged
+        w.cut(0)
+        let _ = w.redial()?
+        w.settle()?
+        assert count(w, .HostKey) == 1 && count(w, .Ready { session_lost: true }) == 1
+    }
+}
+
+// What the caller has not looked at yet.
+
+test "a connection that is lost and replaced before the caller looks: no event of the old one is left" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.client_loses(0)
+        w.peers[0].place = .Gone
+        w.sessions[0].lost(w.now)
+        let _ = w.redial()?
+        w.settle()?
+        assert w.has(.Resumed) && !w.session_events.contains(.Detached)
+        check_stream(mut w, "a", "A")?
+    }
+}
+
+test "the first CH_OPEN is not lost when a resume comes between it and the caller" {
+    provide { crypto.Sys } {
+        let w = World.new(client_config(.ChaCha20Poly1305, .X25519))?
+        defer w.close()
+        w.stop_at_created = true
+        w.settle()?
+        w.sessions[0].lost(w.now)
+        w.client_loses(0)
+        w.peers[0].up.clear()
+        w.peers[0].down.clear()
+        w.peers[0].place = .Gone
+        let n = w.redial()?
+        w.stop_at_created = true
+        w.up(n)?
+        w.down(n)
+        w.up(n)?
+        assert w.current() == n
+        assert w.sessions[0].next(w.now) == .Some(.Channel)
+        assert native.ChannelMsg.decode(.Client, w.sessions[0].body()) is .Some((1, .OpenSession { window: 1000, .. }))
+        w.stop_at_created = false
+        w.on_session(.Channel)
+        w.settle()?
+        check_stream(mut w, "", "")?
+    }
+}
+
+// Detach (section 8.8.2) and what an attach leaves behind.
+
+test "detach: all that was typed arrives, then the client is gone and the session is there for an attach only" {
+    provide { crypto.Sys } {
+        // 0: at once. 1: the connection is lost before the Detach went out, so it goes out after a resume.
+        for how in 0..2u32 {
+            let w = open()?
+            defer w.close()
+            assert w.say("b") && w.client.send_session(w.now, .Detach)
+            // From here on there is nothing more to say.
+            assert !w.say("c") && !w.client.send_session(w.now, .List) && !w.client.send_session(w.now, .Detach)
+            if how == 1 { w.client.lost(1, w.now); w.run_client(); w.peers[0].up_ended = true; let _ = w.redial()? }
+            w.settle()?
+            assert std.bytes.eq(w.got_by_server, "ab") && w.has(.Resumed) == (how == 1)
+            assert w.has(.Ended { why: .Closed { code: .Detached } })
+            assert w.session_events.contains(.Detached) && w.sessions[0].resumption.id() is .None
+            assert w.sessions[0].deadline() is .None && w.answer_with("still running")
+            // Neither the client nor somebody with its old hello gets in.
+            let old = w.peers[w.peers.len_linear() - 1].log.clone()
+            let n = w.peers.len_linear()
+            w.pass(5000)?
+            assert w.peers.len_linear() == n
+            let k = w.intrude(old)?
+            assert w.current() == 0xFFFF && w.peers[k].ticket is .None
+        }
+    }
+}
+
+test "detach: beside a race it waits for the connection that takes over" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let n = stall(mut w)?
+        assert w.client.send_session(w.now, .Detach)
+        w.settle()?
+        assert w.has(.Resumed) && w.has(.Ended { why: .Closed { code: .Detached } }) && std.bytes.eq(w.got_by_server, "ab")
+        assert w.peers[n].place == .Gone && w.sessions[0].resumption.id() is .None
+    }
+}
+
+test "detach: a connection that is lost behind it is not replaced, and the server may be told late" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        assert w.client.send_session(w.now, .Detach)
+        w.run_client()
+        w.client_loses(0)
+        assert w.has(.Ended { why: .Lost { maybe_started: true } }) && !w.has(.Reconnecting { stolen: false })
+        w.pass(5000)?
+        assert w.peers.len_linear() == 1
+
+        // The server's caller answers only after the connection is gone.
+        let w = open()?
+        defer w.close()
+        w.sessions[0].lost(w.now)
+        assert w.sessions[0].next(w.now) == .Some(.Detached) && w.sessions[0].resumption.id() is .Some(_)
+        assert w.sessions[0].detach(w.now) is .None && w.sessions[0].resumption.id() is .None
+        assert w.sessions[0].next(w.now) is .None && w.answer_with("x")
+
+        // A resume in progress is over.
+        let w = open()?
+        defer w.close()
+        w.hold_finish = true
+        let n = first_resume_on_its_way(mut w)?
+        w.up(n)?
+        let t = w.peers[n].ticket
+        assert t is .Some(_) && w.sessions[0].detach(w.now) == t
+        w.release(true)?
+        assert w.current() == 0xFFFF && w.peers[n].place == .Gone
+    }
+}
+
+test "attach: the client hears of it once, and once more after a resume that had nothing to acknowledge" {
+    provide { crypto.Sys } {
+        for data_first in [false, true] {
+            let w = World.new(client_config(.ChaCha20Poly1305, .X25519))?
+            defer w.close()
+            w.auto = false
+            w.settle()?
+            let ask = native.AuthRequest { user: "me", sig_alg: "ssh-ed25519", pubkey: "key", signature: .Some("signature") }
+            assert w.client.send_auth(w.now, .Request { ask })
+            w.run_client()
+            w.up(0)?
+            w.admit(0)
+            w.settle()?
+            assert w.client.send_session(w.now, .Attach { handle: "0123456789abcdef", force: false, window: 1, cols: 1, rows: 1, xpixel: 0, ypixel: 0 })
+            w.settle()?
+            // The attached session, which this test plays by hand.
+            assert w.sessions[0].stage == .Attaching
+            w.sessions[0].stage = .Open
+            w.sessions[0].handle.push_bytes("0123456789abcdef")
+            assert w.attach_ok()?
+            w.settle()?
+            assert count(w, .Session) == 1 && !w.has(.Ended { why: .Closed { code: .ProtocolError } })
+            if data_first { assert w.answer_with("A"); w.settle()? }
+            w.cut(0)
+            let _ = w.redial()?
+            w.settle()?
+            assert w.has(.Resumed)
+            for again in 0..2u32 {
+                assert w.attach_ok()?
+                w.settle()?
+                assert w.has(.Ended { why: .Closed { code: .ProtocolError } }) == (data_first || again == 1)
+                if data_first { break }
+            }
+        }
+    }
+}
+priv fn World.attach_ok(mut w: World) -> bool needs { crypto.Sys } fails { native.Fault } {
+    let ptys: Vec<u8> = Vec.new<u8>()
+    assert native.push_pty(mut ptys, native.PtyEntry { channel: 1, window: 1, term: "", history: 0 })
+    w.sessions[0].link.put_session(w.now, .AttachOk { next_channel: 3, ptys: native.List { n: 1, raw: ptys } })?
 }

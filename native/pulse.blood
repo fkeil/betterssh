@@ -7,6 +7,8 @@ priv const SERVER_PING: u64 = 70_000
 priv const SERVER_PATIENCE: u64 = 8000
 priv const CLIENT_SILENCE: u64 = 45_000
 pub const IDLE_PING: u64 = 15_000
+priv const MIN_IDLE_PING: u64 = 5000
+priv const MAX_IDLE_PING: u64 = 60_000
 pub const IDLE_TIMEOUT: u64 = 90_000
 priv const FIRST_RTO: u64 = 1000
 
@@ -31,6 +33,8 @@ pub struct Pulse {
     priv heard: u64,
     priv probe: Option<Probe>,
     priv probed_at: u64,
+    /// The token of a ping that found no room yet.
+    priv unsent: Option<u64>,
     /// Server: no Data frame asks for an Ack before this.
     priv calm_until: u64,
     priv token: u64,
@@ -42,7 +46,7 @@ pub struct Pulse {
 }
 
 pub fn Pulse.new(role: Role, now: u64, idle: u64, floor: u64) -> Pulse {
-    Pulse { role, idle, heard: now, probe: .None, probed_at: now, calm_until: now, token: 0, srtt: 0, rttvar: 0, floor }
+    Pulse { role, idle, heard: now, probe: .None, probed_at: now, unsent: .None, calm_until: now, token: 0, srtt: 0, rttvar: 0, floor }
 }
 
 /// One round trip took `ms`. RFC 6298 section 2.
@@ -67,13 +71,20 @@ pub fn Pulse.wants_probe(p: Pulse, now: u64) -> bool {
 pub fn Pulse.probed(mut p: Pulse, now: u64, what: Probe) {
     p.probe = .Some(what)
     p.probed_at = now
+    p.unsent = .None
     p.calm_until = now + SERVER_PROBE_GAP
 }
-/// The ping to send now. It takes the place of a probe that is still out.
-pub fn Pulse.ping(mut p: Pulse, now: u64, recv_next: u64) -> KeepAlive {
+/// Asks with a ping, which takes the place of a probe that is still out. [[Stream.put_owed]] sends it. The
+/// patience counts from now even if there is no room for it: a peer that neither reads nor speaks is dead.
+pub fn Pulse.ping(mut p: Pulse, now: u64) {
     p.token += 1
     p.probed(now, .Ping { token: p.token })
-    KeepAlive { pong: false, token: p.token, recv_next }
+    p.unsent = .Some(p.token)
+}
+/// Only now can the peer answer, and only from now on is the time to its answer a round trip.
+pub fn Pulse.went_out(mut p: Pulse, now: u64) {
+    p.unsent = .None
+    p.probed_at = now
 }
 priv fn Pulse.answered(mut p: Pulse, now: u64) {
     p.sample(now.saturating_sub(p.probed_at))
@@ -110,6 +121,7 @@ pub fn Pulse.check(p: Pulse, now: u64) -> Due {
 /// Forgets the probe that is out and the silence so far: the time passed while nothing could be heard.
 pub fn Pulse.restart(mut p: Pulse, now: u64, floor: u64) {
     p.probe = .None
+    p.unsent = .None
     p.heard = now
     p.floor = floor
 }

@@ -164,7 +164,7 @@ test "a rekey changes the key and the counter, and the old key opens nothing aft
         if p.b.take() is .Ok(.Some(f)) {
             assert f.kind == .Rekey
             p.b.rekeyed(f)?
-            assert p.b.owes_rekey
+            assert p.b.owed_rekey == .Some(false)
         } else { assert false }
         if p.b.take() is .Ok(.Some(f)) { assert std.bytes.eq(p.b.body(f), "two") } else { assert false }
     }
@@ -217,7 +217,7 @@ priv fn recode(c: Codec, b: [u8]) -> Option<Vec<u8>> {
         .KeepAlive => KeepAlive.decode(b)?.encode(mut out),
         .Ack => out.push_u64_be(decode_ack(b)?),
         .Rekey => out.push(bit(decode_rekey(b)?)),
-        .ServerHello => out = ServerHello.decode(b)?.encode(),
+        .ServerHello => out = ServerHello.decode(b)?.encode()?,
         .ClientHello => { read_hello(ClientHello.decode(b)?, b); out.push_bytes(b) }
         .Blob => out = encode_blob(MSG_HOST_KEY, decode_blob(MSG_HOST_KEY, b)?)?,
         .Finished => {
@@ -312,8 +312,10 @@ priv fn samples() -> Vec<Sample> {
     for state in 0..3u8 { push_entry(mut entries, SessionEntry { handle: ID, state, age: 1, detached: 2, ptys: 1, cols: 80, rows: 24 }) }
     let ptys: Vec<u8> = Vec.new<u8>()
     for channel in 1..3u32 { assert push_pty(mut ptys, PtyEntry { channel, window: 5, term: "vt100", history: 100 }) }
-    let codes: Vec<u8> = Vec.new<u8>()
+    let codes: Vec<u8> = Vec.with_capacity<u8>(20)
     for c in ["aaaa-bbbb", "cccc-dddd"] { assert push_code(mut codes, c) }
+    // The buffer would have to move.
+    assert !push_code(mut codes, Vec.filled<u8>(200, 'x')) && codes.len() == 20
     add_session(mut v, .List)
     add_session(mut v, .ListReply { entries: List { n: 3, raw: entries } })
     add_session(mut v, .Attach { handle: ID, force: true, window: 5, cols: 1, rows: 2, xpixel: 3, ypixel: 4 })
@@ -346,7 +348,7 @@ priv fn samples() -> Vec<Sample> {
     v.push(Sample { codec: .State, bytes: encode_state(5).to_vec() })
     v.push(Sample { codec: .Finished, bytes: encode_finished(MSG_CLIENT_FINISHED, NO_PSK).to_vec() })
     v.push(Sample { codec: .Blob, bytes: encode_blob(MSG_HOST_KEY, "blob") ?? Vec.new<u8>() })
-    v.push(Sample { codec: .ServerHello, bytes: ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX }.encode() })
+    v.push(Sample { codec: .ServerHello, bytes: ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX }.encode() ?? Vec.new<u8>() })
     v.push(Sample { codec: .ClientHello, bytes: hello_bytes() })
     move v
 }
@@ -427,6 +429,7 @@ test "the limits of single fields" {
     let q = Prompt { kind: 0, echo: false, label: long[0..255] }
     let at_limit: Vec<AuthMsg> = [
         AuthMsg.Password { user: long[0..64], password: long[0..512] }
+        AuthMsg.Password { user: "me", password: "" }
         AuthMsg.Answer { n: 4, answers: [long[0..512]; 4] }
         AuthMsg.Prompt { text: long[0..1024], n: 4, prompts: [q; 4] }
     ]
@@ -434,7 +437,6 @@ test "the limits of single fields" {
     let over: Vec<AuthMsg> = [
         AuthMsg.Password { user: long[0..65], password: "x" }
         AuthMsg.Password { user: "", password: "x" }
-        AuthMsg.Password { user: "me", password: "" }
         AuthMsg.Password { user: "me", password: long[0..513] }
         AuthMsg.Answer { n: 1, answers: [long[0..513], "", "", ""] }
         AuthMsg.Answer { n: 5, answers: [""; 4] }

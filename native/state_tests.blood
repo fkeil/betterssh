@@ -472,7 +472,7 @@ test "client: a ServerHello may only choose from what was offered" {
             let share = Vec.filled<u8>(group.server_share_len(), 0)
             let shared: [u8; 32] = [0u8; 32]
             crypto.respond(.X25519, theirs, mut share[group.server_share_len() - 32..], mut shared)?
-            let b = ServerHello { random: NO_PSK, alg, hostkey_alg, group, share, resume_index: index }.encode()
+            let b = ServerHello { random: NO_PSK, alg, hostkey_alg, group, share, resume_index: index }.encode() ?? Vec.new<u8>()
             feed(mut c, 1, "SSH-2.0-bssh_0.1 native=1\r\n")
             feed(mut c, 1, handshake_header(false, b.len()))
             feed(mut c, 1, b)
@@ -658,7 +658,8 @@ test "client, after the login: every message" {
                 match s.codec {
                     // A session that may exist is resumed after BUSY, whatever that means here.
                     .Close => { assert e == .Some(if kept { .Reconnecting { stolen: false } } else { failed(.Busy) }) }
-                    .Rekey => { assert e is .None && d.c.output(1).len() == 0 }
+                    // One in return if it was asked for.
+                    .Rekey => { assert e is .None && d.c.output(1).len() == first.to_u64() * 23 }
                     .Auth | .ServerHello | .ClientHello | .Blob | .Finished | .State => {
                         assert e == .Some(if kept { .Reconnecting { stolen: false } } else { LOST })
                         assert d.client_said() == .Some(.BadMac)
@@ -839,4 +840,390 @@ priv fn opened_bytes() -> Vec<u8> {
     let b: Vec<u8> = Vec.new<u8>()
     assert SessionMsg.Opened { handle: ID }.encode(mut b)
     move b
+}
+
+// Output that does not drain, silence, and time.
+
+/// One more frame from the server at `now`. The client's output stays where it is.
+priv fn Duo.hear(mut d: Duo, now: u64, kind: Kind, flags: u8, b: [u8]) -> Option<ClientEvent> needs { crypto.Sys } fails { Fault } {
+    d.s.link.put(now, kind, flags, b)?
+    d.down()
+    d.c.next(now)
+}
+priv fn ping_with(token: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    KeepAlive { pong: false, token, recv_next: 0 }.encode(mut b)
+    move b
+}
+/// The client has said so much that nobody read that hardly a frame fits any more.
+priv fn fill(mut l: Link) needs { crypto.Sys } fails { Fault } {
+    let b = Vec.filled<u8>(3000, 1)
+    while l.put_session(0, .KeyRemove { pubkey: b })? {}
+    while l.has_room(100) { l.put(0, .Session, 0, b.view_of()[0..50])? }
+}
+/// The server asks and says `rounds` times and reads nothing.
+priv fn Duo.flood(mut d: Duo, now: u64, rounds: u64) -> bool needs { crypto.Sys } fails { Fault } {
+    let cap = std.Vec.cap(d.c.main.link.tx)
+    for i in 0..rounds {
+        if d.hear(now, .KeepAlive, 0, ping_with(i))? is .Some(_) { return false }
+        if d.c.main.step == .Open {
+            let b: Vec<u8> = Vec.new<u8>()
+            b.push_u64_be(i)
+            b.push_bytes([6, 0, 0, 0, 1])
+            if d.hear(now, .Data, ACKREQ, b)? != .Some(.Channel) || d.c.next(now) is .Some(_) { return false }
+        }
+        if i % 100 == 7 { d.s.link.rekey(now, true)? }
+        if i == 9 { d.c.rekey(now, true) }
+        if (d.c.deadline() ?? 0) <= now { return false }
+    }
+    std.Vec.cap(d.c.main.link.tx) == cap
+}
+/// What the client has to say once the server reads again: the last pong and ping, the last Ack, and how many
+/// Rekeys that ask for one.
+@derive(Copy)
+priv struct Said { pong: u64, ping: u64, ack: u64, asked: u64 }
+priv fn Duo.drain(mut d: Duo, now: u64) -> Said needs { crypto.Sys } fails { Fault } {
+    let said = Said { pong: 0, ping: 0, ack: 0, asked: 0 }
+    loop {
+        let n = to_link(mut d.s.link, d.c.output(1))
+        d.c.wrote(1, n)
+        let more = n > 0
+        while d.s.link.next()? is .Some(f) {
+            more = true
+            let b = d.s.link.body(f)
+            match f.kind {
+                .KeepAlive => if KeepAlive.decode(b) is .Some(k) { if k.pong { said.pong = k.token } else { said.ping = k.token } },
+                .Ack => said.ack = decode_ack(b) ?? 0,
+                .Rekey => { if b[0] == 1 { said.asked += 1 }; d.s.link.rekeyed(f)? }
+                _ => (),
+            }
+        }
+        if d.c.next(now) is .None && !more && d.c.output(1).len() == 0 { return said }
+    }
+}
+
+test "client: a server that reads nothing and asks without end: what is owed waits, and the newest answer goes out" {
+    provide { crypto.Sys } {
+        for at in [At.EnrolOnly, .Select, .Open] {
+            let d = Duo.logged_in(at, at == .Open)?
+            defer d.close()
+            let _ = d.drain(0)?
+            fill(mut d.c.main.link)?
+            assert d.flood(0, 600)?
+            let said = d.drain(0)?
+            assert said.pong == 599 && said.asked >= 1
+            assert said.ack == (if at == .Open { 600u64 } else { 0 })
+            // Both directions have the same keys at the end.
+            assert d.hear(0, .KeepAlive, 0, ping_with(7))? is .None && d.drain(0)?.pong == 7
+        }
+    }
+}
+
+test "client: a ping that finds no room is asked later, and silence still ends the connection only" {
+    provide { crypto.Sys } {
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        let _ = d.drain(0)?
+        assert d.hear(0, .Ack, 0, [0, 0, 0, 0, 0, 0, 0, 1])? is .None
+        d.c.main.link.tx.resize_u8(FULL_OUT, 0)
+        d.c.tick(15_000)
+        assert d.c.next(15_000) is .None
+        assert d.c.deadline() == .Some(16_500) && d.c.pulse.unsent == .Some(1)
+        d.c.main.link.tx.clear()
+        let said = d.drain(16_000)?
+        assert said.ping == 1 && d.c.pulse.unsent is .None
+        assert d.hear(16_100, .KeepAlive, 0, pong_with(1))? is .None && d.c.deadline() == .Some(31_100)
+
+        // Nothing drains and nothing comes.
+        d.c.main.link.tx.resize_u8(FULL_OUT, 0)
+        d.c.tick(31_100)
+        assert d.c.next(31_100) is .None
+        d.c.tick(32_600)
+        assert d.c.next(32_600) == .Some(.Connect { id: 2 }) && d.c.next(32_600) is .None
+        d.c.lost(2, 32_600)
+        let (now, now_lost) = (32_600u64, false)
+        while !now_lost {
+            assert d.c.next(now) is .Some(.Hangup { .. }) && d.c.next(now) is .None
+            now = d.c.deadline() ?? 0
+            d.c.tick(now)
+            // No attempt to race gets anywhere.
+            while d.c.next(now) is .Some(e) {
+                assert !(e is .Ended { .. })
+                if e is .Connect { id } { d.c.lost(id, now); break }
+                if e is .Reconnecting { .. } { now_lost = true }
+            }
+        }
+        assert now == 61_100
+    }
+}
+/// After an Ack for the CH_OPEN.
+priv fn pong_with(token: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    KeepAlive { pong: true, token, recv_next: 1 }.encode(mut b)
+    move b
+}
+
+test "client: once everything due was done, nothing is due, in every state" {
+    provide { crypto.Sys } {
+        for at in [At.ServerHello, .HostKey, .Login, .Dialog, .EnrolOnly, .Select, .Open, .Resumed] {
+            // To the deadline each time, or in steps of this many ms.
+            for step in [0u64, 400, 3000, 7000] {
+                for full in [false, true] {
+                    let d = if at is .EnrolOnly | .Select | .Open | .Resumed { Duo.logged_in(at, true)? } else { Duo.at(at)? }
+                    defer d.close()
+                    if full { d.c.main.link.tx.resize_u8(FULL_OUT, 0) }
+                    let now: u64 = 0
+                    for _ in 0..40u32 {
+                        now = if step > 0 { now + step } else if d.c.deadline() is .Some(t) { t } else { now + 1 }
+                        d.c.tick(now)
+                        while d.c.next(now) is .Some(e) { if e is .Connect { id } { d.c.connected(id, now) } }
+                        if d.c.deadline() is .Some(t) { assert t > now }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "client: a server that falls silent before there is a session is given 45 s" {
+    provide { crypto.Sys } {
+        for at in [At.EnrolOnly, .Select] {
+            let d = Duo.logged_in(at, false)?
+            defer d.close()
+            let (now, rounds): (u64, u64) = (0, 0)
+            while d.c.deadline() is .Some(t) {
+                now = t
+                rounds += 1
+                assert rounds < 10
+                d.c.tick(now)
+                while d.c.next(now) is .Some(e) { assert !(e is .Connect { .. }) }
+            }
+            assert now == 45_000
+        }
+        // Nor is there a race for a session that cannot be resumed.
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        d.c.grant.resume_timeout = 0
+        let now: u64 = 0
+        while d.c.deadline() is .Some(t) {
+            assert t > now
+            now = t
+            d.c.tick(now)
+            while d.c.next(now) is .Some(e) { assert !(e is .Connect { .. }) }
+        }
+        assert now == 45_000
+        // A CH_OPEN is its own probe.
+        let d = Duo.logged_in(.Select, false)?
+        defer d.close()
+        let before = d.c.main.link.frames_out
+        assert d.c.send(1, .OpenSession { window: 10, mode: 1, command: "", pty: .None, env: List.empty() })
+        assert d.c.next(0) is .None && d.c.main.link.frames_out == before + 1 && d.c.pulse.probe == .Some(.Data { rseq: 0 })
+        // The CH_OPEN goes out while a ping has been waiting for its answer. That is no wake from sleep.
+        let d = Duo.logged_in(.Select, false)?
+        defer d.close()
+        d.c.tick(15_000)
+        assert d.c.next(15_000) is .None
+        assert d.c.send(1, .OpenSession { window: 10, mode: 1, command: "", pty: .None, env: List.empty() })
+        assert d.c.next(30_000) is .None
+        assert (d.c.deadline() ?? 0) == 31_500
+        for now in [31_500u64, 45_000] {
+            d.c.tick(now)
+            let (raced, lost) = (false, false)
+            while d.c.next(now) is .Some(e) {
+                if e is .Connect { .. } { raced = true }
+                if e is .Reconnecting { .. } { lost = true }
+            }
+            assert (raced, lost) == (now == 31_500, now == 45_000)
+        }
+    }
+}
+
+test "client: it asks before a server with little patience gives up" {
+    provide { crypto.Sys } {
+        for (idle, want) in [(90u16, 15_000u64), (40, 15_000), (20, 10_000), (4, 2000), (1, 500)] {
+            let d = Duo.at(.Ready)?
+            defer d.close()
+            assert d.s.link.put_auth(0, .Success { grant: AuthSuccess { max_channels: 1, resume_timeout: 1, replay_buffer: 0, idle_timeout: idle, flags: 0, failed_logins: 0 } })?
+            d.s.link.open_up()
+            d.down()
+            assert d.c.next(0) == .Some(.Auth)
+            assert d.c.deadline() == .Some(want)
+        }
+        let d = Duo.at(.Ready)?
+        defer d.close()
+        assert !d.s.reply(0, .Success { grant: AuthSuccess { max_channels: 1, resume_timeout: 1, replay_buffer: 0, idle_timeout: 0, flags: 0, failed_logins: 0 } })
+        assert !d.s.link.put_auth(0, .Success { grant: AuthSuccess { max_channels: 1, resume_timeout: 1, replay_buffer: 0, idle_timeout: 0, flags: 0, failed_logins: 0 } })?
+    }
+}
+
+test "server: a login message of the largest size is wiped with its answer, and there is room for the next" {
+    provide { crypto.Sys } {
+        let d = Duo.at(.Login)?
+        defer d.close()
+        let key = Vec.filled<u8>(4064, 'k')
+        assert d.c.send_auth(0, .Request { ask: AuthRequest { user: "me", sig_alg: "alg", pubkey: key, signature: .Some("sig") } })
+        assert d.c.output(1).len() == MAX_LOGIN_FRAME
+        assert d.serve() == .Some(.Auth) && has(d.s.link.rx, "kkkk")
+        assert d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
+        assert !has(d.s.link.rx, "kkkk") && d.s.body().len() == 0 && d.s.room().len() == HEADER_LEN
+
+        // The other way to answer.
+        let d = Duo.at(.Login)?
+        defer d.close()
+        assert d.c.send_auth(0, .Password { user: "me", password: "correct horse" })
+        assert d.serve() == .Some(.Auth)
+        d.s.refuse(0, .AuthLimit)
+        assert !has(d.s.link.rx, "correct horse") && d.s.pair is .None && d.s.secrets is .None
+    }
+}
+
+test "a message whose fields are too long does not grow the send buffer, which has secrets in it" {
+    provide { crypto.Sys } {
+        let d = Duo.logged_in(.Select, false)?
+        defer d.close()
+        let _ = d.drain(0)?
+        let long = Vec.filled<u8>(70_000, 'x')
+        let s = Stream.new(.Client, 0)
+        defer s.close()
+        let cap = std.Vec.cap(s.scratch)
+        for (command, env) in [(33_000u64, 0u64), (20_000, 20_000), (0, 70_000), (35_000, 35_000)] {
+            assert !s.push(1, .OpenSession { window: 1, mode: 2, command: long[0..command], pty: .None, env: List { n: 1, raw: long[0..env] } })
+            assert !s.push(1, .Data { stderr: false, bytes: long[0..command + env] })
+        }
+        assert std.Vec.cap(s.scratch) == cap && s.next == 0
+        for part in [2000u64, 65_535, 70_000] {
+            let b = long.view_of()[0..part]
+            // As full as a message may still find it.
+            d.s.link.tx.clear()
+            d.s.link.tx.resize_u8(FULL_OUT - MAX_LOGIN_FRAME - 45, 0)
+            let (cap, len) = (std.Vec.cap(d.s.link.tx), d.s.link.tx.len())
+            assert !d.s.link.put_auth(0, .Answer { n: 4, answers: [b, b, b, b] })?
+            assert !d.s.link.put_auth(0, .Request { ask: AuthRequest { user: "me", sig_alg: "", pubkey: b, signature: .Some(b) } })? || part == 2000
+            d.s.link.tx.truncate(len)
+            if part > 2000 {
+                assert !d.s.link.put_auth(0, .Password { user: "me", password: b })?
+                assert !d.s.link.put_auth(0, .Prompt { text: b, n: 0, prompts: [Prompt.blank(); 4] })?
+                assert !d.s.link.put_session(0, .MfaCodes { status: 0, codes: List { n: 1, raw: b } })?
+                assert !d.s.link.put_session(0, .MfaEnrolConfirm { code: b })?
+                assert !d.s.link.put_session(0, .MfaEnrolStart { ticket: b })?
+                assert !d.s.link.put_session(0, .MfaEnrolChallenge { status: 0, seed: b, digits: 6, period: 30, label: b, issuer: b })?
+                assert !d.s.link.put_session(0, .KeyRegister { shared_file_ok: false, sig_alg: "a", pubkey: b, comment: "", signature: b })?
+            }
+            assert std.Vec.cap(d.s.link.tx) == cap && d.s.link.tx.len() == len
+        }
+    }
+}
+
+test "client: a pair at its last attempt is good for that handshake and is not offered again" {
+    provide { crypto.Sys } {
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        d.c.lost(1, 0)
+        while d.c.next(0) is .Some(_) {}
+        let kept = std.mem.replace(mut d.c.creds.newest, .None)
+        if move kept is .Some(k) {
+            let Kept { pair, .. } = move k
+            let none = std.mem.replace(mut d.c.creds.newest, .Some(Kept { pair: move pair, attempt: 0xFFFF_FFFF }))
+            drop_kept(move none)
+        }
+        // Also in this mode the server has spoken native, so the hello does not wait for its banner.
+        d.c.config.mode = .Auto { cached: false }
+        for (id, offers) in [(2u32, true), (3, false)] {
+            d.c.tick(3_000 * id.to_u64())
+            assert d.c.next(3_000 * id.to_u64()) == .Some(.Connect { id })
+            d.c.connected(id, 0)
+            let .Some(h) = ClientHello.decode(d.c.output(id)[HEADER_LEN..]) else { assert false; return }
+            assert (h.resume is .Some(_)) == offers
+            if h.resume is .Some(r) { assert r.n == 1 && std.bytes.load_u32_be(r.ids, 16) == 0xFFFF_FFFF && d.c.creds.psk(0) is .Some(_) }
+            d.c.lost(id, 0)
+            while d.c.next(0) is .Some(e) { if e is .Ended { .. } { assert !offers } }
+        }
+    }
+}
+
+test "client: behind a Detach nothing more is sent, whatever comes" {
+    provide { crypto.Sys } {
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        assert d.c.send(1, .Data { stderr: false, bytes: "last" }) && d.c.send_session(0, .Detach)
+        assert d.c.next(0) is .None && d.c.creds.len() == 0
+        let _ = d.drain(0)?
+        // The Data frame first.
+        assert d.c.stream.sent == 2 && d.c.detach == .Sent
+        for i in 0..3u64 {
+            assert d.hear(0, .KeepAlive, 0, ping_with(i))? is .None
+            assert d.hear(0, .Data, ACKREQ, [0, 0, 0, 0, 0, 0, 0, i.to_u8(), 6, 0, 0, 0, 1])? == .Some(.Channel) && d.c.next(0) is .None
+        }
+        d.s.link.rekey(0, true)?
+        d.down()
+        assert d.c.next(0) is .None
+        d.c.rekey(0, true)
+        d.c.network_changed(0, false)
+        assert d.c.next(0) is .None && d.c.output(1).len() == 0 && (d.c.deadline() ?? 0) > 0
+        let b: Vec<u8> = Vec.new<u8>()
+        CloseMsg { code: .Detached, text: "" }.encode(mut b)
+        assert d.hear(0, .Close, 0, b)? == .Some(.Hangup { id: 1 }) && d.c.next(0) == .Some(failed(.Detached))
+
+        // A server that never answers: 45 s, no race, no word.
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        assert d.c.send_session(0, .Detach) && d.c.next(0) is .None
+        let _ = d.drain(0)?
+        let now: u64 = 0
+        while d.c.deadline() is .Some(t) {
+            assert t > now
+            now = t
+            d.c.tick(now)
+            assert d.c.output(1).len() == 0
+            while d.c.next(now) is .Some(e) { assert e is .Hangup { .. } || e == .Ended { why: .Lost { maybe_started: true } } }
+        }
+        assert now == 45_000
+
+        // Without room it waits.
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        let _ = d.drain(0)?
+        d.c.main.link.tx.resize_u8(FULL_OUT, 0)
+        assert d.c.send_session(0, .Detach) && d.c.next(0) is .None && d.c.creds.len() == 1
+        d.c.main.link.tx.clear()
+        assert d.c.next(0) is .None && d.c.creds.len() == 0
+        // All that is queued goes first, however long that takes.
+        let e = Duo.logged_in(.Open, true)?
+        defer e.close()
+        for _ in 0..6u32 { assert e.c.send(1, .Data { stderr: false, bytes: Vec.filled<u8>(MAX_DATA, 1) }) }
+        assert e.c.send_session(0, .Detach) && e.c.next(0) is .None && e.c.detach == .Wanted && e.c.stream.sent < 7
+        let _ = e.drain(0)?
+        assert e.c.detach == .Sent && e.c.stream.sent == 7
+        // The program ends without waiting for the answer.
+        let before = d.c.output(1).len()
+        d.c.leave(0, .Normal)
+        assert d.c.output(1).len() == before
+    }
+}
+
+test "an empty password is a wrong password: the caller sees it and the connection stays" {
+    provide { crypto.Sys } {
+        let d = Duo.at(.Login)?
+        defer d.close()
+        for password in ["", "x"] {
+            assert d.c.send_auth(0, .Password { user: "me", password })
+            assert d.serve() == .Some(.Auth)
+            assert AuthMsg.decode(d.s.body()) is .Some(.Password { password: got, .. }) && got.len() == password.len()
+            assert d.s.reply(0, .Failure { attempts_left: 1, methods: 2, reason: 0 })
+            d.down()
+            assert d.c.next(0) == .Some(.Auth)
+        }
+    }
+}
+
+test "client: the secrets of a handshake end with the client" {
+    provide { crypto.Sys } {
+        for at in [At.ServerHello, .HostKey] {
+            let d = Duo.at(at)?
+            defer d.close()
+            assert d.c.main.x25519 is .Some(_) || d.c.main.secrets is .Some(_)
+            d.c.leave(0, .Normal)
+            assert d.c.main.x25519 is .None && d.c.main.hybrid is .None && d.c.main.secrets is .None
+        }
+    }
 }

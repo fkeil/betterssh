@@ -209,13 +209,28 @@ pub fn List.code(l: List, mut at: u64) -> Option<[u8]> {
     let code = read8(b, mut at)?
     .Some(code)
 }
-/// Builds the `raw` of an MfaCodes. False if the code is too long.
-pub fn push_code(mut raw: Vec<u8>, code: [u8]) -> bool { push8(mut raw, code) }
+/// Builds the `raw` of an MfaCodes. False if the code is too long, or if `raw` was not created with room for it:
+/// a buffer that grows leaves the codes in it behind.
+pub fn push_code(mut raw: Vec<u8>, code: [u8]) -> bool {
+    raw.len() + 1 + code.len() <= std.Vec.cap(raw) && push8(mut raw, code)
+}
 
-/// Appends the message. False, with `out` as it was, if a field breaks a limit.
+/// How long the fields without a fixed size are.
+priv fn SessionMsg.bulk(m: SessionMsg) -> u64 {
+    match m {
+        .ListReply { entries: l } | .AttachOk { ptys: l, .. } | .MfaCodes { codes: l, .. } => l.raw.len(),
+        .Attach { handle: b, .. } | .Opened { handle: b } | .KeyRegisterReply { text: b, .. } | .KeyRemove { pubkey: b }
+        | .KeyRemoveReply { text: b, .. } | .MfaEnrolStart { ticket: b } | .MfaEnrolConfirm { code: b } => b.len(),
+        .KeyRegister { sig_alg, pubkey, comment, signature, .. } => sig_alg.len() + pubkey.len() + comment.len() + signature.len(),
+        .MfaEnrolChallenge { seed, label, issuer, .. } => seed.len() + label.len() + issuer.len(),
+        .List | .AttachFail { .. } | .Detach | .MfaStatus | .MfaStatusReply { .. } | .MfaRemove | .MfaReply { .. } | .MfaNewRecovery => 0,
+    }
+}
+/// Appends the message. False, with `out` as it was, if a field breaks a limit. For how far `out` grows see
+/// [[AuthMsg.encode]].
 pub fn SessionMsg.encode(m: SessionMsg, mut out: Vec<u8>) -> bool {
     let from = out.len()
-    let good = m.write(mut out) && SessionMsg.decode(out.view_of()[from..]) is .Some(_)
+    let good = m.bulk() <= MAX_BODY && m.write(mut out) && SessionMsg.decode(out.view_of()[from..]) is .Some(_)
     settle(mut out, from, good)
 }
 

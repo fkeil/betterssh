@@ -28,6 +28,7 @@ priv fn busy_login(alg: crypto.Alg) -> (Vec<u8>, native.Link) needs { crypto.Sys
     let rekey = a.link.next()?
     if rekey is .Some(f) { a.link.rekeyed(f)? }
     a.link.put(NOW - 5000, .Session, 0, "not written yet")?
+    a.link.owe_pong(77)
     (unboxed(.Login, a.pack_login(NOW)), move l)
 }
 
@@ -36,7 +37,7 @@ test "login: the connection goes on in the other process where it stopped" {
         for alg in [crypto.Alg.ChaCha20Poly1305, .Aes256Gcm] {
             let (b, l) = busy_login(alg)?
             defer l.close()
-            assert b.len() == 211 + (6 + 33 + 16 - 7) + (7 + 16 + 6 + 15 + 16)
+            assert b.len() == 220 + (6 + 33 + 16 - 7) + (7 + 16 + 6 + 15 + 16)
             let a = open_login(b, grant_with(0), NOW)
             let .Some(a) = move a else { assert false; return }
             defer a.close()
@@ -48,7 +49,8 @@ test "login: the connection goes on in the other process where it stopped" {
             l.wrote(n)
             let f = a.link.next()?
             assert f is .Some(f) && std.bytes.eq(a.link.body(f), "a frame that arrives in two parts")
-            // The unwritten frames, then one of the new process.
+            // The unwritten frames, what is owed, then one of the new process.
+            a.link.put_owed(NOW, 3)?
             a.link.put(NOW, .Session, 0, "new")?
             let room = l.room()
             let out = a.link.output()
@@ -59,6 +61,8 @@ test "login: the connection goes on in the other process where it stopped" {
             if f is .Some(f) { l.rekeyed(f)? }
             let f = l.next()?
             assert f is .Some(f) && std.bytes.eq(l.body(f), "not written yet")
+            let f = l.next()?
+            assert f is .Some(f) && native.KeepAlive.decode(l.body(f)) == .Some(native.KeepAlive { pong: true, token: 77, recv_next: 3 })
             let f = l.next()?
             assert f is .Some(f) && std.bytes.eq(l.body(f), "new")
         }
@@ -85,9 +89,11 @@ test "login: nothing is taken from a net process that lies" {
             (AT_LINK + 66, 1, false), (AT_LINK + 70, 3, false), (AT_LINK + 70, 1, true),
             (AT_LINK + 74, 1, false), (AT_LINK + 78, 1, false), (AT_LINK + 79, 0xFF, true),
             (AT_LINK + 82, 1, false), (AT_LINK + 86, 0x3F, true), (AT_LINK + 86, 0x41, false),
-            (AT_LINK + 90, 0xFF, true), (AT_LINK + 94, 1, true), (AT_LINK + 94, 2, false),
+            (AT_LINK + 90, 0xFF, true), (AT_LINK + 94, 1, true),
+            // An owed Rekey that asks for one; a pong, owed or not, but then without a token.
+            (AT_LINK + 94, 2, true), (AT_LINK + 94, 3, false), (AT_LINK + 95, 0, false), (AT_LINK + 95, 2, false), (AT_LINK + 96, 9, true),
             // Lengths that do not fit what follows.
-            (AT_LINK + 95, 1, false), (AT_LINK + 98, 0, false),
+            (AT_LINK + 104, 1, false), (AT_LINK + 107, 0, false),
         ] {
             let c = b.clone()
             c[at] = x
@@ -155,7 +161,7 @@ priv fn attach_parcel() -> (Vec<u8>, Option<[u8; 16]>) needs { crypto.Sys } fail
 test "attach: the connection, its credentials and the request reach the other session's process" {
     provide { crypto.Sys } {
         let (b, id) = attach_parcel()?
-        assert b.len() == 241 + 23
+        assert b.len() == 250 + 23
         assert attach_request(b) is .Some(.Attach { handle, force: true, window: 9, .. }) && std.bytes.eq(handle, "0123456789abcdef")
         let a = open_attach(b, grant_with(0), 7)
         let .Some(a) = move a else { assert false; return }
@@ -213,7 +219,7 @@ test "attach: as many bytes on their way as the buffers hold, and not one more" 
     provide { crypto.Sys } {
         let (b, _) = attach_parcel()?
         for (unread, unsent, good) in [(65676u32, 131072u32, true), (65677, 0, false), (65677, 131071, false), (0, 131073, false), (196748, 0, false)] {
-            let c = b.view_of()[0..native.ADMITTED_LEN + native.ATTACH_LEN + 95].to_vec()
+            let c = b.view_of()[0..native.ADMITTED_LEN + native.ATTACH_LEN + 104].to_vec()
             for n in [unread, unsent] {
                 c.push_u32_be(n)
                 c.push_bytes(Vec.filled<u8>(n.to_u64(), 5))
@@ -240,11 +246,11 @@ test "a damaged login never traps, and what is accepted is what is packed again"
         for _ in 0..300u32 {
             let b = good.clone()
             for _ in 0..1 + rng.below(3) {
-                let i = if rng.below(4) > 0 { AT_LINK + rng.below(103) } else { rng.below(b.len()) }
+                let i = if rng.below(4) > 0 { AT_LINK + rng.below(112) } else { rng.below(b.len()) }
                 match rng.below(5) {
                     0 => b[i] = rng.next().to_u8(),
                     1 => b[i] = b[i] ^ (1u8 << rng.below(8).to_u8()),
-                    2 => if rng.below(8) == 0 { b.truncate(AT_LINK + 103 + rng.below(b.len() - AT_LINK - 102)) },
+                    2 => if rng.below(8) == 0 { b.truncate(AT_LINK + 112 + rng.below(b.len() - AT_LINK - 111)) },
                     3 => b.push(rng.next().to_u8()),
                     _ => b[i] = [0u8, 1, 0x7F, 0xFF][rng.below(4)],
                 }

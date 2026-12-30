@@ -12,7 +12,7 @@ pub enum SessionEvent {
     /// [[ServerSession.body]] has a `native.SessionMsg` to answer.
     Session,
     /// The connection is over: write what [[ServerSession.output]] has and close the socket. The session waits
-    /// for a resume.
+    /// for a resume, or after [[ServerSession.detach]] for an attach.
     Detached,
     /// The same, and the session is over too.
     Ended { code: native.Code },
@@ -50,9 +50,14 @@ pub linear struct ServerSession {
     priv seen_from: u64,
     /// The SessionAttach that waits, still in the link's buffer: nothing is read there until it has its answer.
     priv attach: Option<native.Frame>,
-    /// The CH_OPEN behind a `Created`.
-    priv again: Option<native.Frame>,
-    priv events: std.VecDeque<SessionEvent>,
+    /// The CH_OPEN behind a `Created`, until the caller had it. A copy, because the client will not send it again:
+    /// a resume may replace the connection first, and with it the buffer.
+    priv first: Vec<u8>,
+    /// The caller has it now.
+    priv at_first: bool,
+    /// SessionOpened waits for room. Nothing of the session goes out before it.
+    priv owes_opened: bool,
+    priv event: Option<SessionEvent>,
 }
 
 /// A connection has logged in. `replay` is the size of the replay buffer in bytes.
@@ -64,16 +69,17 @@ pub fn ServerSession.new(move a: native.Admitted, replay: u64, now: u64) -> Serv
         resumption: Resumption.new(move pair), link: move link, stream: native.Stream.new(.Server, replay),
         pulse: native.Pulse.new(.Server, now, idle_timeout, 0), idle_timeout, grant, round_trip, session_id,
         stage: if grant.flags & native.LOGIN_ENROL_ONLY != 0 { .EnrolOnly } else { .Select }, since: now, handle: Vec.new<u8>(), seen: .None,
-        seen_from: 0, attach: .None, again: .None, events: std.VecDeque.new<SessionEvent>(),
+        seen_from: 0, attach: .None, first: Vec.new<u8>(), at_first: false, owes_opened: false, event: .None,
     }
     s.pulse.sample(round_trip)
     move s
 }
 pub fn ServerSession.close(move s: ServerSession) needs { crypto.Sys } {
-    let ServerSession { resumption, link, stream, .. } = move s
+    let ServerSession { resumption, link, stream, first, .. } = move s
     resumption.close()
     link.close()
     stream.close()
+    first.zeroize()
 }
 
 /// The session's name, empty before it exists.
@@ -82,6 +88,7 @@ pub fn ServerSession.handle(s: ServerSession) -> [u8] from { s } { s.handle }
 pub fn ServerSession.session_id(s: ServerSession) -> [u8; 40] { s.session_id }
 pub fn ServerSession.recv_next(s: ServerSession) -> u64 { s.stream.recv_next() }
 pub fn ServerSession.body(s: ServerSession) -> [u8] from { s } {
+    if s.at_first { return s.first }
     if s.seen is .Some(f) { return s.link.body(f)[s.seen_from..] }
     ""
 }
@@ -98,18 +105,31 @@ pub fn ServerSession.lost(mut s: ServerSession, now: u64) needs { crypto.Sys } {
     if !s.is_live() { return }
     // The stream ended inside a frame: a header failure (section 4.1).
     if s.link.is_mid_frame() { s.link.put_close(now, .BadMac, "") }
-    s.detach(.BadMac)
+    s.let_go(.BadMac)
 }
 /// Without a session there is nothing to keep.
-priv fn ServerSession.detach(mut s: ServerSession, code: native.Code) needs { crypto.Sys } {
+priv fn ServerSession.let_go(mut s: ServerSession, code: native.Code) needs { crypto.Sys } {
     s.link.shut()
-    if s.stage == .Open { s.stage = .Detached; s.events.push_back(.Detached) } else { s.finish(code) }
+    if s.stage == .Open { s.stage = .Detached; s.event = .Some(.Detached) } else { s.finish(code) }
 }
 priv fn ServerSession.finish(mut s: ServerSession, code: native.Code) needs { crypto.Sys } {
     s.link.shut()
     s.stage = .Ended
     let _ = s.resumption.wipe()
-    s.events.push_back(.Ended { code })
+    s.first.truncate_zeroize(0)
+    s.at_first = false
+    s.event = .Some(.Ended { code })
+}
+
+/// The answer to a SessionDetach if a terminal remains (section 8.8.2): `Close(DETACHED)`. Close all other
+/// channels first; without a terminal, [[ServerSession.end]] with NORMAL is the answer. The session goes on, but
+/// from now on only an attach reaches it. Answers the resume handshake that this ended, like
+/// [[Resumption.decline]].
+pub fn ServerSession.detach(mut s: ServerSession, now: u64) -> Option<Ticket> needs { crypto.Sys } {
+    // Perhaps the connection was lost since the client asked.
+    if !(s.stage is .Open | .Detached) { return .None }
+    if s.stage == .Open { s.link.put_close(now, .Detached, ""); s.let_go(.Detached) }
+    s.resumption.wipe()
 }
 
 /// Sends a Close and ends the connection, and with it the session unless the code says otherwise. Also for a
@@ -117,15 +137,16 @@ priv fn ServerSession.finish(mut s: ServerSession, code: native.Code) needs { cr
 pub fn ServerSession.end(mut s: ServerSession, now: u64, code: native.Code) needs { crypto.Sys } {
     if s.stage == .Ended { return }
     if s.is_live() { s.link.put_close(now, code, "") }
-    if code.after() == .Resume && s.stage != .Detached { s.detach(code) } else { s.finish(code) }
+    if code.after() == .Resume && s.stage != .Detached { s.let_go(code) } else { s.finish(code) }
 }
 
-/// Moves the session to the connection of `t`, whose [[Resumption.finish]] was good. `allowed`: what the helper
-/// said to its last checks (section 8.3 item 4); if not, the session ends with ACCESS_REVOKED on the new
-/// connection. Answers the old connection, with its Close still to be written, or `.None` if the handshake was
-/// dead and nothing changed.
-pub fn ServerSession.take_over(mut s: ServerSession, t: Ticket, now: u64, round_trip: u64, allowed: bool) -> Option<native.Link> needs { crypto.Sys } {
+/// Moves the session to the connection of `t`, whose [[Resumption.finish]] was good. `said`: what the helper
+/// answered to the new id. After `.Revoked` the session ends with ACCESS_REVOKED on the new connection. Answers
+/// the old connection, with its Close still to be written, or `.None` if the handshake was dead and nothing
+/// changed: close its connection without a frame.
+pub fn ServerSession.take_over(mut s: ServerSession, t: Ticket, now: u64, round_trip: u64, said: native.Recheck) -> Option<native.Link> needs { crypto.Sys } {
     if !(s.stage is .Open | .Detached) { return .None }
+    if said == .IdTaken { s.resumption.give_up(t); return .None }
     let got = s.resumption.take_over(t)
     let .Some(sw) = move got else { return .None }
     let Switch { reader, writer, peer_next } = move sw
@@ -137,27 +158,37 @@ pub fn ServerSession.take_over(mut s: ServerSession, t: Ticket, now: u64, round_
     let old = std.mem.replace(mut s.link, move fresh)
     s.stage = .Open
     s.seen = .None
+    // Whatever it says, it is about the old connection.
+    s.event = .None
+    s.owes_opened = true
     s.since = now
     s.pulse = native.Pulse.new(.Server, now, s.idle_timeout, 0)
     s.pulse.sample(round_trip)
-    if !allowed { s.end(now, .AccessRevoked) }
+    if said == .Revoked { s.end(now, .AccessRevoked) }
     else if (try s.stream.resumed(peer_next)) is .Err(_) { s.end(now, .ResumeStateLost) }
-    else if (try s.link.put_session(now, .Opened { handle: s.handle })) != .Ok(true) { s.end(now, .InternalError) }
+    else { s.flush(now) }
     .Some(move old)
 }
 
 // Events.
 
 pub fn ServerSession.next(mut s: ServerSession, now: u64) -> Option<SessionEvent> needs { crypto.Sys } {
-    s.seen = std.mem.replace(mut s.again, .None)
-    if s.seen is .Some(_) { return .Some(.Channel) }
+    s.seen = .None
+    if s.at_first { s.first.truncate_zeroize(0) }
+    s.at_first = s.first.len() > 0
+    if s.at_first { return .Some(.Channel) }
     loop {
-        if s.events.len() > 0 { return s.events.pop_front() }
-        if s.stage is .Attaching | .Detached | .Ended { return .None }
+        if s.event is .Some(_) { return std.mem.replace(mut s.event, .None) }
+        if s.stage is .Detached | .Ended { return .None }
+        if s.stage == .Attaching {
+            s.flush(now)
+            if s.event is .None { return .None }
+            continue
+        }
         match try s.link.next() {
             .Ok(.None) => {
                 s.flush(now)
-                if s.events.len() == 0 { return .None }
+                if s.event is .None { return .None }
             }
             .Ok(.Some(f)) => {
                 s.pulse.heard(now)
@@ -180,7 +211,7 @@ priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> 
         .Close => {
             let .Some(m) = native.CloseMsg.decode(b) else { fail .Protocol }
             let code = m.code
-            if code.after() == .Resume { s.detach(code) } else { s.finish(code) }
+            if code.after() == .Resume { s.let_go(code) } else { s.finish(code) }
             .None
         }
         .Session => {
@@ -201,8 +232,8 @@ priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> 
             s.seen_from = b.len() - body.len()
             if s.stage == .Select {
                 if !(m is .OpenSession { .. } | .OpenTcp { .. }) { fail .Protocol }
-                s.create(now)?
-                s.again = .Some(f)
+                s.create()?
+                s.first = body.to_vec()
                 return .Some(.Created)
             }
             .Some(.Channel)
@@ -219,7 +250,7 @@ priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> 
             s.stream.acked(k.recv_next)?
             s.pulse.ack(now, k.recv_next)
             if k.pong { s.pulse.pong(now, k.token) }
-            else { s.link.put_keepalive(now, native.KeepAlive { pong: true, token: k.token, recv_next: s.stream.recv_next() })? }
+            else { s.link.owe_pong(k.token) }
             .None
         }
         .Rekey => { s.link.rekeyed(f)?; .None }
@@ -227,13 +258,13 @@ priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> 
     }
 }
 
-/// The first CH_OPEN makes the session, and SessionOpened goes out before any answer to it.
-priv fn ServerSession.create(mut s: ServerSession, now: u64) needs { crypto.Sys } fails { native.Fault } {
+/// The first CH_OPEN makes the session.
+priv fn ServerSession.create(mut s: ServerSession) needs { crypto.Sys } fails { native.Fault } {
     let handle: [u8; 16] = [0u8; 16]
     if (try crypto.random(mut handle)) is .Err(_) { fail .Internal }
     s.handle.push_bytes(handle)
     s.stage = .Open
-    if !s.link.put_session(now, .Opened { handle })? { fail .Internal }
+    s.owes_opened = true
 }
 
 // Sending.
@@ -272,12 +303,14 @@ pub fn ServerSession.rekey(mut s: ServerSession, now: u64, both: bool) needs { c
 }
 
 priv fn ServerSession.flush(mut s: ServerSession, now: u64) needs { crypto.Sys } {
-    if s.stage != .Open { return }
     let done = try s.flush_inner(now)
     if done is .Err(e) { s.end(now, e.code()) }
 }
 priv fn ServerSession.flush_inner(mut s: ServerSession, now: u64) needs { crypto.Sys } fails { native.Fault } {
-    if s.stream.ack_at() is .Some(t) { if t <= now { s.stream.put_ack(mut s.link, now)? } }
+    s.stream.put_owed(mut s.link, now, mut s.pulse)?
+    if s.owes_opened { s.owes_opened = !s.link.put_session(now, .Opened { handle: s.handle })? }
+    if s.owes_opened || s.stage != .Open { return }
+    s.stream.put_ack(mut s.link, now)?
     while s.stream.send_one(mut s.link, now, mut s.pulse, native.MAX_FRAME)? {}
 }
 
@@ -287,7 +320,7 @@ priv fn ServerSession.flush_inner(mut s: ServerSession, now: u64) needs { crypto
 pub fn ServerSession.deadline(s: ServerSession) -> Option<u64> {
     if !s.is_live() { return .None }
     let at = s.pulse.deadline()
-    if s.stream.ack_at() is .Some(t) { at = std.num.min(at, t) }
+    if !s.owes_opened { if s.stream.deadline(s.link) is .Some(t) { at = std.num.min(at, t) } }
     if s.stage == .EnrolOnly { at = std.num.min(at, s.since + ENROL_LIMIT) }
     .Some(at)
 }
@@ -295,10 +328,7 @@ pub fn ServerSession.tick(mut s: ServerSession, now: u64) needs { crypto.Sys } {
     if !s.is_live() { return }
     if s.stage == .EnrolOnly && now >= s.since + ENROL_LIMIT { s.end(now, .Deadline); return }
     match s.pulse.check(now) {
-        .Ping => {
-            let k = s.pulse.ping(now, s.stream.recv_next())
-            if (try s.link.put_keepalive(now, k)) is .Err(e) { s.end(now, e.code()); return }
-        }
+        .Ping => s.pulse.ping(now),
         .Dead | .Race => { s.end(now, .KeepAliveTimeout); return }
         .Nothing => (),
     }

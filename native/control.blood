@@ -76,6 +76,7 @@ pub fn CloseMsg.encode(m: CloseMsg, mut out: Vec<u8>) {
     let _ = push8(mut out, m.text[0..std.num.min(m.text.len(), 255)])
 }
 
+priv const KEEPALIVE_LEN: u64 = 17
 @derive(Copy, Eq, Show)
 pub struct KeepAlive { pub pong: bool, pub token: u64, pub recv_next: u64 }
 
