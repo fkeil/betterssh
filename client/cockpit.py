@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""The host list of `bssh`, at a terminal whose screen is read as a person would read it (cockpit/vt.py): client/cockpit.py [PATTERN]
+
+PICTURES=DIR saves the screens there as HTML, and as PNG if python has Pillow. See rig.py."""
+from rig import *
+
+sys.path.insert(0, str(root / "client" / "cockpit"))
+import vt
+
+UP, DOWN, PAGE_DOWN, PAGE_UP, HOME, END, ESC, TAB = "\x1b[A", "\x1b[B", "\x1b[6~", "\x1b[5~", "\x1b[H", "\x1b[F", "\x1b", "\t"
+# What the list switches on, and so has to switch off: the mouse, the other screen, pasting in brackets and what the library asks for.
+ITS_MODES = {1000, 1002, 1003, 1004, 1006, 1049, 2004, 2027, 2031, 2048}
+pictures = os.environ.get("PICTURES")
+
+
+class Window(Terminal):
+    """The program at a terminal that keeps a screen."""
+
+    def __init__(self, home, *args, size=(36, 120), env={}, light=False):
+        super().__init__(home, *args, env={"TERM": "xterm-256color", **env}, size=size)
+        self.screen = vt.Screen(*size, light=light)
+
+    def more(self, seconds):
+        before = len(self.out)
+        got = super().more(seconds)
+        if got:
+            self.screen.feed(self.out[before:])
+            if self.screen.answers:
+                os.write(self.fd, self.screen.answers)
+                self.screen.answers = b""
+        return got
+
+    def until(self, f, what, seconds=10):
+        """Reads until `f` holds for the screen."""
+        end = time.time() + seconds
+        while not f():
+            if time.time() > end or (not self.more(0.1) and self.p.poll() is not None and not self.more(0)):
+                raise Wrong(f"{what} did not come ({'ended' if self.p.poll() is not None else 'running'}, modes {sorted(self.screen.modes)}):\n{self.screen.text()}")
+        return self
+
+    def see(self, *texts, seconds=10):
+        return self.until(lambda: all(t in self.screen.text() for t in texts), f"{texts!r}", seconds)
+
+    def prompt(self):
+        """The shell of the far side waits."""
+        return self.until(lambda: self.screen.line(self.screen.r).endswith("$") and self.screen.c > 1, "the prompt of the shell")
+
+    def gone(self, text):
+        return self.until(lambda: text not in self.screen.text(), f"the end of {text!r}")
+
+    def key(self, text):
+        os.write(self.fd, text.encode())
+        return self
+
+    def chosen(self):
+        """The name in the row with the mark."""
+        for line in self.screen.text().split("\n"):
+            if m := re.match(r"(?:│ )?> (\S+)", line):
+                return m[1]
+
+    def choose(self, key, name):
+        return self.key(key).until(lambda: self.chosen() == name, f"the choice of {name!r} (now {self.chosen()!r})")
+
+    def pick(self, text, name=None):
+        """Types into the search until the host is the chosen one."""
+        name = name or text
+        return self.key(text).until(lambda: self.chosen() == name, f"the choice of {name!r} (now {self.chosen()!r})")
+
+    def where(self, text):
+        """Where the text is, as the mouse counts: from 1."""
+        if not (found := self.screen.find(text)):
+            raise Wrong(f"no {text!r} to click on:\n{self.screen.text()}")
+        return found[0] + 1, found[1] + 1
+
+    def click(self, text, times=1):
+        row, col = self.where(text)
+        for _ in range(times):
+            self.key(f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m")
+        return self
+
+    def wheel(self, text, down=True):
+        row, col = self.where(text)
+        return self.key(f"\x1b[<{65 if down else 64};{col};{row}M")
+
+    def resize(self, rows, cols):
+        self.screen.resize(rows, cols)
+        super().resize(rows, cols)
+        return self
+
+    def in_list(self):
+        """The list is there: on the other screen, with the mouse."""
+        return self.until(lambda: {1049, 1006} <= self.screen.modes and "Enter Connect" in self.screen.text(), "the list")
+
+    def in_session(self):
+        """The terminal is the user's again: the usual screen, and nothing of the list switched on."""
+        return self.until(lambda: not (self.screen.modes & ITS_MODES) and self.screen.other is None, "the terminal as it was")
+
+    def whole(self):
+        """Nothing is broken: every row of the picture is there, the list between its corners."""
+        rows, cols = self.screen.rows, self.screen.cols
+        text = self.screen.text().split("\n")
+        if rows >= 8:
+            has(text[0], "bssh")
+        if rows >= 6:
+            has(text[rows - 1], "Enter Connect")
+        if rows >= 10 and cols >= 30:
+            ends = [r for r in range(rows) if text[r][:1] == "╰"]
+            equal((text[1][:1], len(ends)), ("╭", 1), f"the corners of the list in\n{self.screen.text()}")
+            # The right edge of the list stands in one column, whatever the names are made of.
+            edge = [i for i, c in enumerate(self.screen.grid[1]) if c.ch == "╮"][0]
+            equal(self.screen.grid[ends[0]][edge].ch, "╯", f"the corners of the list in\n{self.screen.text()}")
+            for r in range(2, ends[0]):
+                equal(self.screen.grid[r][edge].ch, "│", f"row {r} of\n{self.screen.text()}")
+        return self
+
+    def shot(self, name):
+        if pictures:
+            rows, cols = self.screen.rows, self.screen.cols
+            file = pathlib.Path(pictures) / f"{name}-{cols}x{rows}{'-light' if self.screen.light else ''}.html"
+            file.write_text(self.screen.html(f"bssh: {name} at {cols}x{rows}"))
+            with contextlib.suppress(ImportError):
+                self.screen.png(file.with_suffix(".png"))
+        return self
+
+    def quit(self, code=0):
+        """Leaves, and the terminal is as before the list."""
+        self.key("\x11")
+        text = self.end(code)
+        equal((self.screen.modes & ITS_MODES, self.screen.other is None, self.screen.keyboard), (set(), True, 0), "what the list left switched on")
+        return text
+
+
+def home_with(config="", known=None, book=None, **more):
+    home = new_home(known, config=config, **more)
+    if book is not None:
+        d = home / ".config" / "bssh"
+        d.mkdir(parents=True, mode=0o700)
+        (home / ".config").chmod(0o700)
+        (d / "hosts.toml").write_text(book)
+        (d / "hosts.toml").chmod(0o600)
+    return home
+
+
+def sample():
+    """Hosts as somebody may have them. Only `sshd` and `native` lead anywhere."""
+    config = f"""Host sshd
+  HostName 127.0.0.1
+  Port {plain}
+Host prod-api-01
+  HostName 203.0.113.9
+  User ubuntu
+Host k8s-primary edge-*
+  Port 2222
+Host backup-nas
+  ProxyJump office-gw
+Host office-gw
+  HostName gw.example.net
+"""
+    book = f"""version = 1
+
+[host.native]
+address = "127.0.0.1"
+port = {good}
+group = "test"
+tags = ["eu", "bssh"]
+
+[host.web1]
+address = "web1.example.lan"
+port = 2222
+user = "deploy"
+group = "prod"
+
+[host.closed]
+address = "127.0.0.1"
+port = {closed}
+"""
+    home = home_with(config, [plain, good], book)
+    key = (dir / "host-ed25519.pub").read_text()
+    with open(home / ".ssh" / "known_hosts", "a") as f:
+        f.write(f"gw.example.net {key}local-pi,192.168.1.7 {key}[git.example.org]:2200 {key}")
+    return home
+
+
+def untouched(home):
+    """The files of `ssh`, which the list only reads."""
+    return {n: ((home / ".ssh" / n).read_bytes(), (home / ".ssh" / n).stat().st_mtime_ns) for n in ("config", "known_hosts")}
+
+
+# --- when it opens ---
+
+
+@case
+def only_in_a_terminal_and_only_without_arguments():
+    home = sample()
+    out, err, code = run(home)
+    equal((out, code), ("", 255), err)
+    has(err, "usage: bssh")
+    for env in ({"TERM": "dumb"}, {"TERM": ""}):
+        t = Terminal(home, env=env)
+        has(t.end(255), "usage: bssh")
+    # As `ssh` it is `ssh`.
+    (home / "ssh").symlink_to(bssh)
+    t = Terminal(home, shell='exec "$0/ssh"'.replace("$0", str(home)))
+    text = t.end(255)
+    has(text, "usage: ")
+    equal("\x1b[?1049h" in text, False, "the list as `ssh`")
+    # With a host the list has nothing to say.
+    out, err, code = run(home, "-G", "sshd")
+    equal(code, 0, err)
+
+
+# --- the list ---
+
+
+@case
+def no_host_one_host_and_five_hundred():
+    w = Window(home_with()).in_list().see("No hosts yet.", "none").whole().shot("empty")
+    w.key("\r").see("No host is chosen.")
+    # Esc leaves too, when there is no search to empty first.
+    w.key(ESC)
+    w.end(0)
+    w = Window(home_with("Host only\n")).in_list().whole()
+    equal(w.chosen(), "only")
+    w.see("Hosts", "from ssh config").choose(DOWN, "only").choose(UP, "only").quit()
+    home = home_with("".join(f"Host box-{i:03}\n  HostName 10.0.{i // 250}.{i % 250}\n" for i in range(500)))
+    begun = time.time()
+    w = Window(home).in_list().see("1-30 of 500").whole().shot("many")
+    print(f"     500 hosts are shown after {(time.time() - begun) * 1000:.0f} ms")
+    equal(w.chosen(), "box-000")
+    w.choose(DOWN, "box-001").choose(PAGE_DOWN, "box-030").see("2-31 of 500").choose(END, "box-499").see("471-500 of 500").whole()
+    w.choose(PAGE_UP, "box-470").choose(HOME, "box-000").see("1-30 of 500")
+    # The wheel moves the window, and the choice only as far as it has to.
+    w.wheel("box-005").see("4-33 of 500").until(lambda: w.chosen() == "box-003", "the choice in the window")
+    w.wheel("box-005", down=False).see("1-30 of 500")
+    equal(w.chosen(), "box-003")
+    # Typing filters: by name and by address, every word has to fit.
+    w.pick("box-49", "box-490").see("Search: box-49", "Hosts                             10 ")
+    w.shot("filter")
+    w.pick(" 1.245", "box-495").see("Hosts                              1 ")
+    w.key("\x17").see("Search: box-49 ").key("\x15").see("467-496 of 500")
+    equal(w.chosen(), "box-495", "the choice when the search is emptied")
+    w.key("nothing-like-it").see("No host fits.", "Enter connects to nothing-like-it").key(ESC).see("1-30 of 500")
+    w.quit()
+
+
+@case
+def names_that_are_wide_long_or_not_text():
+    key = (dir / "host-ed25519.pub").read_text()
+    long = "l" + "o" * 240 + "ng"
+    book = 'version = 1\n\n[host."東京-web-サーバー"]\naddress = "10.1.1.1"\ngroup = "日本"\n\n[host."ünïcödé-ホスト"]\ngroup = "\u202egro\u200bup"\n'
+    home = home_with(f"Host {long} plain-one\n", book=book)
+    # A name in known_hosts is whatever a server or another program wrote there: here it tries to rename the window, to clear the
+    # screen and to ring.
+    (home / ".ssh" / "known_hosts").write_bytes(f"evil\x1b]0;owned\x07\x1b[2J\x1b[31mhost {key}bell\x07name,10.9.8.7 {key}\x9b2Jc1 {key}tab\tbed {key}fine.example.org {key}".encode("latin1"))
+    for size in ((36, 120), (20, 60), (12, 40)):
+        w = Window(home, size=size).in_list().see("東京-web", "10.9.8.7").whole().shot("odd-names")
+        equal((w.screen.title, w.screen.bells), ("bssh", 0), "what a name did to the terminal")
+        text = w.screen.text()
+        equal(sum(line.count("東京-web") for line in text.split("\n")) >= 1, True)
+        # What is no text never reaches the terminal as it is.
+        for raw in (b"\x1b]0;owned", b"\x1b[2J\x1b[31mhost", b"\x07name", b"\x9b2J", "\u202e".encode()):
+            equal(raw in w.out, False, f"{raw!r} went to the terminal")
+        w.choose(END, "fine.example.org").choose(HOME, "東京-web-サーバー")
+        w.key("looo").until(lambda: (w.chosen() or "").startswith("looo"), "the long name").whole()
+        w.key(ESC).see("plain-one").quit()
+
+
+@case
+def every_size_gives_a_whole_picture():
+    w = Window(sample()).in_list().see("Network", "Vaults", "no vault registered", "Not tested.").whole().shot("list")
+    has(w.screen.text(), "Address   ", "Host key", "known", "SHA256:")
+    for rows, cols, there, away in ((20, 60, ["Hosts", "native"], ["Network", "Address "]), (24, 80, ["Address", "Port"], ["Network"]), (12, 40, ["native"], ["Address"]),
+                                    (5, 20, ["native"], ["Hosts"]), (2, 10, [], []), (50, 200, ["Network", "Vaults", "Address"], []), (36, 120, ["Network", "Address"], [])):
+        w.resize(rows, cols)
+        w.until(lambda: all(t in w.screen.text() for t in there) and not any(t in w.screen.text() for t in away) and (rows < 6 or "Connect" in w.screen.line(rows - 1)), f"the picture at {cols}x{rows}")
+        if rows >= 6:
+            w.whole()
+    # The choice and the search outlive a new size.
+    w.pick("web", "web1")
+    w.resize(20, 60).until(lambda: w.chosen() == "web1" and "Search: web" in w.screen.text() and "deploy@web1.example.lan port 2222" in w.screen.text(), "the same at 60x20")
+    w.whole().shot("filter").quit()
+
+
+@case
+def colours():
+    home = sample()
+    w = Window(home).in_list().see("Network")
+    # Text and ground are the terminal's own, so the list reads on a dark and on a light one.
+    painted = {(c.fg, c.bg) for row in w.screen.grid for c in row} - {(None, None)}
+    equal(painted, {(2, None)}, "all colours of the list: the green of a host key that is known")
+    row, col = w.screen.find("known ")
+    equal(w.screen.grid[row][col].fg, 2)
+    w.quit()
+    w = Window(home, light=True).in_list().see("Network").shot("light")
+    w.quit()
+    w = Window(home, env={"NO_COLOR": "1"}).in_list().see("Network")
+    w.pick("closed", "closed").key("\x14").see("Reachable: no", "refused").shot("no-colour")
+    equal(re.findall(rb"\x1b\[[0-9;]*[34][0-9][;m]", w.out), [], "colours with NO_COLOR")
+    w.quit()
+    # With colours the bad news is red, and says so in words too.
+    w = Window(home).in_list().pick("closed", "closed").key("\x14").see("Reachable: no")
+    row = w.screen.find("Reachable: no")
+    equal(w.screen.grid[row[0]][row[1]].fg, 1, "the colour of bad news")
+    w.shot("test-failed").quit()
+
+
+@case
+def keys_help_and_the_mouse():
+    w = Window(sample()).in_list().see("backup-nas")
+    w.key("?").see("Keys", "Any key closes this.", "Ctrl+O").shot("help").key("x").gone("Any key closes this.")
+    equal("Search: x" in w.screen.text(), False, "the key that closed the help was typed")
+    w.click("? Help").see("Any key closes this.").click("bssh").gone("Any key closes this.")
+    # A click chooses.
+    w.click("backup-nas").until(lambda: w.chosen() == "backup-nas", "the click").see("Through", "office-gw")
+    w.click("^O").see("Connect to", "As with `bssh user@host`").key(ESC).gone("Connect to")
+    w.click("^A").see("Add a host to hosts.toml").click("Cancel").gone("Add a host")
+    # Pasted text is one line of text, whatever was copied.
+    w.key("\x1b[200~ web1\x07\x1b[31m\nrm -rf /\n\x1b[201~").see("Search: web1[31m").until(lambda: w.screen.bells == 0 and "No host fits." in w.screen.text(), "the paste")
+    w.key("\x15").see("backup-nas")
+    w.resize(20, 60).see("native").key("?").see("Keys", "Down shows more.").shot("help").key(" ").gone("Keys")
+    # Where the help is longer than the terminal, it scrolls, by key and by wheel.
+    w.resize(12, 40).see("native").key("?").see("Keys", "letters", "Down shows more.").shot("help")
+    w.key(DOWN).gone("letters").key(PAGE_DOWN * 4).see("never changed.", "Up goes back.").wheel("Up goes", down=False).see("Down shows more.")
+    w.key(PAGE_UP * 4).see("letters").key("x").gone("Keys").whole()
+    w.quit()
+
+
+# --- hosts.toml ---
+
+
+@case
+def hosts_are_added_changed_and_removed_in_hosts_toml_only():
+    home = sample()
+    file = home / ".config" / "bssh" / "hosts.toml"
+    before, was = untouched(home), file.read_text()
+    w = Window(home).in_list()
+    w.key("\x01").see("Add a host to hosts.toml", "Name", "Jump host").shot("add")
+    w.key("\r").see("Name: one word")
+    w.key("db one").key("\r").see("Name: one word").key("\x15db1" + TAB + "10.0.0.5" + TAB + "admin" + TAB + "99999").key("\r").see("Port: a number from 1 to 65535")
+    w.key("\x152200" + TAB + "office-gw" + TAB + "prod" + TAB + "eu, db").shot("add-filled").key("\r").see("Added db1 to hosts.toml.")
+    w.until(lambda: w.chosen() == "db1", "the new host").see("admin@10.0.0.5", "2200", "Through", "office-gw", "group prod", "eu db")
+    equal(file.read_text(), was + '\n[host.db1]\naddress = "10.0.0.5"\nport = 2200\nuser = "admin"\njump = "office-gw"\ngroup = "prod"\ntags = ["eu", "db"]\n')
+    equal(stat.S_IMODE(file.stat().st_mode), 0o600)
+    # The same name twice is refused.
+    w.key("\x01").see("Add a host").key("DB1").key("\r").see('hosts.toml has a host "DB1" already').key(ESC).gone("Add a host")
+    w.key("\x05").see("Change a host in hosts.toml").key(TAB * 3 + "\x15" + "2201").key("\r").see("Changed db1 in hosts.toml.", "2201")
+    has(file.read_text(), "port = 2201\n")
+    # What is not bssh's stays as it is.
+    w.pick("\x15prod-api", "prod-api-01")
+    w.key("\x05").see("prod-api-01 comes from ssh config, which bssh never changes.")
+    w.key("\x12").see("prod-api-01 comes from ssh config, which bssh never changes.")
+    w.key("\x15db1").until(lambda: w.chosen() == "db1", "db1").key("\x12").see("Remove from hosts.toml?", "Only the entry in bssh's own file goes.").shot("remove")
+    w.key("n").gone("Remove from hosts.toml?")
+    has(file.read_text(), "[host.db1]")
+    w.key("\x12").see("Remove from hosts.toml?").key("\r").see("Removed db1 from hosts.toml.")
+    equal(file.read_text(), was)
+    equal(untouched(home), before, "the files of ssh")
+    w.quit()
+    # A file that bssh cannot read is said, and never written over.
+    broken = was + "\n[host.half]\naddress = \n"
+    file.write_text(broken)
+    w = Window(home).in_list().see("hosts.toml is not used: line 20").see("prod-api-01")
+    equal("web1" in w.screen.text(), False)
+    w.key("\x01").see("hosts.toml cannot be changed here")
+    equal(file.read_text(), broken)
+    # Somebody mends it meanwhile: Ctrl+L reads again.
+    file.write_text(was)
+    w.key("\x0c").see("Read the files again.", "web1").quit()
+
+
+# --- into a session and back ---
+
+
+@case
+def a_session_and_back_to_the_list():
+    home = sample()
+    before = untouched(home)
+    w = Window(home).in_list().pick("sshd", "sshd").see(f"{me}@127.0.0.1", str(plain), "decided when connecting")
+    w.key("\r").in_session().prompt()
+    # The session is the one of `bssh sshd`: the whole terminal, its size, its keys.
+    w.key("stty size; echo $((6 * 7))\r").see("36 120", "42")
+    w.resize(30, 100).key("stty size\r").see("30 100")
+    w.key("exit 3\r").in_list().see("sshd: the session ended with status 3.", "just now").whole().shot("after-session")
+    equal(w.chosen(), "sshd")
+    # The last used host is the first.
+    w.key(HOME).until(lambda: w.chosen() == "sshd", "sshd on top")
+    recent = home / ".cache" / "bssh" / "recent_hosts"
+    equal((re.sub(r"\d+", "N", recent.read_text()), stat.S_IMODE(recent.stat().st_mode)), ("N sshd\n", 0o600))
+    # bssh's own protocol, from hosts.toml, with a double click.
+    w.key(ESC).see("web1").click("native", 2).in_session().prompt().key("echo it is $((6 * 7))\r").see("it is 42").key("exit\r")
+    w.in_list().see("native: the session ended.").until(lambda: w.chosen() == "native", "native on top").see("bssh, as the last time")
+    # A typed host, with all that the command line takes.
+    w.key("\x0f").see("Connect to").key(f"ssh://{me}@127.0.0.1:{plain}").key("\r").in_session().prompt().key("exit 0\r")
+    w.in_list().see(f"ssh://{me}@127.0.0.1:{plain}: the session ended.")
+    # What ends a session by a key of the client comes back too.
+    w.pick("\x15sshd", "sshd").key("\r").in_session().prompt().key("~.").in_session().see("press Enter for the host list.").key("\r")
+    w.in_list().see("sshd: bssh ended with an error (255).")
+    equal(untouched(home)["config"], before["config"], "ssh_config")
+    w.quit()
+    # After the list everything the sessions wrote is still in the terminal.
+    has(w.screen.history(), "it is 42", "press Enter for the host list.")
+
+
+@case
+def an_error_stays_readable():
+    home = sample()
+    w = Window(home).in_list().pick("closed", "closed").key("\r").in_session()
+    w.see("refused", "bssh: press Enter for the host list.")
+    equal(w.echoes(), True, "typing is shown while the message is read")
+    w.shot("error").key("\r").in_list().see("closed: bssh ended with an error (255). Its message is above the list")
+    w.quit()
+    has(w.screen.history(), "refused")
+    # A question of the client is asked as ever. Here: a host that is not known.
+    home = home_with(f"Host new\n  HostName 127.0.0.1\n  Port {plain}\n", [])
+    w = Window(home).in_list().see("not known yet").key("\r").in_session().see("(yes/no")
+    w.key("no\r").see("press Enter for the host list.").key("\r").in_list().see("new: bssh ended with an error")
+    w.key("\r").in_session().see("(yes/no").key("yes\r").prompt().key("exit\r").in_list().see("new: the session ended.", "Host key  known")
+    w.quit()
+    # Nobody at the keyboard any more: no list either.
+    w = Window(home_with(f"Host closed\n  HostName 127.0.0.1\n  Port {closed}\n")).in_list().key("\r").in_session().see("press Enter for the host list.")
+    w.key("\x04")
+    w.end(255)
+
+
+@case
+def a_test_of_a_host_only_when_asked():
+    home = sample()
+    w = Window(home).in_list().pick("sshd", "sshd").see("Not tested.")
+    w.key("\x14").see("Reachable: yes", "ms").shot("test")
+    has(w.screen.text(), f"sshd: 127.0.0.1 port {plain} took the connection in ")
+    w.pick("\x15closed", "closed").see("Not tested.").click("^T").see("Reachable: no", "refused")
+    w.quit()
+
+
+# --- when it dies ---
+
+
+@case
+def a_kill_leaves_the_terminal_usable():
+    home = sample()
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGSEGV, signal.SIGABRT):
+        w = Window(home).in_list().key("?").see("Any key closes this.")
+        os.kill(w.p.pid, sig)
+        w.end(-sig)  # Also: the settings of the terminal are those from before.
+        equal((sig.name, w.screen.modes & ITS_MODES, w.screen.other is None, w.screen.keyboard), (sig.name, set(), True, 0), "what is left switched on")
+    # Ctrl-C at the keyboard is a key for the list, and quits it.
+    w = Window(home).in_list().key("\x03")
+    w.end(0)
+    equal(w.screen.modes & ITS_MODES, set())
+    # The terminal goes away while a session runs: both programs end.
+    w = Window(home).in_list().pick("sshd", "sshd").key("\r").in_session().prompt()
+    os.killpg(w.p.pid, signal.SIGHUP)
+    w.end()
+    equal(w.screen.modes & ITS_MODES, set())
+    # The client of a session is killed: the list comes back and says so.
+    w = Window(home).in_list().pick("sshd", "sshd").key("\r").in_session().prompt()
+    child = int(sh("pgrep", "-P", w.p.pid).split()[0])
+    os.kill(child, signal.SIGKILL)
+    w.in_list().see("sshd: bssh was ended by signal 9.")
+    equal(w.echoes(), False)
+    w.quit()
+
+
+def setup():
+    global good, plain, closed
+    good, plain = with_port_file("native", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized"]), sshd("plain")
+    closed = free_port()  # Bound, but nobody listens.
+    if pictures:
+        os.makedirs(pictures, exist_ok=True)
+
+
+main(setup)

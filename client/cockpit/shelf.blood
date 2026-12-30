@@ -1,0 +1,155 @@
+/// The files that are bssh's own, and the time. hosts.toml and the list of when a host was last used follow the rules of
+/// `native_hosts` (docs/cli.md section 1): a plain file of this user's that nobody else can write to, in such a directory.
+namespace bssh.cockpit
+
+pub service Shelf {
+    fn read(path: str) -> bssh.plan.Text from {}
+    /// Replaces the file in one step and makes the directories on the way. False: it could not.
+    fn write(path: str, text: str) -> bool
+    /// Seconds since 1970.
+    fn now() -> u64
+}
+
+priv const MAX_OWN: u64 = 1048576
+
+/// Where the last `/` is, or the length.
+priv fn cut(path: str) -> u64 {
+    let b: [u8] = path
+    let at = b.len()
+    for i in 0..b.len() { if b[i] == '/' { at = i } }
+    at
+}
+/// The directory without links, if it is this user's alone.
+priv fn own_directory(dir: str) -> i64 needs { bssh.os.Os } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    bssh.os.Os.own_directory(dir, mut buf)
+}
+
+pub layer Shelf.Live: Shelf needs { bssh.os.Os, std.sys.Fs, std.sys.Clock } {
+    fn read(path: str) -> bssh.plan.Text {
+        let dir = path[0..cut(path)].clone()
+        let owned = own_directory(dir)
+        if owned == bssh.os.MISSING { return .Missing }
+        if owned <= 0 { return .Insecure }
+        let buf = Vec.filled<u8>(MAX_OWN, 0)
+        match bssh.os.Os.read_file(path, 2, mut buf) {
+            bssh.os.MISSING => .Missing,
+            n => if n < 0 { .Insecure } else if n.to_u64() == MAX_OWN { .Unreadable } else { buf.truncate(n.to_u64()); .Bytes(buf) }
+        }
+    }
+    fn write(path: str, text: str) -> bool {
+        let dir = path[0..cut(path)].clone()
+        let parts = std.text.split(dir, "/")
+        for n in 2..parts.len() + 1 {
+            let d = std.text.join(parts[0..n].to_vec(), "/")
+            // Without the directory there is nothing to write into.
+            if !(std.sys.Fs.exists(d) ?? false) && (try std.sys.Fs.create_dir_mode(d, 448)) is .Err(_) { return false }
+        }
+        if own_directory(dir) <= 0 { return false }
+        let .Ok(f) = try std.sys.AtomicFile.create(path, 384) else { return false }
+        match try f.write_all(std.bytes.of_str(text)) { .Ok(_) => (try f.commit()) is .Ok(_), .Err(_) => { f.abort(); false } }
+    }
+    fn now() -> u64 { std.num.max(std.sys.Clock.wall().ns / 1000000000, 0).to_u64() }
+}
+
+/// The paths of bssh's own files.
+pub struct Paths {
+    /// hosts.toml, next to vaults.toml (docs/vaults.md 7.1).
+    pub book: str
+    /// When a host was last chosen in the list.
+    pub recent: str
+    /// The servers that spoke bssh's own protocol; the client writes it.
+    pub natives: str
+}
+
+/// Whether bssh's tests keep the files of this run in a home of their own (docs/cli.md section 1). Then no variable leads elsewhere.
+priv fn in_test() -> bool needs { bssh.os.Os, std.sys.Env } { bssh.os.Os.uid() != 0 && bssh.plan.is_absolute(std.sys.Env.var("BSSH_TEST_HOME") ?? "") }
+priv fn from_variable(name: str, usual: str) -> str needs { bssh.os.Os, std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(x) { if x.starts_with("/") && !in_test() { return x } }
+    usual.clone()
+}
+
+pub fn paths(home: str) -> Paths needs { bssh.os.Os, std.sys.Env } {
+    let (settings, cache) = match std.os.target() {
+        .Windows => ("$home/AppData/Roaming/bssh", "$home/AppData/Local/bssh"),
+        .MacOs => ("$home/Library/Application Support/bssh", "$home/.cache/bssh"),
+        _ => ("${from_variable("XDG_CONFIG_HOME", "$home/.config")}/bssh", "${from_variable("XDG_CACHE_HOME", "$home/.cache")}/bssh"),
+    }
+    Paths { book: "$settings/hosts.toml", recent: "$cache/recent_hosts", natives: "$cache/native_hosts" }
+}
+
+/// When each name was last chosen. A line is the time and the name.
+pub fn read_recent(path: str) -> Map<str, u64> needs { Shelf } {
+    let out = Map.new<str, u64>()
+    let .Bytes(text) = Shelf.read(path) else { return out }
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let f = bssh.plan.fields(text.view_of()[start..end])
+        if f.len() != 2 || !is_host_word(f[1]) { continue }
+        let n = std.num.parse_u64(f[0]) ?? 0
+        if n > 0 { out.insert(lower(f[1]), n) }
+    }
+    out
+}
+/// So many names are remembered.
+priv const MAX_RECENT: u64 = 500
+
+/// Notes that `name` is chosen now. That it cannot be written is no reason to stop.
+pub fn note_used(path: str, name: str) needs { Shelf } {
+    if !is_host_word(name) { return }
+    let all = read_recent(path)
+    all.insert(lower(name), Shelf.now())
+    let rows: Vec<(u64, str)> = [(e.1, e.0.clone()) for e in all.entries()]
+    rows.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => b.0.cmp(a.0) })
+    rows.truncate(MAX_RECENT)
+    let _ = Shelf.write(path, std.text.join(["${r.0} ${r.1}\n" for r in rows], ""))
+}
+
+/// What hosts.toml has. A file that somebody else could have written counts as an error, like one that cannot be understood.
+pub fn load_book(path: str) -> Book needs { Shelf } fails { Flaw } {
+    match move Shelf.read(path) {
+        .Bytes(text) => read_book(text)?,
+        .Missing => Book {},
+        .Insecure => fail Flaw { line: 0, why: "it must be a plain file of yours, in a directory of yours, that nobody else can write to" },
+        .Unreadable => fail Flaw { line: 0, why: "it cannot be read, or is larger than 1 MiB" },
+    }
+}
+
+/// Whether a host answers. Only ever asked when the user presses the key for it.
+pub service Reach {
+    fn reach(address: str, port: u16) -> Probed
+}
+
+/// So long may a host take to answer.
+priv const PATIENCE_MS: u64 = 3000
+
+pub layer Reach.Live: Reach needs { bssh.os.Os, std.sys.Dns } {
+    fn reach(address: str, port: u16) -> Probed {
+        let .Ok(names) = try std.sys.Dns.resolve(address) else { return Probed { lines: ["The name $address has no address."] } }
+        let .Ok(all) = try std.sys.SocketAddr.from_dns(names, port) else { return Probed { lines: ["The name $address has a strange address."] } }
+        let why = "no address"
+        for a in all {
+            let scope: u32 = match a { .V6 { scope_id, .. } => scope_id, _ => 0 }
+            let from = std.perf.now_ns()
+            let fd = bssh.os.Os.connect("${a.ip()}", scope, port, "")
+            if fd < 0 { why = (std.os.Errno { code: 0 - fd }).message(); continue }
+            let end = bssh.os.Os.now() + PATIENCE_MS
+            let ready = false
+            while !ready && bssh.os.Os.now() < end {
+                let events: Vec<i32> = [bssh.os.WRITE]
+                bssh.os.Os.poll([fd], mut events, (end - std.num.min(end, bssh.os.Os.now()) + 1).to_i32())
+                ready = events[0] != 0
+            }
+            let took = std.perf.now_ns() - from
+            let result = if ready { bssh.os.Os.connected(fd) } else { 1 }
+            bssh.os.Os.close(fd)
+            if result == 0 {
+                return Probed { good: true, lines: ["${a.ip()} port $port took the connection in ${took / 1000000}.${took / 100000 % 10} ms.", "That is one round trip of TCP, not a login."] }
+            }
+            why = if ready { (std.os.Errno { code: 0 - result }).message() } else { "no answer within ${PATIENCE_MS / 1000} seconds" }
+        }
+        Probed { lines: ["$address port $port: $why"] }
+    }
+}

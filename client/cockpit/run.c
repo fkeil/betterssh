@@ -1,0 +1,89 @@
+/* Starts bssh once more for the host that was chosen in the list, and waits for it. Linux and macOS; Windows uses Blood's own call. */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+/* The client catches the signals that end a program, to put back the terminal settings it changed. The list changes nothing through the
+   client, and the library that paints it leaves a signal alone that somebody else catches: a kill would leave the list on the screen and
+   the mouse switched on. So the usual action comes back, and the library takes over from there. */
+void bssh_cockpit_plain_signals(void) {
+    static const int all[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP};
+    struct sigaction usual, now;
+    memset(&usual, 0, sizeof usual);
+    usual.sa_handler = SIG_DFL;
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++)
+        if (sigaction(all[i], NULL, &now) == 0 && now.sa_handler != SIG_IGN) sigaction(all[i], &usual, NULL);
+}
+
+/* `packed`: the program and its arguments, each ended by a 0. The exit status; 256 and the signal that ended it; -1 if it did not start. */
+int32_t bssh_cockpit_run(const uint8_t *packed, size_t n) {
+    struct sigaction ignore, was_int, was_quit, usual;
+    struct termios before;
+    sigset_t none;
+    size_t words = 0, at = 0;
+    int status = 0, has_terminal;
+    char **argv;
+    pid_t pid;
+    if (n == 0 || packed[n - 1] != 0) return -1;
+    for (size_t i = 0; i < n; i++) words += packed[i] == 0;
+    argv = calloc(words + 1, sizeof *argv);
+    if (!argv) return -1;
+    for (size_t i = 0; i < words; i++) {
+        argv[i] = (char *)(uintptr_t)(packed + at);
+        at += strlen(argv[i]) + 1;
+    }
+    has_terminal = tcgetattr(0, &before) == 0;
+    /* Ctrl-C at a question of the client is for the client. This program has to be there afterwards. */
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    sigaction(SIGINT, &ignore, &was_int);
+    sigaction(SIGQUIT, &ignore, &was_quit);
+    pid = fork();
+    if (pid == 0) {
+        /* As a shell starts it: nothing ignored that the user did not ignore, nothing blocked. */
+        memset(&usual, 0, sizeof usual);
+        usual.sa_handler = SIG_DFL;
+        if (was_int.sa_handler != SIG_IGN) sigaction(SIGINT, &usual, NULL);
+        if (was_quit.sa_handler != SIG_IGN) sigaction(SIGQUIT, &usual, NULL);
+        sigaction(SIGPIPE, &usual, NULL);
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    free(argv);
+    if (pid > 0) {
+        for (;;) {
+            pid_t r = waitpid(pid, &status, WUNTRACED);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) { pid = -1; break; }
+            if (!WIFSTOPPED(status)) break;
+            /* The client stopped itself (`~^Z`). The shell watches this program, so it has to stop too, or nobody has the terminal. `fg` wakes both. */
+            kill(getpid(), SIGSTOP);
+            kill(pid, SIGCONT);
+        }
+    }
+    sigaction(SIGINT, &was_int, NULL);
+    sigaction(SIGQUIT, &was_quit, NULL);
+    /* A client that was killed could not put the terminal back. */
+    if (has_terminal) tcsetattr(0, TCSANOW, &before);
+    if (pid < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 256 + WTERMSIG(status) : -1;
+}
+#else
+#include <stddef.h>
+#include <stdint.h>
+void bssh_cockpit_plain_signals(void) {}
+int32_t bssh_cockpit_run(const uint8_t *packed, size_t n) {
+    (void)packed;
+    (void)n;
+    return -1;
+}
+#endif

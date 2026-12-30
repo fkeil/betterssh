@@ -1,0 +1,112 @@
+/// What bssh would use for a host, worked out by the code that `bssh host` itself runs: the same options, the same files. Nothing here is
+/// a guess, and nothing connects anywhere.
+namespace bssh.cockpit
+
+pub struct Detail {
+    /// Why bssh would stop before it connects. Then the rest is empty.
+    pub problem: str = ""
+    pub user: str = ""
+    pub address: str = ""
+    pub port: u16 = 22
+    /// The key files that are there, as the user wrote them.
+    pub keys: Vec<str> = []
+    /// The agent's socket.
+    pub agent: str = ""
+    /// The way there, first step first.
+    pub jumps: Vec<str> = []
+    /// The server has spoken bssh's own protocol before.
+    pub native: bool = false
+    /// The fingerprints in known_hosts for this server, with the kind of key in front.
+    pub prints: Vec<str> = []
+    /// A certificate authority signs for it there.
+    pub authority: bool = false
+    /// What bssh leaves out for this host, a line each.
+    pub warnings: Vec<str> = []
+}
+
+/// The options that these arguments stand for, as far as the list makes them itself (`Host.arguments`).
+priv fn options_of(arguments: Vec<str>, name: str, me: bssh.plan.Local) -> bssh.plan.Options needs { bssh.plan.Place } fails { bssh.plan.Wrong } {
+    let o = bssh.plan.Options.new()
+    let i: u64 = 0
+    while i < arguments.len() {
+        let a: view str = arguments[i]
+        i += 1
+        if a == "--" { break }
+        if a.starts_with("-o") { o.take(a[2..a.len()].clone(), name, me)? }
+            else if a.starts_with("-p") { o.take("Port=${a[2..a.len()]}", name, me)? }
+            else if a == "-l" { o.take("User=${arguments[i]}", name, me)?; i += 1 }
+            else if a == "-J" { o.take("ProxyJump=${arguments[i]}", name, me)?; i += 1 }
+    }
+    o
+}
+
+priv fn stop_text(s: bssh.plan.Stop) -> str {
+    let out = match s.user { .Some(u) => "$u@${s.host}", .None => s.host.clone() }
+    if s.port is .Some(p) { out.push(":$p") }
+    out
+}
+
+/// The keys in one known_hosts file that are recorded for the server.
+/// Whether lines as known_hosts has them name the host: with a key, or with `authority` a key that signs others. What cannot be read
+/// names nobody.
+priv fn names(text: [u8], host: str, port: u16, authority: bool) -> bool needs { crypto.Sys } {
+    let k = hostfiles.KnownHosts.new()
+    if (try k.add(text)) is .Err(_) { return false }
+    if authority { return match try k.has_authority(host, port) { .Ok(has) => has, .Err(_) => false } }
+    match try k.kinds(host, port) { .Ok(kinds) => kinds.len() > 0, .Err(_) => false }
+}
+
+priv fn prints_in(text: [u8], host: str, port: u16, mut d: Detail) needs { crypto.Sys } {
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: [u8] = text[start..end]
+        let f = bssh.plan.fields(line)
+        if f.len() < 3 || f[0].starts_with("#") { continue }
+        let skip: u64 = if f[0].starts_with("@") { 1 } else { 0 }
+        if f.len() < skip + 3 || f[0] == "@revoked" { continue }
+        // One line at a time, so that the reader of known_hosts says whether this line names the server: it knows hashed names and patterns.
+        if !names(line, host, port, skip == 1) { continue }
+        if skip == 1 { d.authority = true; continue }
+        let .Ok(key) = try keys.PublicKey.from_text(f[1], f[2]) else { continue }
+        let .Ok(print) = try key.fingerprint() else { continue }
+        let shown = "${bssh.plan.type_of(key)} $print"
+        if !d.prints.contains(shown) { d.prints.push(shown) }
+    }
+}
+
+pub fn detail_of(h: Host, me: bssh.plan.Local, natives: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    try { settled(h.arguments(), h.name, me, natives)? } catch { bssh.plan.Wrong { text, .. } => Detail { problem: text } }
+}
+/// The same for what was typed.
+pub fn detail_of_typed(arguments: Vec<str>, me: bssh.plan.Local, natives: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    try {
+        match move bssh.plan.read_arguments("bssh", [std.bytes.of_str(a) for a in arguments], me)? {
+            .Connect(c) => {
+                let o = c.options.clone()
+                o.read_files(c.file, c.host, me)?
+                fill(o.settle(c.host, me)?, natives)
+            }
+            _ => Detail { problem: "this is no host" },
+        }
+    } catch { bssh.plan.Wrong { text, .. } => Detail { problem: text } }
+}
+
+priv fn settled(arguments: Vec<str>, name: str, me: bssh.plan.Local, natives: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } fails { bssh.plan.Wrong } {
+    let o = options_of(arguments, name, me)?
+    o.read_files(.None, name, me)?
+    fill(o.settle(name, me)?, natives)
+}
+
+priv fn fill(s: bssh.plan.Settings, natives: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    let d = Detail { user: s.user.clone(), address: s.host.clone(), port: s.port, jumps: [stop_text(j) for j in s.jumps], warnings: s.warnings.clone() }
+    for i in s.identities { if bssh.plan.Place.exists(i.path) && !d.keys.contains(i.shown) { d.keys.push(i.shown.clone()) } }
+    if s.agent is .Some(a) { d.agent = a.clone() }
+    // The name in known_hosts, as the client looks it up.
+    let (host, port) = match s.alias { .Some(a) => (a.clone(), 22u16), .None => (s.host.clone(), s.port) }
+    for f in s.user_known { if bssh.plan.Place.read(f, false) is .Bytes(text) { prints_in(text, host, port, mut d) } }
+    for f in s.system_known { if bssh.plan.Place.read(f, std.os.windows()) is .Bytes(text) { prints_in(text, host, port, mut d) } }
+    if Shelf.read(natives) is .Bytes(text) { d.native = names(text, s.host, s.port, false) }
+    d
+}

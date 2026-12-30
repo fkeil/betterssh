@@ -1,0 +1,440 @@
+/// What the list remembers between two pictures, and what a key or a click changes in it.
+namespace bssh.cockpit
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    /// A click on this row of the list.
+    Pick(u64),
+    Connect,
+    Add,
+    Edit,
+    Remove,
+    Probe,
+    Type,
+    Help,
+    Quit,
+    /// A click on this field of the form.
+    Field(u64),
+    Save,
+    /// Away with what is open on top of the list.
+    Close,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    List,
+    Help,
+    /// A host of hosts.toml is made or changed.
+    Form,
+    /// A host is typed: `user@host`.
+    Type,
+    /// The question whether the chosen host goes out of hosts.toml.
+    Remove,
+}
+
+/// Why the list is left.
+pub enum Leave {
+    Stay,
+    Quit,
+    /// What follows `bssh`, and the name to show.
+    Connect { arguments: Vec<str>, name: str },
+}
+
+/// How a line at the bottom is meant. It always says so in words as well.
+@derive(Copy, Eq, Show)
+pub enum Tone { Plain, Good, Bad }
+
+pub struct Note { pub text: str = "", pub tone: Tone = .Plain }
+
+pub const FIELDS: [str; 7] = ["Name", "Address", "User", "Port", "Jump host", "Group", "Tags"]
+
+pub struct Form {
+    pub fields: Vec<str> = ["", "", "", "", "", "", ""]
+    pub at: u64 = 0
+    /// The name of the host that is changed. Empty: a new one.
+    pub old: str = ""
+    pub error: str = ""
+}
+
+/// What a test of a host found (`Leave.Probe`).
+pub struct Probed {
+    pub name: str = ""
+    /// One line: what answered, and how long it took. Measured, or the reason why there is nothing to measure.
+    pub lines: Vec<str> = []
+    pub good: bool = false
+}
+
+pub struct State {
+    pub me: bssh.plan.Local
+    pub paths: Paths
+    pub book: Book = Book {}
+    /// hosts.toml cannot be used. Then it is not written either.
+    pub flaw: Option<Flaw> = .None
+    pub hosts: Vec<Host> = []
+    /// The hosts that fit the filter, as places in `hosts`.
+    pub shown: Vec<u64> = []
+    /// The chosen one, as a place in `shown`.
+    pub at: u64 = 0
+    /// The first row in the window.
+    pub top: u64 = 0
+    /// How many rows the window had the last time. A key that moves by a page needs it.
+    pub rows: u64 = 10
+    pub filter: str = ""
+    pub detail: Detail = Detail {}
+    pub mode: Mode = .List
+    pub form: Form = Form {}
+    pub typed: str = ""
+    pub note: Note = Note {}
+    pub probed: Probed = Probed {}
+    pub leave: Leave = .Stay
+    /// The row of the last click and when it was, for a double click.
+    pub clicked: u64 = 0
+    pub clicked_at: u64 = 0
+    /// The size of the last picture, and the first line of the help in it.
+    pub wide: u16 = 80
+    pub high: u16 = 24
+    pub help_top: u64 = 0
+}
+
+/// Two clicks within this time on the same row connect.
+priv const DOUBLE_NS: u64 = 450000000
+
+pub fn State.new(me: bssh.plan.Local, paths: Paths) -> State { State { me: me.clone(), paths: paths.clone() } }
+
+/// Reads the files again. The same host stays chosen if it is still there.
+pub fn State.load(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    let chosen = match s.chosen() { .Some(h) => h.name.clone(), .None => "" }
+    s.flaw = .None
+    s.book = load_book(s.paths.book) catch { e => { s.flaw = .Some(e); Book {} } }
+    s.hosts = gather(s.book.hosts, read_recent(s.paths.recent), s.me)
+    s.refilter(chosen)
+}
+
+/// The chosen host, if the list is not empty.
+pub fn State.chosen(s: State) -> Option<view Host> {
+    let .Some(i) = s.shown.get_cloned(s.at) else { return .None }
+    s.hosts.get_view(i)
+}
+
+/// Applies the filter and chooses `name`, or the first.
+priv fn State.refilter(mut s: State, name: str) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    s.shown = [i for i in 0..s.hosts.len() if s.hosts[i].fits(s.filter)]
+    s.at = s.shown.find_index({ i => s.hosts[i].name == name }) ?? 0
+    s.top = 0
+    s.settle()
+}
+/// After the choice moved: it stays in the window, and the detail is that of the chosen host.
+priv fn State.settle(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    if s.shown.len() == 0 { s.at = 0 } else if s.at >= s.shown.len() { s.at = s.shown.len() - 1 }
+    s.scroll_to_choice()
+    s.detail = match s.chosen() {
+        .Some(h) => detail_of(h, s.me, s.paths.natives),
+        .None => match typed_arguments(s.filter) { .Some(a) => detail_of_typed(a, s.me, s.paths.natives), .None => Detail {} },
+    }
+}
+priv fn State.scroll_to_choice(mut s: State) {
+    let rows = std.num.max(s.rows, 1)
+    if s.at < s.top { s.top = s.at }
+    if s.at >= s.top + rows { s.top = s.at + 1 - rows }
+    let most = if s.shown.len() > rows { s.shown.len() - rows } else { 0 }
+    if s.top > most { s.top = most }
+}
+/// `draw` says how many rows the list has.
+pub fn State.fit_rows(mut s: State, rows: u64) {
+    if rows == s.rows || rows == 0 { return }
+    s.rows = rows
+    s.scroll_to_choice()
+}
+
+priv fn State.move_by(mut s: State, by: i64) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    if s.shown.len() == 0 { return }
+    let last = (s.shown.len() - 1).to_i64()
+    s.at = std.num.clamp(s.at.to_i64() + by, 0, last).to_u64()
+    s.settle()
+}
+/// The wheel moves the window, and the choice only as far as it has to.
+priv fn State.wheel(mut s: State, by: i64) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    let rows = std.num.max(s.rows, 1)
+    let most: i64 = if s.shown.len() > rows { (s.shown.len() - rows).to_i64() } else { 0 }
+    s.top = std.num.clamp(s.top.to_i64() + by, 0, most).to_u64()
+    let was = s.at
+    if s.at < s.top { s.at = s.top }
+    if s.at >= s.top + rows { s.at = s.top + rows - 1 }
+    if s.at != was { s.settle() }
+}
+
+priv fn State.help_scroll(mut s: State, by: i64) {
+    s.help_top = std.num.clamp(s.help_top.to_i64() + by, 0, help_most(s.wide, s.high).to_i64()).to_u64()
+}
+
+priv fn say(mut s: State, text: str, tone: Tone) { s.note = Note { text: text.clone(), tone } }
+
+/// Leaves the list to connect to the chosen host, or to what was typed if nothing fits.
+priv fn State.connect(mut s: State) -> tui.Action needs { Shelf } {
+    if s.chosen() is .Some(h) {
+        note_used(s.paths.recent, h.name)
+        s.leave = .Connect { arguments: h.arguments(), name: h.name.clone() }
+        return .Quit
+    }
+    s.connect_typed(s.filter.clone())
+}
+priv fn State.connect_typed(mut s: State, text: str) -> tui.Action needs { Shelf } {
+    let .Some(arguments) = typed_arguments(text) else {
+        say(mut s, if std.text.trim(text).len() == 0 { "No host is chosen." } else { "This cannot be a host: a host is one word, and does not start with -" }, .Bad)
+        return .Redraw
+    }
+    note_used(s.paths.recent, typed_name(text))
+    s.mode = .List
+    s.leave = .Connect { arguments, name: std.text.trim(text) }
+    .Quit
+}
+
+priv fn State.open_form(mut s: State, edit: bool) {
+    if s.flaw is .Some(f) { say(mut s, "hosts.toml cannot be changed here: ${flaw_text(f)}", .Bad); return }
+    s.form = Form {}
+    if edit {
+        let .Some(h) = s.chosen() else { say(mut s, "No host is chosen.", .Bad); return }
+        if h.source != .Own {
+            say(mut s, "${h.name} comes from ${h.source.label()}, which bssh never changes. Ctrl+A makes an entry of your own.", .Plain)
+            return
+        }
+        s.form = Form { fields: [h.name.clone(), h.address.clone(), h.user.clone(), match h.port { .Some(p) => "$p", .None => "" }, h.jump.clone(), h.group.clone(), std.text.join(h.tags, " ")], old: h.name.clone() }
+    } else if s.chosen() is .None && is_host_word(std.text.trim(s.filter)) {
+        // What was searched for is likely the host that is missing.
+        s.form.fields[0] = typed_name(s.filter)
+        s.form.fields[1] = typed_name(s.filter)
+    }
+    s.mode = .Form
+}
+
+pub fn flaw_text(f: Flaw) -> str { if f.line == 0 { f.why.clone() } else { "line ${f.line}: ${f.why}" } }
+
+/// The host that the form describes, or what is wrong with it.
+priv fn Form.host(f: Form, others: Vec<Host>) -> Result<Host, str> {
+    let t: Vec<str> = [std.text.trim(x) for x in f.fields]
+    if !is_host_word(t[0]) { return .Err("Name: one word without blanks or quotes, such as web1") }
+    if others.any({ h => h.source == .Own && lower(h.name) != lower(f.old) && (lower(h.name) == lower(t[0]) || h.aliases.any({ a => lower(a) == lower(t[0]) })) }) {
+        return .Err("Name: hosts.toml has a host \"${t[0]}\" already")
+    }
+    if t[1].len() > 0 && !is_host_word(t[1]) { return .Err("Address: a name or an address, without blanks") }
+    if t[2].len() > 0 && (t[2].starts_with("-") || std.bytes.of_str(t[2]).any({ c => c <= ' ' || c == 0x7f || c == '@' })) { return .Err("User: one word, without @") }
+    let port: Option<u16> = if t[3].len() == 0 { .None } else {
+        let .Some(p) = bssh.plan.port_of(t[3]) else { return .Err("Port: a number from 1 to 65535, or empty for the usual one") }
+        .Some(p)
+    }
+    if t[4].len() > 0 && bssh.plan.parse_jumps(t[4]) is .None { return .Err("Jump host: [user@]host[:port], several with commas") }
+    for x in [t[5].clone(), t[6].clone()] { if std.bytes.of_str(x).any({ c => c < ' ' || c == 0x7f }) { return .Err("Group and tags: plain text") } }
+    let tags: Vec<str> = [w.clone() for w in std.text.split(std.text.replace(t[6], ",", " "), " ") if w.len() > 0]
+    .Ok(Host { name: t[0].clone(), source: .Own, address: t[1].clone(), user: t[2].clone(), port, jump: t[4].clone(), group: t[5].clone(), tags })
+}
+
+/// Writes hosts.toml with `hosts` and reads everything again.
+priv fn State.write_book(mut s: State, hosts: Vec<Host>, choose: str, done: str) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    let next = Book { header: s.book.header.clone(), hosts: hosts.clone() }
+    if !Shelf.write(s.paths.book, next.text()) {
+        say(mut s, "${s.paths.book} could not be written: its directory must be yours alone.", .Bad)
+        return
+    }
+    s.mode = .List
+    s.filter = ""
+    s.load()
+    s.refilter(choose)
+    say(mut s, done, .Good)
+}
+
+priv fn State.save_form(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    let h = match move s.form.host(s.book.hosts) { .Ok(h) => h, .Err(why) => { s.form.error = why; return } }
+    let hosts = s.book.hosts.clone()
+    let name = h.name.clone()
+    match hosts.find_index({ x => lower(x.name) == lower(s.form.old) }) {
+        // What the list does not show of the entry stays.
+        .Some(i) if s.form.old.len() > 0 => { hosts[i] = Host { aliases: hosts[i].aliases.clone(), rest: hosts[i].rest.clone(), ..h } }
+        _ => hosts.push(h),
+    }
+    s.write_book(hosts, name, if s.form.old.len() > 0 { "Changed $name in hosts.toml." } else { "Added $name to hosts.toml." })
+}
+
+priv fn State.ask_remove(mut s: State) {
+    if s.flaw is .Some(f) { say(mut s, "hosts.toml cannot be changed here: ${flaw_text(f)}", .Bad); return }
+    let .Some(h) = s.chosen() else { say(mut s, "No host is chosen.", .Bad); return }
+    if h.source != .Own { say(mut s, "${h.name} comes from ${h.source.label()}, which bssh never changes.", .Plain); return }
+    s.mode = .Remove
+}
+priv fn State.remove(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    let .Some(h) = s.chosen() else { s.mode = .List; return }
+    let name = h.name.clone()
+    let hosts: Vec<Host> = [x.clone() for x in s.book.hosts if lower(x.name) != lower(name)]
+    s.write_book(hosts, "", "Removed $name from hosts.toml.")
+}
+
+/// Sees whether the chosen host answers. Only on request: the list never connects by itself.
+priv fn State.probe(mut s: State) needs { Reach } {
+    let .Some(h) = s.chosen() else { say(mut s, "No host is chosen.", .Bad); return }
+    if s.detail.problem.len() > 0 { say(mut s, "Nothing to test: ${s.detail.problem}", .Bad); return }
+    // With a jump host only the first step is reached from here.
+    let (address, port) = match s.detail.jumps.get_cloned(0) {
+        .Some(j) => match bssh.plan.parse_jumps(j) { .Some(stops) if stops.len() == 1 => (stops[0].host.clone(), stops[0].port ?? 22), _ => (s.detail.address.clone(), s.detail.port) },
+        .None => (s.detail.address.clone(), s.detail.port),
+    }
+    let name = h.name.clone()
+    s.probed = Reach.reach(address, port)
+    s.probed.name = name.clone()
+    say(mut s, "$name: ${s.probed.lines[0]}", if s.probed.good { .Good } else { .Bad })
+}
+
+pub fn on_msg(mut s: State, msg: Msg) -> tui.Action needs { bssh.plan.Place, Shelf, Reach, crypto.Sys } {
+    s.note = Note {}
+    match msg {
+        .Pick(row) => {
+            if row >= s.shown.len() { return .None }
+            let now = std.perf.now_ns()
+            let twice = s.clicked == row && s.at == row && now - s.clicked_at < DOUBLE_NS
+            s.clicked = row
+            s.clicked_at = now
+            s.at = row
+            s.settle()
+            if twice { return s.connect() }
+        }
+        .Connect => { return if s.mode == .Type { s.connect_typed(s.typed.clone()) } else { s.connect() } }
+        .Add => s.open_form(false),
+        .Edit => s.open_form(true),
+        .Remove => { if s.mode == .Remove { s.remove() } else { s.ask_remove() } }
+        .Probe => s.probe(),
+        .Type => { s.typed = if s.chosen() is .None { s.filter.clone() } else { "" }; s.mode = .Type }
+        .Help => { s.mode = if s.mode == .Help { .List } else { .Help }; s.help_top = 0 }
+        .Quit => { s.leave = .Quit; return .Quit }
+        .Field(i) => { if i < FIELDS.len() { s.form.at = i } }
+        .Save => s.save_form(),
+        .Close => { s.mode = .List }
+    }
+    .Redraw
+}
+
+/// The text that a key types, if it types one.
+priv fn typed_by(code: u32, mods: u8) -> Option<str> {
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 || code < 32 || code == 127 || (code >= 0xD800 && code <= 0xF8FF) || code > 0x10FFFF { return .None }
+    .Some(std.text.from_scalar(code))
+}
+/// Takes the last character away.
+priv fn shorten(mut text: str) {
+    let n = text.len()
+    if n == 0 { return }
+    text = text[0..text.floor_char_boundary(n - 1)].clone()
+}
+/// Takes the last word away.
+priv fn shorten_word(mut text: str) {
+    let t = std.text.trim_end(text)
+    let b: [u8] = t
+    let end = b.len()
+    while end > 0 && b[end - 1] != ' ' { end -= 1 }
+    text = t[0..end].clone()
+}
+/// What is pasted becomes one line without anything that is not text.
+priv fn pasted(raw: [u8]) -> str {
+    let line = raw[0..std.bytes.find_byte(raw, 0, raw.len(), '\n')]
+    let text = std.text.trim(std.text.from_utf8_lossy(line))
+    let out = ""
+    for c in text.chars() { if c >= 32 && c != 127 && !(c >= 0x80 && c < 0xa0) { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+/// A key that edits one line of text. True if it did.
+priv fn edit(mut text: str, code: u32, mods: u8) -> bool {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_BACKSPACE || (ctrl && code == 'h') { shorten(mut text); return true }
+    if ctrl && code == 'u' { text = ""; return true }
+    if ctrl && code == 'w' { shorten_word(mut text); return true }
+    if typed_by(code, mods) is .Some(t) { text.push(t); return true }
+    false
+}
+
+priv fn is_ctrl(code: u32, mods: u8, letter: u32) -> bool { (mods & terminal.MOD_CTRL) != 0 && (mods & terminal.MOD_ALT) == 0 && (code == letter || code + 32 == letter) }
+
+pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs { bssh.plan.Place, Shelf, Reach, crypto.Sys } {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if is_ctrl(code, mods, 'c') || (code == 3 && mods == 0) { s.leave = .Quit; return .Quit }
+            match s.mode {
+                .List => s.key_in_list(code, mods),
+                .Help => {
+                    if code == terminal.KEY_DOWN || code == terminal.KEY_UP || code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP {
+                        let page = help_rows(s.high).to_i64()
+                        s.help_scroll(if code == terminal.KEY_DOWN { 1 } else if code == terminal.KEY_UP { -1 } else if code == terminal.KEY_PAGE_DOWN { page } else { -page })
+                    } else { s.mode = .List }
+                    .Redraw
+                }
+                .Form => s.key_in_form(code, mods),
+                .Type => {
+                    if code == terminal.KEY_ESCAPE { s.mode = .List } else if code == terminal.KEY_ENTER { return on_msg(mut s, .Connect) } else { let _ = edit(mut s.typed, code, mods) }
+                    .Redraw
+                }
+                .Remove => {
+                    if code == terminal.KEY_ENTER || code == 'y' || code == 'Y' { s.remove() } else { s.mode = .List }
+                    .Redraw
+                }
+            }
+        }
+        .Mouse { kind, .. } => {
+            if !(kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) { return .None }
+            let by: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else { 3 }
+            match s.mode { .List => s.wheel(by), .Help => s.help_scroll(by), _ => { return .None } }
+            .Redraw
+        }
+        .Paste { span } => {
+            let end = std.num.min(span.off.to_u64() + span.len.to_u64(), rx.len())
+            let text = pasted(rx[std.num.min(span.off.to_u64(), end)..end])
+            match s.mode {
+                .List => { s.filter.push(text); s.refilter("") }
+                .Type => s.typed.push(text),
+                .Form => s.form.fields[s.form.at].push(text),
+                _ => {}
+            }
+            .Redraw
+        }
+        .Resize { .. } => .Redraw,
+        _ => .None,
+    }
+}
+
+priv fn State.key_in_list(mut s: State, code: u32, mods: u8) -> tui.Action needs { bssh.plan.Place, Shelf, Reach, crypto.Sys } {
+    s.note = Note {}
+    let page = std.num.max(s.rows, 2).to_i64() - 1
+    if code == terminal.KEY_ENTER { return s.connect() }
+    if code == terminal.KEY_ESCAPE {
+        if s.filter.len() == 0 { s.leave = .Quit; return .Quit }
+        s.filter = ""
+        s.refilter(match s.chosen() { .Some(h) => h.name.clone(), .None => "" })
+        return .Redraw
+    }
+    if code == terminal.KEY_UP || is_ctrl(code, mods, 'p') { s.move_by(-1) }
+        else if code == terminal.KEY_DOWN || is_ctrl(code, mods, 'n') { s.move_by(1) }
+        else if code == terminal.KEY_PAGE_UP { s.move_by(-page) }
+        else if code == terminal.KEY_PAGE_DOWN { s.move_by(page) }
+        else if code == terminal.KEY_HOME { s.move_by(-1000000) }
+        else if code == terminal.KEY_END { s.move_by(1000000) }
+        else if is_ctrl(code, mods, 'q') { s.leave = .Quit; return .Quit }
+        else if is_ctrl(code, mods, 'a') { return on_msg(mut s, .Add) }
+        else if is_ctrl(code, mods, 'e') { return on_msg(mut s, .Edit) }
+        else if is_ctrl(code, mods, 'r') { return on_msg(mut s, .Remove) }
+        else if is_ctrl(code, mods, 't') { return on_msg(mut s, .Probe) }
+        else if is_ctrl(code, mods, 'o') { return on_msg(mut s, .Type) }
+        else if is_ctrl(code, mods, 'l') { s.load(); say(mut s, "Read the files again.", .Plain) }
+        // No host has a question mark in its name.
+        else if code == '?' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.mode = .Help; s.help_top = 0 }
+        else if code == '/' && s.filter.len() == 0 {}
+        else if edit(mut s.filter, code, mods) { s.refilter(match s.chosen() { .Some(h) => h.name.clone(), .None => "" }) }
+        else { return .None }
+    .Redraw
+}
+
+priv fn State.key_in_form(mut s: State, code: u32, mods: u8) -> tui.Action needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    let n = FIELDS.len()
+    if code == terminal.KEY_ESCAPE { s.mode = .List }
+        else if code == terminal.KEY_ENTER { s.save_form() }
+        else if code == terminal.KEY_DOWN || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) == 0) { s.form.at = (s.form.at + 1) % n }
+        else if code == terminal.KEY_UP || code == terminal.KEY_TAB { s.form.at = (s.form.at + n - 1) % n }
+        else if edit(mut s.form.fields[s.form.at], code, mods) { s.form.error = "" }
+        else { return .None }
+    .Redraw
+}

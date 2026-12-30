@@ -1,0 +1,14 @@
+/// The host list of `bssh` without arguments (docs/cli.md section 10): which hosts there are, the screen that shows them, and what a key
+/// or the mouse does there. It connects to nothing itself: a chosen host is handed back, and the caller starts the ordinary client for it.
+Package {
+    name: "bssh.cockpit"
+    caps: [.Env, .Fs, .Clock, .Net, .Process]
+    ffi: Ffi {
+        symbols: ["bssh_cockpit_*"]
+        common: Link { c_sources: ["run.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood }, Dep { name: "bssh.plan", caps: [.Clock], allow_ffi: true },
+        Dep { name: "bssh.os", allow_ffi: true }, Dep { name: "hostfiles", caps: [.Clock], allow_ffi: true }, Dep { name: "crypto", allow_ffi: true },
+        Dep { name: "keys", allow_ffi: true }]
+}

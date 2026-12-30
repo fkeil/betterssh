@@ -1,0 +1,363 @@
+/// The picture: a list of hosts, what bssh would use for the chosen one, and a third pane if there is room (docs/design/tui-options.html,
+/// option A). Only the terminal's own colours for text and ground, so it reads on a dark and on a light one; what a colour says, a word says
+/// as well. Everything from a file goes through `text_untrusted`.
+namespace bssh.cockpit
+
+/// Three panes from this width, two from the next, one below.
+priv const WIDE: u16 = 100
+priv const MIDDLE: u16 = 64
+
+priv fn colour(t: Tone) -> ui.tokens.PackedColor { match t { .Good => ui.tokens.PackedColor.ansi(2), .Bad => ui.tokens.PackedColor.ansi(1), .Plain => ui.tokens.PackedColor.default() } }
+
+/// How long ago, in words.
+pub fn ago(then: u64, now: u64) -> str {
+    if then == 0 { return "" }
+    let s = if now > then { now - then } else { 0 }
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 86400 { "${s / 3600} h ago" } else if s < 86400 * 60 { "${s / 86400} d ago" }
+        else if s < 86400 * 365 { "${s / (86400 * 30)} mo ago" } else { "${s / (86400 * 365)} y ago" }
+}
+
+/// A line of text and where the next character would go.
+priv fn field_text(mut v: tui.View<Msg>, text: str, hint: str, active: bool) {
+    v.row(width: .Fill, height: .fixed(1)) { mut v =>
+        if text.len() == 0 && !active { v.text(hint, dim: true) } else { v.text_untrusted(text, cut: .Left) }
+        if active { v.text(" ", reverse: true) }
+    }
+}
+
+priv fn hint(mut v: tui.View<Msg>, key: str, label: str, msg: Msg) {
+    v.row(gap: 1) { mut v =>
+        v.text(key, bold: true)
+        v.text(label)
+    }
+    v.on_click(msg)
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>, now: u64) {
+    let (w, h) = (v.width(), v.height())
+    s.wide = w
+    s.high = h
+    // What the list keeps free: the frame, its title, and the lines above and below as far as they are shown.
+    let top = h >= 8
+    let bottom = h >= 6
+    let framed = h >= 10 && w >= 30
+    let taken: u16 = (if top { 1 } else { 0 }) + (if bottom { 2 } else { 0 }) + (if framed { 3 } else { 0 })
+    let strip = w < MIDDLE && h >= 16
+    let rows: u16 = if h > taken + (if strip { 4 } else { 0 }) { h - taken - (if strip { 4 } else { 0 }) } else { 1 }
+    s.fit_rows(rows.to_u64())
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        if top { header(s, mut v, w) }
+        v.row(width: .Fill, height: .Fill, gap: 1) { mut v =>
+            list(s, mut v, framed, now, if w >= WIDE { .fixed(std.num.max(w / 3, 34)) } else if w >= MIDDLE { .fixed(std.num.max(w * 2 / 5, 28)) } else { .Fill })
+            if w >= MIDDLE { detail(s, mut v, now, w < WIDE) }
+            if w >= WIDE { network(s, mut v) }
+        }
+        if strip { summary(s, mut v) }
+        if bottom {
+            v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+                v.text_untrusted(if s.note.text.len() > 0 { s.note.text.clone() } else { match s.flaw { .Some(f) => "hosts.toml is not used: ${flaw_text(f)}", .None => "" } },
+                    foreground: colour(if s.note.text.len() > 0 { s.note.tone } else { .Bad }), width: .Fill)
+            }
+            v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { mut v =>
+                hint(mut v, "Enter", "Connect", .Connect)
+                if w >= 52 { hint(mut v, "^O", "user@host", .Type) }
+                if w >= 76 { hint(mut v, "^A", "Add", .Add); hint(mut v, "^E", "Edit", .Edit); hint(mut v, "^R", "Remove", .Remove) }
+                if w >= 90 { hint(mut v, "^T", "Test", .Probe) }
+                hint(mut v, "?", "Help", .Help)
+                hint(mut v, "Esc", "Quit", .Quit)
+            }
+        }
+    }
+    match s.mode {
+        .List => {}
+        .Help => help(s, mut v, w, h),
+        .Form => form(s, mut v, w),
+        .Type => type_host(s, mut v, w),
+        .Remove => remove(s, mut v, w),
+    }
+}
+
+priv fn header(s: State, mut v: tui.View<Msg>, w: u16) {
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { mut v =>
+        v.text("bssh", bold: true)
+        if w >= 50 { v.text("Hosts") }
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("Search:", dim: true)
+            field_text(mut v, s.filter, "type to filter", s.mode == .List)
+        }
+        // Vaults come later. Until then this line says what is true, and nothing can be pressed.
+        if w >= 70 { v.text("no vault registered", dim: true) }
+    }
+}
+
+priv fn pane(mut v: tui.View<Msg>, key: str, framed: bool, width: tui.Sizing, body: (mut tui.View<Msg>) -> ()) {
+    let g = v.open_col_keyed(key, width: width, height: .Fill, border: if framed { .Rounded } else { .None }, padding: if framed { .x(1) } else { .zero() }, clip: true)
+    defer v.end(move g)
+    body(mut v)
+}
+
+priv fn list(s: State, mut v: tui.View<Msg>, framed: bool, now: u64, width: tui.Sizing) {
+    pane(mut v, "hosts", framed, width) { mut v =>
+        let n = s.shown.len()
+        if framed {
+            v.row(width: .Fill, height: .fixed(1)) { mut v =>
+                v.text("Hosts", bold: true, width: .Fill)
+                v.text(if n == 0 { "none" } else if n <= s.rows { "$n" } else { "${s.top + 1}-${std.num.min(s.top + s.rows, n)} of $n" }, dim: true)
+            }
+        }
+        if n == 0 { empty(s, mut v); return }
+        for row in s.top..std.num.min(s.top + s.rows, n) {
+            let host: view Host = s.hosts[s.shown[row]]
+            let chosen = row == s.at
+            v.indexed(row) { mut v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    // The mark says which one is chosen, also where nothing can be shown inverted.
+                    v.text(if chosen { ">" } else { " " }, bold: true, reverse: chosen)
+                    v.text_untrusted(host.name, width: .Fill, bold: chosen, reverse: chosen)
+                    v.text_untrusted(if host.used > 0 { ago(host.used, now) } else if host.group.len() > 0 { host.group.clone() } else { host.source.label() }, dim: !chosen, reverse: chosen)
+                }
+                v.on_click(.Pick(row))
+            }
+        }
+    }
+}
+
+/// What the list says when it has no row.
+priv fn empty(s: State, mut v: tui.View<Msg>) {
+    if s.hosts.len() == 0 {
+        v.text("No hosts yet.", bold: true)
+        v.text("bssh shows the hosts of ~/.ssh/config, the names in known_hosts and its own hosts.toml.", wrap: true, width: .Fill)
+        v.text("Ctrl+O connects to user@host. Ctrl+A adds a host.", wrap: true, width: .Fill)
+        return
+    }
+    v.text("No host fits.", bold: true)
+    if typed_arguments(s.filter) is .Some(_) {
+        v.row(width: .Fill, gap: 1) { mut v =>
+            v.text("Enter connects to")
+            v.text_untrusted(std.text.trim(s.filter), bold: true, width: .Fill)
+        }
+        v.on_click(.Connect)
+    }
+    v.text("Esc shows all hosts again.", dim: true)
+}
+
+priv fn pair(mut v: tui.View<Msg>, label: str, value: str, tone: Tone) {
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text(label, dim: true, width: .fixed(9))
+        v.text_untrusted(value, width: .Fill, wrap: true, foreground: colour(tone))
+    }
+}
+
+priv fn detail(s: State, mut v: tui.View<Msg>, now: u64, with_network: bool) {
+    pane(mut v, "detail", true, .Fill) { mut v =>
+        let d: view Detail = s.detail
+        let .Some(h) = s.chosen() else {
+            if typed_arguments(s.filter) is .Some(_) && s.hosts.len() > 0 {
+                v.text_untrusted(std.text.trim(s.filter), bold: true)
+                v.text("as typed, not in the list", dim: true)
+                facts(mut v, d)
+            } else { v.text("No host chosen", dim: true) }
+            return
+        }
+        v.text_untrusted(h.name, bold: true)
+        let from = "from ${h.source.label()}"
+        if h.group.len() > 0 { from.push(" · group ${h.group}") }
+        if h.tags.len() > 0 { from.push(" · ${std.text.join(h.tags, " ")}") }
+        v.text_untrusted(from, dim: true, width: .Fill)
+        facts(mut v, d)
+        pair(mut v, "Last used", if h.used > 0 { ago(h.used, now) } else { "never from this list" }, .Plain)
+        if with_network && s.probed.name == h.name { for l in s.probed.lines { pair(mut v, "Test", l, if s.probed.good { .Good } else { .Bad }) } }
+        v.spacer(.Fill, .fixed(1))
+        if d.problem.len() == 0 {
+            v.row(gap: 1) { mut v =>
+                v.text(" Connect ", reverse: true, bold: true)
+                v.text("Enter", dim: true)
+            }
+            v.on_click(.Connect)
+        }
+    }
+}
+
+/// What bssh would use (`detail.blood`).
+priv fn facts(mut v: tui.View<Msg>, d: Detail) {
+    v.spacer(.Fill, .fixed(1))
+    if d.problem.len() > 0 {
+        v.text("bssh would stop here:", foreground: colour(.Bad), bold: true)
+        v.text_untrusted(d.problem, wrap: true, width: .Fill)
+        return
+    }
+    pair(mut v, "Address", "${d.user}@${d.address}", .Plain)
+    pair(mut v, "Port", "${d.port}", .Plain)
+    if d.jumps.len() > 0 { pair(mut v, "Through", std.text.join(d.jumps, ", then "), .Plain) }
+    pair(mut v, "Key", if d.keys.len() == 0 { "no key file found" } else if d.keys.len() == 1 { d.keys[0].clone() } else { "${d.keys[0]} and ${d.keys.len() - 1} more" }, .Plain)
+    pair(mut v, "Agent", if d.agent.len() > 0 { "asked first" } else { "none" }, .Plain)
+    pair(mut v, "Protocol", if d.native { "bssh, as the last time" } else { "decided when connecting" }, .Plain)
+    if d.prints.len() == 0 {
+        pair(mut v, "Host key", if d.authority { "signed by a certificate authority" } else { "not known yet: bssh asks at the first connection" }, .Plain)
+    } else {
+        pair(mut v, "Host key", "known", .Good)
+        for p in d.prints { pair(mut v, "", p, .Plain) }
+    }
+    for x in d.warnings { pair(mut v, "Note", x, .Plain) }
+}
+
+priv fn network(s: State, mut v: tui.View<Msg>) {
+    pane(mut v, "network", true, .fixed(std.num.max(v.width() / 4, 26))) { mut v =>
+        v.text("Network", bold: true)
+        match s.chosen() {
+            .Some(h) if s.probed.name == h.name => {
+                v.text(if s.probed.good { "Reachable: yes" } else { "Reachable: no" }, foreground: colour(if s.probed.good { .Good } else { .Bad }))
+                for l in s.probed.lines { v.text_untrusted(l, wrap: true, width: .Fill) }
+            }
+            .Some(_) => {
+                v.text("Not tested.", dim: true)
+                v.text("Ctrl+T asks this host whether it answers. bssh never does that by itself.", wrap: true, width: .Fill, dim: true)
+            }
+            .None => {}
+        }
+        v.spacer(.Fill, .fixed(1))
+        v.text("Vaults", bold: true)
+        v.text("no vault registered", dim: true)
+    }
+}
+
+/// Two lines about the chosen host where there is no room for its pane.
+priv fn summary(s: State, mut v: tui.View<Msg>) {
+    v.col(width: .Fill, height: .fixed(4), border: .TopThin, padding: .x(1)) { mut v =>
+        let d: view Detail = s.detail
+        if s.chosen() is .None && typed_arguments(s.filter) is .None { v.text("No host chosen", dim: true); return }
+        if d.problem.len() > 0 { v.text_untrusted("bssh would stop here: ${d.problem}", wrap: true, width: .Fill, height: .fixed(3)); return }
+        v.text_untrusted("${d.user}@${d.address} port ${d.port}${if d.jumps.len() > 0 { " through ${d.jumps[0]}" } else { "" }}", width: .Fill)
+        v.text_untrusted("Key: ${if d.keys.len() > 0 { d.keys[0].clone() } else { "no key file found" }}${if d.agent.len() > 0 { ", agent first" } else { "" }}", width: .Fill)
+        v.text(if d.prints.len() > 0 { "Host key known${if d.native { ", bssh protocol" } else { "" }}" } else { "Host key not known yet: bssh asks" }, width: .Fill)
+    }
+}
+
+/// A window on top of the list.
+priv fn window(mut v: tui.View<Msg>, key: str, title: str, w: u16, body: (mut tui.View<Msg>) -> ()) {
+    let g = v.open_overlay(key, width: .fixed(std.num.min(std.num.max(w, 4) - 2, 72)), border: .Double, padding: .x(1), anchor: .Center)
+    defer v.end(move g)
+    v.text(title, bold: true)
+    body(mut v)
+}
+
+/// The help: a key or a title, and what it does. An empty key continues the text above it; an empty text leaves a line free.
+priv const KEYS: [(str, str); 13] = [
+    ("letters", "filter the list by name, address, user, group or tag"),
+    ("Up Down PgUp PgDn", "choose a host; the wheel scrolls"),
+    ("Enter", "connect, like `bssh host`; a double click does the same"),
+    ("Ctrl+O", "connect to a typed user@host"),
+    ("Ctrl+A", "add a host to bssh's hosts.toml"),
+    ("Ctrl+E", "change the chosen host there"),
+    ("Ctrl+R", "remove it from there"),
+    ("Ctrl+T", "test whether the chosen host answers"),
+    ("Ctrl+L", "read the files again"),
+    ("Ctrl+U", "empty the search"),
+    ("Esc", "empty the search, then quit; Ctrl+Q quits at once"),
+    ("Shift+drag", "select text with the terminal, to copy it"),
+    ("", "~/.ssh/config and known_hosts are read, never changed."),
+]
+
+/// `text` in lines of at most `width` columns, broken at blanks. The help is plain ASCII, so a byte is a column.
+pub fn wrapped(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in std.text.split(text, " ") {
+        if line.len() > 0 && line.len() + 1 + word.len() > width { out.push(std.mem.replace(mut line, "")) }
+        if line.len() > 0 { line.push(" ") }
+        line.push(word)
+    }
+    out.push(line)
+    out
+}
+
+/// One line of the help.
+pub struct HelpLine {
+    pub key: str = ""
+    pub text: str = ""
+    /// It belongs to no key, so the text has the whole width.
+    pub whole: bool = false
+}
+
+priv fn help_width(w: u16) -> u16 { std.num.min(std.num.max(w, 4) - 2, 72) }
+priv fn help_keys(w: u16) -> u64 { if w >= 60 { 18 } else { 8 } }
+
+/// The lines of the help in a terminal `w` wide.
+pub fn help_lines(w: u16) -> Vec<HelpLine> {
+    // Inside the frame and its blanks.
+    let inner = std.num.max(help_width(w).to_u64(), 24) - 4
+    let out: Vec<HelpLine> = []
+    for k in KEYS {
+        let whole = k.0.len() == 0
+        let lines = wrapped(k.1, if whole { inner } else { inner - help_keys(w) - 1 })
+        for i in 0..lines.len() { out.push(HelpLine { key: if i == 0 { k.0.clone() } else { "" }, text: lines[i].clone(), whole }) }
+    }
+    out
+}
+/// How many lines of the help a terminal `h` high shows at once.
+pub fn help_rows(h: u16) -> u64 { if h > 6 { h.to_u64() - 5 } else { 1 } }
+/// The first line of the help can be at most this one.
+pub fn help_most(w: u16, h: u16) -> u64 {
+    let n = help_lines(w).len()
+    if n > help_rows(h) { n - help_rows(h) } else { 0 }
+}
+
+priv fn help(s: State, mut v: tui.View<Msg>, w: u16, h: u16) {
+    let lines = help_lines(w)
+    let top = std.num.min(s.help_top, help_most(w, h))
+    let end = std.num.min(top + help_rows(h), lines.len())
+    window(mut v, "help", "Keys", w) { mut v =>
+        for i in top..end {
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                if !lines[i].whole { v.text(lines[i].key, bold: true, width: .fixed(help_keys(w).to_u16()), cut: .Right) }
+                v.text(lines[i].text, width: .Fill)
+            }
+        }
+        v.text(if end < lines.len() { "Down shows more. Another key closes this." } else if top > 0 { "Up goes back. Another key closes this." } else { "Any key closes this." }, dim: true)
+    }
+    v.on_backdrop_click(.Close)
+}
+
+priv fn form(s: State, mut v: tui.View<Msg>, w: u16) {
+    window(mut v, "form", if s.form.old.len() > 0 { "Change a host in hosts.toml" } else { "Add a host to hosts.toml" }, w) { mut v =>
+        let hints: [str; 7] = ["as you want to call it", "its name or address, if not the same", "empty: as ssh_config says, or your own", "empty: 22, or what ssh_config says", "[user@]host[:port]", "", "words"]
+        for i in 0..FIELDS.len() {
+            v.indexed(i) { mut v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    v.text(if i == s.form.at { ">" } else { " " }, bold: true)
+                    v.text(FIELDS[i], width: .fixed(10), bold: i == s.form.at)
+                    field_text(mut v, s.form.fields[i], hints[i], i == s.form.at)
+                }
+                v.on_click(.Field(i))
+            }
+        }
+        v.text_untrusted(s.form.error, foreground: colour(.Bad), wrap: true, width: .Fill)
+        v.row(gap: 2) { mut v =>
+            hint(mut v, "Enter", "Save", .Save)
+            hint(mut v, "Tab", "Next field", .Field((s.form.at + 1) % FIELDS.len()))
+            hint(mut v, "Esc", "Cancel", .Close)
+        }
+    }
+}
+
+priv fn type_host(s: State, mut v: tui.View<Msg>, w: u16) {
+    window(mut v, "type", "Connect to", w) { mut v =>
+        field_text(mut v, s.typed, "user@host", true)
+        v.text("As with `bssh user@host`: ssh_config and known_hosts count.", dim: true, wrap: true, width: .Fill)
+        v.row(gap: 2) { mut v =>
+            hint(mut v, "Enter", "Connect", .Connect)
+            hint(mut v, "Esc", "Cancel", .Close)
+        }
+    }
+}
+
+priv fn remove(s: State, mut v: tui.View<Msg>, w: u16) {
+    window(mut v, "remove", "Remove from hosts.toml?", w) { mut v =>
+        if s.chosen() is .Some(h) { v.text_untrusted(h.name, bold: true, width: .Fill) }
+        v.text("Only the entry in bssh's own file goes. ~/.ssh/config and known_hosts stay as they are.", wrap: true, width: .Fill)
+        v.row(gap: 2) { mut v =>
+            hint(mut v, "Enter", "Remove", .Remove)
+            hint(mut v, "Esc", "Keep", .Close)
+        }
+    }
+}

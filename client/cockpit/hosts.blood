@@ -1,0 +1,209 @@
+/// The hosts of the list: those of bssh's own hosts.toml, the names in `Host` lines of ssh_config, and the names in known_hosts that can be
+/// read. The two files of `ssh` are only read.
+namespace bssh.cockpit
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// hosts.toml (docs/vaults.md section 9).
+    Own,
+    /// A `Host` line of ssh_config.
+    Config,
+    /// A name in known_hosts.
+    Known,
+}
+
+pub struct Host {
+    /// What is shown, and what `bssh` gets as the host.
+    pub name: str
+    pub source: Source
+    /// What hosts.toml states. Empty: not stated, so ssh_config and the usual values decide.
+    pub address: str = ""
+    pub user: str = ""
+    pub port: Option<u16> = .None
+    pub jump: str = ""
+    pub group: str = ""
+    pub tags: Vec<str> = []
+    pub aliases: Vec<str> = []
+    /// Lines of the entry in hosts.toml that the list does not show: comments, and what belongs to vaults. They are written back as they are.
+    pub rest: Vec<str> = []
+    /// The address that ssh_config gives the name, for the search only: bssh works it out again when it connects.
+    pub also: str = ""
+    /// When it was last chosen in the list, in seconds since 1970, or 0.
+    pub used: u64 = 0
+}
+
+/// What follows `bssh` to reach the host. Options come first, so that a host named `vault` is no command of bssh, and what hosts.toml
+/// states is given like options of the command line: it wins over ssh_config, and ssh_config still fills in the rest.
+pub fn Host.arguments(h: Host) -> Vec<str> {
+    let a: Vec<str> = []
+    if h.address.len() > 0 { a.push("-oHostName=${h.address}") }
+    if h.port is .Some(p) { a.push("-p$p") }
+    if h.user.len() > 0 { a.push("-l"); a.push(h.user.clone()) }
+    if h.jump.len() > 0 { a.push("-J"); a.push(h.jump.clone()) }
+    a.push("--")
+    a.push(h.name.clone())
+    a
+}
+
+/// The same for what was typed: `host`, `user@host` or `ssh://user@host:port`. `.None`: it cannot be a host.
+pub fn typed_arguments(text: str) -> Option<Vec<str>> {
+    let word = std.text.trim(text)
+    if word.len() == 0 || word.len() > 1024 || word.starts_with("-") { return .None }
+    for c in std.bytes.of_str(word) { if c <= ' ' || c == 0x7f { return .None } }
+    .Some(["--", word])
+}
+
+/// The name under which a typed host is remembered: without the user and the port.
+pub fn typed_name(text: str) -> str {
+    let word = std.text.trim(text)
+    let rest: view str = if word.starts_with("ssh://") { word[6..word.len()] } else { word[0..word.len()] }
+    let b: [u8] = rest
+    let from: u64 = 0
+    for i in 0..b.len() { if b[i] == '@' { from = i + 1 } }
+    let to = b.len()
+    if rest.starts_with("ssh://") || word.starts_with("ssh://") { for i in from..b.len() { if b[i] == ':' || b[i] == '/' { to = i; break } } }
+    rest[from..to].clone()
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+priv fn is_pattern(s: str) -> bool { let b: [u8] = s; b.any({ c => c == '*' || c == '?' || c == '!' }) }
+
+/// A name that `bssh` takes as a host: OpenSSH's rule, and no blank.
+pub fn is_host_word(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 255 || b[0] == '-' { return false }
+    for c in b { if c <= ' ' || c == 0x7f || "'`\"$$\\;&<>|(){}".contains(std.text.from_utf8_lossy([c])) { return false } }
+    true
+}
+
+/// What a block of ssh_config says by itself. Good enough to leave a name of known_hosts out that an alias stands for; what bssh really
+/// uses is worked out for the chosen host only (`detail.blood`).
+priv struct Alias { name: str, address: str = "", port: str = "" }
+
+priv const MAX_DEPTH: u64 = 16
+priv const MAX_HOSTS: u64 = 20000
+
+/// The first word of a line of ssh_config in small letters, and the rest.
+priv fn key_and_rest(line: str) -> (str, str) {
+    let t = std.text.trim(std.text.replace(line, "\t", " "))
+    let b: [u8] = t
+    let end: u64 = 0
+    while end < b.len() && b[end] != ' ' && b[end] != '=' { end += 1 }
+    let from = end
+    while from < b.len() && (b[from] == ' ' || b[from] == '=') { from += 1 }
+    (lower(t[0..end].clone()), std.text.trim(t[from..b.len()].clone()))
+}
+priv fn words(rest: str) -> Vec<str> { [std.text.trim_matches(w, "\"") for w in std.text.split(rest, " ") if w.len() > 0] }
+
+priv fn scan_config(path: str, home: str, base: str, depth: u64, mut out: Vec<Alias>, mut open: Vec<u64>) needs { bssh.plan.Place } {
+    if depth > MAX_DEPTH || out.len() > MAX_HOSTS { return }
+    let .Bytes(text) = bssh.plan.Place.read(path, false) else { return }
+    let at: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = std.text.from_utf8_lossy(text.view_of()[start..end])
+        let (key, rest) = key_and_rest(line)
+        if key.len() == 0 || key.starts_with("#") { continue }
+        match key {
+            "host" => {
+                open.clear()
+                for w in words(rest) {
+                    if is_pattern(w) || !is_host_word(w) || out.len() > MAX_HOSTS { continue }
+                    open.push(out.len())
+                    out.push(Alias { name: w.clone() })
+                }
+            }
+            "match" => open.clear(),
+            "hostname" => { for i in open { if out[i].address.len() == 0 { out[i].address = rest.clone() } } }
+            "port" => { for i in open { if out[i].port.len() == 0 { out[i].port = rest.clone() } } }
+            "include" => {
+                for w in words(rest) {
+                    let p = if w.starts_with("~/") { "$home/${w[2..w.len()]}" } else if bssh.plan.is_absolute(w) { w.clone() } else { "$base/$w" }
+                    let files: Vec<str> = if bssh.plan.is_file_pattern(p) { bssh.plan.Place.find(p) } else { [p.clone()] }
+                    // What an included file says belongs to the block that includes it, and so do the blocks it opens: close enough here.
+                    for f in files { scan_config(f, home, base, depth + 1, mut out, mut open) }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A name in known_hosts, and the port if it is not 22.
+priv struct Seen { name: str, port: Option<u16> }
+
+priv fn is_address(s: str) -> bool {
+    let b: [u8] = s
+    if b.any({ c => c == ':' }) { return true }
+    b.len() > 0 && b.all({ c => (c >= '0' && c <= '9') || c == '.' })
+}
+/// `name` or `[name]:port`.
+priv fn seen_of(word: str) -> Option<Seen> {
+    if is_pattern(word) || word.starts_with("|") { return .None }
+    if !word.starts_with("[") { return if is_host_word(word) { .Some(Seen { name: word.clone(), port: .None }) } else { .None } }
+    let b: [u8] = word
+    let close = std.bytes.find_byte(b, 0, b.len(), ']')
+    if close + 2 > b.len() || b[close + 1] != ':' { return .None }
+    let .Some(port) = bssh.plan.port_of(word[close + 2..b.len()]) else { return .None }
+    let name = word[1..close].clone()
+    if !is_host_word(name) { return .None }
+    .Some(Seen { name, port: if port == 22 { .None } else { .Some(port) } })
+}
+priv fn scan_known(path: str, mut out: Vec<Seen>) needs { bssh.plan.Place } {
+    let .Bytes(text) = bssh.plan.Place.read(path, false) else { return }
+    let at: u64 = 0
+    while at < text.len() && out.len() < MAX_HOSTS {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let fields = bssh.plan.fields(text.view_of()[start..end])
+        // A line that starts with a marker says which keys are revoked or sign others, not where the user has been.
+        if fields.len() < 3 || fields[0].starts_with("#") || fields[0].starts_with("@") { continue }
+        let found: Vec<Seen> = []
+        for w in std.text.split(fields[0], ",") { if seen_of(w) is .Some(s) { found.push(s) } }
+        if found.len() == 0 { continue }
+        // `name,address`: the name says more.
+        let pick: u64 = found.find_index({ s => !is_address(s.name) }) ?? 0
+        let (name, port) = (found[pick].name.clone(), found[pick].port)
+        if !out.any({ o => lower(o.name) == lower(name) && o.port == port }) { out.push(Seen { name, port }) }
+    }
+}
+
+/// All hosts, those of hosts.toml first. `own` is what hosts.toml has; `used` says when a name was last chosen.
+pub fn gather(own: Vec<Host>, used: Map<str, u64>, me: bssh.plan.Local) -> Vec<Host> needs { bssh.plan.Place } {
+    let all: Vec<Host> = [h.clone() for h in own]
+    let taken = Set.new<str>()
+    for h in own { taken.insert(lower(h.name)); for a in h.aliases { taken.insert(lower(a)) } }
+    let aliases: Vec<Alias> = []
+    let open: Vec<u64> = []
+    // Not the system's file: what it names is seldom a host of this user's, and systemd puts names there that are none at all.
+    scan_config("${me.home}/.ssh/config", me.home, "${me.home}/.ssh", 0, mut aliases, mut open)
+    for a in aliases { if taken.insert(lower(a.name)) { all.push(Host { name: a.name.clone(), source: .Config, also: a.address.clone() }) } }
+    let seen: Vec<Seen> = []
+    scan_known("${me.home}/.ssh/known_hosts", mut seen)
+    scan_known("${me.home}/.ssh/known_hosts2", mut seen)
+    for s in seen {
+        let name = lower(s.name)
+        let port = match s.port { .Some(p) => "$p", .None => "22" }
+        // An entry of the list already leads there.
+        if s.port is .None && taken.contains(name) { continue }
+        if aliases.any({ a => lower(a.address) == name && (if a.port.len() == 0 { "22" } else { a.port.clone() }) == port }) { continue }
+        if own.any({ h => lower(h.address) == name && (match h.port { .Some(p) => "$p", .None => "22" }) == port }) { continue }
+        all.push(Host { name: s.name.clone(), source: .Known, port: s.port })
+    }
+    for h in mut all { h.used = used.get_cloned(lower(h.name)) ?? 0 }
+    // The last used ones on top; the others stay as the files have them.
+    let order: Vec<u64> = [i for i in 0..all.len()]
+    order.sort_by({ (a: u64, b: u64) -> Ordering => if all[a].used != all[b].used { all[b].used.cmp(all[a].used) } else { a.cmp(b) } })
+    [all[i].clone() for i in order]
+}
+
+/// Whether every word of the filter is somewhere in what the list knows about the host. Capital letters make no difference.
+pub fn Host.fits(h: Host, filter: str) -> bool {
+    let hay = lower("${h.name} ${h.address} ${h.also} ${h.user} ${h.group} ${std.text.join(h.tags, " ")} ${std.text.join(h.aliases, " ")}")
+    for w in std.text.split(lower(filter), " ") { if w.len() > 0 && !hay.contains(w) { return false } }
+    true
+}
+
+/// Where the entry comes from, in a word.
+pub fn Source.label(s: Source) -> str { match s { .Own => "hosts.toml", .Config => "ssh config", .Known => "known_hosts" } }
