@@ -149,6 +149,8 @@ fn Engine.silent_since(e: Engine) -> Option<u64> needs { bssh.os.Os } { if e.is_
 fn Engine.stalls_at(e: Engine) -> Option<u64> { if e.is_native() { e.native[0].client.stalls_at() } else { .None } }
 /// Whether the session lives on without a connection.
 fn Engine.survives(e: Engine) -> bool { e.is_native() && e.native[0].survives() }
+/// Somebody waits at the keyboard.
+fn Engine.hurry(mut e: Engine) needs { bssh.os.Os } { if e.is_native() { e.native[0].client.hurry(now()) } }
 /// The way to the server does not answer, so that nothing can be said about the server itself.
 fn Engine.pause(mut e: Engine) { if e.is_native() { e.native[0].client.pause() } else { e.ordinary[0].pause(true) } }
 fn Engine.unpause(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.unpause(now()) } else { e.ordinary[0].pause(false) } }
@@ -216,11 +218,10 @@ fn Engine.send_eof(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.pla
 fn Engine.close_channel(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } {
     if e.is_native() { e.native[0].close_channel(ch) } else { e.ordinary[0].close_channel(ch)? }
 }
-/// Whether [[Engine.detach]] leaves something behind that can be found again.
-fn Engine.can_detach(e: Engine) -> bool { e.is_native() && e.native[0].client.grant().resume_timeout > 0 }
-/// The session goes on without this client: [[Event.Detached]].
-fn Engine.detach(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].detach() } }
-/// The end, for the session as well.
+/// For how many seconds the server keeps a session that nobody is in. 0: not at all.
+fn Engine.keeps(e: Engine) -> u32 { if e.is_native() { e.native[0].client.grant().resume_timeout } else { 0 } }
+/// The session goes on without this client: [[Event.Detached]]. False if that cannot be said now, because there is no connection.
+fn Engine.detach(mut e: Engine) -> bool needs { bssh.os.Os, crypto.Sys } { e.is_native() && e.native[0].detach() }
 fn Engine.goodbye(mut e: Engine) needs { bssh.os.Os, crypto.Sys } { if e.is_native() { e.native[0].client.leave(now(), .Normal) } else { e.ordinary[0].goodbye() } }
 
 priv fn wrong(text: str) -> bssh.plan.Wrong { bssh.plan.Wrong { text: text.clone() } }

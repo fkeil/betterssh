@@ -52,6 +52,6 @@ pub fn terminal_name(s: Settings, own: Option<str>) -> str {
 pub fn silence_line(host: str, seconds: u64, escape: Option<u8>, width: u64) -> str {
     let since = if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }
     let way_out = match escape { .Some(k) => " (Enter ${shown_key(k)}. gives up)", .None => "" }
-    let all = "bssh: no answer from $host for $since. Reconnecting; what you type is kept.$way_out"
+    let all = "bssh: no answer from $host for $since. A key tries again now, and is kept.$way_out"
     std.text.from_utf8_lossy(std.bytes.of_str(all)[0..std.num.min(all.len(), width)])
 }

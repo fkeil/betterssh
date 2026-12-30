@@ -192,6 +192,27 @@ priv fn use_session(seed: u64, how: u32) -> u64 needs { crypto.Sys, Probe } fail
     seen
 }
 
+/// Both keys of a link are gone once it is over, while it is still there.
+@inline(never)
+priv fn use_shut(alg: crypto.Alg, seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let secret: [u8; 32] = [0u8; 32]
+    let key: [u8; 32] = [0u8; 32]
+    Probe.fresh(seed, mut secret)
+    learn_label(secret, "key", "", mut key)?
+    crypto.cleanse(mut key)
+    let l = native.Link.new(.Client)
+    defer l.close()
+    l.open_up()
+    l.write_with(0, native.Traffic.from_secret(alg, secret, true)?)
+    l.read_with(.Open, native.Traffic.from_secret(alg, secret, false)?)
+    crypto.cleanse(mut secret)
+    if (try l.put(0, .Data, 0, "last words")) is .Err(_) { fail crypto.Error.Backend }
+    let seen = Probe.copies()
+    l.shut()
+    if Probe.copies() > 0 { fail crypto.Error.Backend }
+    seen
+}
+
 /// Answers and recovery codes that are too long are refused in a send buffer that is as full as it may be.
 /// `how` 0: AuthAnswer. 1: MfaCodes. 2: a CH_OPEN with a long command. 3: AuthPassword.
 @inline(never)

@@ -287,8 +287,9 @@ fn Native.send(mut c: Native, ch: u32, bytes: [u8]) -> u64 {
 fn Native.consumed(mut c: Native, ch: u32, n: u64) { c.channels.consumed(ch, n); c.stirred = true }
 fn Native.send_eof(mut c: Native, ch: u32) { c.channels.end(ch); c.stirred = true }
 fn Native.close_channel(mut c: Native, ch: u32) { c.channels.close(ch); c.stirred = true }
-fn Native.detach(mut c: Native) needs { bssh.os.Os, crypto.Sys } {
+fn Native.detach(mut c: Native) -> bool needs { bssh.os.Os, crypto.Sys } {
     c.stirred = true
-    if c.client.send_session(now(), .Detach) { c.detaching = true }
+    c.detaching = c.client.send_session(now(), .Detach)
+    c.detaching
 }
 fn Native.survives(c: Native) -> bool { c.logged_in && !c.detaching && c.channels.len() > 0 && c.client.grant().resume_timeout > 0 }

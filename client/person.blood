@@ -1,0 +1,67 @@
+/// The person at the terminal: what they type, and what bssh itself has to say to them during a session.
+namespace bssh
+
+struct Person {
+    /// The server's name, for messages.
+    host: str
+    /// The program runs in a terminal, which is this one.
+    terminal: bool
+    escape: Option<u8>
+    escapes: bssh.plan.Escapes
+    /// Typed, and not yet taken by the engine.
+    typed: Queue
+    reading: bool
+    /// Stdin has ended, and the server is told once it has everything before that.
+    ended: bool
+    err_fd: i32
+    /// Whether to say that the server does not answer, and the seconds that are there now.
+    tells: bool
+    told: Option<u64>
+}
+
+/// A pause that nobody notices is not worth a word.
+priv const NOTICED: u64 = 3000
+/// So much may be typed while the server takes nothing.
+priv const TYPED: u64 = 65536
+
+/// An answer to an escape key, whatever the log level is.
+fn Person.say(p: Person, text: str) needs { bssh.os.Os } {
+    put(p.err_fd, "\r\n${std.text.replace(std.text.trim_end(text), "\n", "\r\n")}\r\n")
+}
+/// The escape keys that mean the same everywhere.
+fn Person.serve(p: Person, k: bssh.plan.Press) needs { bssh.os.Os } {
+    match k {
+        .Suspend => { p.say("[suspend bssh]"); bssh.os.Os.suspend() }
+        .Help => p.say(bssh.plan.escape_help(p.escape ?? 0, p.escapes.detaches)),
+        .Missing(c) => p.say(bssh.plan.escape_missing(p.escape ?? 0, c)),
+        .Detach => p.say("[not before there is a connection again]"),
+        .Disconnect => p.say("${p.host} cannot be told that this is the end. The session there goes on until the server gives it up."),
+    }
+}
+/// Says in the first line that the server has not answered for so many ms, at least [[NOTICED]]. `busy`: not now, or it lands in the middle
+/// of something. Returns after how many ms there is something new to say.
+fn Person.tell(mut p: Person, silent: u64, busy: bool) -> Option<u64> needs { bssh.os.Os } {
+    if !p.tells { return .None }
+    let next: Option<u64> = .Some(1000 - silent % 1000)
+    if busy || p.told == .Some(silent / 1000) { return next }
+    p.told = .Some(silent / 1000)
+    let n: [u32; 4] = [0u32; 4]
+    let width = if bssh.os.Os.size(0, mut n) == 0 { n[0].to_u64() } else { 80 }
+    // Saves the cursor, goes to the top, clears that line, and comes back.
+    put(p.err_fd, "\x1b7\x1b[1;1H\x1b[0;7m\x1b[2K${bssh.plan.silence_line(p.host, silent / 1000, p.escape, width)}\x1b[0m\x1b8")
+    next
+}
+/// Reads stdin once while there is no session to pass it on to. False if the user gives up.
+fn Person.read_aside(mut p: Person) -> bool needs { bssh.os.Os } {
+    let got = new_queue()
+    let .Some(n) = got.read_from(0, TYPED - std.num.min(p.typed.len(), TYPED)) else { return true }
+    if n <= 0 { p.reading = false; p.ended = true }
+    let at: u64 = 0
+    while at < got.len() {
+        if p.escapes.read(got.bytes(), mut at, mut p.typed.b) is .Some(k) {
+            p.serve(k)
+            if k == .Disconnect { return false }
+        }
+    }
+    true
+}

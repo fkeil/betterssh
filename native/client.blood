@@ -126,6 +126,8 @@ priv const DIAL_LIMIT: u64 = 20_000
 priv const WAKE_LATE: u64 = 5000
 priv const WAKE_FLOOR: u64 = 500
 priv const PROVEN: u64 = 10_000
+/// Between two attempts when somebody is waiting.
+priv const HURRY: u64 = 2000
 
 pub linear struct Client {
     priv config: ClientConfig,
@@ -168,6 +170,8 @@ pub linear struct Client {
     priv lost_at: u64,
     /// When to try again: for `main` if there is none, otherwise for the next race.
     priv retry_at: Option<u64>,
+    /// When the last attempt began.
+    priv tried_at: u64,
     /// The text of the last Close.
     priv last_words: Vec<u8>,
     priv paused: bool,
@@ -184,7 +188,7 @@ pub fn Client.new(move config: ClientConfig, now: u64) -> Client {
         stream: Stream.new(.Client, replay), pulse: Pulse.new(.Client, now, IDLE_PING, MIN_FLOOR), calm: Calm.new(now),
         backoff: Backoff.new(seed), events: std.VecDeque.new<ClientEvent>(), seen: .None, seen_from: 0, greeting: (0, 0), answer: .None,
         host: Vec.new<u8>(), asked: .Nothing, methods_asked: false, early: false, early_frames: 0, early_bytes: 0, attach: .None, detach: .None,
-        unopened: false, grant, resumable: false, no_race: false, carried_since: 0, lost_at: 0, retry_at: .None, last_words: Vec.new<u8>(), paused: false, ended: false,
+        unopened: false, grant, resumable: false, no_race: false, carried_since: 0, lost_at: 0, retry_at: .None, tried_at: now, last_words: Vec.new<u8>(), paused: false, ended: false,
     }
     c.tell(.Connect { id: 1 })
     move c
@@ -239,6 +243,7 @@ pub fn Client.output(c: Client, id: u32) -> [u8] from { c } {
     if id == c.going.id { return c.going.link.output() }
     ""
 }
+/// Call [[Client.next]] again after this, before waiting for anything: the stream may hold more than the output had room for.
 pub fn Client.wrote(mut c: Client, id: u32, n: u64) {
     if id == 0 { return }
     if id == c.main.id { c.main.link.wrote(n) } else if id == c.race.id { c.race.link.wrote(n) } else if id == c.going.id { c.going.link.wrote(n) }
@@ -353,6 +358,7 @@ priv fn Client.dial_failed(mut c: Client, now: u64, e: ShakeError) needs { crypt
 priv fn Client.connect(mut c: Client, now: u64) needs { crypto.Sys } {
     c.ids += 1
     c.retry_at = .None
+    c.tried_at = now
     set(mut c.main, Dial.new(c.ids, now))
     c.tell(.Connect { id: c.ids })
 }
@@ -492,6 +498,7 @@ priv fn Client.start_race(mut c: Client, now: u64) needs { crypto.Sys } {
     c.calm.raced(now)
     c.ids += 1
     c.retry_at = .None
+    c.tried_at = now
     set(mut c.race, Dial.new(c.ids, now))
     c.tell(.Connect { id: c.ids })
 }
@@ -825,6 +832,12 @@ priv fn Client.wake(mut c: Client, now: u64) needs { crypto.Sys } {
     c.flush(now)
 }
 
+/// Somebody at the keyboard waits: the next attempt is made now, or 2 s after the last one began (section 7.3). Everything else stays as
+/// it is, the wait after that attempt included, so keys that are held down do no harm. Only for what a person does.
+pub fn Client.hurry(mut c: Client, now: u64) {
+    if c.ended || c.paused { return }
+    if c.retry_at is .Some(t) { c.retry_at = .Some(std.num.min(t, std.num.max(now, c.tried_at + HURRY))) }
+}
 /// The OS reports another network, or a wake from sleep. `address_gone`: the local address of the connection
 /// no longer exists, so it cannot recover.
 pub fn Client.network_changed(mut c: Client, now: u64, address_gone: bool) needs { crypto.Sys } {

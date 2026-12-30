@@ -151,6 +151,23 @@ test "every header failure and every wrong tag looks the same, and nothing follo
     }
 }
 
+test "a link that is shut keeps what waits for the socket, and sends nothing more, not even a Close in the clear" {
+    provide { crypto.Sys } {
+        for phase in [Phase.Clear, Phase.Login, Phase.Open] {
+            let p = pipe(phase, .Server)?
+            defer p.close()
+            p.a.put(0, .Handshake, 0, "last")?
+            let last = p.a.output().to_vec()
+            p.a.shut()
+            p.a.put_close(0, .ProtocolError, "secret")
+            assert (try p.a.put(0, .Handshake, 0, "more")) is .Err(_)
+            assert std.bytes.eq(p.a.output(), last)
+            p.b.shut()
+            assert p.b.give(last) == 0 && p.b.take() == .Ok(.None)
+        }
+    }
+}
+
 test "a rekey changes the key and the counter, and the old key opens nothing after it" {
     provide { crypto.Sys } {
         let p = pipe(.Open, .Client)?

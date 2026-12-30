@@ -189,5 +189,22 @@ test "escape keys count after a new line only" {
     assert typed(["~x\n~\r~."], tilde) == "~x\n~\r<Press.Disconnect>"
     assert typed(["~\x1a", "~C~d"], tilde) == "<Press.Suspend><C>~d"
     assert typed(["~."], .None) == "~." && typed(["~.", "\x1d."], .Some(0x1d)) == "~.\x1d."
-    assert escape_help('~').contains(" ~~ ") && escape_missing(0x1d, 'C') == "^]C is not available in bssh"
+    assert escape_help('~', false).contains(" ~~ ") && !escape_help('~', false).contains("detach") && escape_help('~', true).contains("\n ~d   - detach")
+    assert escape_missing('~', 'C') == "~C is not available in bssh"
+    assert escape_missing(0x1d, 'C') == "^]C is not available in bssh"
+}
+test "the key to detach is one only where that works" {
+    let e = Escapes.new(.Some('~'))
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    assert e.read("~d~d", mut at, mut out) is .None && std.text.from_utf8_lossy(out) == "~d~d"
+    let e = Escapes.new(.Some('~'))
+    e.detaches = true
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    // Twice in a row, without Enter in between.
+    assert e.read("ls\r~d~d", mut at, mut out) == .Some(.Detach) && at == 5 && e.read("ls\r~d~d", mut at, mut out) == .Some(.Detach) && at == 7
+    assert std.text.from_utf8_lossy(out) == "ls\r"
+    assert detach_warning("h", '~', 86400, 2).contains("on h running without bssh, for up to 24 hours. The 2 forwarded connections end. This")
+    assert detached_line("h", 604800).ends_with("for up to 7 days.") && detached_line("h", 90).ends_with("90 seconds.")
 }

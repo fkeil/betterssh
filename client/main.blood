@@ -84,8 +84,9 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
     let route = route_to(c, s.clone(), me)?
     let w = new_way()
     defer w.close()
-    reach(mut w, route, me.home)?
-    run_session(mut w, s, program, terminal)?
+    let trip = Trip { route, home: me.home.clone() }
+    reach(mut w, trip.route, trip.home)?
+    run_session(mut w, s, program, terminal, trip)?
 }
 /// The file of `-E`, which messages are added to.
 priv fn open_log(path: str) -> i32 needs { std.sys.Fs } fails { bssh.plan.Wrong } {

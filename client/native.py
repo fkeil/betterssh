@@ -20,7 +20,7 @@ def home_for(*ports, **more):
 def begin(home, *args, input=None):
     """A command that goes on while the test does something to the network."""
     file = None if input is None else open(input, "rb")
-    p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True)
+    p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True, bufsize=0)
     started.append(p)
     if file is None:
         p.stdin.close()
@@ -380,6 +380,32 @@ def a_long_pause():
 
 
 @case
+def a_person_who_waits():
+    """A key brings the next try forward. Keys that are held down do not make a storm of tries."""
+    net = Net(good)
+    t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ")
+    time.sleep(2.1)
+    net.cut(closed=True)
+    ticks = lambda: sum(map(int, pathlib.Path(f"/proc/{t.p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+    tries, begun, before = len(net.count), time.time(), ticks()
+    while time.time() - begun < 9:
+        t.send("x")
+        time.sleep(0.02)
+    equal(4 <= len(net.count) - tries <= 6, True, f"{len(net.count) - tries} tries in 9 s")
+    equal(ticks() - before < 150, True, f"{ticks() - before} ticks of the processor")
+    # By now a wait takes 8 s and more. Nobody types for a while, and then the network is back.
+    time.sleep(2.5)
+    tries = len(net.count)
+    net.open()
+    time.sleep(1)
+    equal(len(net.count), tries, "tries without a key")
+    begun = time.time()
+    t.send("\x15echo ba''ck\r").expect("back\r\n")
+    equal(time.time() - begun < 1.5, True, f"{time.time() - begun:.1f} s after the key")
+    t.send("exit\r").end(0)
+
+
+@case
 def giving_up_and_idle_waiting():
     """Without a server the client waits without work, can be stopped, and ends when the server has given the session up."""
     port = server("resume=4")
@@ -429,37 +455,18 @@ def giving_up_and_idle_waiting():
 @case
 def another_host_at_the_reconnect():
     """It gets nothing, and the session goes on once the right one is back."""
-    where = [good]
-    ends = []
-
-    def go(c, n):
-        d = socket.create_connection(("127.0.0.1", where[0]))
-        ends.append((c, d))
-
-        def pass_on(a, b):
-            with contextlib.suppress(OSError):
-                while data := a.recv(65536):
-                    b.sendall(data)
-            for s in (a, b):
-                with contextlib.suppress(OSError):
-                    s.shutdown(socket.SHUT_RDWR)
-
-        threading.Thread(target=pass_on, args=(c, d), daemon=True).start()
-        pass_on(d, c)
-
-    port, count = raw_server(go)
-    home = home_for(port)
-    p = begin(home, "-v", "-p", port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
+    net = Net(good)
+    home = home_for(net.port)
+    p = begin(home, "-v", "-p", net.port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
     equal(p.stdout.readline(), b"1\n")
-    where[0] = stranger
-    for s in ends[0]:
-        with contextlib.suppress(OSError):
-            s.shutdown(socket.SHUT_RDWR)
+    # On a busy machine the client may already be on its second connection. All of them are cut.
+    net.target = stranger
+    net.cut()
     try:
-        wait_for(lambda: len(count) >= 4, "some tries", 20)
+        wait_for(lambda: len(net.count) >= 4, "some tries", 20)
     except Wrong as e:
-        raise Wrong(f"{e}: {len(count)}, {len(ends)}\n{finish(p)}") from None
-    where[0] = good
+        raise Wrong(f"{e}: {len(net.count)}\n{finish(p)}") from None
+    net.target = good
     out, err, code = finish(p)
     equal((out.split(), code), ([b"%d" % i for i in range(2, 61)], 9), err)
     equal(err.count("another host key answers"), 1, err)
@@ -514,6 +521,43 @@ def forwards_through_cuts():
 
 
 @case
+def detach():
+    """The program goes on without the client. What was typed before goes first, also over a lost connection."""
+    net, own = Net(good), free_port()
+    home = home_for(net.port, plain)
+    done = home / "done"
+    t = Terminal(home, "-L", f"{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1").expect("$ ")
+    t.send("~?").expect("~d   - detach").send("\r")
+    with socket.create_connection(("127.0.0.1", own)) as s:
+        s.settimeout(10)
+        has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
+        t.send(f"sleep 1.5; stty size > {done}\r~d").expect("for up to 60 minutes. The forwarded connection ends. This version").expect("press ~d again")
+        equal(t.p.poll(), None)
+        t.send("~d").expect("Detached. The session on 127.0.0.1 goes on").end(0)
+        equal(s.recv(100), b"")
+    equal(done.exists(), False)
+    wait_for(lambda: done.exists() and done.read_text() == "30 100\n", "the program")
+    equal(len(net.count), 1, "connections")
+    # Without a connection it waits for the next one.
+    t = Terminal(home, "-p", net.port, "127.0.0.1").expect("$ ")
+    net.cut(closed=True)
+    second = home / "second"
+    t.send(f"echo $((6*7)) > {second}\r~d").expect("press ~d again").send("~decho no > {second}\r").expect("detaches as soon as 127.0.0.1 answers")
+    time.sleep(0.5)
+    net.open()
+    t.expect("Detached.", 20).end(0)
+    wait_for(second.exists, "what was typed before")
+    time.sleep(0.3)
+    equal(second.read_text(), "42\n")
+    # It is an ordinary key where nothing would go on.
+    for port in (plain, server("resume=0")):
+        (home / ".ssh/known_hosts").open("a").write(line_for(port))
+        t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty -echo; echo go; exec cat").expect("go\r\n").send("~?").expect("Supported escape sequences")
+        equal("detach" in t.out.decode(errors="replace"), False)
+        t.send("\r~dx\r").expect("~dx").send("~.").end(255)
+
+
+@case
 def only_forwards_and_a_cut():
     """With -N there is a session only as long as something is open."""
     for busy in (True, False):
@@ -535,6 +579,142 @@ def only_forwards_and_a_cut():
             out, err, code = finish(p)
             equal((out, code), (b"", 255), err)
             has(err, "was lost")
+
+
+# --- jump hosts ---
+
+
+COUNT = "for i in $(seq 40); do echo $i; sleep 0.05; done; exit 5"
+COUNTED = ("".join(f"{i}\n" for i in range(1, 41)).encode(), "", 5)
+
+
+def through(outer, inner, *args):
+    """A command that has begun behind a jump host, and the networks to the two servers."""
+    a, b = Net(outer), Net(inner)
+    p = begin(home_for(a.port, b.port), "-J", f"127.0.0.1:{a.port}", "-p", b.port, *args, "127.0.0.1", "echo go; " + COUNT)
+    equal(p.stdout.readline(), b"go\n")
+    return p, a, b
+
+
+@case
+def jump_hosts_and_cuts():
+    """The table in docs/cli.md section 6, with a cut on the way to the jump host and one behind it."""
+    also = sshd("also")
+
+    def row(what):
+        (outer, inner), where = what
+        p, a, b = through(outer, inner)
+        time.sleep(0.3)
+        if where == "outer dead":
+            a.stall("up", "down")
+        else:
+            (a if where == "outer" else b).cut()
+        out, err, code = finish(p)
+        return outer == good, inner == good, where, (out, err, code) == COUNTED, code, len(a.count), len(b.count), err
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        got = {x[:3]: x[3:] for x in pool.map(row, [(p, w) for p in ((good, good), (good, also), (plain, good), (plain, also)) for w in ("outer", "inner")] + [((good, good), "outer dead"), ((good, also), "outer dead")])}
+    # Jump host and target speak bssh's own protocol: all output, exit status, connections to the jump host and to the target.
+    equal(got[True, True, "outer"][:4], (True, 5, 2, 1), got)
+    equal(got[True, True, "inner"][:4], (True, 5, 1, 2), got)
+    # The inner connection waits while the outer one races, and opens nothing itself.
+    equal(got[True, True, "outer dead"][:4], (True, 5, 2, 1), got)
+    equal(got[True, False, "outer dead"][:4], (True, 5, 2, 1), got)
+    equal(got[True, False, "outer"][:4], (True, 5, 2, 1), got)
+    equal(got[True, False, "inner"][:4], (False, 255, 1, 1), got)
+    equal(got[False, True, "outer"][:4], (True, 5, 2, 2), got)
+    equal(got[False, True, "inner"][:4], (True, 5, 1, 2), got)
+    equal(got[False, False, "outer"][:4], (False, 255, 1, 1), got)
+    equal(got[False, False, "inner"][:4], (False, 255, 1, 1), got)
+    has(got[False, False, "outer"][4], "Connection closed by")
+
+
+@case
+def jump_hosts_for_long():
+    """An outage that the target does not wait for, a jump host that has forgotten everything, and two of them in a row."""
+
+    def long():
+        # After 8 s with output the target gives up the connection, not the session.
+        a, b = Net(good), Net(good)
+        p = begin(home_for(a.port, b.port), "-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1", "for i in $(seq 120); do echo $i; sleep 0.1; done; exit 5")
+        p.stdout.readline()
+        a.cut(closed=True)
+        time.sleep(10)
+        a.open()
+        out, err, code = finish(p)
+        equal((out.split(), err, code), ([b"%d" % i for i in range(2, 121)], "", 5))
+        equal(len(b.count) in (1, 2), True, len(b.count))
+
+    def forgets():
+        p, a, b = through(server("bad=forget"), good)
+        time.sleep(0.3)
+        a.cut()
+        equal(finish(p), COUNTED)
+        equal((len(a.count), len(b.count)), (3, 2), "a declined resume, then a login")
+
+    def two(first, second):
+        a, b, c = Net(first), Net(second), Net(good)
+        p = begin(home_for(a.port, b.port, c.port), "-J", f"127.0.0.1:{a.port},127.0.0.1:{b.port}", "-p", c.port, "127.0.0.1", "echo go; " + COUNT)
+        equal(p.stdout.readline(), b"go\n")
+        for net in (a, b, c):
+            time.sleep(0.2)
+            net.cut()
+        equal(finish(p), COUNTED, f"{first == good} {second == good}")
+
+    also = sshd("also2")
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for r in [pool.submit(long), pool.submit(forgets), pool.submit(two, good, good), pool.submit(two, plain, good), pool.submit(two, good, also), pool.submit(two, plain, also)]:
+            r.result()
+
+
+@case
+def a_jump_host_again():
+    """The login to an ordinary jump host in the middle of a session: the person sees why, can type, give up, and is asked if it must be."""
+    a, b = Net(plain), Net(good)
+    home = home_for(a.port, b.port)
+    args = ("-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1")
+    t, quits, script = Terminal(home, *args).expect("$ "), Terminal(home, *args).expect("$ "), begin(home, *args, "sleep 60")
+    wait_for(lambda: len(b.count) == 3, "the connections")
+    time.sleep(0.5)
+    a.cut(closed=True)
+    t.send("echo ty''ped\r").expect("no answer from 127.0.0.1 for 3 s").expect("for 4 s").send("~?").expect("Supported escape")
+    quits.expect("no answer").send("\r~.").expect("cannot be told")
+    begun = time.time()
+    quits.end(255)
+    script.send_signal(signal.SIGTERM)
+    equal(finish(script)[0:3:2], (b"", 255))
+    equal(time.time() - begun < 1.5, True, "giving up")
+    ticks = lambda: sum(map(int, pathlib.Path(f"/proc/{t.p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+    before = ticks()
+    time.sleep(3)
+    equal(ticks() - before <= 5, True, "processor time while nothing happens")
+    a.open()
+    begun = time.time()
+    t.send("\r").expect("typed\r\n", 20).expect("$ ")
+    equal(time.time() - begun < 4, True, f"{time.time() - begun:.1f} s after a key")
+    t.send("exit 3\r").end(3)
+    # A jump host that wants a password asks for it again, and the terminal is as before after that.
+    a, b = Net(dialog_server("jump-asks", "password=open")), Net(server("password=too"))
+    home = home_for(a.port, b.port, key=None)
+    t = Terminal(home, "-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1").expect("Password: ").send("open\r").expect("password: ").send("too\r").expect("$ ")
+    a.cut()
+    t.expect("Password: ").send("open\r")
+    time.sleep(0.5)
+    t.send("stty size\r").expect("30 100\r\n$ ").send("sleep 9\r")
+    time.sleep(0.3)
+    t.send("\x03").expect("$ ").send("exit 4\r").end(4)
+    # Somebody else in its place: that is the end.
+    where = [plain]
+    port, count = relay(lambda n: where[0])
+    b = Net(good)
+    p = begin(home_for(port, b.port), "-J", f"127.0.0.1:{port}", "-p", b.port, "127.0.0.1", "echo go; sleep 60")
+    p.stdout.readline()
+    where[0] = sshd("wrong", host_keys=["other"])
+    for c in count:
+        c.shutdown(socket.SHUT_RDWR)
+    out, err, code = finish(p)
+    equal((out, code), (b"", 255), err)
+    has(err, "REMOTE HOST IDENTIFICATION HAS CHANGED", f"[127.0.0.1]:{port}")
 
 
 # --- servers that break the rules ---
@@ -591,6 +771,57 @@ def damaged_bytes():
     equal(len(hit), 2, f"{n[0]} pieces")
 
 
+# --- what stays in memory ---
+
+
+def label(secret, name, n=32):
+    """Protocol.md section 4.5, without a context."""
+    info = struct.pack(">HB", n, 6 + len(name)) + b"bssh1 " + name + b"\0"
+    return hmac.digest(secret, info + b"\x01", "sha256")[:n]
+
+
+def session_secrets(file):
+    """Of the last login. The places are those in native/handover.blood."""
+    b = bytes.fromhex(file.read_text().split()[-1])
+    psk, client, server = b[76:108], b[110:142], b[142:174]
+    return {"resume": psk, "client": client, "server": server, "client-key": label(client, b"key"), "server-key": label(server, b"key")}
+
+
+@case
+def no_secret_stays_in_memory():
+    code = LONG[::-1]
+    key = key_secrets("user-long")
+    ways = {
+        "password": (["-oPreferredAuthentications=password,keyboard-interactive"], [("password: ", LONG), ("code:", code)], {"password": LONG.encode(), "code": code.encode()}),
+        "key": (["-i", dir / "user-long"], [], key),
+        "passphrase": (["-i", dir / "user-long-locked"], [("passphrase", LONG)], {**key, "passphrase": LONG.encode()}),
+    }
+
+    def go(name):
+        options, typed, secrets = ways[name]
+        file = dir / f"session-{name}"
+        port = server(f"password={LONG}", f"code={code}", f"keys={file}")
+        net = Net(port)
+        home = home_for(net.port, key=None)
+        t = Terminal(home, "-tt", *options, "-p", net.port, "127.0.0.1", f"stty raw -echo; echo in; exec cat # {CONTROL}", env=searching(home))
+        for question, answer in typed:
+            t.expect(question).send(answer + "\r")
+        t.expect("in\n").send("one").expect("one")
+        session = session_secrets(file)
+        # What is in use is there: the search looks for the right things.
+        equal(search(t, home, {**secrets, **session}), {"control", *session}, f"{name}, logged in")
+        for n in ("two", "three"):
+            net.cut()
+            t.send(n).expect(n, 20)
+            # The way back worked, and a frame of the new connection has said so.
+            equal(search(t, home, {**secrets, **session}), {"control"}, f"{name}, reconnected")
+        equal(len(file.read_text().split()), 1, "logins")
+        t.send("\r~.").end(255)
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        list(pool.map(go, ways))
+
+
 # --- how fast ---
 
 
@@ -598,15 +829,25 @@ def damaged_bytes():
 def speed():
     """Against ordinary SSH with the same client. Not a measurement, but it would show a mistake."""
 
-    def bulk(home, port):
+    size = 200000000
+    (dir / "bulk").write_bytes(bytes(size))
+
+    def down(port):
         begun = time.time()
-        equal(len(run(home, "-p", port, "127.0.0.1", "head -c 200000000 /dev/zero", text=False, timeout=60)[0]), 200000000)
+        equal(len(run(home, "-p", port, "127.0.0.1", f"head -c {size} /dev/zero", text=False, timeout=60)[0]), size)
+        return time.time() - begun
+
+    def up(port):
+        begun = time.time()
+        equal(finish(begin(home, "-p", port, "127.0.0.1", "wc -c", input=dir / "bulk"))[0].strip(), b"%d" % size)
         return time.time() - begun
 
     # Its own server, because the other cases keep the common one busy.
     alone = server()
     home = home_for(alone, plain)
-    ordinary, own = min(bulk(home, plain) for _ in range(2)), min(bulk(home, alone) for _ in range(2))
+    # In turns, so that the rest of the machine disturbs both alike.
+    both = [[(way(plain), way(alone)) for _ in range(3)] for way in (down, up)]
+    best = [[min(t[i] for t in runs) for i in (0, 1)] for runs in both]
     took = {}
     for name, port in (("ordinary", plain), ("native", alone)):
         t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty raw -echo; echo go; exec cat").expect("go")
@@ -617,8 +858,11 @@ def speed():
             all_.append(time.time() - begun)
         t.send("\r~.").end(255)
         took[name] = sorted(all_)[100] * 1000
-    print(f"     200 MB: ordinary {200 / ordinary:.0f} MB/s, native {200 / own:.0f} MB/s; a key and back: {took['ordinary']:.2f} and {took['native']:.2f} ms")
-    equal((own < 3 * ordinary + 1, took["native"] < 3 * took["ordinary"] + 1), (True, True), f"{ordinary} {own} {took}")
+    for way, (ordinary, own) in zip(("down", "up"), best):
+        print(f"     200 MB {way}: ordinary {200 / ordinary:.0f} MB/s, native {200 / own:.0f} MB/s")
+    print(f"     a key and back: {took['ordinary']:.2f} and {took['native']:.2f} ms")
+    # At least 70 %, and some room for the noise of a busy machine.
+    equal([own * 0.7 < ordinary + 0.3 for ordinary, own in best] + [took["native"] < 3 * took["ordinary"] + 1], [True] * 3, f"{both} {took}")
 
 
 def setup():

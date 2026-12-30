@@ -1,0 +1,119 @@
+/// A session on a bssh server outlives the jump hosts on the way to it. If one of them is lost for good, it is logged in to again, and the
+/// session goes on through it (docs/cli.md section 6).
+namespace bssh
+
+/// The servers on the way with their settings, the target last, and the user's home directory.
+struct Trip { route: Vec<bssh.plan.Settings>, home: str }
+
+/// What goes on while a jump host is logged in to again, and what is remembered from one time to the next.
+struct Mending {
+    on: bool = false
+    person: Person
+    /// A question is on the terminal, so nothing else may read or write there.
+    asking: bool = false
+    /// Since when there is no connection.
+    since: u64 = 0
+    /// Somebody typed: see [[Way.hurry]].
+    hurried: bool = false
+    /// The user has had enough, or a signal came.
+    over: bool = false
+    /// The wait after the next try, when that is due, when the last one began, and when there was a way again.
+    wait: u64 = 0
+    at: u64 = 0
+    tried: u64 = 0
+    mended: u64 = 0
+}
+
+/// The waits between tries are those of the native protocol (protocol.md 7.3).
+priv const FIRST_WAIT: u64 = 500
+priv const LONGEST_WAIT: u64 = 30000
+priv const HURRY: u64 = 2000
+priv const PROVEN: u64 = 10000
+/// The time a server has until it shows its key, if the user has not set one.
+priv const ONE_TRY: u64 = 20000
+
+/// The first server that is lost for good, if a session further on can do without it for a while.
+fn Way.broken(w: Way) -> Option<u64> {
+    for i in 0..w.hops.len_linear() {
+        if w.hops[i].over is .None { continue }
+        for k in i + 1..w.hops.len_linear() { if w.hops[k].over is .None { return if w.hops[k].engine.survives() { .Some(i) } else { .None } } }
+    }
+    .None
+}
+priv fn Way.is_cut(w: Way) -> bool {
+    for i in 0..w.hops.len_linear() { if w.hops[i].over is .Some(_) { return true } }
+    false
+}
+/// Logs in to the servers from number `from` on again, up to the one that still has its session. False: the user gave up.
+fn Way.mend(mut w: Way, mut me: Person, from: u64, trip: Trip) -> bool
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    let good = from
+    while w.hops[good].over is .Some(_) { good += 1 }
+    if w.hops[from].over is .Some(why) { info_verbose("${why.text}. Logging in to ${w.hops[from].name} again.") }
+    let since = w.hops[good].engine.silent_since() ?? now()
+    let until = since + w.hops[good].engine.keeps().to_u64() * 1000
+    // Those behind wait, and have nothing to do meanwhile.
+    let rest = Vec.new_linear<Hop>()
+    while w.hops.len_linear() > good { move_last(mut w.hops, mut rest) }
+    w.mending.on = true
+    w.mending.since = since
+    w.mending.over = false
+    w.mending.person = std.mem.replace(mut me, nobody())
+    if now() >= w.mending.mended + PROVEN { w.mending.wait = FIRST_WAIT; w.mending.at = 0 }
+    let done = try w.log_in_again(good, until, trip)
+    w.mending.on = false
+    me = std.mem.replace(mut w.mending.person, nobody())
+    while rest.len_linear() > 0 { move_last(mut rest, mut w.hops) }
+    rest.drain_with { move h => { let Hop { engine, .. } = move h; engine.close() } }
+    if w.mending.over { return false }
+    done?
+    true
+}
+priv fn move_last(mut from: Vec<Hop>, mut to: Vec<Hop>) { to.push_linear(from.pop_linear() catch { std.NotFound { .. } => { return } }) }
+priv fn nobody() -> Person {
+    Person { host: "", terminal: false, escape: .None, escapes: bssh.plan.Escapes.new(.None), typed: new_queue(), reading: false, ended: false, err_fd: -1, tells: false, told: .None }
+}
+/// Until there are `good` servers in a row that answer.
+priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    while true {
+        // Whoever is behind a server that is lost is lost, too.
+        while w.is_cut() { w.hang_up() }
+        let i = w.hops.len_linear()
+        if i == good { w.mending.mended = now(); return }
+        w.rest()?
+        w.mending.tried = now()
+        match try w.log_in_to(trip.route[i], trip.home) {
+            .Ok(_) => {}
+            .Err(e) => {
+                if !e.passing || w.mending.over { fail bssh.plan.Wrong { text: e.text.clone() } }
+                info_verbose(e.text)
+                while w.hops.len_linear() > i { w.hang_up() }
+                if now() >= until { fail wrong("${e.text}\nThe session was out of reach for so long that its server has ended it") }
+            }
+        }
+        w.mending.at = now() + w.mending.wait
+        w.mending.wait = std.num.min(2 * w.mending.wait, LONGEST_WAIT)
+    }
+}
+priv fn Way.log_in_to(mut w: Way, s: bssh.plan.Settings, home: str)
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+{
+    meet(mut w, s, home)?
+    log_in(mut w, s)?
+}
+/// Waits until the next try is due, or somebody is in a hurry.
+priv fn Way.rest(mut w: Way) needs { bssh.os.Os, crypto.Sys, std.sys.Net, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
+    let none: Vec<i32> = []
+    w.mending.hurried = false
+    while true {
+        let time = now()
+        let at = if w.mending.hurried { std.num.min(w.mending.at, w.mending.tried + HURRY) } else { w.mending.at }
+        if time >= at { return }
+        // The servers before it go on.
+        w.idle()?
+        w.wait([], mut none, .Some(at - time))?
+    }
+}

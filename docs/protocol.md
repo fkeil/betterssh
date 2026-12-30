@@ -277,7 +277,8 @@ On the two clear frames (`ClientHello`, `ServerHello`) a failed check ends that 
 session is involved yet.
 
 A peer whose own bug produces bad headers must not reconnect in a tight loop: the reconnect backoff of
-§7.3 goes back to its start only after a connection has carried the session for 10 s.
+§7.3 goes back to its start only after a connection has carried the session for 10 s, and a person who
+types shortens it to no less than 2 s.
 
 ### 4.2 Cipher suites and AEAD use
 
@@ -937,6 +938,7 @@ sample is the time from `ClientHello` to `ServerHello` on the client and from `S
 | A probe is outstanding and **no frame at all** was received for `T_race = max(F, 3 × RTO)` since it was sent. `F` starts at 1.5 s. | Start a racing resume (§7.4). |
 | No frame received for 45 s | Drop the connection and reconnect. |
 | Connection failed or dropped | Resume with backoff 0.5 s, doubling to 30 s, ±25 % jitter (§8). The backoff returns to 0.5 s only after a connection has carried the session for 10 s (§4.1). |
+| Somebody presses a key while the client waits for that | The next attempt is made at once, but not before 2 s after the last one began. |
 
 **Server**
 
@@ -957,6 +959,14 @@ Why these rules:
   While a bulk transfer flows, the receiver sends an Ack every 64 KiB or 500 ms, so frames keep
   arriving even if the probe itself waits behind megabytes in a send buffer. Only real silence starts
   a race or a detach.
+- **A person does not wait for a backoff.** On a link that drops every few seconds the backoff reaches 30 s,
+  and somebody who looks at the notice would wait that long although the network is back. So a key press
+  (of a person at a terminal, never input from a file or a pipe) brings the next attempt forward. It counts
+  as any other attempt: the backoff doubles after it and is not reset, there is still only one at a time,
+  and `F` of a race stays as it is. Held-down keys give one attempt in 2 s, so at most 5 connections of a
+  client whose resets do not reach the server wait there for the 10 s of §11.2, below the 8 per source
+  of §11.3. What an observer learns is that somebody types, which each key press on a working connection
+  tells as well.
 - **Idle costs little.** With nothing to send there are no ACKREQ probes. The only traffic is the
   client's idle ping: one small frame each way per `idle_ping`. The server pings only if the client
   failed to. A client on battery MAY raise `idle_ping` to 60 s; the price is slower detection of a
@@ -2101,7 +2111,7 @@ server closes the TCP connection without a frame (§9).
 | | sent `SessionDetach` → DETACHED, or the connection is lost | ended (session lives on), no reconnect |
 | | TAKEN_OVER | ended (session lives on), no reconnect |
 | | other session-ending Close | ended |
-| C7 RECONNECT | backoff timer fires | C0 with the resume extension |
+| C7 RECONNECT | backoff timer fires, or a key press at least 2 s after the last attempt began (§7.3) | C0 with the resume extension |
 | | user gives up, or `resume_timeout` passed | ended |
 
 In C1 to C4 any message out of order, any failed check, or an unexpected resume index is fatal for the

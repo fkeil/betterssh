@@ -65,7 +65,10 @@ read after the host name, up to the command.
 | `-A` `-X` `-Y` `-R` `-D` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
 
 Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
-`~d` detaches and leaves the session running.
+`~d` detaches: the session goes on without bssh for as long as the server keeps it. bssh first says what that means, which
+forwarded connections end and that this version cannot come back to the session (`bssh attach` does not exist yet); `~d` once more
+does it, and the exit status is 0. Without a terminal, or where the server keeps no sessions, `~d` goes to the program like any other
+key, and `~?` does not list it.
 
 ## 4. ssh_config
 
@@ -156,6 +159,11 @@ that the **jump host** refused, not the target.
 | ordinary | bssh | The outer connection and its channel are lost. The client logs in to the jump host again, which may ask the user, opens a new channel and resumes the inner session in it. |
 | ordinary | ordinary | The connection is lost, as with `ssh`. |
 
+While bssh logs in to a jump host again, everything of section 8 holds: the row at the top, `~.`, and a key that brings the next
+try forward. If a password or an answer is needed, the question appears in the terminal, which is the program's again afterwards.
+Without a terminal nobody can be asked, and the session ends. So it does if the login is refused or the jump host shows another
+host key.
+
 After a longer outage a bssh target has let go of the inner connection by itself (after 8 s if it had output to
 send). bssh then resumes the inner session through a new channel. That is normal and needs no user.
 
@@ -190,6 +198,7 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - **In scripts** nothing is shown without `-v`; the command only takes longer.
 - A second connection is tried as soon as the first one looks dead, and the first that works carries on. After suspend, or when
   this computer's address changes, that happens at once. Tries come after 0.5, 1, 2, 4 and up to 30 seconds.
+  In a terminal **a key brings the next try forward**, at most one try every 2 seconds.
 - A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
 - It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
   bssh says that **nobody can tell whether it was started**; look before you repeat it.

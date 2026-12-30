@@ -489,6 +489,48 @@ test "nobody answers until the resume_timeout: the client gives up" {
     }
 }
 
+test "somebody at the keyboard shortens the wait, but not below 2 s between attempts" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let at = w.client.deadline()
+        w.client.hurry(w.now)
+        assert w.client.deadline() == at
+        w.pass(3000)?
+        w.cut(0)
+        // At once, because the last attempt is long ago.
+        w.client.hurry(w.now)
+        w.tick()?
+        assert w.peers.len_linear() == 2
+        // A key every 10 ms for a minute.
+        let from = w.now
+        while w.now < from + 60_000 {
+            let last = w.peers.len_linear() - 1
+            if w.peers[last].place != .Gone { w.client_loses(last); w.end_up(last) }
+            w.now += 10
+            w.client.hurry(w.now)
+            w.tick()?
+        }
+        let n = w.peers.len_linear()
+        assert n >= 30 && n <= 32
+        // The waits have grown meanwhile, as if nobody had typed. The last key still counts.
+        let last = w.redial()?
+        assert w.now <= from + 62_200
+        w.client_loses(last)
+        w.end_up(last)
+        let quiet = w.now
+        let next = w.redial()?
+        assert w.now - quiet > 20_000
+        // Not while the connection around this one is down.
+        w.client_loses(next)
+        w.client.pause()
+        w.now += 5000
+        w.client.hurry(w.now)
+        w.tick()?
+        assert w.peers.len_linear() == next + 1
+    }
+}
+
 // Racing (section 7.4).
 
 /// Connection 0 goes silent without a word, and the client types.
