@@ -20,7 +20,7 @@ pub extern service Os {
     fn uid() -> u32 = "bssh_os_uid"
     priv fn account(name: [u8], mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account"
     priv fn account_of(uid: u32, mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account_of"
-    fn is_locked(name: [u8]) -> i32 = "bssh_os_is_locked"
+    fn is_closed(name: [u8]) -> i32 = "bssh_os_is_closed"
     priv fn become(name: [u8], uid: u32, gid: u32, groups: u32) -> i32 = "bssh_os_become"
     priv fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
     /// As many descriptors as this process may have; how many that are.

@@ -80,7 +80,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `PasswordLogin` | `until-key` | `until-key`: a password is good until the account has a key (auth.md A2). `always`, `never`. |
 | `PasswordLoginPrivileged` | `no` | Whether that also holds for root. |
 | `PasswordChange` | `yes` | An expired password can be changed while logging in, with the method keyboard-interactive. |
-| `UsePAM` | `yes` | `no`: no passwords, and an account whose password is locked (`!`) is closed. |
+| `UsePAM` | `yes` | `no`: no passwords. As for `sshd`, an account that has expired or whose password is locked (`!`) is closed then, and only root gets in while `/etc/nologin` exists. |
 | `PAMServiceName` | `bssh` | The file in `/etc/pam.d`. |
 | `NetUser` | `bssh` | The account that owns nothing. |
 | `LoginGraceTime` | `120` | At most a day; `0` is not possible. |
@@ -138,6 +138,8 @@ Without root all of them run as the one account, and are confined just the same.
 - A client that sends more than 35 KB behind a login request, without waiting for the answer, is cut off when that request lets
   it in. The protocol allows only more login requests there, which nobody needs then.
 - `~/.ssh/rc` and `/etc/ssh/sshrc` are not run. `utmp` and `lastlog` are left to PAM's modules.
+- With `UsePAM no`, `sshd` itself writes `utmp`, `wtmp` and `lastlog`, shows `/etc/motd` and the time of the last login, and warns
+  some days before an account expires. This server does none of that. `sshd` also checks passwords against `/etc/shadow` then.
 
 ## 6. Not there yet
 

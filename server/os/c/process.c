@@ -128,12 +128,16 @@ int64_t bssh_os_account_of(uint32_t uid, uint8_t *out, size_t n, uint32_t *ids, 
     const struct passwd *p = in < 2 ? NULL : getpwuid(uid);
     return p ? describe(p, out, n, ids) : GONE;
 }
-/* Whether the password field is locked, as `passwd -l` does it. For servers that do not ask PAM. */
-int32_t bssh_os_is_locked(const uint8_t *name, size_t nn) {
+/* For servers that do not ask PAM, as OpenSSH's platform_locked_account. 1: the password is locked, as `passwd -l` does it.
+   2: the day after which the account ends is over. */
+int32_t bssh_os_is_closed(const uint8_t *name, size_t nn) {
     char s[256];
     if (!text(s, sizeof s, name, nn)) return 1;
     const struct spwd *p = getspnam(s);
-    return p && p->sp_pwdp && p->sp_pwdp[0] == '!';
+    if (p && p->sp_expire != -1 && p->sp_expire < time(NULL) / 86400) return 2;
+    const struct passwd *u = p ? NULL : getpwnam(s);
+    const char *password = p ? p->sp_pwdp : u ? u->pw_passwd : NULL;
+    return password && password[0] == '!';
 }
 static int by_number(const void *a, const void *b) {
     gid_t x = *(const gid_t *)a, y = *(const gid_t *)b;

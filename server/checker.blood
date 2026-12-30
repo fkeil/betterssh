@@ -26,7 +26,9 @@ priv fn usable(s: Shared, user: str) -> Result<server.os.Account, server.rules.M
     // Whoever runs this server for himself alone can start nothing as somebody else.
     if me != 0 && a.uid != me { return .Err(no("this server is only for the account that runs it")) }
     if server.os.Os.is_program(a.shell) == 0 { return .Err(no("the shell ${a.shell} is not a program")) }
-    if me == 0 && !s.settings.use_pam && server.os.Os.is_locked(user) == 1 { return .Err(no("the account is locked")) }
+    if me == 0 && !s.settings.use_pam {
+        match server.os.Os.is_closed(user) { 0 => {}, 2 => return .Err(no("the account has expired")), _ => return .Err(no("the account is locked")) }
+    }
     if a.uid == 0 && me == 0 && s.settings.root_login == .No { return .Err(no("PermitRootLogin no")) }
     .Ok(a)
 }

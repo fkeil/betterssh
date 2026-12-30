@@ -16,7 +16,7 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
     let .Some(a) = account(s, user) else { return 1 }
     let order = Order { user: user.clone(), address: address.clone(), key: blob.len() > 0, dialog, until: server.os.Os.ms() + until.to_u64() }
     let result: Result<Welcome, Refusal> = .Ok(Welcome { texts: [], environment: [] })
-    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) }
+    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) } else if a.uid != 0 { result = ask_nologin() }
     let grant = (line.clone(), blob.clone())
     wipe(move m)
     match result {
@@ -34,6 +34,16 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys } {
 }
 
 priv struct Order { user: str, address: str, key: bool, dialog: bool, until: u64 }
+
+/// What pam_nologin does with PAM, and sshd itself without: while the file is there, only root gets in. Whoever has come this
+/// far has proven who he is, so he may read why.
+priv fn ask_nologin() -> Result<Welcome, Refusal> needs { server.os.Os } {
+    match try server.os.read_file("/etc/nologin", 4096) {
+        .Err(.Missing) => .Ok(Welcome { texts: [], environment: [] }),
+        .Err(.Unreadable) => refused("/etc/nologin exists"),
+        .Ok(text) => refused_with(server.rules.printable(text, true), "/etc/nologin exists"),
+    }
+}
 
 priv const EXPIRED: str = "Your password has expired."
 

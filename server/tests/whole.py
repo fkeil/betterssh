@@ -6,7 +6,7 @@ import daily, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
-PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate", "lena"]
+PEOPLE = ["anna", "ben", "carl", "dora", "eve", "frank", "gina", "hugo", "ivan", "jack", "kate", "lena", "mona"]
 
 
 def write(path, text, owner=0, mode=0o644):
@@ -25,7 +25,7 @@ def accounts():
         uid = 1001 + i
         users.append("%s:x:%d:%d::/home/%s:%s" % (name, uid, uid, name, "/bin/none" if name == "frank" else "/bin/bash"))
         groups.append("%s:x:%d:" % (name, uid))
-        changed, ends = (0 if name in ("carl", "jack") else today), (str(today - 5) if name in ("dora", "kate") else "")
+        changed, ends = (0 if name in ("carl", "jack") else today), ({"dora": str(today - 5), "kate": str(today - 5), "mona": str(today)}.get(name, ""))
         shadow.append("%s:%s%s:%d:0:99999:7::%s:" % (name, "!" if name == "eve" else "", lena if name == "lena" else crypted, changed, ends))
         os.mkdir("/home/" + name, 0o700)
         os.chown("/home/" + name, uid, uid)
@@ -326,7 +326,7 @@ def other_settings():
     s.stop()
 
     s = Server("/usr/sbin/bssh-server", QUIET + "UsePAM no\n", "/srv")
-    prepare(s, "anna", "eve", "ben")
+    prepare(s, "root", "anna", "eve", "ben", "dora", "mona")
     s.start(root_with_groups)
     for user, groups in {"anna": b"1001 2000\n", "ben": b"1002 2000\n"}.items():
         r = s.ssh("id -G; cat /etc/shadow", user=user)
@@ -339,7 +339,17 @@ def other_settings():
     r = with_password(s, "ben", OLD)
     check("without PAM there are no passwords", is_out(r) and r[4] < 2 and b"publickey)" in r[2], r)
     check("without PAM keys work", b"uid=1001(anna)" in s.ssh("id", user="anna")[1])
-    check("without PAM a locked account is closed", is_out(s.ssh("id", user="eve")))
+    for user, why in {"eve": "the account is locked", "dora": "the account has expired"}.items():
+        r = s.ssh("id", user=user)
+        check("without PAM there is no way in: " + why, is_out(r) and why in s.log() and b"xpired" not in r[2], (r, s.log()[-600:]))
+    check("the last day of an account counts", b"(mona)" in s.ssh("id", user="mona")[1])
+    write("/etc/nologin", "Closed for today\n")
+    r = s.ssh("id", user="anna")
+    check("/etc/nologin without PAM", is_out(r) and b"Closed for today" in r[2] and "/etc/nologin exists" in s.log(), r)
+    r = s.ssh("id", user="anna", key="first")
+    check("its text is only for those who prove who they are", is_out(r) and b"Closed" not in r[2], r)
+    check("/etc/nologin is not for root", b"uid=0(root)" in s.ssh("id", user="root")[1])
+    os.unlink("/etc/nologin")
     s.stop()
 
 
