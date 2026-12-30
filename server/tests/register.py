@@ -300,6 +300,27 @@ def attached():
         s.clear()
 
 
-PARTS = {f.__name__: f for f in (life, refused, files, at_once, attached)}
-all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 5)
+def copied():
+    """The way for everybody without our client: ssh-copy-id, which runs commands in a shell of the account."""
+    s = server()
+    try:
+        a, line = new_key(s)
+        home = s.dir + "/client"
+        os.makedirs(home + "/.ssh", 0o700)
+        # -f, because otherwise it finds that it can log in, which here is due to the first key.
+        options = s.options("key")[2:]
+        options[options.index("-i"):options.index("-i") + 2] = ["-F", "none", "-o", "IdentityFile=%s/key" % s.dir]
+        r = run(["ssh-copy-id", "-f", "-i", "%s/%s.pub" % (s.dir, a), "-p", str(s.port), *options, ME + "@127.0.0.1"], env={**os.environ, "HOME": home})
+        check("copied: ssh-copy-id adds a key", r[0] == 0 and content(s) == line + " test\n", (r, content(s)))
+        modes = [oct(os.stat(p).st_mode & 0o7777) for p in (s.home + "/.ssh", s.file)]
+        check("copied: into files that a login accepts", modes == ["0o700", "0o600"], modes)
+        d = login(s, a)
+        check("copied: and it is no new one", ask(d, "remove", a) == "remove 1 " and register(d, a) == "register 1 " and content(s) == line + " test\n", d.said)
+        d.quit()
+    finally:
+        s.clear()
+
+
+PARTS = {f.__name__: f for f in (life, refused, files, at_once, attached, copied)}
+all_at_once([PARTS[p] for p in sys.argv[4:] or PARTS], 6)
 finish("register")

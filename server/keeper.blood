@@ -1,4 +1,4 @@
-/// Registering a key over the connection of a login, and what comes of it (auth.md A6; protocol.md 8.8.9). The session decides, because
+/// Registering a key over the connection of a login, and what comes of it (auth.md A6). The session decides, because
 /// it has the session id that the new key must sign. A process of its own, which is the account as well, changes the file: that may
 /// be on a network and take a while. The same process marks a new key as proven after the first login with it.
 namespace server

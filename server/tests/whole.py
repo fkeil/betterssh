@@ -1,5 +1,5 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import ctypes, os, pwd, re, signal, socket, subprocess, sys, threading, time
+import ctypes, fcntl, os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
 import daily, drive, liar
@@ -695,6 +695,120 @@ def native_protocol():
     s.stop()
 
 
+def registering():
+    """The first key of an account that has only a password (auth.md A6): whose files that makes, and when the password goes."""
+    drive.PROGRAM = "/test/nativedrive"
+    s = Server("/usr/sbin/bssh-server", QUIET, "/srv", client="/test/bssh")
+    prepare(s, "root", "eve")
+    s.start(root_with_groups)
+    file = lambda user: ("/root" if user == "root" else "/home/" + user) + "/.ssh/authorized_keys"
+    owners = lambda user: [(st.st_uid, st.st_gid, oct(st.st_mode & 0o7777)) for st in (os.stat(os.path.dirname(file(user))), os.stat(file(user)))]
+
+    def new_key(name):
+        return " ".join(keygen("%s/%s" % (s.dir, name)).split()[:2])
+
+    def begin(user, password=OLD, flags=7):
+        d = drive.Drive(s, user=user)
+        d.wait("ready 0")
+        d.do("password " + password.encode().hex() if password else "key")
+        check("registering: %s, and what the login may do" % user, d.wait("success .*|failure .*") == "success %d 86400 64" % flags, (d.said, s.log()[-1000:]))
+        return d
+
+    def ask(d, what, name, comment=""):
+        d.do("%s %s/%s %s" % (what, s.dir, name, comment) if comment else "%s %s/%s" % (what, s.dir, name))
+        return d.wait(what + " .*|ended .*", 20)
+
+    def shell(user, *more):
+        return with_password(s, user, OLD, words=(), options=["-tt", *more])
+
+    def ben():
+        hint = b"ssh-copy-id -p %d ben@SERVER" % s.port
+        r = shell("ben")
+        check("registering: somebody with an ordinary ssh reads how to do it", hint in r[1] and b"Welcome to the machine" in r[1], r)
+        r = with_password(s, "ben", OLD)
+        check("registering: but no command has that in what it says", is_in(r, "ben") and hint not in r[1] + r[2], r)
+        r = s.ssh("-tt", "id", user="eve")
+        check("registering: nor a login with a key", is_in(r, "eve") and b"ssh-copy-id" not in r[1], r)
+        line = new_key("ben1")
+        d = begin("ben")
+        d.run("cat")
+        d.wait("open 1")
+        check("registering: a password registers a key", ask(d, "register", "ben1", "ben@laptop") == "register 0 " and open(file("ben")).read() == line + " bssh-new:ben@laptop\n", d.said)
+        check("registering: the file is the account's", owners("ben") == [(1002, 1002, "0o700"), (1002, 1002, "0o600")], owners("ben"))
+        check("registering: the password is still good", is_in(with_password(s, "ben", OLD), "ben"), s.log()[-1000:])
+        e = drive.Drive(s, user="ben", key="ben1")
+        check("registering: the key is", e.login() == "success 2 86400 64", e.said)
+        check("registering: which proves it", eventually(lambda: open(file("ben")).read() == line + " bssh-key:ben@laptop\n"), open(file("ben")).read())
+        check("registering: as the log says", eventually(lambda: "First login of ben with the new ssh-ed25519 SHA256:" in s.log()), s.log()[-1000:])
+        r = with_password(s, "ben", OLD)
+        check("registering: now the password is not", is_out(r) and "/home/ben/.ssh/authorized_keys has a key, so there are no passwords any more" in s.log(), (r, s.log()[-1000:]))
+        d.do("cut")
+        check("registering: but the session that it began goes on", d.wait("resumed"), (d.said, s.log()[-1000:]))
+        d.type(1, "back")
+        check("registering: and works", d.has(1, b"back"), d.said)
+        for x in (d, e):
+            x.quit()
+
+    def lena():
+        new_key("lena1")
+        d = begin("lena", LONG)
+        check("registering: a key that is taken back", ask(d, "register", "lena1", "x") == "register 0 " and ask(d, "remove", "lena1") == "remove 0 " and open(file("lena")).read() == "", d.said)
+        # Somebody else's directory, in which the account may write.
+        os.chown("/home/lena/.ssh", 1002, 1012)
+        os.chmod("/home/lena/.ssh", 0o770)
+        check("registering: the directory is somebody else's", ask(d, "register", "lena1", "x") == "register 4 /home/lena/.ssh", d.said)
+        d.quit()
+
+    def root():
+        line = new_key("root1")
+        d = begin("root", None, 2)
+        old = open(file("root")).read()
+        check("registering: root, who has a key", ask(d, "register", "root1", "x") == "register 0 " and open(file("root")).read() == old + line + " bssh-new:x\n", d.said)
+        d.quit()
+
+    def gina():
+        """A disk that is full, and one that nobody can write to."""
+        line, name = new_key("gina1"), file("gina")
+        ssh = os.path.dirname(name)
+        os.makedirs(ssh, exist_ok=True)
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "size=8k,mode=700,uid=1007,gid=1007", "tmpfs", ssh], check=True)
+        old = "#" * 4085 + "\n"
+        write(name, old, 1007, 0o600)
+        write(ssh + "/other", "x" * 4096, 1007)
+        d = begin("gina")
+        check("registering: a full disk", ask(d, "register", "gina1", "x") == "register 5 " + name and open(name).read() == old, (d.said, len(open(name).read())))
+        os.unlink(ssh + "/other")
+        check("registering: and one with room again", ask(d, "register", "gina1", "x") == "register 0 " and open(name).read() == old + line + " bssh-new:x\n", d.said)
+        subprocess.run(["mount", "-o", "remount,ro", ssh], check=True)
+        check("registering: one that nobody can write to", ask(d, "remove", "gina1") == "remove 5 " + name, d.said)
+        e = drive.Drive(s, user="gina", key="gina1")
+        check("registering: a key there works", e.login().startswith("success"), e.said)
+        check("registering: but cannot be marked, which is in the log", eventually(lambda: "of gina cannot be marked as used, so passwords stay possible: " + name in s.log()), s.log()[-1000:])
+        check("registering: so the password is still good", is_in(with_password(s, "gina", OLD), "gina"), s.log()[-1000:])
+        for x in (d, e):
+            x.quit()
+
+    all_at_once([ben, lena, root, gina])
+
+    # Alone, because it looks for the process: whoever changes the file is the account and nobody else.
+    give_key("lena", "")
+    os.chmod("/home/lena/.ssh", 0o700)
+    d = begin("lena", LONG)
+    with open(file("lena")) as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        d.do("register %s/lena1 x" % s.dir)
+        eventually(lambda: s.role("=keys"))
+        pid = s.role("=keys")[0]
+        # It becomes the account before it asks for the lock.
+        x = lambda: {l.split(":")[0]: l.split(":")[1].split() for l in open("/proc/%d/status" % pid).read().splitlines()}
+        check("registering: by a process of the account", eventually(lambda: set(x()["Uid"]) == {"1012"} and int(x()["CapEff"][0], 16) == 0, 2), x())
+        closed_to_the_account(s, "=keys")
+    check("registering: once it has the file", d.wait("register .*") == "register 0 ", d.said)
+    d.quit()
+    check("registering: nothing is left", eventually(s.is_at_rest, 10), s.processes())
+    s.stop()
+
+
 def prepare(s, *users):
     for user in users:
         give_key(user, s.key)
@@ -735,6 +849,8 @@ def main():
         slow_pam()
     if not parts or "native" in parts:
         native_protocol()
+    if not parts or "registering" in parts:
+        registering()
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")
