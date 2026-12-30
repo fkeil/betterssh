@@ -14,7 +14,12 @@ priv fn checker_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, k
         }
         .Password { user, .. } => check_password_door(s, user),
         .Policy { user } => which_dialog(s, user),
-        .Again { user, alg, blob, stamp, bare } => check_again(s, from, address, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }, stamp, bare),
+        .Again { user, alg, blob, stamp, attach, bare } => {
+            let o = Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }
+            let again = check_again(s, from, address, o, stamp, bare)
+            // Last, because it may turn this process into the account.
+            if attach && blob.len() == 0 && again is .Allowed { .. } { check_password_door(s, user) } else { again }
+        }
         _ => return 1
     }
     if tell(FIRST, said) { 0 } else { 1 }
@@ -115,7 +120,7 @@ priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { se
 }
 
 /// Whether a session may go on on another connection (protocol.md 8.3 item 4). For a password this does not ask whether the
-/// account has a key by now: that key most likely came from this session.
+/// account has a key by now: that key most likely came from this session. To attach to another session is something else.
 priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, stamp: [u8], bare: bool) -> server.rules.Msg needs { server.os.Os, server.os.Pam, crypto.Sys, keys.Files, std.sys.Clock } {
     let a = match usable(s, o.user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
     if bare && needs_factor(s, a, o.blob.len() > 0) { return no("it needs a second factor by now") }

@@ -421,7 +421,7 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
 fn Helper.check_again(mut h: Helper, k: u64, move job: Job, address: str, until: u64) -> bool needs { server.os.Os, crypto.Sys } {
     let v = h.lives[k]
     if v.child >= 0 { return false }
-    let what: server.rules.Msg = .Again { user: v.held.user.clone(), alg: v.pass.alg.clone(), blob: v.pass.key.clone(), stamp: v.pass.stamp.clone(), bare: job is .Attach { .. } && v.pass.factor == .None }
+    let what: server.rules.Msg = .Again { user: v.held.user.clone(), alg: v.pass.alg.clone(), blob: v.pass.key.clone(), stamp: v.pass.stamp.clone(), attach: job is .Attach { .. }, bare: job is .Attach { .. } && v.pass.factor == .None }
     let packed = what.pack()
     let .Some((mine, its)) = server.os.pair() else { return false }
     let asked = tell(mine, .Request { address: address.clone(), what: packed })

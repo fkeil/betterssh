@@ -531,7 +531,9 @@ a closing key (A2.2) and the password is closed. Not earlier:
 | The test login succeeds | closed from now on |
 | The tag cannot be rewritten (read-only file system, a path that is unsafe by now) | still open; logged; tried again at the next login with the key |
 
-The connection that registered the key, and its session, are not affected by the closing.
+The connection that registered the key, and its session, are not affected by the closing. But no login
+with a password, this one included, can attach to another session from then on (protocol.md §8.8.4):
+whoever has logged in with the password before that and waits gets no further than a new login would.
 
 A key added by any other means (a shell, `ssh-copy-id`, the route of `docs/vaults.md` §10.4) has no tag
 and closes password login as soon as the line is in the file. That is safe for the same reason: the

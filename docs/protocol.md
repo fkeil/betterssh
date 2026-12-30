@@ -1547,7 +1547,8 @@ without one, §8.8.1 says what to do.
 A connection can wait in SELECT for days. So at every `SessionAttach` the server asks again whether the
 login behind it still counts, as at a resume (§8.3 items 4 and "Checks that decline"): the key is still in
 `authorized_keys`, on a line with the same options, and lets in from this address; the password has not been
-changed since; the account is open. If not, the answer is NOT_FOUND, too, and the connection stays in SELECT.
+changed since, and could still be used for a login (`until-key`: the account has no key that counts by
+now; auth.md §A6.4); the account is open. If not, the answer is NOT_FOUND, too, and the connection stays in SELECT.
 At most 10 such checks in 10 s for one connection; then the answer is LIMIT.
 
 Otherwise it does all of the following as one step:

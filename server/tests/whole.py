@@ -749,17 +749,26 @@ def registering():
         check("registering: a password registers a key", ask(d, "register", "ben1", "ben@laptop") == "register 0 " and open(file("ben")).read() == line + " bssh-new:ben@laptop\n", d.said)
         check("registering: the file is the account's", owners("ben") == [(1002, 1002, "0o700"), (1002, 1002, "0o600")], owners("ben"))
         check("registering: the password is still good", is_in(with_password(s, "ben", OLD), "ben"), s.log()[-1000:])
+        # A session with a terminal, and a login that waits.
+        a, w = begin("ben"), begin("ben")
+        a.run("exec cat", pty=1)
+        a.wait("open 1")
+        handle = next(l.split()[1] for l in a.said if l.startswith("opened"))
         e = drive.Drive(s, user="ben", key="ben1")
         check("registering: the key is", e.login() == "success 2 86400 64", e.said)
         check("registering: which proves it", eventually(lambda: open(file("ben")).read() == line + " bssh-key:ben@laptop\n"), open(file("ben")).read())
         check("registering: as the log says", eventually(lambda: "First login of ben with the new ssh-ed25519 SHA256:" in s.log()), s.log()[-1000:])
         r = with_password(s, "ben", OLD)
         check("registering: now the password is not", is_out(r) and "/home/ben/.ssh/authorized_keys has a key, so there are no passwords any more" in s.log(), (r, s.log()[-1000:]))
+        w.do("attach %s 1 80 24 100000" % handle)
+        check("registering: nor for one who has logged in with it before and only now asks for a session", w.wait("attached .*|attachfail .*") == "attachfail 1" and "refused session %s to ben" % handle[:8] in s.log(), (w.said, s.log()[-1000:]))
+        e.do("attach %s 1 80 24 100000" % handle)
+        check("registering: but the key is", e.wait("attached .*|attachfail .*").startswith("attached"), (e.said, s.log()[-1000:]))
         d.do("cut")
         check("registering: but the session that it began goes on", d.wait("resumed"), (d.said, s.log()[-1000:]))
         d.type(1, "back")
         check("registering: and works", d.has(1, b"back"), d.said)
-        for x in (d, e):
+        for x in (d, e, a, w):
             x.quit()
 
     def lena():

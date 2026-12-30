@@ -656,7 +656,7 @@ def resumes(r):
         "that is empty": step(3, b""), "of another version": step(3, question(), 2), "that ends early": message(STEP, s(parcel(3, question())[:-1])), "with a byte too many": message(STEP, s(parcel(3, question()) + b"x")),
         "without an offer": step(3, question(0)), "with three offers": step(3, question(3)), "with a share of another size": step(3, question(share=33)), "in a group that is none": step(3, question(group=9)), "that is too long": step(3, question(size=4000)),
         **{"that is parcel %d" % k: step(k, question()[:n]) for k, n in ((1, 226), (2, 256), (4, 2), (5, 1), (6, 2), (7, 83), (8, 130), (9, 58), (10, 16), (11, 1), (12, 1), (13, 1))},
-        "that is a session's": message(ALONE), "that is the helper's": message(NO_ROOM), "that says who gives way": message(GIVE_WAY), "that is a checker's": message(AGAIN, s(ME), s(""), s(""), s(""), b"\0"),
+        "that is a session's": message(ALONE), "that is the helper's": message(NO_ROOM), "that says who gives way": message(GIVE_WAY), "that is a checker's": message(AGAIN, s(ME), s(""), s(""), s(""), b"\0\0"),
     }.items():
         l = r.link(None)
         check("the helper ends a connection with a question " + name, l.ask(m) == b"" and l.is_closed() and r.ended(l) == NO_TRY)

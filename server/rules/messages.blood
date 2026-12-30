@@ -54,9 +54,10 @@ pub enum Msg {
     /// Helper to checker: a [[Msg.Key]] or a [[Msg.Password]] without password, and where it comes from.
     Request { address: str, what: Vec<u8> },
     /// May a session go on on another connection? The same questions as at its login (protocol.md 8.3 item 4), without a proof.
-    /// `blob` is empty for a login with a password, and `stamp` that of [[Msg.Ready]]. `bare`: the login has shown no second factor,
-    /// so the answer is no if one is needed by now.
-    Again { user: str, alg: str, blob: Vec<u8>, stamp: Vec<u8>, bare: bool },
+    /// `blob` is empty for a login with a password, and `stamp` that of [[Msg.Ready]]. `attach`: the login has waited, and wants
+    /// a session only now, so a password must still be good for a login. `bare`: it has shown no second factor, so the answer is no if one
+    /// is needed by now.
+    Again { user: str, alg: str, blob: Vec<u8>, stamp: Vec<u8>, attach: bool, bare: bool },
     /// The key's line, whose options count. Empty if a password was the question. `restricted`: as protocol.md 8.8.5 means it.
     /// `new`: the key was registered over a connection, and this is the first login with it (auth.md A6.4).
     /// `verified`: the key is one of FIDO, and has asked for a PIN or a finger.
@@ -248,7 +249,7 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Alone { left } => { b.push(31); push_bool(mut b, left) }
         .NoRoom => b.push(32),
         .GiveWay => b.push(33),
-        .Again { user, alg, blob, stamp, bare } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp); push_bool(mut b, bare) }
+        .Again { user, alg, blob, stamp, attach, bare } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp); push_bool(mut b, attach); push_bool(mut b, bare) }
         .List { serial } => { b.push(35); b.push_u32_be(serial) }
         .Sessions { serial, entries } => { b.push(36); b.push_u32_be(serial); keys.push_string(mut b, entries) }
         .About { handle, terminals, cols, rows } => { b.push(37); keys.push_string(mut b, handle); b.push(terminals); b.push_u32_be(cols.to_u32()); b.push_u32_be(rows.to_u32()) }
@@ -396,7 +397,7 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         31 => .Alone { left: bool_at(b, mut at)? },
         32 => .NoRoom,
         33 => .GiveWay,
-        34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)?, bare: bool_at(b, mut at)? },
+        34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)?, attach: bool_at(b, mut at)?, bare: bool_at(b, mut at)? },
         35 => .List { serial: number_at(b, mut at)? },
         36 => .Sessions { serial: number_at(b, mut at)?, entries: bytes_at(b, mut at)? },
         37 => .About { handle: bytes_at(b, mut at)?, terminals: byte_at(b, mut at)?, cols: short_at(b, mut at)?, rows: short_at(b, mut at)? },
