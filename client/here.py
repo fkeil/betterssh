@@ -106,7 +106,9 @@ def what_ends_it():
     t.p.kill()
     waits("the end of the login")
     # Nobody reads what it shows.
-    t = h.ssh().send(f"BSSH_TEST_HOME={h.home} {bssh} attach {a} | head -c 1; echo over\r").expect("over").send("\r").expect("$ ")
+    t = h.ssh().send(f"BSSH_TEST_HOME={h.home} {bssh} attach {a} | head -c 1; echo o''ver\r")
+    # bssh finds that out when it has something to write, and all of the past may have gone out at once.
+    wait_for(lambda: t.send("\r").more(0.5) and b"over" in t.out, "the end of bssh", 20)
     waits("the end of who reads it")
     t.p.kill()
     # Somebody else wants it.

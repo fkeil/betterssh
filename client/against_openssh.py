@@ -348,6 +348,10 @@ def slow_or_closed_output():
     # It cannot be written for another reason, and that is said.
     p = subprocess.run([*argv, "echo in"], stdin=subprocess.DEVNULL, stdout=open("/dev/full", "wb"), stderr=subprocess.PIPE, env=home_env(home), timeout=10)
     equal((p.stderr, p.returncode), (b"bssh: cannot write to stdout\n", 255))
+    lost_output(home, plain)
+    # The same for what bssh itself prints.
+    p = subprocess.run([bssh, "-G", "x"], stdout=open("/dev/full", "wb"), stderr=subprocess.PIPE, env=home_env(home), timeout=10)
+    equal((p.stderr, p.returncode), (b"bssh: cannot write to stdout\n", 255))
     # A forwarded connection stays, whatever else comes from stdin.
     echo, _ = raw_server(lambda c, n: copy_back(c))
     port = free_port()

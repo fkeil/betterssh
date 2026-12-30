@@ -176,7 +176,7 @@ priv fn list_vaults(v: vault.base.Vaults) needs { bssh.os.Os, Say } {
     let width = rows.view_of().to_vec().fold(0u64, { n, r => std.num.max(n, r.0.len()) })
     let out = ""
     for (name, kind, login, address) in rows { out.push("$name${blanks(width - name.len())}  $kind${blanks(11 - kind.len())}  $login${blanks(8 - login.len())}  ${vault.base.harmless(address, 200)}\n") }
-    put(1, out)
+    print_out(out)
     if v.favourite is .Some(_) { info("* the favourite") }
 }
 priv fn blanks(n: u64) -> str { std.text.from_utf8_lossy(Vec.filled<u8>(n, ' ')) }
@@ -278,7 +278,8 @@ priv fn save_value(mut w: Way, me: bssh.plan.Local, c: bssh.plan.VaultCommand, w
         if from.len() == 0 { info("This line belongs into ~/.ssh/authorized_keys on each server:") }
     }
     if what == .Password { for t in targets { refer_to_password(mut w, me, t, id, !c.stdin)? } }
-    put(1, if what == .Key && from.len() == 0 { "$public $comment\n" } else { "${id.text()}\n" })
+    let line: str = if what == .Key && from.len() == 0 { "$public $comment\n" } else { "${id.text()}\n" }
+    print_out(line)
     true
 }
 /// The next login uses the key, unless the login has another one and the user wants to keep that.

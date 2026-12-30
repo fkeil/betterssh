@@ -56,7 +56,8 @@ priv const ONE_STEP: u64 = 20000
 /// On a busy computer Windows needs many seconds only to start PowerShell.
 priv const POWER_STEP: u64 = 60000
 
-/// After a login with a password, before the shell: one question at most, and only if a person is there to answer it. True if a key works now.
+/// After a login with a password, before the shell: one question, and only if a person is there to answer it. True if a key works now;
+/// if not, [[offer_password]] may still ask about the password.
 priv fn offer_key(mut w: Way, s: bssh.plan.Settings, me: bssh.plan.Local, c: bssh.plan.Command) -> bool
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {

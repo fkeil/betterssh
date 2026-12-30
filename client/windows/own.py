@@ -205,6 +205,11 @@ def files_and_pipes():
         begun = time.time()
         out, err, code = go(f"BSSH -p {port} 127.0.0.1 yes | cmd /c \"set /p x= & call echo %^x%\"")
         equal(time.time() - begun < 8, True, f"{time.time() - begun} s")
+        # Another thread writes, and finds out after the program has given it everything. Nobody can write to a file that is opened with `<`.
+        for text, said in ((f"BSSH -p {port} 127.0.0.1 echo in 1< in", "bssh: cannot write to stdout\n"), (f"BSSH -p {port} 127.0.0.1 \"(sleep 0.3; echo in) & exit 0\" 1< in", "bssh: cannot write to stdout\n"),
+                           (f"BSSH -p {port} 127.0.0.1 \"echo in >&2\" 2< in", ""), ("BSSH -G x 1< in", "bssh: cannot write to stdout\n")):
+            out, err, _ = go(f"{text} & echo !errorlevel!")
+            equal((text, out, err.replace("\r", "")), (text, "255\r\n", said))
 
 
 @case

@@ -425,6 +425,7 @@ int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) {
     /* EIO: the other end of a pseudo-terminal is gone. */
     return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : errno == EIO ? 0 : FAILED;
 }
+static int64_t lost[3]; /* What became of stdout and stderr. */
 int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) {
 #ifdef MSG_NOSIGNAL
     ssize_t r = send(fd, b, n, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -437,11 +438,22 @@ int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) {
         if (poll(&p, 1, 0) <= 0) return AGAIN; /* Not known to be ready is not ready. */
         r = write(fd, b, n < PIPE_BUF ? n : PIPE_BUF);
     }
-    return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : errno == EPIPE || errno == ECONNRESET ? GONE : FAILED;
+    if (r >= 0) return r;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return AGAIN;
+    if (fd == 1 || fd == 2) lost[fd] = GONE;
+    return errno == EPIPE || errno == ECONNRESET ? GONE : FAILED;
+}
+/* Some file systems, those of a network above all, say only when a file is closed that there was no room for it. */
+int64_t bssh_os_landed(int32_t fd) {
+    if (fd != 1 && fd != 2) return 0;
+    int twin = lost[fd] ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (twin >= 0 && close(twin) != 0 && errno != EINTR) lost[fd] = FAILED;
+    return lost[fd];
 }
 void bssh_os_shut(int32_t fd) { shutdown(fd, SHUT_WR); }
 void bssh_os_end_output(int32_t fd) {
     int none = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    bssh_os_landed(fd);
     shutdown(fd, SHUT_WR); /* It may be a socket that others hold as well. */
     if (none >= 0) { dup2(none, fd); close(none); }
 }

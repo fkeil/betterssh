@@ -47,7 +47,7 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
             tell_namesake(word, me)?
             if word == "vault" {
                 let .Some(c) = bssh.plan.read_vault_arguments([std.text.from_utf8_lossy(a) for a in args.view_of()[1..args.len()]]) else { std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.VAULT_USAGE)); return 255 }
-                return provide { Say.To(if c.verbose { .Debug } else { .Info }, 2, if bssh.os.Os.is_terminal(2) != 0 { "\r\n" } else { "\n" }) } { vault_command(c, me)? }
+                return provide { Say.To(if c.verbose { .Debug } else { .Info }, 2, if bssh.os.Os.is_terminal(2) != 0 { "\r\n" } else { "\n" }) } { status(vault_command(c, me)?) }
             }
             std.sys.Stdio.eprintln("bssh: the command \"$word\" is not there yet")
             255
@@ -66,7 +66,7 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
                 for w in c.warnings { info(w) }
                 for w in s.warnings { info("bssh: $w") }
                 for r in s.remarks { debug(r) }
-                if c.print { put(1, s.dump(o)); 0 } else { connect_to(c, move s, me) catch { bssh.plan.Wrong { text, .. } => { error(text); 255 } } }
+                status(if c.print { print_out(s.dump(o)); 0 } else { connect_to(c, move s, me) catch { bssh.plan.Wrong { text, .. } => { error(text); 255 } } })
             }
         }
     }

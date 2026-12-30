@@ -97,7 +97,7 @@ priv fn keys_in(dir: str, home: str) -> Vec<KeyFound> needs { bssh.os.Os, crypto
         for i in 0..found.len() {
             list.push("  ${i + 1}  ${vault.base.harmless(found[i].path[dir.len() + 1..found[i].path.len()], 100)}  ${found[i].print}${if found[i].open { "  (others on this computer may read it)" } else { "" }}\n")
         }
-        put(1, list)
+        print_out(list)
     } else { info("There is no private key without a passphrase in ${short_path(dir, home)}.") }
     if locked > 0 { info("${if locked == 1 { "One more has" } else { "$locked more have" }} a passphrase. To put one into a vault as well: bssh vault save key FILE") }
     if others > 0 { info("${if others == 1 { "One is" } else { "$others are" }} of a kind that bssh does not support.") }
@@ -194,7 +194,7 @@ priv fn link(mut w: Way, me: bssh.plan.Local, name: str) -> bool needs { bssh.os
     if good.len() == 0 { return false }
     let list = "These entries of \"${p.name}\" are for logins with ssh:\n"
     for i in 0..good.len() { list.push("  ${i + 1}  ${vault.base.harmless(good[i].title, 60)}  (${good[i].what.shown()} for ${std.text.join([t.shown() for t in good[i].targets], ", ")})\n") }
-    put(1, list)
+    print_out(list)
     if !has_terminal() { return true }
     for i in choose_some(mut w, "Which ones should bssh use?", good.len())? {
         for t in good[i].targets { if good[i].what == .Key { refer_to_new(mut w, me, t, good[i].id)? } else { refer_to_password(mut w, me, t, good[i].id, true)? } }

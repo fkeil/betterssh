@@ -20,7 +20,17 @@ priv fn debug(text: str) needs { Say } { Say.say(.Debug, "debug: $text") }
 
 /// Writes all of it, and waits if it has to. Gives up when that is not possible.
 priv fn put(fd: i32, text: [u8]) needs { bssh.os.Os } { let _ = put_all(fd, text) }
-/// The same, and returns 0 or what [[bssh.os.Os.write]] said. After a deadly signal it does not wait: [[bssh.os.AGAIN]].
+/// For stdout, which others read.
+priv fn print_out(text: [u8]) needs { bssh.os.Os, Say } { complain(put_all(1, text)) }
+/// Whoever reads stdout may leave when they have enough. Anything else, such as a full disk, has to be told.
+priv fn complain(why: i64) needs { Say } { if why == bssh.os.FAILED { error("bssh: cannot write to stdout") } }
+/// The exit status of a command that would end with `code`: 0 must never hide that some of stdout did not get to where it should go.
+priv fn status(code: u8) -> u8 needs { bssh.os.Os, Say } {
+    let why = bssh.os.Os.landed(1)
+    complain(why)
+    if why == 0 { code } else { 255 }
+}
+/// The same as [[put]], and returns 0 or what [[bssh.os.Os.write]] said. After a deadly signal it does not wait: [[bssh.os.AGAIN]].
 priv fn put_all(fd: i32, text: [u8]) -> i64 needs { bssh.os.Os } {
     let at: u64 = 0
     while at < text.len() {

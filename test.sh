@@ -75,6 +75,7 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/factor.py & all+=($!)
     client/register.py & all+=($!) # client/passwords.py does this with real accounts, in 60 s
     client/vault.py & all+=($!) # against servers of its own that behave like Infisical and Vaultwarden
+    client/saved.py & all+=($!) # KeePass, scan, import and saved passwords, with the same servers
     client/compare_config.py out/bssh & all+=($!)
     for p in "${all[@]}"; do wait "$p" || bad=1; done
     [ "$bad" = 0 ] && echo "the client: all good"

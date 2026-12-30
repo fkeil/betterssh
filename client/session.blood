@@ -20,6 +20,10 @@ struct Session {
     finished: bool = false
     /// 255 until the server says something else.
     code: u8
+    /// Not all of the output got to where it should go. Whatever the server says, the exit status is 255 then: see [[Session.drain]].
+    lost: bool = false
+    /// The server has sent something for stderr.
+    has_err: bool = false
     detach: Detach
     /// What became of the session after that.
     fate: Fate = .Unknown
@@ -224,7 +228,7 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
             x.write_out(mut w)?
         }
         .Data { ch, stderr } if mine && ch == x.ch => {
-            if stderr { x.err.push(w.hops[i].engine.data()) } else {
+            if stderr { x.has_err = true; x.err.push(w.hops[i].engine.data()) } else {
                 if w.returns { x.seen.note(w.hops[i].engine.data()) }
                 x.out.push(w.hops[i].engine.data())
             }
@@ -348,7 +352,7 @@ fn Session.tell_silence(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.
 fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     let i = w.last()
     let had = x.err.len()
-    if x.err.write_to(x.me.err_fd) < 0 { x.err = new_queue(); x.me.err_fd = -1 }
+    if x.err.write_to(x.me.err_fd) < 0 { x.lost = true; x.err = new_queue(); x.me.err_fd = -1 }
     // Once the channel is gone, its number may be another one's.
     if !x.closed { w.hops[i].engine.consumed(x.ch, had - x.err.len())? }
     // Behind a page of bssh's own the output waits, and the server with more than its window.
@@ -358,6 +362,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
     let n = x.out.write_first(x.out_fd, due)
     if n < 0 {
         if x.out_fd >= 0 { complain(n) }
+        x.lost = true
         // Nobody reads what the command writes, so there is no use for the command: `bssh host yes | head`.
         x.out = new_queue()
         // On the server itself the session goes on.
@@ -373,21 +378,22 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
     if !x.closed { w.hops[i].engine.consumed(x.ch, had - x.out.len() - old)? }
     if x.ends && x.out.len() == 0 { x.ends = false; bssh.os.Os.end_output(x.out_fd) }
 }
-/// Whoever reads stdout may leave when they have enough. Anything else, such as a full disk, has to be told.
-priv fn complain(why: i64) needs { Say } { if why == bssh.os.FAILED { error("bssh: cannot write to stdout") } }
 /// The last output may take its time.
 fn Session.drain(mut x: Session) needs { bssh.os.Os, Say } {
     x.leave_page()
     while x.out.len() > 0 {
         let n = x.out.write_to(x.out_fd)
-        if n < 0 || bssh.os.Os.ended() != 0 { x.code = 255; if n < 0 { complain(n) }; break }
+        if n < 0 { complain(n); x.lost = true; x.out = new_queue(); break }
+        if bssh.os.Os.ended() != 0 { x.lost = true; break }
         let events = [if x.out.len() > 0 { bssh.os.WRITE } else { 0 }]
         if events[0] != 0 { bssh.os.Os.poll([x.out_fd], mut events, 1000) }
     }
-    put(x.me.err_fd, x.err.bytes())
+    if put_all(x.me.err_fd, x.err.bytes()) != 0 || (x.has_err && bssh.os.Os.landed(x.me.err_fd) != 0) { x.lost = true }
+    x.err = new_queue()
     // A program that came to its own end leaves the terminal as it wants it. But what others have seen of it may be missing here.
     if x.out.shown && (!x.finished || x.joined) { put(x.out_fd, x.out.traces.undo()); x.out.traces = bssh.plan.Traces.new() }
     x.unname_window()
+    if x.lost { x.code = 255 }
 }
 
 /// How much of stdin there is room for. What is typed waits here if it must, so that the escape keys always work; the rest waits outside.
