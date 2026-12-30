@@ -343,6 +343,18 @@ class Vaultwarden(Https):
             return unseal(x, key).decode() if isinstance(x, str) and x.startswith("2.") else x
         return plain({**item, "key": None}) | {"key": item["key"]}
 
+    def sealed_with_the_account(self, item):
+        """The same item, as clients before 2024 have written them: without a key of its own."""
+        key = unseal(item["key"], self.key)
+
+        def again(x):
+            if isinstance(x, dict):
+                return {k: again(v) for k, v in x.items()}
+            if isinstance(x, list):
+                return [again(v) for v in x]
+            return seal(unseal(x, key), self.key) if isinstance(x, str) and x.startswith("2.") else x
+        return again({**item, "key": None})
+
     def put(self, name, **parts):
         """An item that another client has made, with a key of its own as those do."""
         own = os.urandom(64)

@@ -1,4 +1,5 @@
-/// What vaults need besides: memory that stays out of the swap file and out of core dumps, keys from a password, and AES-256-CBC.
+/// What vaults need besides: memory that stays out of the swap file and out of core dumps, keys from a password, AES-256-CBC, and ChaCha20 without
+/// a tag.
 namespace crypto
 
 /// The size of a page of memory.
@@ -18,12 +19,19 @@ pub fn pbkdf2(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) needs { Sys } 
 ///
 /// This is Blood's own. That of OpenSSL takes its memory from the locked heap that [[harden]] makes, which has 1 MiB, so it fails with every
 /// usual setting; and before 3.2 there is none.
-pub fn argon2id(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) needs { Sys } fails { Error } {
-    let r = try std.crypto.argon2id_into(pass, salt, kib, rounds, lanes, mut out)
+pub fn argon2id(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) needs { Sys } fails { Error } { argon2(.Argon2id, pass, salt, kib, rounds, lanes, mut out)? }
+/// The same with Argon2d.
+pub fn argon2d(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) needs { Sys } fails { Error } { argon2(.Argon2d, pass, salt, kib, rounds, lanes, mut out)? }
+priv fn argon2(variant: std.crypto.Argon2Variant, pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) needs { Sys } fails { Error } {
+    let r = try std.crypto.argon2_into(pass, salt, "", "", std.crypto.Argon2Params { mem_kib: kib, iterations: rounds, parallelism: lanes, variant }, mut out)
     // It wipes its large memory, but not what it had on the stack.
     Sys.scrub()
     if r is .Err(_) { fail Error.Backend }
 }
+/// Encrypts each half of `b` (32 bytes) `rounds` times with AES-256: how KeePass made its keys before Argon2. Limit `rounds` first.
+pub fn aes_rounds(key: [u8], rounds: u64, mut b: [u8]) needs { Sys } fails { Error } { check(Sys.aes_rounds(key, rounds, mut b))? }
+/// Encrypts or decrypts `b` with ChaCha20 and a nonce of 12 bytes, from byte `at` of its stream on. Nothing notices a change of `b`.
+pub fn chacha20(key: [u8], nonce: [u8], at: u64, mut b: [u8]) needs { Sys } fails { Error } { check(Sys.chacha20(key, nonce, at, mut b))? }
 
 /// Whether the system would give so much memory at once. Without it Blood ends the program.
 pub fn has_memory(n: u64) -> bool needs { Sys } { Sys.has_memory(n) != 0 }

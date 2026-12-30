@@ -1,16 +1,14 @@
 /// The vaults in the list (docs/cli.md sections 13 and 14): which are registered, as vaults.toml says, and which hosts of the list have
-/// their key there, as hosts.toml says. The page asks no server and no keychain. What logs in or changes something is `bssh vault ...` as
+/// their key or their password there, as hosts.toml says. The page asks no server and no keychain. What logs in or changes something is `bssh vault ...` as
 /// a program of its own on the user's own screen, like a session, and the list reads the files again when it has ended.
 namespace bssh.cockpit
 
 @derive(Copy, Eq, Show)
-pub enum VaultAct { Test, Add, Favourite, Remove }
+pub enum VaultAct { Test, Add, Favourite, Remove, Scan, Link }
 
 /// What `bssh vault test` found for a vault, and when.
 pub struct Tested { pub name: str, pub good: bool, pub at: u64 }
 
-/// The vault that has the key of a host. In one place, because hosts.toml is going to say more about vaults than this.
-priv fn key_place(h: Host) -> Option<str> { h.vault() }
 
 /// Reads vaults.toml again. The same vault stays chosen if it is still there.
 pub fn State.load_vaults(mut s: State) needs { Shelf } {
@@ -24,8 +22,18 @@ pub fn State.load_vaults(mut s: State) needs { Shelf } {
 
 /// The chosen vault, if one is registered.
 pub fn State.vault(s: State) -> Option<view Registered> { s.registered.get_view(s.vault_at) }
-/// The hosts of the list whose key is in this vault.
-pub fn State.hosts_in(s: State, name: str) -> Vec<str> { [h.name.clone() for h in s.hosts if key_place(h) == .Some(name.clone())] }
+/// The hosts of the list whose key is in this vault, and those whose password is.
+pub fn State.hosts_in(s: State, name: str) -> (Vec<str>, Vec<str>) {
+    let (keys, passwords): (Vec<str>, Vec<str>) = ([], [])
+    for h in s.hosts {
+        let (key, password) = h.in_vaults()
+        if key == .Some(name.clone()) { keys.push(h.name.clone()) }
+        if password == .Some(name.clone()) { passwords.push(h.name.clone()) }
+    }
+    (keys, passwords)
+}
+/// How many hosts of the list have something in a vault.
+priv fn State.hosts_with_vaults(s: State) -> u64 { s.hosts.count({ h => h.in_vaults() != (.None, .None) }) }
 priv fn State.tested_of(s: State, name: str) -> Option<view Tested> {
     let .Some(i) = s.tested.find_index({ t => t.name == name }) else { return .None }
     s.tested.get_view(i)
@@ -40,14 +48,24 @@ pub fn State.move_vault(mut s: State, by: i64) {
 pub fn State.vault_act(mut s: State, act: VaultAct) -> tui.Action {
     let arguments: Vec<str> = ["vault"]
     let name = ""
-    if act == .Add { arguments.push("add") } else {
+    // The key files of ~/.ssh are looked through without a vault, too: the program says then what to do with them.
+    if act == .Add { arguments.push("add") } else if act == .Scan { arguments.push("scan") } else {
         let .Some(r) = s.vault() else { say(mut s, "No vault is registered yet. Ctrl+A adds one.", .Plain); return .Redraw }
         name = r.name.clone()
         match act {
             .Test => { arguments.push("test"); arguments.push(name.clone()) }
             .Remove => { arguments.push("remove"); arguments.push(name.clone()) }
-            // The same key takes it back.
-            _ => { arguments.push("favourite"); arguments.push(if r.favourite { "--none" } else { name.clone() }) }
+            .Link => {
+                if !r.read_only { say(mut s, "Entries are chosen in a vault that bssh only reads. What it saves in $name belongs to its logins already.", .Plain); return .Redraw }
+                arguments.push("link")
+                arguments.push(name.clone())
+            }
+            _ => {
+                if r.read_only { say(mut s, "bssh only reads $name and saves nothing in it, so it cannot be the favourite for new keys.", .Plain); return .Redraw }
+                // The same key takes it back.
+                arguments.push("favourite")
+                arguments.push(if r.favourite { "--none" } else { name.clone() })
+            }
         }
     }
     s.leave = .Vault { arguments, act, name }
@@ -57,6 +75,7 @@ pub fn State.vault_act(mut s: State, act: VaultAct) -> tui.Action {
 /// After `bssh vault ...` has ended with `status`: what the files say now. Only the result of a test is in no file, so that one is kept.
 pub fn State.after_vault(mut s: State, act: VaultAct, name: str, status: i32) needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let before: Vec<str> = [r.name.clone() for r in s.registered]
+    let had = s.hosts_with_vaults()
     let above = "What bssh said is above the list: quit to read it again."
     s.load()
     s.mode = .Vaults
@@ -78,6 +97,14 @@ pub fn State.after_vault(mut s: State, act: VaultAct, name: str, status: i32) ne
             match s.tested.find_index({ t => t.name == name }) { .Some(i) => { s.tested[i] = found }, .None => s.tested.push(found) }
             if status == 0 { say(mut s, "$name: the certificate, the login and reading are fine.", .Good) } else { say(mut s, "$name: the test did not pass. $above", .Bad) }
         }
+        // Both write to hosts.toml where a key or a password is from now on, and that is what the list can see of them.
+        .Scan | .Link => {
+            let more = s.hosts_with_vaults().saturating_sub(had)
+            let what = if act == .Scan { "bssh vault scan" } else { "bssh vault link $name" }
+            if status != 0 { say(mut s, "$what ended with status $status. $above", .Bad) }
+                else if more == 0 { say(mut s, "$what: hosts.toml has no more hosts with something in a vault than before. $above", .Plain) }
+                else { say(mut s, "$what: $more more ${if more == 1 { "host of the list has" } else { "hosts of the list have" }} a key or a password in a vault.", .Good) }
+        }
     }
 }
 
@@ -93,6 +120,9 @@ pub fn State.key_in_vaults(mut s: State, code: u32, mods: u8) -> tui.Action need
         else if code == terminal.KEY_ENTER || is_ctrl(code, mods, 't') { return s.vault_act(.Test) }
         else if is_ctrl(code, mods, 'a') { return s.vault_act(.Add) }
         else if is_ctrl(code, mods, 'r') { return s.vault_act(.Remove) }
+        // Both are harmless in a shell, as the keys of the list are: Ctrl+G gives up a search there, Ctrl+E goes to the end of the line.
+        else if is_ctrl(code, mods, 'g') { return s.vault_act(.Scan) }
+        else if is_ctrl(code, mods, 'e') { return s.vault_act(.Link) }
         else if plain && (code == 'f' || code == 'F') { return s.vault_act(.Favourite) }
         else if is_ctrl(code, mods, 'q') { s.leave = .Quit; return .Quit }
         else if is_ctrl(code, mods, 'l') { s.load(); say(mut s, "Read the files again.", .Plain) }
@@ -129,31 +159,39 @@ priv fn vault_list(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
         }
         if n == 0 {
             v.text("No vaults yet.", bold: true, foreground: k.strong)
-            v.text("A vault keeps keys and passwords, so that none of them has to lie in a file on this computer. bssh asks for its address and its login, tries both, and only then writes down where it is.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint)
+            v.text("A vault keeps keys and passwords, so that none of them has to lie in a file on this computer. bssh asks for its address and its login, tries both, and only then writes down where it is. bssh vault scan finds the key files in ~/.ssh that have no passphrase.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint)
             v.spacer(.Fill, .fixed(1))
             pressed(mut v, k, "Ctrl+A", 8, "register one", .Vault(.Add))
+            pressed(mut v, k, "Ctrl+G", 8, "look for such keys", .Vault(.Scan))
             return
         }
         // Inside the frame and its blanks; the last two lines are for the line that adds one.
         let wide = w.to_u64().saturating_sub(4)
         let rows = std.num.max(h.to_u64().saturating_sub(4), 1)
         let top = if s.vault_at >= rows { s.vault_at + 1 - rows } else { 0 }
-        for i in top..std.num.min(top + rows, n) { vault_row(s, mut v, k, i, wide) }
+        // One column for what is said about a vault, so that the kinds stand under each other.
+        let said: u64 = 0
+        for r in s.registered { said = std.num.max(said, state_word(r, wide).len()) }
+        for i in top..std.num.min(top + rows, n) { vault_row(s, mut v, k, i, wide, said) }
         v.spacer(.Fill, .fixed(1))
         v.text("+ Add vault", width: .Fill, foreground: k.dim, dim: k.faint)
         v.on_click(.Vault(.Add))
     }
 }
 
-/// One vault: its name, its kind where there is room, and whether it is the favourite. `wide`: the columns of the row.
-priv fn vault_row(s: State, mut v: tui.View<Msg>, k: Look, i: u64, wide: u64) {
+/// What the row says about a vault besides its kind.
+priv fn state_word(r: Registered, wide: u64) -> str { if r.favourite { if wide >= 34 { "favourite" } else { "*" } } else if r.read_only && wide >= 34 { "read only" } else { "" } }
+
+/// One vault: its name, its kind where there is room, and whether it is the favourite or only read. `wide`: the columns of the row,
+/// `said`: those of the longest such word in the list.
+priv fn vault_row(s: State, mut v: tui.View<Msg>, k: Look, i: u64, wide: u64, said: u64) {
     let r: view Registered = s.registered[i]
     let chosen = i == s.vault_at
     let own = chosen && !k.invert
     let turned = chosen && k.invert
     let ground = if own { k.chosen_ground } else { ui.tokens.PackedColor.default() }
     let ink = if own { k.chosen_text } else { ui.tokens.PackedColor.default() }
-    let state = if !r.favourite { "" } else if wide >= 34 { "favourite" } else { "*" }
+    let state = to_width(state_word(r, wide), said)
     let kind: u64 = if wide >= 26 { 12 } else { 0 }
     v.indexed(i) { mut v =>
         v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
@@ -174,6 +212,7 @@ priv fn vault_row(s: State, mut v: tui.View<Msg>, k: Look, i: u64, wide: u64) {
 }
 
 priv fn login_words(r: Registered) -> str { if r.kept { "in the keychain of this computer" } else { "typed each time" } }
+priv fn hosts_word(n: u64) -> str { if n == 1 { "1 host" } else { "$n hosts" } }
 
 /// What the last test in this run of the list found, and the colour for it.
 priv fn tested_words(s: State, k: Look, name: str, now: u64) -> (str, ui.tokens.PackedColor) {
@@ -189,18 +228,23 @@ priv fn vault_detail(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, 
     frame(mut v, k, "vault", title, "", s.vault() is .Some(_), k.edge, w, h) { mut v =>
         let .Some(r) = s.vault() else { v.text("No vault chosen", foreground: k.dim, dim: k.faint); return }
         pair_at(mut v, k, 10, "Kind", r.kind, plain)
-        pair_at(mut v, k, 10, "Address", r.place, plain)
+        pair_at(mut v, k, 10, if r.file { "File" } else { "Address" }, r.place, plain)
         if r.folder.len() > 0 { pair_at(mut v, k, 10, "Folder", r.folder, plain) }
         if r.authority.len() > 0 { pair_at(mut v, k, 10, "Trusts", "only the authority in ${r.authority}", plain) }
         pair_at(mut v, k, 10, "Login", login_words(r), plain)
-        pair_at(mut v, k, 10, "Favourite", if r.favourite { "yes: offered first for a new key" } else { "no" }, plain)
+        pair_at(mut v, k, 10, "Favourite", if r.read_only { "never: bssh only reads it, and saves nothing in it" } else if r.favourite { "yes: offered first for a new key" } else { "no" }, plain)
         let (tested, ink) = tested_words(s, k, r.name, now)
         pair_at(mut v, k, 10, "Tested", tested, ink)
         v.spacer(.Fill, .fixed(1))
-        let hosts = s.hosts_in(r.name)
-        if hosts.len() == 0 { v.text("No host of the list has its key here.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint) } else {
-            v.text("Has the key of ${hosts.len()} ${if hosts.len() == 1 { "host" } else { "hosts" }} of the list", foreground: k.strong, bold: true)
-            v.text_untrusted(std.text.join(hosts, ", "), wrap: true, width: .Fill)
+        let (keys, passwords) = s.hosts_in(r.name)
+        if keys.len() + passwords.len() == 0 { v.text("No host of the list has its key or its password here.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint) }
+        if keys.len() > 0 {
+            v.text("Has the key of ${hosts_word(keys.len())} of the list", foreground: k.strong, bold: true)
+            v.text_untrusted(std.text.join(keys, ", "), wrap: true, width: .Fill)
+        }
+        if passwords.len() > 0 {
+            v.text("Has the password of ${hosts_word(passwords.len())} of the list", foreground: k.strong, bold: true)
+            v.text_untrusted(std.text.join(passwords, ", "), wrap: true, width: .Fill)
         }
         v.spacer(.Fill, .fixed(1))
         v.row(width: .Fill, gap: 1) { mut v =>
@@ -208,6 +252,9 @@ priv fn vault_detail(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, 
             v.text("Enter", foreground: k.dim, dim: k.faint)
             v.on_click(.Vault(.Test))
         }
+        // The two that bring something in: from this file, where bssh only reads, and from the key files of ~/.ssh.
+        if r.read_only { pressed(mut v, k, "Ctrl+E", 8, "Entries: bssh vault link ${r.name} lists those for logins with ssh, and uses the ones you choose", .Vault(.Link)) }
+        pressed(mut v, k, "Ctrl+G", 8, "Import keys: bssh vault scan finds the key files without a passphrase in ~/.ssh, and puts the ones you choose into a vault", .Vault(.Scan))
         v.spacer(.Fill, .fixed(1))
         // So that nobody takes this for the state of the vault itself.
         v.text("As vaults.toml and hosts.toml say: this page asks no vault and no keychain. A test logs in, on your own screen.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint)
@@ -220,9 +267,12 @@ priv fn vault_summary(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16,
     frame(mut v, k, "vault", title, "", s.vault() is .Some(_), k.edge, w, h) { mut v =>
         let .Some(r) = s.vault() else { v.text("No vault chosen", foreground: k.dim, dim: k.faint); return }
         v.text_untrusted("${r.kind}  ${r.place}", width: .Fill)
-        v.text("Login ${login_words(r)}${if r.favourite { ", the favourite" } else { "" }}", width: .Fill)
-        let n = s.hosts_in(r.name).len()
-        v.text(if n == 0 { "No host of the list has its key here" } else { "Has the key of $n ${if n == 1 { "host" } else { "hosts" }} of the list" }, width: .Fill)
+        v.text("Login ${login_words(r)}${if r.favourite { ", the favourite" } else if r.read_only { ", only read" } else { "" }}", width: .Fill)
+        let (keys, passwords) = s.hosts_in(r.name)
+        let has: Vec<str> = []
+        if keys.len() > 0 { has.push("the key of ${hosts_word(keys.len())}") }
+        if passwords.len() > 0 { has.push("the password of ${hosts_word(passwords.len())}") }
+        v.text(if has.len() == 0 { "No host of the list has a key or a password here" } else { "Has ${std.text.join(has, " and ")}" }, width: .Fill)
         let (tested, ink) = tested_words(s, k, r.name, now)
         pair_at(mut v, k, 6, "Tested", tested, ink)
     }

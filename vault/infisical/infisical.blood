@@ -22,7 +22,7 @@ pub fn Vault.open(p: vault.base.Profile, client_secret: [u8], net: (vault.base.A
     defer r.close()
     if r.status is 400 | 401 | 403 | 404 {
         // Infisical always gives a reason. What does not is something else, or a proxy before it that has not let the login through.
-        if vault.base.words_of(r.body.bytes(), "").len() == 0 { fail vault.base.not_from("Infisical", p.shown, r.status) }
+        if vault.base.words_of(r.body.bytes(), "").len() == 0 { fail vault.base.not_from("Infisical", p.shown, r) }
         let said = vault.base.words_of(r.body.bytes(), client_secret)
         fail vault.base.trouble(.AuthenticationFailed, "Infisical does not take the client ID and the client secret of \"${p.name}\"${if said.len() > 0 { ". It says: $said" } else { "" }}")
     }

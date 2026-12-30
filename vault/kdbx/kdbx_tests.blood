@@ -1,0 +1,151 @@
+/// Files that testdata/make_files.py has made, and what somebody could make of them.
+namespace vault.kdbx
+
+priv const PASSWORD: str = "Größe 7"
+priv fn file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("vault/kdbx/testdata/$name.kdbx")? }
+priv fn profile() -> vault.base.Profile { vault.base.Profile { name: "mine", kind: .Kdbx, path: "/x.kdbx", login: .Prompt } }
+/// The work of [[vault.base.Ask.work]], here and now.
+priv fn at_once(a: vault.base.Ask, password: [u8], salt: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    let .Some(how) = a.work else { return .Err(vault.base.trouble(.Network, "this is a request")) }
+    vault.base.Stretch.new(password, salt, how).reply()
+}
+priv fn why(d: [u8], password: str) -> str needs { crypto.Sys } {
+    match move try Vault.open(profile(), password, d, { a, t, b => at_once(a, t, b) }) { .Ok(v) => { v.close(); "" }, .Err(e) => "${e.why}: ${e.text}" }
+}
+priv fn at(n: u64) -> vault.base.ResourceId { vault.base.ResourceId { kind: .Kdbx, profile: "mine", path: ["uuid", std.enc.hex_str(Vec.filled<u8>(16, n.to_u8()))] } }
+priv fn shown(v: Vault, n: u64, what: vault.base.What, field: Option<str>) -> str needs { crypto.Sys } {
+    match move try v.read(vault.base.ResourceId { field: field.clone(), ..at(n) }, what) {
+        .Ok(f) => {
+            let t = "${std.text.from_utf8_lossy(f.secret.bytes())}|${std.text.from_utf8_lossy(f.passphrase.bytes())}|${std.text.join(f.targets, " ")}"
+            f.close()
+            t
+        }
+        .Err(e) => "${e.why}: ${e.text}",
+    }
+}
+
+test "the same entries out of every kind of file" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let keys = [std.text.from_utf8_lossy(std.enc.base64_decode_vec(l, .Standard)?) for l in std.sys.Fs.read_text("vault/kdbx/testdata/keys.txt")?.lines()]
+        for name in ["argon2d_aes", "argon2id_chacha20", "aes_kdf"] {
+            let v = Vault.open(profile(), PASSWORD, file(name)?, { a, t, b => at_once(a, t, b) })?
+            defer v.close()
+            assert v.count() == 12
+            // The first one has an older version, whose password comes before all others in the stream.
+            assert shown(v, 1, .Password, .None) == "pass & <word> é||ssh://deploy@web1.example.com:22 ssh://deploy@10.0.0.5:2222"
+            assert shown(v, 1, .Password, .Some("KP2A_URL")) == "ssh://10.0.0.5:2222||ssh://deploy@web1.example.com:22 ssh://deploy@10.0.0.5:2222"
+            assert shown(v, 13, .Password, .None) == "secret 13||ssh://deploy@web13.example.com:22"
+            assert shown(v, 2, .Key, .None) == "${keys[0]}||ssh://anna@web2.example.com:2200"
+            // The settings name the second one.
+            assert shown(v, 3, .Key, .None) == "${keys[1]}||ssh://ops@[2001:db8::1]:22"
+            assert shown(v, 3, .Key, .Some("one")) == "${keys[0]}||ssh://ops@[2001:db8::1]:22"
+            assert shown(v, 4, .Password, .None) == "secret 4||"
+        }
+    }
+}
+test "entries that cannot be used, and why" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let v = Vault.open(profile(), PASSWORD, file("argon2d_aes")?, { a, t, b => at_once(a, t, b) })?
+        defer v.close()
+        assert shown(v, 1, .Key, .None) == "Why.NotFound: The entry has no private key attached"
+        assert shown(v, 2, .Key, .Some("x")) == "Why.NotFound: The entry has no attachment \"x\""
+        assert shown(v, 2, .Password, .None) == "Why.NotFound: The entry has no password"
+        assert shown(v, 5, .Password, .None) == "Why.HostEntryInvalid: The address names the user \"you\", and the entry \"me\""
+        assert shown(v, 6, .Key, .None).starts_with("Why.WrongItemType: ")
+        assert shown(v, 7, .Key, .None).starts_with("Why.Ambiguous: ")
+        assert shown(v, 8, .Key, .None).starts_with("Why.UnsupportedFormat: The key is one of PuTTY")
+        assert shown(v, 9, .Password, .None).starts_with("Why.UnsupportedFormat: The password of the entry refers to another entry")
+        assert shown(v, 10, .Password, .None) == "Why.TargetMissing: The entry does not say for which user it is"
+        assert shown(v, 11, .Password, .None) == "Why.NotFound: The entry is in the recycle bin of the KeePass file \"mine\""
+        assert shown(v, 99, .Password, .None).starts_with("Why.NotFound: ")
+        for path in ["uuid", "uuid/zz", "path/Root/x"] {
+            match move try v.read(vault.base.ResourceId { path: std.text.split(path, "/"), ..at(1) }, .Password) { .Ok(f) => { f.close(); assert false }, .Err(e) => { assert e.why == .InvalidResourceId } }
+        }
+        assert [("${l.title}:${l.what}:${std.text.join([t.shown() for t in l.targets], ",")}:${l.trouble.len() > 0}") for l in v.logins()?] == [
+            "web <1> & more:What.Password:deploy@web1.example.com:22,deploy@10.0.0.5:2222:false", "a key:What.Key:anna@web2.example.com:2200:false",
+            "a key with settings:What.Key:ops@[2001:db8::1]:22:false", "two users:What.Password::true", "outside:What.Key:me@web6.example.com:22:true", "two keys:What.Key:me@web7.example.com:22:true",
+            "putty:What.Key:me@web8.example.com:22:true", "refers:What.Password:me@web9.example.com:22:true", "nobody:What.Password::true", "after the bin:What.Password:deploy@web13.example.com:22:false"]
+        assert v.find("no login")?.len() == 1 && v.find("thrown away")?.len() == 0 && v.find("web <1> & more")?[0].id.text() == "kdbx://mine/uuid/01010101010101010101010101010101"
+    }
+}
+test "files that bssh does not open" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let good = file("argon2d_aes")?
+        assert why(good, PASSWORD) == ""
+        assert why(good, "Größe 8").starts_with("Why.UnlockFailed: The password does not open this KeePass file. bssh can use only a password, no key file")
+        assert why(file("twofish")?, PASSWORD).starts_with("Why.UnsupportedEncryption: This KeePass file is encrypted with Twofish")
+        assert why(file("old")?, PASSWORD).starts_with("Why.UnsupportedFormat: This KeePass file has the older format KDBX 3.")
+        assert why(file("salsa")?, PASSWORD).starts_with("Why.UnsupportedEncryption: ")
+        assert why(file("bomb")?, PASSWORD).starts_with("Why.LimitExceeded: ")
+        assert why(file("lies")?, PASSWORD) == "Why.IntegrityFailed: This KeePass file is damaged (the compressed part)"
+        for d in ["", "x", "PK\x03\x04 something else"] { assert why(d, PASSWORD) == "Why.UnsupportedFormat: This is no KeePass file" }
+        // Cut off anywhere, or changed anywhere, it is damaged, and never something else.
+        for n in 12..good.len() { if n < 400 || n % 97 == 0 { assert why(good.view_range(0, n), PASSWORD).starts_with("Why.IntegrityFailed") } }
+        for i in 12..good.len() {
+            if i > 420 && i % 61 != 0 { continue }
+            let d = good.clone()
+            d[i] ^= 1
+            assert !(why(d, PASSWORD) == "")
+        }
+    }
+}
+
+/// A header with these settings for the password.
+priv fn with_kdf(items: Vec<u8>) -> str {
+    match try read_kdf(items) { .Ok(k) => "${k.rounds} ${k.kib} ${k.lanes}", .Err(e) => "${e.why}" }
+}
+priv fn item(mut d: Vec<u8>, kind: u8, key: str, v: Vec<u8>) {
+    d.push(kind)
+    d.push_u32_le(key.len().to_u32())
+    d.push_str(key)
+    d.push_u32_le(v.len().to_u32())
+    d.push_bytes(v)
+}
+priv fn number(n: u64) -> Vec<u8> { let v: Vec<u8> = []; v.push_u64_le(n); v }
+priv fn small(n: u64) -> Vec<u8> { let v: Vec<u8> = []; v.push_u32_le(n.to_u32()); v }
+priv fn settings(uuid: str, rounds: u64, bytes: u64, lanes: u64, version: u64) -> Vec<u8> fails { std.Malformed } {
+    let d: Vec<u8> = [0, 1]
+    item(mut d, 0x42, "$$UUID", std.enc.hex_decode_vec(uuid)?)
+    item(mut d, 0x42, "S", Vec.filled<u8>(32, 7))
+    for key in ["I", "R"] { item(mut d, 5, key, number(rounds)) }
+    item(mut d, 5, "M", number(bytes))
+    item(mut d, 4, "P", small(lanes))
+    item(mut d, 4, "V", small(version))
+    d.push(0)
+    d
+}
+test "a file cannot take all the memory or time" {
+    let (d, aes) = ("ef636ddf8c29444b91f7a9a403e30a0c", "c9d9f39a628a4460bf740d08c18a4fea")
+    assert with_kdf(settings(d, 10, 67108864, 4, 0x13)?) == "10 65536 4"
+    for (rounds, bytes, lanes, version, r) in [(1u64, 1073741824u64, 1u64, 0x13u64, "1 1048576 1"), (32, 1073741824, 1, 0x13, "32 1048576 1"), (33, 1073741824, 1, 0x13, "Why.LimitExceeded"), (1, 1073742848, 1, 0x13, "Why.LimitExceeded"),
+        (std.u64.MAX, 67108864, 1, 0x13, "Why.LimitExceeded"), (1, std.u64.MAX, 1, 0x13, "Why.LimitExceeded"), (0, 67108864, 1, 0x13, "Why.IntegrityFailed"), (1, 67108864, 0, 0x13, "Why.IntegrityFailed"), (1, 67108864, 256, 0x13, "Why.IntegrityFailed"),
+        (1, 8192, 2, 0x13, "Why.IntegrityFailed"), (1, 0, 1, 0x13, "Why.IntegrityFailed"), (1, 67108864, 1, 0x10, "Why.UnsupportedFormat")] {
+        assert with_kdf(settings(d, rounds, bytes, lanes, version)?) == r
+    }
+    assert with_kdf(settings(aes, 500000000, 0, 0, 0)?) == "500000000 0 0" && with_kdf(settings(aes, 500000001, 0, 0, 0)?) == "Why.LimitExceeded"
+    assert with_kdf(settings("00000000000000000000000000000000", 1, 0, 0, 0)?) == "Why.UnsupportedFormat"
+    let all = settings(d, 10, 67108864, 4, 0x13)?
+    for n in 0..all.len() { assert with_kdf(all.view_range(0, n).to_vec()) == "Why.IntegrityFailed" }
+}
+
+priv fn entries(xml: str) -> str needs { crypto.Sys } { match try read_entries(xml) { .Ok(e) => "${e.len()}", .Err(e) => "${e.why}" } }
+priv fn wrap(s: str) -> str { "<KeePassFile><Root><Group>$s</Group></Root></KeePassFile>" }
+test "lists of entries that somebody has made up" {
+    provide { crypto.Sys } {
+        assert entries(wrap("<Entry/>")) == "1" && entries(wrap("<Entry><History><Entry/></History></Entry>")) == "1" && entries("<Entry/>") == "0"
+        assert entries(wrap("<Entry a = \"1\" b='>'></Entry >\n")) == "1"
+        let bad = ["<", "<a", "<a b", "<a b=", "<a b=\"", "<a b=\"<\"/>", "<a></b>", "</a>", "<a>", "<a/", "<a / >", "text", "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><a/>", "<!-- x --><a/>", "<a><?x?></a>", "<a><![CDATA[x]]></a>", "< a/>", "<a b/>"]
+        for b in bad { assert entries(b) == "Why.IntegrityFailed" }
+        for b in ["<Entry><String><Key>&e;</Key></String></Entry>", "<Entry><String><Key>&#0;</Key></String></Entry>", "<Entry><String><Key>&#xd800;</Key></String></Entry>", "<Entry><String><Key>&#x110000;</Key></String></Entry>", "<Entry><String><Key>&amp</Key></String></Entry>",
+            "<Entry><UUID>x</UUID></Entry>", "<Entry><UUID>AAAAAAAAAAAAAAAAAAAAAAAA</UUID></Entry>", "<Entry><x Protected=\"True\">abc</x></Entry>"] { assert entries(wrap(b)) == "Why.IntegrityFailed" }
+        assert entries(wrap("<Entry><String><Key>&#65;&#x42;&lt;&apos;</Key><Value/></String></Entry>")) == "1"
+        // Deep, and a lot.
+        let deep = ""
+        for _ in 0..300u32 { deep.push("<Group>") }
+        assert entries("<KeePassFile><Root>$deep") == "Why.IntegrityFailed"
+        let many: Vec<u8> = []
+        for _ in 0..50001u32 { many.push_str("<Entry/>") }
+        assert entries(wrap(std.text.from_utf8_lossy(many))) == "Why.LimitExceeded"
+    }
+}
+test "settings in UTF-16" { assert from_utf16([0x41u8, 0, 0xe9, 0, 0x3d, 0xd8, 0x11, 0xde, 0, 0xd8, 0x42, 0, 0]) == "A\u{e9}\u{1f611}\u{fffd}B" }

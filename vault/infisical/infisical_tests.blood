@@ -6,7 +6,7 @@ priv fn answer(mut s: Script, a: vault.base.Ask, token: [u8], body: [u8]) -> Res
     s.asked.push("${a.method} ${a.path} ${std.text.from_utf8_lossy(token)} ${std.text.from_utf8_lossy(body)}")
     if s.at == s.answers.len() { return .Err(vault.base.trouble(.Network, "one request too many")) }
     s.at += 1
-    .Ok(vault.base.Reply.new(s.answers[s.at - 1].0, vault.base.Secret.of(s.answers[s.at - 1].1), .None))
+    .Ok(vault.base.Reply.new(s.answers[s.at - 1].0, vault.base.Secret.of(s.answers[s.at - 1].1), .None).to(a.path))
 }
 priv fn lab() -> vault.base.Profile fails { vault.base.Error } {
     vault.base.Profile { name: "lab", kind: .Infisical, url: vault.base.Url.parse("https://i")?, shown: "https://i", client_id: "c-1", project: "p1", env: "prod", path: "/ssh/bssh", login: .Prompt }
@@ -78,7 +78,7 @@ test "a secret is not read" {
 
 test "a login that does not work" {
     provide { crypto.Sys } {
-        for (status, body, end) in [(401u32, "{\"message\":\"Invalid credentials\"}", "It says: Invalid credentials"), (401u32, "{\"message\":\"bad: hunter2\"}", "of \"lab\""), (403u32, "<html>Just a moment...</html>", "through to the API"), (401u32, "", "through to the API"), (404u32, "<html>nginx</html>", "through to the API"), (200u32, "{}", "there is no token in its answer")] {
+        for (status, body, end) in [(401u32, "{\"message\":\"Invalid credentials\"}", "It says: Invalid credentials"), (401u32, "{\"message\":\"bad: hunter2\"}", "of \"lab\""), (403u32, "<html>Just a moment...</html>", "(HTTP 403 for /api/v1/auth/universal-auth/login) is not one of Infisical. Something in front of it, such as nginx or Cloudflare, refuses this path. It has to let this computer through to it"), (401u32, "", "through to it"), (404u32, "<html>nginx</html>", "through to it"), (200u32, "{}", "there is no token in its answer")] {
             let s = Script { answers: [(status, body.clone())] }
             let said = run(mut s, .Probe)
             assert said.ends_with(end) && !said.contains("hunter2")

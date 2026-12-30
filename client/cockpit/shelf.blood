@@ -137,6 +137,10 @@ pub struct Registered {
     /// bssh has put its login into the keychain of this computer. Otherwise it is typed each time.
     pub kept: bool = false
     pub favourite: bool = false
+    /// It is a file on this computer and has no server.
+    pub file: bool = false
+    /// bssh saves nothing in it, so it is never the favourite for new keys, and its entries are chosen with `bssh vault link`.
+    pub read_only: bool = false
 }
 
 /// The vaults that are registered, and why the file cannot be used if it cannot: `bssh vault list` says the same. Only what every kind of
@@ -152,7 +156,7 @@ pub fn read_vaults(path: str) -> (Vec<Registered>, str) needs { Shelf } {
                     all.push(Registered {
                         name: p.name.clone(), kind: p.kind.name(), place: if served { p.shown.clone() } else { p.path.clone() },
                         folder: if served && p.path.len() > 0 { std.text.trim("${p.env} ${p.path}") } else { "" }, authority: match p.ca_file { .Some(f) => f.clone(), .None => "" },
-                        kept: p.login == .Keychain, favourite: v.favourite == .Some(p.name.clone()),
+                        kept: p.login == .Keychain, favourite: v.favourite == .Some(p.name.clone()), file: !served, read_only: !p.is_writable(),
                     })
                 }
                 (all, "")

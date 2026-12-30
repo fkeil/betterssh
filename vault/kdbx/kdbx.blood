@@ -1,0 +1,354 @@
+/// The entries of an open KeePass file: which logins they are for, their keys and their passwords. The XML stays as it is in memory, with the
+/// protected values still encrypted, and only what somebody asks for is decrypted.
+namespace vault.kdbx
+
+/// More than that is nobody's list of passwords.
+priv const MOST_ENTRIES: u64 = 50000
+priv const MOST_PARTS: u64 = 20000000
+/// What some programs write before a text.
+priv const BOM: [u8; 3] = [0xef, 0xbb, 0xbf]
+priv const BOM_16: [u8; 2] = [0xff, 0xfe]
+
+/// `at`: where the value begins in the stream that encrypts the protected ones. `.None`: it is not protected.
+priv struct Field { key: str, value: Span, at: Option<u64> }
+/// An attachment: its name, and which of the pieces in front of the XML it is.
+priv struct File { name: str, piece: u64 }
+priv struct Entry { uuid: str = "", group: u64, fields: Vec<Field> = [], files: Vec<File> = [], is_deleted: bool = false }
+priv struct Group { uuid: str = "", parent: Option<u64> }
+
+pub linear struct Vault {
+    priv name: str
+    /// Everything that was in the file, without its encryption, and where the attachments and the XML are in it.
+    priv all: vault.base.Secret
+    priv pieces: Vec<Span>
+    priv xml: Span
+    /// Key and nonce of the stream.
+    priv stream: vault.base.Secret
+    priv entries: Vec<Entry>
+}
+
+/// Opens what the file `p.path` has in it. `net` is as in vault/base/net.blood, only for the work with the password.
+pub fn Vault.open(p: vault.base.Profile, password: [u8], file: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    let all = open_outer(file, password, net)?
+    let v = Vault { name: p.name.clone(), all: move all, pieces: [], xml: Span {}, stream: vault.base.Secret.new(64), entries: [] }
+    match try v.read_all() { .Ok(_) => move v, .Err(e) => { v.close(); fail e } }
+}
+pub fn Vault.close(move v: Vault) needs { crypto.Sys } {
+    let Vault { all, stream, .. } = move v
+    all.close()
+    stream.close()
+}
+priv fn Vault.read_all(mut v: Vault) needs { crypto.Sys } fails { vault.base.Error } {
+    let kind: Option<u32> = .None
+    let c = Cursor { b: v.all.bytes() }
+    let pieces: Vec<Span> = []
+    while true {
+        let id = c.byte()?
+        let n = c.u32()?.to_u64()
+        let s = c.take(n)?
+        let d = s.of(v.all.bytes())
+        match id {
+            0 => { break }
+            1 => { if n != 4 { fail broken("the cipher of the passwords") }; kind = .Some(std.bytes.load_u32_le(d, 0)) }
+            2 => {
+                if n == 0 || v.stream.len() > 0 { fail broken("the cipher of the passwords") }
+                crypto.digest(.Sha512, d, mut v.stream.room()) catch { e => fail inner(e) }
+                v.stream.filled(64)
+            }
+            3 => {
+                // One byte before each says whether it is a secret.
+                if n == 0 || pieces.len() == MOST_ENTRIES { fail broken("the attachments") }
+                pieces.push(Span { from: s.from + 1, to: s.to })
+            }
+            _ => fail unknown("This KeePass file has something in it that bssh does not know")
+        }
+    }
+    if kind != .Some(3) || v.stream.len() == 0 { fail vault.base.trouble(.UnsupportedEncryption, "The passwords in this KeePass file are encrypted in a way that bssh does not know. KeePass writes it anew when it saves") }
+    v.xml = Span { from: c.at, to: c.b.len() }
+    v.pieces = pieces
+    let xml = v.xml.of(v.all.bytes())
+    if xml.starts_with(BOM) { v.xml.from += 3; xml = xml[3..xml.len()] }
+    if !std.bytes.is_valid_utf8(xml) { fail broken("its list of entries is no text") }
+    v.entries = read_entries(xml)?
+}
+
+@derive(Copy)
+priv enum Tag { File, Meta, Bin, Root, Group, GroupId, Entry, EntryId, Pair, PairKey, PairValue, Attached, AttachedKey, AttachedValue, Other }
+/// What an element is, which depends on where it is. What is unknown, and the older versions of an entry, are `.Other` with everything in them.
+priv fn tag_of(parent: Option<Tag>, name: [u8]) -> Tag {
+    let n = std.text.from_utf8_lossy(name)
+    match parent {
+        .None => if n == "KeePassFile" { .File } else { .Other }
+        .Some(.File) => match n { "Meta" => .Meta, "Root" => .Root, _ => .Other }
+        .Some(.Meta) => if n == "RecycleBinUUID" { .Bin } else { .Other }
+        .Some(.Root) => if n == "Group" { .Group } else { .Other }
+        .Some(.Group) => match n { "Group" => .Group, "Entry" => .Entry, "UUID" => .GroupId, _ => .Other }
+        .Some(.Entry) => match n { "UUID" => .EntryId, "String" => .Pair, "Binary" => .Attached, _ => .Other }
+        .Some(.Pair) => match n { "Key" => .PairKey, "Value" => .PairValue, _ => .Other }
+        .Some(.Attached) => match n { "Key" => .AttachedKey, "Value" => .AttachedValue, _ => .Other }
+        _ => .Other,
+    }
+}
+priv fn read_entries(b: [u8]) -> Vec<Entry> needs { crypto.Sys } fails { vault.base.Error } {
+    let x = Xml {}
+    let (tags, protected): (Vec<Tag>, Vec<bool>) = ([], [])
+    let (entries, groups): (Vec<Entry>, Vec<Group>) = ([], [])
+    // Where we are: the groups around, and the parts of the field or attachment.
+    let around: Vec<u64> = []
+    let (bin, key, value, piece): (str, str, Field, Option<u64>) = ("", "", Field { key: "", value: Span {}, at: .None }, .None)
+    let (stream, parts): (u64, u64) = (0, 0)
+    while true {
+        let event = x.next(b)?
+        let inside: u64 = if around.len() > 0 { around[around.len() - 1] } else { 0 }
+        match event {
+            .End => { break }
+            .Open => {
+                let tag = tag_of(if tags.len() > 0 { .Some(tags[tags.len() - 1]) } else { .None }, x.name.of(b))
+                match tag {
+                    .Group => {
+                        groups.push(Group { parent: if around.len() > 0 { .Some(inside) } else { .None } })
+                        around.push(groups.len() - 1)
+                    }
+                    .Entry => { entries.push(Entry { group: inside }) }
+                    .Pair => { key = ""; value = Field { key: "", value: Span {}, at: .None } }
+                    .Attached => { key = ""; piece = .None }
+                    .AttachedValue => { piece = x.number }
+                    _ => {}
+                }
+                tags.push(tag)
+                protected.push(x.is_protected)
+                parts += 1
+                if entries.len() > MOST_ENTRIES || groups.len() > MOST_ENTRIES || parts > MOST_PARTS { fail too_much("There are more entries in this KeePass file than bssh reads ($MOST_ENTRIES)") }
+            }
+            .Close => {
+                let tag = tags.pop() ?? .Other
+                let at: Option<u64> = if protected.pop() ?? false { .Some(stream) } else { .None }
+                // All protected values share one stream, one after the other, also those that nobody is interested in.
+                if at is .Some(_) { stream += coded_len(x.text.of(b))? }
+                match tag {
+                    .Bin => { bin = uuid_of(x.text.of(b))? }
+                    .GroupId => { groups[inside].uuid = uuid_of(x.text.of(b))? }
+                    .EntryId => { entries[entries.len() - 1].uuid = uuid_of(x.text.of(b))? }
+                    .PairKey | .AttachedKey => { key = name_of(x.text.of(b))? }
+                    .PairValue => { value = Field { key: "", value: x.text, at } }
+                    .Pair => entries[entries.len() - 1].fields.push(Field { key: key.clone(), ..value })
+                    .Attached => { if piece is .Some(n) { entries[entries.len() - 1].files.push(File { name: key.clone(), piece: n }) } }
+                    .Group => around.truncate(around.len() - 1)
+                    _ => {}
+                }
+            }
+        }
+    }
+    let nothing = "00000000000000000000000000000000"
+    // A group stands behind the one that it is in, so one pass is enough.
+    let gone: Vec<bool> = []
+    for g in groups { gone.push((g.uuid == bin && bin.len() > 0 && bin != nothing) || (if g.parent is .Some(p) { gone[p] } else { false })) }
+    for i in 0..entries.len() { entries[i].is_deleted = gone[entries[i].group] }
+    entries
+}
+priv fn name_of(raw: [u8]) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let s = vault.base.Secret.plain(raw.len())
+    let r = try plain_text(raw, mut s)
+    let name = std.text.from_utf8_lossy(s.bytes())
+    s.close()
+    r?
+    name
+}
+priv fn uuid_of(raw: [u8]) -> str fails { vault.base.Error } {
+    let id: [u8; 18] = [0u8; 18]
+    if raw.len() != 24 { fail broken("the number of an entry") }
+    let n = std.enc.base64_decode_into(raw, .Standard, mut id) catch { _ => fail broken("the number of an entry") }
+    if n != 16 { fail broken("the number of an entry") }
+    std.enc.hex_str(id[0..16])
+}
+/// How many bytes a text in base64 stands for.
+priv fn coded_len(raw: [u8]) -> u64 fails { vault.base.Error } {
+    let n = raw.len()
+    if n == 0 { return 0 }
+    if n % 4 != 0 { fail broken("a protected value") }
+    n / 4 * 3 - (if raw[n - 1] == '=' { if raw[n - 2] == '=' { 2 } else { 1 } } else { 0 })
+}
+
+/// The value of a field, which the caller wipes.
+priv fn Vault.value(v: Vault, f: Field) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    let raw = f.value.of(v.xml.of(v.all.bytes()))
+    let out = vault.base.Secret.new(raw.len())
+    match try v.value_into(f, raw, mut out) { .Ok(_) => move out, .Err(e) => { out.close(); fail e } }
+}
+priv fn Vault.value_into(v: Vault, f: Field, raw: [u8], mut out: vault.base.Secret) needs { crypto.Sys } fails { vault.base.Error } {
+    let .Some(at) = f.at else { plain_text(raw, mut out)?; return }
+    let n = std.enc.base64_decode_into(raw, .Standard, mut out.room()) catch { _ => fail broken("a protected value") }
+    out.filled(n)
+    crypto.chacha20(v.stream.bytes()[0..32], v.stream.bytes()[32..44], at, mut out.change()) catch { e => fail inner(e) }
+    if !std.bytes.is_valid_utf8(out.bytes()) { fail broken("a protected value") }
+}
+/// The value of the field with this name, or an empty one.
+priv fn Vault.field(v: Vault, e: Entry, name: str) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    let .Some(i) = e.fields.find_index({ f => f.key == name }) else { return vault.base.Secret.plain(0) }
+    v.value(e.fields[i])?
+}
+/// The same for something that is no secret.
+priv fn Vault.text(v: Vault, e: Entry, name: str) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let s = v.field(e, name)?
+    let t = std.text.from_utf8_lossy(s.bytes())
+    s.close()
+    t
+}
+
+// What bssh asks for.
+
+priv fn Vault.id_of(v: Vault, e: Entry) -> vault.base.ResourceId { vault.base.ResourceId { kind: .Kdbx, profile: v.name.clone(), path: ["uuid", e.uuid.clone()] } }
+priv fn Vault.entry(v: Vault, id: vault.base.ResourceId) -> u64 fails { vault.base.Error } {
+    if id.path.len() != 2 || id.path[0] != "uuid" || id.path[1].len() != 32 { fail vault.base.trouble(.InvalidResourceId, "\"${vault.base.harmless(id.text(), 200)}\" is no address of an entry in a KeePass file. It ends with uuid/ and 32 letters and digits") }
+    let uuid = std.text.ascii_lower_str(id.path[1])
+    let all = [i for i in 0..v.entries.len() if v.entries[i].uuid == uuid]
+    if all.len() == 0 { fail vault.base.trouble(.NotFound, "The entry is not in the KeePass file \"${v.name}\" any more") }
+    if all.len() > 1 { fail vault.base.trouble(.Ambiguous, "The KeePass file \"${v.name}\" has more than one entry with this number") }
+    if v.entries[all[0]].is_deleted { fail vault.base.trouble(.NotFound, "The entry is in the recycle bin of the KeePass file \"${v.name}\"") }
+    all[0]
+}
+
+/// The logins of an entry: `URL` and the `KP2A_URL` ones that begin with ssh://, with `UserName` where an address names nobody.
+priv fn Vault.targets(v: Vault, e: Entry) -> Vec<vault.base.Target> needs { crypto.Sys } fails { vault.base.Error } {
+    let user = v.text(e, "UserName")?
+    let all: Vec<vault.base.Target> = []
+    for f in e.fields {
+        if f.key != "URL" && f.key != "KP2A_URL" && !f.key.starts_with("KP2A_URL_") { continue }
+        let s = v.value(f)?
+        let url = std.text.trim(std.text.from_utf8_lossy(s.bytes())).clone()
+        s.close()
+        if !std.text.ascii_lower_str(url).starts_with("ssh://") { continue }
+        let rest = url[6..url.len()].clone()
+        let end = [std.bytes.find_byte(rest, 0, rest.len(), c) for c in std.bytes.of_str("/?#")].fold(rest.len(), { a, b => std.num.min(a, b) })
+        rest = rest[0..end].clone()
+        if user.contains("{REF:") || rest.contains("{") { fail vault.base.trouble(.HostEntryInvalid, "The user or the address refers to another entry, which bssh does not follow") }
+        if (try std.text.rfind(rest, "@")) is .Ok(at) {
+            // What stands behind a colon there would be a password.
+            let .Some(named) = vault.base.percent_decode(rest[0..at]) else { fail bad_url() }
+            if rest[0..at].contains(":") { fail bad_url() }
+            if user.len() > 0 && named != user { fail vault.base.trouble(.HostEntryInvalid, "The address names the user \"${vault.base.harmless(named, 60)}\", and the entry \"${vault.base.harmless(user, 60)}\"") }
+        } else {
+            if user.len() == 0 { fail vault.base.trouble(.TargetMissing, "The entry does not say for which user it is") }
+            rest = "${vault.base.percent_encode(user)}@$rest"
+        }
+        let t = vault.base.Target.parse("ssh://$rest") catch { _ => fail bad_url() }
+        if !all.any({ o => o.uri() == t.uri() }) { all.push(t) }
+        if all.len() > vault.base.MOST_TARGETS { fail too_much("The entry is for more than ${vault.base.MOST_TARGETS} logins") }
+    }
+    all
+}
+priv fn bad_url() -> vault.base.Error { vault.base.trouble(.HostEntryInvalid, "The address of the entry has to look like ssh://user@host or ssh://user@host:2222") }
+
+/// The logins that the file has, in its order.
+pub fn Vault.logins(v: Vault) -> Vec<vault.base.Written> needs { crypto.Sys } fails { vault.base.Error } {
+    let all: Vec<vault.base.Written> = []
+    for e in v.entries {
+        if e.is_deleted { continue }
+        let one = vault.base.Written { id: v.id_of(e), title: v.text(e, "Title")?, what: .Password, targets: [], trouble: "" }
+        match try v.targets(e) { .Ok(t) => { if t.len() == 0 { continue }; one.targets = t }, .Err(e) => { one.trouble = e.text } }
+        match try v.key_file(e, .None) {
+            .Ok(_) => { one.what = .Key }
+            .Err(e) => { if e.why != .NotFound { one.what = .Key; if one.trouble.len() == 0 { one.trouble = e.text } } }
+        }
+        if one.what == .Password && one.trouble.len() == 0 {
+            match move try v.password(e, .None) { .Ok(s) => s.close(), .Err(e) => { if e.why == .NotFound { continue }; one.trouble = e.text } }
+        }
+        all.push(one)
+    }
+    all
+}
+pub fn Vault.count(v: Vault) -> u64 { v.entries.count({ e => !e.is_deleted }) }
+
+/// The attachments that look like private keys.
+priv fn is_key(d: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(d[0..std.num.min(d.len(), 100)])
+    is_putty(d) || (head.starts_with("-----BEGIN ") && head.contains("PRIVATE KEY-----"))
+}
+priv fn is_putty(d: [u8]) -> bool { d.starts_with("PuTTY-User-Key-File-") }
+priv fn Vault.bytes_of(v: Vault, f: File) -> [u8] from { v } fails { vault.base.Error } {
+    if f.piece >= v.pieces.len() { fail broken("an attachment is missing") }
+    v.pieces[f.piece].of(v.all.bytes())
+}
+/// Which attachment is the key: the one that somebody names, the one that the plugin for ssh keys names, or the only one that looks like a key.
+priv fn Vault.key_file(v: Vault, e: Entry, name: Option<str>) -> [u8] from { v } needs { crypto.Sys } fails { vault.base.Error } {
+    let wanted: Option<str> = match name { .Some(n) => .Some(n.clone()), .None => v.named_key(e)? }
+    let all = match wanted {
+        .Some(n) => [i for i in 0..e.files.len() if e.files[i].name == n],
+        .None => [i for i in 0..e.files.len() if is_key(v.bytes_of(e.files[i])?)],
+    }
+    if all.len() == 0 { fail vault.base.trouble(.NotFound, match wanted { .Some(n) => "The entry has no attachment \"${vault.base.harmless(n, 60)}\"", .None => "The entry has no private key attached" }) }
+    if all.len() > 1 { fail vault.base.trouble(.Ambiguous, "The entry has more than one private key attached, and nothing says which one is meant") }
+    let d = v.bytes_of(e.files[all[0]])?
+    if is_putty(d) { fail vault.base.trouble(.UnsupportedFormat, "The key is one of PuTTY, which bssh cannot read. PuTTYgen exports it in the format of OpenSSH") }
+    if d.len() > vault.base.MOST_SECRET { fail too_much("The attachment is too long for a key") }
+    d
+}
+/// KeeAgent, and KeePassXC after it, write into an attachment which other one is the key.
+priv fn Vault.named_key(v: Vault, e: Entry) -> Option<str> needs { crypto.Sys } fails { vault.base.Error } {
+    let .Some(i) = e.files.find_index({ f => f.name == "KeeAgent.settings" }) else { return .None }
+    let d = v.bytes_of(e.files[i])?
+    if d.len() > vault.base.MOST_SECRET { return .None }
+    let text = if d.starts_with(BOM_16) { from_utf16(d[2..d.len()]) } else if d.starts_with(BOM) { std.text.from_utf8_lossy(d[3..d.len()]) } else { std.text.from_utf8_lossy(d) }
+    let (kind, name) = ("", "")
+    let x = Xml {}
+    let b: [u8] = text
+    while true {
+        let event = x.next(b) catch { vault.base.Error { .. } => { return .None } }
+        match event {
+            .End => { break }
+            .Open => {}
+            .Close => {
+                if std.bytes.eq(x.name.of(b), "SelectedType") { kind = name_of(x.text.of(b))? }
+                if std.bytes.eq(x.name.of(b), "AttachmentName") { name = name_of(x.text.of(b))? }
+            }
+        }
+    }
+    if kind == "file" { fail vault.base.trouble(.WrongItemType, "The entry says that its key is in a file outside of KeePass, which bssh does not follow. Use that file with -i") }
+    if kind == "attachment" && name.len() > 0 { .Some(name) } else { .None }
+}
+priv fn from_utf16(d: [u8]) -> str {
+    let units: Vec<u16> = [std.bytes.load_u16_le(d, 2 * i) for i in 0..d.len() / 2]
+    let out = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let c = units[i].to_u32()
+        i += 1
+        if c >= 0xd800 && c < 0xe000 {
+            let low = if i < units.len() { units[i].to_u32() } else { 0 }
+            if c >= 0xdc00 || low < 0xdc00 || low >= 0xe000 { c = 0xfffd } else { c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00); i += 1 }
+        }
+        std.text.push_char(mut out, std.text.Char(c))
+    }
+    out
+}
+priv fn Vault.password(v: Vault, e: Entry, name: Option<str>) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    let s = v.field(e, name ?? "Password")?
+    let n = s.len()
+    if n > 0 && n <= vault.base.MOST_SECRET && std.bytes.find(s.bytes(), 0, n, "{REF:") == n { return move s }
+    s.close()
+    if n == 0 { fail vault.base.trouble(.NotFound, if name is .Some(f) { "The entry has nothing in the field \"${vault.base.harmless(f, 60)}\"" } else { "The entry has no password" }) }
+    if n > vault.base.MOST_SECRET { fail too_much("The password of the entry is too long") }
+    fail vault.base.trouble(.UnsupportedFormat, "The password of the entry refers to another entry, which bssh does not follow")
+}
+
+/// `field` of the address: another attachment for a key, or another field for a password.
+pub fn Vault.read(v: Vault, id: vault.base.ResourceId, what: vault.base.What) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
+    let e = v.entries[v.entry(id)?].clone()
+    // Without a login that makes sense a key is still a key. Whoever sends a password looks at the targets.
+    let targets = match try v.targets(e) { .Ok(t) => [x.uri() for x in t], .Err(e) => if what == .Key { [] } else { fail e } }
+    if what != .Key { return vault.base.Found.new(v.password(e, id.field)?, "", targets) }
+    let key = vault.base.Secret.of(v.key_file(e, id.field)?)
+    let passphrase = match move try v.password(e, .None) { .Ok(s) => move s, .Err(_) => vault.base.Secret.plain(0) }
+    vault.base.Found.key(move key, move passphrase, targets)
+}
+/// Everything with this title.
+pub fn Vault.find(v: Vault, title: str) -> Vec<vault.base.Seen> needs { crypto.Sys } fails { vault.base.Error } {
+    let all: Vec<vault.base.Seen> = []
+    for e in v.entries {
+        if e.is_deleted || v.text(e, "Title")? != title { continue }
+        all.push(vault.base.Seen { id: v.id_of(e), targets: match try v.targets(e) { .Ok(t) => [x.uri() for x in t], .Err(_) => [] } })
+    }
+    all
+}

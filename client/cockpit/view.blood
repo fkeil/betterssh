@@ -186,9 +186,12 @@ priv fn keys(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
         .Vaults => {
             hint(mut v, k, "Enter", "Test", .Vault(.Test))
             hint(mut v, k, "${c}A", "Add", .Vault(.Add))
-            if w >= 46 { hint(mut v, k, "f", "Favourite", .Vault(.Favourite)) }
+            // A vault that is only read is no favourite; its entries are chosen instead.
+            let only_read = match s.vault() { .Some(r) => r.read_only, .None => false }
+            if w >= 46 { if only_read { hint(mut v, k, "${c}E", "Entries", .Vault(.Link)) } else { hint(mut v, k, "f", "Favourite", .Vault(.Favourite)) } }
             if w >= 58 { hint(mut v, k, "${c}R", "Remove", .Vault(.Remove)) }
-            if w >= 66 { hint(mut v, k, "?", "Help", .Help) }
+            if w >= 76 { hint(mut v, k, "${c}G", "Import keys", .Vault(.Scan)) }
+            if w >= 84 { hint(mut v, k, "?", "Help", .Help) }
             hint(mut v, k, "Esc", "Hosts", .Close)
         }
     }
@@ -406,6 +409,7 @@ priv fn facts(mut v: tui.View<Msg>, k: Look, d: Detail, prints: bool) {
     if d.jumps.len() > 0 { pair(mut v, k, "Through", std.text.join(d.jumps, ", then "), plain) }
     pair(mut v, k, "Protocol", if d.native { "bssh" } else { "not known yet" }, plain)
     pair(mut v, k, "Key", if d.keys.len() == 0 { "no key file" } else if d.keys.len() == 1 { d.keys[0].clone() } else { "${d.keys[0]} +${d.keys.len() - 1}" }, plain)
+    if d.password.len() > 0 { pair(mut v, k, "Password", "in the vault ${d.password}", plain) }
     pair(mut v, k, "Agent", if d.agent.len() > 0 { "asked first" } else { "none" }, plain)
     if d.prints.len() == 0 {
         if d.authority { pair(mut v, k, "Host key", "signed by a CA", plain) } else { pair(mut v, k, "Host key", "new: bssh will ask", k.amber) }
@@ -467,7 +471,7 @@ priv fn summary(s: State, mut v: tui.View<Msg>, k: Look, w: u16, high: u16, now:
 }
 
 /// The help: a key and what it does. Without a key the text is a sentence of its own; without text the line is free.
-priv const KEYS: [(str, str); 30] = [
+priv const KEYS: [(str, str); 32] = [
     ("letters", "search by name, address, user, group or tag"),
     ("Up Down PgUp PgDn", "choose a host; the wheel scrolls"),
     ("Enter", "connect, like `bssh host`; so does a double click"),
@@ -487,6 +491,8 @@ priv const KEYS: [(str, str); 30] = [
     ("", "With the vaults, where the same keys are for a vault:"),
     ("Enter, Ctrl+A, Ctrl+R", "test the chosen vault, add one, remove it: bssh vault test, add, remove"),
     ("f", "make it the favourite, which is offered first for a new key, or no longer"),
+    ("Ctrl+G", "import keys: bssh vault scan finds the key files without a passphrase in ~/.ssh"),
+    ("Ctrl+E", "the entries of a KeePass file that are for logins with ssh: bssh vault link"),
     ("", "In a session on a bssh server, not here:"),
     ("Ctrl+] d", "leave it running, and bssh says how to come back. Also Enter ~ d."),
     ("Ctrl+] s", "what the session is, and how to come back to it"),
@@ -594,7 +600,14 @@ priv fn form(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
                 v.text("Key", width: .fixed(10), foreground: k.dim, dim: k.faint)
                 v.text_untrusted(if d.keys.len() == 0 { "no key file" } else { std.text.join(d.keys, ", then ") }, width: .Fill, wrap: true)
             }
-            v.text("Shown only. bssh vault save key and bssh vault keygen put a key into a vault.", foreground: k.dim, dim: k.faint, wrap: true, width: .Fill)
+            if d.password.len() > 0 {
+                v.row(width: .Fill, gap: 1) { mut v =>
+                    v.text(" ")
+                    v.text("Password", width: .fixed(10), foreground: k.dim, dim: k.faint)
+                    v.text_untrusted("in the vault ${d.password}", width: .Fill, wrap: true)
+                }
+            }
+            v.text("Shown only. bssh vault save, keygen, scan and link put a key or a password into a vault, or find it there.", foreground: k.dim, dim: k.faint, wrap: true, width: .Fill)
         }
     }
 }
@@ -615,10 +628,18 @@ priv fn remove(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
         if s.chosen() is .Some(host) { v.text_untrusted(host.name, bold: true, foreground: k.strong, width: .Fill) }
         v.spacer(.Fill, .fixed(1))
         v.text("Only bssh's own entry goes. ~/.ssh/config and known_hosts stay as they are.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint)
-        if s.chosen() is .Some(host) { if host.vault() is .Some(name) {
-            v.spacer(.Fill, .fixed(1))
-            v.text("Its key stays in the vault $name, but bssh does not find it there any more.", wrap: true, width: .Fill, foreground: k.amber)
-        } }
+        if s.chosen() is .Some(host) {
+            let what = match host.in_vaults() {
+                (.Some(a), .Some(b)) => if a == b { "Its key and its password stay in the vault $a, but bssh does not find them there any more." } else { "Its key stays in the vault $a and its password in $b, but bssh does not find them there any more." }
+                (.Some(a), .None) => "Its key stays in the vault $a, but bssh does not find it there any more."
+                (.None, .Some(b)) => "Its password stays in the vault $b, but bssh does not find it there any more."
+                _ => ""
+            }
+            if what.len() > 0 {
+                v.spacer(.Fill, .fixed(1))
+                v.text(what, wrap: true, width: .Fill, foreground: k.amber)
+            }
+        }
     }
 }
 

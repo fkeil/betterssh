@@ -8,8 +8,9 @@ from rig import *
 sys.path.insert(0, str(root / "client" / "cockpit"))
 from window import *
 import vault as vaults
+import saved
 
-cases.clear()  # Those of vault.py have their own run.
+cases.clear()  # Those of vault.py and saved.py have their own run.
 
 
 def home_with(config="", known=None, book=None, **more):
@@ -500,7 +501,7 @@ def the_vaults_and_what_bssh_vault_does_from_there():
     # A second vault is registered from here, and is the chosen one afterwards.
     w.key("\x01").in_session().see("bssh: bssh vault add")
     back_to_vaults(vaults.unlock(vaults.add_in(w, more, "home"), more, "home"), 'The vault "home" is registered.')
-    w.see("The vault home is registered.", "╭─ home ─", "Kind       Vaultwarden", more.url, "No host of the list has its key here.")
+    w.see("The vault home is registered.", "╭─ home ─", "Kind       Vaultwarden", more.url, "No host of the list has its key or its password here.")
     equal((w.chosen(), w.screen.text().count("Vaultwarden")), ("home", 2))
     # The favourite says nothing that the page does not say, so nobody has to press Enter for it. The same key takes it back.
     in_vaults(w.key("f").see("bssh: bssh vault favourite home")).see("The vault home is offered first for a new key from now on.", "Favourite  yes: offered first for a new key", "Vaultwarden  favourite")
@@ -547,6 +548,49 @@ def the_vaults_and_what_bssh_vault_does_from_there():
 
 
 # --- sessions that go on without a client ---
+
+
+@case
+def a_keepass_file_and_the_key_files_from_the_page():
+    """cli.md section 13: a KeePass file is a file that bssh only reads, so it is no favourite, and Ctrl+E chooses its entries with
+    `bssh vault link`. Ctrl+G looks through the key files of ~/.ssh with `bssh vault scan`, also before there is a vault."""
+    lab, work = vaults.infisical(), vaults.vaultwarden()
+    home = home_with(book="version = 1\n")
+    vaults.register(home, lab=lab, work=work, favourite="work")
+    key = saved.new_key("page")
+    file = saved.keepass(home, name="personal", entries=lambda x: x.entry(1, "web", "deploy", "", "ssh://web1:2222", files=[("id_ed25519", key.read_bytes())]) + x.entry(2, "db", "admin", vaults.DB, "ssh://db1"))
+    book = home / ".config" / "bssh" / "hosts.toml"
+    w = in_vaults(Window(home).in_list().see("Tab Vaults: 3").key(TAB))
+    w.key(END).until(lambda: w.chosen() == "personal", "the choice of the file")
+    w.see("╭─ personal ─", "Kind       KeePass", f"File       {saved.there(file)}"[:60], "Login      typed each time", "Favourite  never: bssh only reads it", "read only",
+          "No host of the list has its key or its password here.", "bssh vault link personal", "bssh vault scan", "Ctrl+E Entries", "Ctrl+G Import keys").whole().shot("vaults-keepass")
+    equal(("f Favourite" in w.screen.text(), "Address" in w.screen.text()), (False, False), "what a file does not have")
+    # It cannot be the favourite, and no program is started to say so.
+    w.key("f").see("bssh only reads personal and saves nothing in it, so it cannot be the favourite for new keys.")
+    equal(1049 in w.screen.modes, True)
+    # Its entries: the file is opened on the user's own screen, and what was chosen is in hosts.toml afterwards.
+    w.key("\x05").in_session().see("bssh: bssh vault link personal")
+    saved.open_file(w, "personal").expect("1  web  (SSH key for deploy@web1:2222)").expect("2  db  (password for admin@db1:22)")
+    w.expect("Which ones should bssh use?").expect(": ").send("all\r")
+    back_to_vaults(w, "bssh uses it for deploy@web1:2222 from now on.")
+    w.see("bssh vault link personal: 2 more hosts of the list have a key or a password in a vault.", "Has the key of 1 host of the list", "Has the password of 1 host of the list", "web1", "db1").whole()
+    has(text_of(book), 'credential = "kdbx://personal/uuid/01010101010101010101010101010101"', 'auth = "password"\ncredential = "kdbx://personal/uuid/02020202020202020202020202020202"')
+    w.resize(20, 60).see("KeePass  ", "Login typed each time, only read", "Has the key of 1 host and the password of 1 host").whole().shot("vaults-keepass")
+    w.resize(36, 120).see("Favourite  never").whole()
+    # In a vault that bssh writes to there are no entries to choose. The key files of ~/.ssh are listed, and nothing has to be taken.
+    w.key(HOME).until(lambda: w.chosen() == "lab", "the choice of lab").see("f Favourite")
+    w.key("\x05").see("Entries are chosen in a vault that bssh only reads.")
+    equal(("Entries" in w.screen.line(35), 1049 in w.screen.modes), (False, True))
+    w.key("\x07").in_session().see("bssh: bssh vault scan").expect("id_ed25519").expect("Which ones should go into a vault?").expect(": ").send("\r")
+    back_to_vaults(w).see("bssh vault scan: hosts.toml has no more hosts with something in a vault than before.")
+    # The host with a password in the file: its form says so.
+    w.key(TAB).in_list().pick("db1").key("\x05").see("Change a host in hosts.toml", "Password   in the vault personal", "Shown only.").whole().key(ESC).gone("Change a host")
+    w.key("\x15").quit()
+    # Without a vault the keys are listed all the same, and bssh says what to do with them.
+    w = in_vaults(Window(home_with(book="version = 1\n")).in_list().key(TAB)).see("bssh vault scan finds", "have no passphrase.", "Ctrl+G  look for such keys")
+    w.shot("vaults-none").key("\x07").in_session().see("bssh: bssh vault scan").expect("id_ed25519").expect("register one: bssh vault add")
+    back_to_vaults(w).see("No vaults yet.")
+    w.quit()
 
 
 @case

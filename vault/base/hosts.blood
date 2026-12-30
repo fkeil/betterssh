@@ -1,4 +1,4 @@
-/// hosts.toml (docs/vaults.md section 9), as far as vaults need it: which key belongs to a login. The secret itself is never there, only where it
+/// hosts.toml (docs/vaults.md section 9), as far as vaults need it: which key and which password belong to a login. The secret itself is never there, only where it
 /// is kept. The host list of bssh writes the same file, so everything else in it stays as it is.
 namespace vault.base
 
@@ -10,25 +10,32 @@ priv fn entry_for(tables: Vec<Table>, user: str, host: str, port: u16) -> Option
         std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == std.text.ascii_lower_str(host) &&
         (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }) })
 }
-/// Where the key for this login is kept, if it is in a vault. A server is asked for nothing that is not there.
-pub fn key_for(file: [u8], user: str, host: str, port: u16) -> Option<ResourceId> fails { Error } {
+/// What bssh notes about the secrets of a login: where its key is and where its password is, if they are in vaults, and the host keys of the
+/// servers that may get the password without a question (docs/vaults.md section 10.1).
+pub struct Noted { pub key: Option<ResourceId> = .None, pub password: Option<ResourceId> = .None, pub host_keys: Vec<str> = [] }
+/// A server is asked for nothing that is not there.
+pub fn noted_for(file: [u8], user: str, host: str, port: u16) -> Noted fails { Error } {
     let tables = read_toml(HOSTS_FILE, file)?
-    let .Some(i) = entry_for(tables, user, host, port) else { return .None }
-    let .Some(c) = tables[i].text("credential") else { return .None }
-    // Files, the agent, and `prompt` are not for here, and neither is a password.
-    if !is_resource_id(c) || (tables[i].text("auth") ?? "key") != "key" { return .None }
-    .Some(ResourceId.parse(c)?)
+    let n = Noted {}
+    let .Some(i) = entry_for(tables, user, host, port) else { return n }
+    let t = tables[i].clone()
+    // Files, the agent, and `prompt` are not for here.
+    let first: Option<ResourceId> = match t.text("credential") { .Some(c) if is_resource_id(c) => .Some(ResourceId.parse(c)?), _ => .None }
+    match t.text("auth") ?? "key" { "key" => { n.key = first }, "password" => { n.password = first }, _ => {} }
+    if n.password is .None { if t.text("password_fallback") is .Some(c) { if is_resource_id(c) { n.password = .Some(ResourceId.parse(c)?) } } }
+    if t.get("secret_host_keys") is .Some(.List(all)) { n.host_keys = all.clone() }
+    n
 }
-/// The file with that reference.
-pub fn with_key(file: [u8], user: str, host: str, port: u16, id: ResourceId) -> str fails { Error } {
+/// Where the key for this login is kept, if it is in a vault.
+pub fn key_for(file: [u8], user: str, host: str, port: u16) -> Option<ResourceId> fails { Error } { noted_for(file, user, host, port)?.key }
+
+priv fn set(text: str, name: Vec<str>, key: str, value: Option<str>) -> str fails { Error } { with_entry(text, read_toml(HOSTS_FILE, text)?, name, key, value) }
+/// The file with an entry for the login, and the name of the entry.
+priv fn with_login(file: [u8], user: str, host: str, port: u16) -> (str, Vec<str>) fails { Error } {
     let tables = read_toml(HOSTS_FILE, file)?
     let text = std.text.from_utf8_lossy(file)
     if tables.len() > 1 && tables[0].get("version") != .Some(.Number(1)) { fail flaw(HOSTS_FILE, 0, "this bssh knows only version = 1, which has to stand at the top") }
-    if entry_for(tables, user, host, port) is .Some(i) {
-        let name = tables[i].name.clone()
-        let next = with_entry(text, tables, name, "auth", .Some(quoted("key")))
-        return with_entry(next, read_toml(HOSTS_FILE, next)?, name, "credential", .Some(quoted(id.text())))
-    }
+    if entry_for(tables, user, host, port) is .Some(i) { return (text, tables[i].name.clone()) }
     let name = host.clone()
     // The list takes no quotes, blanks or backslashes in a name, and would refuse the whole file.
     let who = std.text.from_utf8_lossy([if is_letter(c) || c is '-' | '_' | '.' { c } else { '_' } for c in std.bytes.of_str(user)])
@@ -37,9 +44,17 @@ pub fn with_key(file: [u8], user: str, host: str, port: u16, id: ResourceId) -> 
     let n: u64 = 2
     while is_taken(tables, name) { name = "$who@$host:$port#$n"; n += 1 }
     if tables[0].get("version") is .None { text = with_first_line(text, "version = 1") }
-    with_table(text, ["host", name], [("address", quoted(host)), ("port", "$port"), ("user", quoted(user)), ("auth", quoted("key")), ("credential", quoted(id.text()))])
+    (with_table(text, ["host", name.clone()], [("address", quoted(host)), ("port", "$port"), ("user", quoted(user))]), ["host", name])
 }
 priv fn is_taken(tables: Vec<Table>, name: str) -> bool { tables.any({ t => t.name.len() == 2 && std.text.ascii_lower_str(t.name[1]) == std.text.ascii_lower_str(name) }) }
+
+/// The file with the place of the login's key. A password that is there as well comes second from then on: bssh asks before it sends it.
+pub fn with_key(file: [u8], user: str, host: str, port: u16, id: ResourceId) -> str fails { Error } {
+    let old = noted_for(file, user, host, port)?
+    let (text, name) = with_login(file, user, host, port)?
+    let next = set(set(text, name, "auth", .Some(quoted("key")))?, name, "credential", .Some(quoted(id.text())))?
+    if old.password is .Some(p) { set(next, name, "password_fallback", .Some(quoted(p.text())))? } else { next }
+}
 /// Undoes [[with_key]] in a file that somebody else has changed since then: what says how to log in gets the values back that it has in `before`,
 /// or goes if it was not there. The rest stays as it is now.
 pub fn without_key(file: [u8], before: [u8], user: str, host: str, port: u16) -> str fails { Error } {
@@ -49,11 +64,35 @@ pub fn without_key(file: [u8], before: [u8], user: str, host: str, port: u16) ->
     let name = tables[i].name.clone()
     let old = read_toml(HOSTS_FILE, before)?
     let was = entry_for(old, user, host, port)
-    for key in ["auth", "credential"] {
+    for key in ["auth", "credential", "password_fallback"] {
         let value: Option<str> = match was { .Some(k) => written_value(std.text.from_utf8_lossy(before), old, old[k].name, key), .None => .None }
         text = with_entry(text, read_toml(HOSTS_FILE, text)?, name, key, value)
     }
     text
+}
+/// The file with the place of the login's password. `host_key`: the fingerprint of the server that took it. Without one bssh asks before it sends
+/// it for the first time.
+pub fn with_password(file: [u8], user: str, host: str, port: u16, id: ResourceId, host_key: Option<str>) -> str fails { Error } {
+    let old = noted_for(file, user, host, port)?
+    let (text, name) = with_login(file, user, host, port)?
+    let next = if old.key is .Some(_) { set(text, name, "password_fallback", .Some(quoted(id.text())))? }
+        else { set(set(text, name, "auth", .Some(quoted("password")))?, name, "credential", .Some(quoted(id.text())))? }
+    let hosts: Vec<str> = if old.password == .Some(id.clone()) { [k.clone() for k in old.host_keys if host_key != .Some(k.clone())] } else { [] }
+    if host_key is .Some(k) { hosts.push(k.clone()) }
+    // The oldest ones go first.
+    let from = hosts.len().saturating_sub(MOST_HOST_KEYS)
+    set(next, name, "secret_host_keys", if hosts.len() == 0 { .None } else { .Some("[${std.text.join([quoted(hosts[i]) for i in from..hosts.len()], ", ")}]") })?
+}
+priv const MOST_HOST_KEYS: u64 = 8
+pub fn without_password(file: [u8], user: str, host: str, port: u16) -> str fails { Error } {
+    let text = std.text.from_utf8_lossy(file)
+    let old = noted_for(file, user, host, port)?
+    let .Some(i) = entry_for(read_toml(HOSTS_FILE, text)?, user, host, port) else { return text }
+    if old.password is .None { return text }
+    let name = read_toml(HOSTS_FILE, text)?[i].name.clone()
+    let next = set(set(text, name, "password_fallback", .None)?, name, "secret_host_keys", .None)?
+    if old.key is .Some(_) { return next }
+    set(set(next, name, "credential", .None)?, name, "auth", .None)?
 }
 
 /// Whether bssh itself can read what it is about to write. Nothing is worth a file that keeps people from their hosts.

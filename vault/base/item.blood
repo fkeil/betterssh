@@ -28,16 +28,28 @@ pub const MOST_SECRET: u64 = 65536
 /// What a vault gave.
 pub linear struct Found {
     pub secret: Secret
+    /// For a key, if the vault keeps it beside the key. Empty: there is none.
+    pub passphrase: Secret
     /// For a key, if the vault keeps it: the public half as in a `.pub` file.
     pub public: str
     /// As they are written there. What other programs wrote may be anything.
     pub targets: Vec<str>
+    /// The server could have put the secret of another item here without anybody noticing it.
+    pub is_loose: bool = false
 }
-pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, public: public.clone(), targets: targets.clone() } }
-pub fn Found.close(move f: Found) needs { crypto.Sys } { let Found { secret, .. } = move f; secret.close() }
+pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: Secret.plain(0), public: public.clone(), targets: targets.clone() } }
+pub fn Found.key(move secret: Secret, move passphrase: Secret, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: move passphrase, public: "", targets: targets.clone() } }
+pub fn Found.close(move f: Found) needs { crypto.Sys } { let Found { secret, passphrase, .. } = move f; secret.close(); passphrase.close() }
+
+/// Without everything else in it.
+pub fn Found.only_secret(move f: Found) -> Secret needs { crypto.Sys } { let Found { secret, passphrase, .. } = move f; passphrase.close(); move secret }
 
 /// An item with the name that somebody looks for.
 pub struct Seen { pub id: ResourceId, pub targets: Vec<str> }
+
+/// An item that somebody has written themselves for a login with ssh. `what`: its key, or its password if it has no key. `trouble`: why it cannot
+/// be used, or nothing.
+pub struct Written { pub id: ResourceId, pub title: str, pub what: What, pub targets: Vec<Target>, pub trouble: str }
 
 /// The name of a new item. `label`: what the user calls it, or nothing. Infisical shows names, so user, host and port are in it, and a hash,
 /// so that `web-1` and `web_1` stay apart there.

@@ -2,7 +2,7 @@ namespace bssh.plan
 
 priv fn vault_line(line: str) -> str {
     let .Some(c) = read_vault_arguments([w.clone() for w in std.text.split(line, " ") if w.len() > 0]) else { return "-" }
-    let call = match c.call { .Add => "add", .List => "list", .Test => "test", .Remove => "remove", .Favourite => "favourite", .Keygen => "keygen", .Save(w) => "save ${w.shown()}" }
+    let call = match c.call { .Add => "add", .List => "list", .Test => "test", .Remove => "remove", .Favourite => "favourite", .Keygen => "keygen", .Link => "link", .Scan => "scan", .Save(w) => "save ${w.shown()}" }
     "$call|${c.word}|${c.to}|${c.name}|${c.account}|${std.text.join(c.targets, ",")}|${if c.stdin { "stdin" } else { "" }}${if c.none { "none" } else { "" }}${if c.verbose { "v" } else { "" }}"
 }
 test "bssh vault" {
@@ -10,8 +10,15 @@ test "bssh vault" {
         ("save key ~/.ssh/id --to lab --target a@b --target=c@d:23 --name x", "save SSH key|~/.ssh/id|lab|x||a@b,c@d:23|"), ("save password --stdin --to lab --target a@b", "save password||lab|||a@b|stdin"),
         ("save api gh --account ci --target https://x", "save API key|gh|||ci|https://x|"), ("keygen --name x", "keygen|||x|||"), ("keygen x", "keygen|x|||||"),
         ("", "-"), ("save", "-"), ("save key", "-"), ("save thing x", "-"), ("remove", "-"), ("remove a b", "-"), ("test a b", "-"), ("favourite", "-"), ("favourite a --none", "-"), ("list --to x", "-"), ("save key a --stdin", "-"), ("keygen a --name b", "-"),
-        ("save password --password x", "-"), ("add --to", "-"), ("save password --to=", "-"), ("keygen --account x", "-"), ("scan", "-")] {
+        ("save password --password x", "-"), ("add --to", "-"), ("save password --to=", "-"), ("keygen --account x", "-"),
+        ("link mine", "link|mine|||||"), ("link", "-"), ("link a b", "-"), ("link mine --to x", "-"), ("scan", "scan||||||"), ("scan ~/keys --to lab", "scan|~/keys|lab||||"), ("scan a b", "-"), ("scan --target a@b", "-")] {
         assert vault_line(line) == want
+    }
+}
+
+test "which ones of a list" {
+    for (text, want) in [("", "[]"), (" 1 3", "[0, 2]"), ("3,1, 3", "[2, 0]"), ("ALL", "[0, 1, 2]"), ("0", "-"), ("4", "-"), ("1-3", "-"), ("one", "-"), ("all 1", "-")] {
+        assert (match read_numbers(text, 3) { .Some(all) => "[${std.text.join(["$n" for n in all], ", ")}]", .None => "-" }) == want
     }
 }
 

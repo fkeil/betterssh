@@ -2,7 +2,7 @@
 namespace bssh.plan
 
 @derive(Copy)
-pub enum VaultCall { Add, List, Test, Remove, Favourite, Save(vault.base.What), Keygen }
+pub enum VaultCall { Add, List, Test, Remove, Favourite, Link, Scan, Save(vault.base.What), Keygen }
 pub struct VaultCommand {
     pub call: VaultCall
     /// The vault, the file or the name that stands behind the command, or nothing.
@@ -25,11 +25,27 @@ pub const VAULT_USAGE: str = """
            bssh vault test [vault]
            bssh vault remove vault
            bssh vault favourite vault | --none
+           bssh vault link vault
+           bssh vault scan [directory] [--to vault]
            bssh vault save key file [--to vault] [--target user@host[:port]] [--name name]
            bssh vault save password [name] [--to vault] [--target user@host[:port]] [--stdin]
            bssh vault save api [name] [--to vault] [--target https://service] [--account name] [--stdin]
            bssh vault keygen [name] [--to vault] [--target user@host[:port]]
     """
+
+/// Which ones of `most` things somebody wants: their numbers, `all`, or none for nothing. `.None`: it makes no sense.
+pub fn read_numbers(text: str, most: u64) -> Option<Vec<u64>> {
+    let words = fields(std.text.replace(text, ",", " "))
+    if words.len() == 1 && std.text.ascii_lower_str(words[0]) == "all" { return .Some([i for i in 0..most]) }
+    let out: Vec<u64> = []
+    for w in words {
+        let n: Option<u64> = try std.num.parse_u64(w)
+        let .Some(n) = n else { return .None }
+        if n == 0 || n > most { return .None }
+        if !out.contains(n - 1) { out.push(n - 1) }
+    }
+    .Some(out)
+}
 
 /// What follows `bssh vault`. `.None`: it makes no sense.
 pub fn read_vault_arguments(args: Vec<str>) -> Option<VaultCommand> {
@@ -64,6 +80,8 @@ pub fn read_vault_arguments(args: Vec<str>) -> Option<VaultCommand> {
         "test" => { c.call = .Test; (1, 0) }
         "remove" => { c.call = .Remove; (1, 1) }
         "favourite" | "favorite" => { c.call = .Favourite; if c.none { (0, 0) } else { (1, 1) } }
+        "link" => { c.call = .Link; (1, 1) }
+        "scan" => { c.call = .Scan; (1, 0) }
         "keygen" => { c.call = .Keygen; (1, 0) }
         "save" => {
             if words.len() < 2 { return .None }
@@ -75,7 +93,7 @@ pub fn read_vault_arguments(args: Vec<str>) -> Option<VaultCommand> {
     if words.len() - at > most || words.len() - at < least { return .None }
     if words.len() > at { c.word = words[at].clone() }
     let saves = c.call is .Save(_) | .Keygen
-    if !saves && (c.to.len() > 0 || c.name.len() > 0 || c.targets.len() > 0) { return .None }
+    if !saves && ((c.to.len() > 0 && !(c.call is .Scan)) || c.name.len() > 0 || c.targets.len() > 0) { return .None }
     if (c.stdin && !(c.call is .Save(.Password) | .Save(.ApiKey))) || (c.account.len() > 0 && !(c.call is .Save(.ApiKey))) || (c.none && !(c.call is .Favourite)) { return .None }
     // Both would be its name.
     if c.name.len() > 0 && c.word.len() > 0 && !(c.call is .Save(.Key)) { return .None }

@@ -1,0 +1,111 @@
+/// A small reader for XML: as much of it as KeePass writes. There are no document types, no entities but the five of XML itself and numbers, and
+/// nothing that points out of the text. It hands out places in the text and no copies, for there are secrets in it.
+namespace vault.kdbx
+
+@derive(Copy)
+struct Span { from: u64 = 0, to: u64 = 0 }
+fn Span.of(s: Span, b: [u8]) -> [u8] from { b } { b[s.from..s.to] }
+
+@derive(Copy)
+enum Event { Open, Close, End }
+/// What the last event was about: the name of the element, for `.Open` some of its attributes, and for `.Close` the text at its end.
+struct Xml { at: u64 = 0, open: Vec<Span> = [], name: Span = Span {}, text: Span = Span {}, closes: bool = false, is_protected: bool = false, number: Option<u64> = .None }
+priv const DEEPEST: u64 = 256
+
+priv fn no_xml(at: u64) -> vault.base.Error { broken("its list of entries, at $at") }
+priv fn is_blank(c: u8) -> bool { c is ' ' | '\n' | '\r' | '\t' }
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '_' | '-' | '.' | ':' }
+
+fn Xml.next(mut x: Xml, b: [u8]) -> Event fails { vault.base.Error } {
+    // An element like <Value/> ends where it began.
+    if x.closes { x.closes = false; x.text = Span {}; x.open.truncate(x.open.len() - 1); return .Close }
+    let from = x.at
+    while x.at < b.len() && b[x.at] != '<' { x.at += 1 }
+    x.text = Span { from, to: x.at }
+    if x.at == b.len() {
+        if x.open.len() > 0 || !x.text.of(b).all({ c => is_blank(c) }) { fail no_xml(x.at) }
+        return .End
+    }
+    x.at += 1
+    if x.at < b.len() && b[x.at] == '/' {
+        x.at += 1
+        x.name = x.read_name(b)?
+        x.skip_blanks(b)
+        x.expect(b, '>')?
+        let .Ok(opened) = try x.open.pop() else { fail no_xml(x.at) }
+        if !std.bytes.eq(opened.of(b), x.name.of(b)) { fail no_xml(x.at) }
+        return .Close
+    }
+    if x.at < b.len() && b[x.at] == '?' && x.open.len() == 0 {
+        // The line at the beginning, which says the version and the encoding.
+        while x.at < b.len() && b[x.at] != '>' { x.at += 1 }
+        x.expect(b, '>')?
+        return x.next(b)?
+    }
+    x.name = x.read_name(b)?
+    if x.open.len() == DEEPEST { fail no_xml(x.at) }
+    x.open.push(x.name)
+    x.read_attributes(b)?
+    .Open
+}
+fn Xml.expect(mut x: Xml, b: [u8], c: u8) fails { vault.base.Error } { if x.at >= b.len() || b[x.at] != c { fail no_xml(x.at) }; x.at += 1 }
+fn Xml.skip_blanks(mut x: Xml, b: [u8]) { while x.at < b.len() && is_blank(b[x.at]) { x.at += 1 } }
+fn Xml.read_name(mut x: Xml, b: [u8]) -> Span fails { vault.base.Error } {
+    let from = x.at
+    while x.at < b.len() && is_name(b[x.at]) { x.at += 1 }
+    if x.at == from { fail no_xml(x.at) }
+    Span { from, to: x.at }
+}
+fn Xml.read_attributes(mut x: Xml, b: [u8]) fails { vault.base.Error } {
+    x.is_protected = false
+    x.number = .None
+    while true {
+        x.skip_blanks(b)
+        if x.at < b.len() && b[x.at] == '/' { x.at += 1; x.closes = true }
+        if x.closes || (x.at < b.len() && b[x.at] == '>') { x.expect(b, '>')?; return }
+        let name = x.read_name(b)?.of(b)
+        x.skip_blanks(b)
+        x.expect(b, '=')?
+        x.skip_blanks(b)
+        if x.at >= b.len() || !(b[x.at] is '"' | '\'') { fail no_xml(x.at) }
+        let quote = b[x.at]
+        x.at += 1
+        let from = x.at
+        while x.at < b.len() && b[x.at] != quote { if b[x.at] == '<' { fail no_xml(x.at) }; x.at += 1 }
+        let value = b[from..x.at]
+        x.expect(b, quote)?
+        if std.bytes.eq(name, "Protected") { x.is_protected = std.bytes.eq(value, "True") || std.bytes.eq(value, "true") }
+        if std.bytes.eq(name, "Ref") { x.number = try std.num.parse_u64(std.text.from_utf8_lossy(value)) }
+    }
+}
+
+/// The text of an element, with its entities resolved. `out` has room for as many bytes as there are in `raw`: it never gets longer.
+priv fn plain_text(raw: [u8], mut out: vault.base.Secret) fails { vault.base.Error } {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] != '&' { let _ = out.push_byte(raw[i]); i += 1; continue }
+        let end = std.bytes.find_byte(raw, i, std.num.min(raw.len(), i + 12), ';')
+        if end >= raw.len() || raw[end] != ';' { fail no_xml(i) }
+        let name = std.text.from_utf8_lossy(raw[i + 1..end])
+        let c: Option<u32> = match name {
+            "lt" => .Some('<'), "gt" => .Some('>'), "amp" => .Some('&'), "quot" => .Some('"'), "apos" => .Some('\''),
+            _ => if name.starts_with("#x") { number_in(name[2..name.len()], 16) } else if name.starts_with("#") { number_in(name[1..name.len()], 10) } else { .None }
+        }
+        let .Some(c) = c else { fail no_xml(i) }
+        let one = ""
+        std.text.push_char(mut one, std.text.Char(c))
+        let _ = out.push(one)
+        i = end + 1
+    }
+}
+/// The number of a letter that there is.
+priv fn number_in(s: str, base: u32) -> Option<u32> {
+    let n: u32 = 0
+    if s.len() == 0 { return .None }
+    for c in std.bytes.of_str(s) {
+        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 99 }
+        if d >= base || n > 0x10ffff { return .None }
+        n = n * base + d
+    }
+    if n == 0 || n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { .None } else { .Some(n) }
+}

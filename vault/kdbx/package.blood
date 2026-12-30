@@ -1,0 +1,8 @@
+/// A KeePass file (KDBX 4) as a vault that bssh only reads (docs/vaults.md sections 4 and 7.6). Everything here works on bytes: whoever uses it
+/// reads the file, and nothing in it makes bssh open another one or talk to anybody.
+Package {
+    name: "vault.kdbx"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "vault.base", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+}

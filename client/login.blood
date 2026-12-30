@@ -12,11 +12,13 @@ struct Entry {
     device: bool = false
     /// They have set up a second factor on the way.
     enrolled: bool = false
+    /// The password in the vault was wrong.
+    refused: bool = false
 }
 
 /// Connects to the servers one after the other, each through the one before. `native`: only bssh's own protocol has what is wanted there, and
-/// this is what to say about a server without it. Returns how the last login went.
-priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str, native: Option<str>) -> Entry
+/// this is what to say about a server without it. `remembers`: see [[Way.remember]]. Returns how the last login went.
+priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str, native: Option<str>, remembers: bool) -> Entry
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Env, std.sys.Fs, bssh.plan.Place, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let entry = Entry {}
@@ -24,7 +26,10 @@ priv fn reach(mut w: Way, route: Vec<bssh.plan.Settings>, home: str, native: Opt
         let s = route[i].clone()
         meet(mut w, s, home, .None)?
         if native is .Some(why) { if i == route.len() - 1 && !w.hops[i].engine.is_native() { fail wrong("${s.host} speaks ordinary SSH only, $why") } }
+        // Only the last one is a login that somebody asked for.
+        w.remembers = remembers && i == route.len() - 1
         entry = log_in(mut w, s, home)?
+        w.remembers = false
     }
     if w.hops[0].engine.is_native() { w.watch_network() }
     entry
@@ -153,9 +158,10 @@ priv fn log_in(mut w: Way, s: bssh.plan.Settings, home: str) -> Entry
 }
 /// True if the login is good only for setting up a second factor.
 priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, Say, std.sys.Threads } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let i = w.last()
+    let stored = Stored {}
     let ring = new_keyring(mut w, s)?
     defer ring.close()
     let asks = can_ask(s)
@@ -170,12 +176,13 @@ priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> b
         let from = ring.signed_from()
         if from.len() > 0 && (e is .LoggedIn | .MayEnrol | .LoginFailed { last: .Half, .. }) { w.hops[i].vault = from }
         e = match move e {
-            .LoggedIn => { entry.typed = login.by_typing(); entry.device = ring.device; return false }
-            .MayEnrol => { entry.typed = login.by_typing(); return true }
+            .LoggedIn => { stored.settle(s); entry.typed = login.by_typing() && !stored.used; entry.refused = stored.wrong; entry.device = ring.device; return false }
+            .MayEnrol => { stored.settle(s); entry.typed = login.by_typing() && !stored.used; entry.refused = stored.wrong; return true }
             .LoginFailed { last, methods, why } => {
                 if why.len() > 0 { w.tell(why) }
                 offered = methods
-                try_next(mut w, mut ring, mut login, s, who, offered, last)?
+                if stored.was_refused(mut w, s, last) { login.nobody_typed() }
+                try_next(mut w, mut ring, mut login, mut stored, s, who, offered, last)?
             }
             .Questions(d) => {
                 if d.about != .Anything {
@@ -183,7 +190,8 @@ priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> b
                     if !asks { fail wrong("$who: ${s.host} wants ${if d.about == .Code { "a code" } else { "an enrolment code for a second factor" }}, and ${if s.batch { "BatchMode is on, so bssh asks nobody" } else { "there is no terminal to ask at" }}.") }
                 }
                 login.was_asked()
-                answer(mut w, who, move d, offered)?
+                stored.goes_on()
+                answer(mut w, mut stored, s, who, move d, offered)?
             }
             .PasswordExpired => fail wrong("$who: the password has expired. bssh cannot change it: log in with a key, or change it with another program."),
             _ => fail wrong("internal error (login)"),
@@ -192,7 +200,7 @@ priv fn pass(mut w: Way, s: bssh.plan.Settings, who: str, mut entry: Entry) -> b
     false
 }
 /// Takes the next step that sends anything, and returns what the server says to it.
-priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, s: bssh.plan.Settings, who: str, offered: ssh2.Methods, last: bssh.plan.Outcome) -> Event
+priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, mut stored: Stored, s: bssh.plan.Settings, who: str, offered: ssh2.Methods, last: bssh.plan.Outcome) -> Event
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let step = login.next(offered, last)
@@ -204,7 +212,14 @@ priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, s: b
     match step {
         .Password { again: once_more } => {
             if once_more { w.tell("Permission denied, please try again.") }
+            if stored.password(mut w, s)? is .Some(p) {
+                let sent = try w.hops[w.last()].engine.login_password(p.bytes())
+                p.close()
+                sent?
+                return w.reply()?
+            }
             let .Some(p) = ask(mut w, "$who's password: ", true)? else { fail denied(who, offered) }
+            w.remember(p.bytes())
             w.hops[w.last()].engine.login_password(p.bytes()) catch { x => { p.close(); fail x } }
             p.close()
         }
@@ -219,18 +234,28 @@ priv fn try_next(mut w: Way, mut ring: Keyring, mut login: bssh.plan.Login, s: b
 priv fn denied(who: str, offered: ssh2.Methods) -> bssh.plan.Wrong { wrong("$who: Permission denied (${bssh.plan.method_names(offered)}).") }
 
 /// Questions of the server.
-priv fn answer(mut w: Way, who: str, move d: Dialog, offered: ssh2.Methods) -> Event
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong }
+priv fn answer(mut w: Way, mut stored: Stored, s: bssh.plan.Settings, who: str, move d: Dialog, offered: ssh2.Methods) -> Event
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     for text in [std.text.trim_end(d.name), std.text.trim_end(d.instruction)] { if text.len() > 0 { w.tell(bssh.plan.signed(who, text)) } }
     let answers: Vec<Vec<u8>> = []
     defer for n in 0..answers.len() { crypto.cleanse(mut answers[n]) }
     // An ordinary server may show the secret of a new app in its question.
     defer for n in 0..d.prompts.len() { std.text.zeroize(mut d.prompts[n].text) }
+    let password = asks_password(d)
+    if password {
+        if stored.password(mut w, s)? is .Some(p) {
+            answers.push(p.bytes().to_vec())
+            p.close()
+            w.hops[w.last()].engine.answer(answers)?
+            return w.reply()?
+        }
+    }
     for p in d.prompts {
         let text = bssh.plan.signed(who, p.text)
         defer std.text.zeroize(mut text)
         let .Some(typed) = ask(mut w, text, !p.echo)? else { fail denied(who, offered) }
+        if password { w.remember(typed.bytes()) }
         answers.push(typed.bytes().to_vec())
         typed.close()
     }

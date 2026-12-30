@@ -301,13 +301,17 @@ test "the colours: what the user sets, what the terminal says, and how many it h
 test "a key in a vault: the list names it, and never writes over what another bssh has noted" {
     let own = std.sync.Shared.new_mutex(own_files())
     defer std.sync.Shared.release_mutex(move own)
-    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
-        let s = State.new(me(), Paths { vaults: "/own/vaults.toml", ..places() })
+    let id = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000001")?
+    let word = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000002")?
+    let noted = vault.base.with_password(vault.base.with_key(BOOK_TEXT, "deploy", "web1.example.lan", 2222, id)?, "deploy", "web1.example.lan", 2222, word, .None)?
+    let files = ssh_files()
+    files.insert("/own/hosts.toml", noted.clone())
+    provide { Files(files), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(bssh.plan.Local { own: "/own", ..me() }, Paths { vaults: "/own/vaults.toml", ..places() })
         s.load()
         assert s.vaults == .Some(0)
         // Another bssh, meanwhile.
-        let id = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000001")?
-        assert Shelf.write("/own/hosts.toml", vault.base.with_key(BOOK_TEXT, "deploy", "web1.example.lan", 2222, id)?)
+        assert Shelf.write("/own/hosts.toml", noted)
         assert Shelf.write("/own/vaults.toml", "version = 1\n[vault.home]\ntype = \"vaultwarden\"\nurl = \"https://vw.example\"\nclient_id = \"user.1\"\ndevice_id = \"2\"\nlogin = \"prompt\"\n")
         // The first host is changed, and one is added, without the list having read the file again.
         let _ = key(mut s, 'e', terminal.MOD_CTRL)
@@ -317,10 +321,12 @@ test "a key in a vault: the list names it, and never writes over what another bs
         assert s.note.text == "Changed web1 in hosts.toml." && s.vaults == .Some(1)
         let text = match Shelf.read("/own/hosts.toml") { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "" }
         assert text.contains("credential = \"${id.text()}\"") && text.contains("group = \"prodx\"")
-        let _ = key(mut s, 'r', terminal.MOD_CTRL)
         let app: tui.TestApp<Msg> = tui.TestApp.new_mono<Msg>(120, 36)
         let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
-        assert app.contains("Its key stays in the vault home") && app.contains("Vaults: 1")
+        assert s.detail.password == "home" && app.contains("Password")
+        let _ = key(mut s, 'r', terminal.MOD_CTRL)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("Its key and its password stay in the vault home") && app.contains("Vaults: 1")
         // A file that is broken by then stays as it is.
         assert Shelf.write("/own/hosts.toml", "version = 1\n[host.web1\n")
         let _ = key(mut s, terminal.KEY_ENTER, 0)
@@ -333,6 +339,7 @@ test "a key in a vault: the list names it, and never writes over what another bs
 }
 
 priv const VAULTS_TEXT: str = "version = 1\nfavourite = \"home\"\n\n[vault.lab]\ntype = \"infisical\"\nurl = \"https://infisical.example.lan\"\nca_file = \"/home/me/ca.pem\"\nclient_id = \"c\"\nproject_id = \"p-1\"\nenv = \"prod\"\npath = \"/ssh\"\nlogin = \"keychain\"\n\n[vault.home]\ntype = \"vaultwarden\"\nurl = \"https://vw.example\"\nclient_id = \"user.1\"\ndevice_id = \"2\"\nlogin = \"prompt\"\n"
+priv const A_FILE: str = "\n[vault.mine]\ntype = \"kdbx\"\npath = \"/home/me/keys.kdbx\"\nlogin = \"prompt\"\n"
 priv const ONE_MORE: str = "\n[vault.work]\ntype = \"vaultwarden\"\nurl = \"https://work.example\"\nclient_id = \"user.2\"\ndevice_id = \"3\"\nlogin = \"prompt\"\n"
 
 /// What the list was left for, if that is `bssh vault ...`.
@@ -348,8 +355,11 @@ test "the vaults: what the two files say about them, and bssh vault for everythi
     defer std.sync.Shared.release_mutex(move own)
     let id = vault.base.ResourceId.parse("infisical://lab/p-1/prod/ssh/KEY_2")?
     let book = vault.base.with_key(BOOK_TEXT, "deploy", "web1.example.lan", 2222, id)?
+    // The same host with a password in a KeePass file as well. The client reads this one, for the form; the list reads the one below.
+    let in_file = vault.base.ResourceId.parse("kdbx://mine/uuid/02020202020202020202020202020202")?
+    let both = vault.base.with_password(book, "deploy", "web1.example.lan", 2222, in_file, .None)?
     let files = ssh_files()
-    files.insert("/own/hosts.toml", book.clone())
+    files.insert("/own/hosts.toml", both.clone())
     provide { Files(files), Kept(own), Nowhere, crypto.Sys } {
         let s = State.new(bssh.plan.Local { own: "/own", ..me() }, Paths { vaults: "/own/vaults.toml", ..places() })
         assert Shelf.write("/own/hosts.toml", book) && Shelf.write("/own/vaults.toml", VAULTS_TEXT)
@@ -358,13 +368,13 @@ test "the vaults: what the two files say about them, and bssh vault for everythi
         // Tab leads there and back, and the favourite is the chosen one.
         assert key(mut s, terminal.KEY_TAB, 0) == .Redraw && s.mode == .Vaults
         let app = picture(mut s, 120, 36)
-        assert missing(app, ["bssh  Vaults", "Tab Hosts", "Vaultwarden", "https://vw.example", "typed each time", "yes: offered first for a new key", "No host of the list has its key here.", "not since the list was started", "Enter Test", "Ctrl+A Add", "f Favourite", "Ctrl+R Remove", "Esc Hosts"]) == ""
+        assert missing(app, ["bssh  Vaults", "Tab Hosts", "Vaultwarden", "https://vw.example", "typed each time", "yes: offered first for a new key", "No host of the list has its key or its password here.", "not since the list was started", "Enter Test", "Ctrl+A Add", "f Favourite", "Ctrl+R Remove", "Esc Hosts"]) == ""
         let _ = key(mut s, terminal.KEY_UP, 0)
         app = picture(mut s, 120, 36)
         assert missing(app, ["Infisical", "https://infisical.example.lan", "prod /ssh", "only the authority in /home/me/ca.pem", "in the keychain of this computer", "Has the key of 1 host of the list", "web1", "Favourite  no"]) == ""
         // Below the others where there is no room beside them.
         app = picture(mut s, 60, 20)
-        assert missing(app, ["Infisical  https://infisical.example.lan", "Login in the keychain of this computer", "Has the key of 1 host of the list", "Tested not since the list was started"]) == ""
+        assert missing(app, ["Infisical  https://infisical.example.lan", "Login in the keychain of this computer", "Has the key of 1 host", "Tested not since the list was started"]) == ""
         // Letters do nothing there, so nothing that is pasted leads anywhere. Only the favourite has one.
         typed(mut s, "atxr")
         assert s.mode == .Vaults && vault_call(mut s).len() == 0
@@ -422,13 +432,47 @@ test "the vaults: what the two files say about them, and bssh vault for everythi
         assert s.mode == .Form && !picture(mut s, 120, 36).contains("Shown only.")
         let _ = key(mut s, terminal.KEY_ESCAPE, 0)
 
+        // A KeePass file has a path and no address, and bssh only reads it: it is never the favourite, and its entries are chosen instead.
+        // A password in a vault is told from a key.
+        assert Shelf.write("/own/hosts.toml", both) && Shelf.write("/own/vaults.toml", "$VAULTS_TEXT$A_FILE")
+        let _ = key(mut s, terminal.KEY_TAB, 0)
+        let _ = key(mut s, 'l', terminal.MOD_CTRL)
+        assert on_msg(mut s, .PickVault(2)) == .Redraw && chosen_vault(s) == "mine"
+        app = picture(mut s, 120, 36)
+        assert missing(app, ["KeePass", "File       /home/me/keys.kdbx", "never: bssh only reads it", "Has the password of 1 host of the list", "Ctrl+E", "bssh vault link mine", "Ctrl+G", "bssh vault scan", "Ctrl+E Entries", "Ctrl+G Import keys"]) == ""
+        assert !app.contains("f Favourite") && !app.contains("Address") && !app.contains("offered first")
+        assert key(mut s, 'f', 0) == .Redraw && s.leave is .Stay && s.note.text.starts_with("bssh only reads mine and saves nothing in it")
+        assert key(mut s, 'e', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "link", "mine"]
+        // What they did is what hosts.toml says afterwards.
+        s.after_vault(.Link, "mine", 0)
+        assert s.mode == .Vaults && s.note.text.starts_with("bssh vault link mine: hosts.toml has no more hosts with something in a vault than before.")
+        assert Shelf.write("/own/hosts.toml", "$both\n[host.db]\naddress = \"db1.example.lan\"\nuser = \"admin\"\nauth = \"password\"\ncredential = \"kdbx://mine/uuid/03030303030303030303030303030303\"\n")
+        s.after_vault(.Link, "mine", 0)
+        assert s.note.text == "bssh vault link mine: 1 more host of the list has a key or a password in a vault." && s.note.tone == .Good
+        assert missing(picture(mut s, 120, 36), ["Has the password of 2 hosts of the list", "db, web1"]) == ""
+        assert missing(picture(mut s, 60, 20), ["KeePass  /home/me/keys.kdbx", "Login typed each time, only read", "Has the password of 2 hosts"]) == ""
+        // In a vault that bssh writes to there is nothing to choose: what it saves there belongs to its logins. Keys come from ~/.ssh.
+        assert on_msg(mut s, .PickVault(0)) == .Redraw && chosen_vault(s) == "lab"
+        app = picture(mut s, 120, 36)
+        assert missing(app, ["Has the key of 1 host of the list", "f Favourite", "Ctrl+G Import keys"]) == "" && !app.contains("Entries") && !app.contains("Has the password")
+        assert key(mut s, 'e', terminal.MOD_CTRL) == .Redraw && s.leave is .Stay && s.note.text.starts_with("Entries are chosen in a vault that bssh only reads.")
+        assert key(mut s, 'g', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "scan"]
+        s.after_vault(.Scan, "", 1)
+        assert s.note.tone == .Bad && s.note.text.starts_with("bssh vault scan ended with status 1.")
+        let _ = key(mut s, terminal.KEY_ESCAPE, 0)
+        // The search for web1 is still there.
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        assert missing(picture(mut s, 120, 36), ["Key        in the vault lab", "Password   in the vault mine", "Shown only."]) == ""
+        let _ = key(mut s, terminal.KEY_ESCAPE, 0)
+
         // No vault yet: what they are good for, and how one is added.
         assert Shelf.write("/own/vaults.toml", "")
         let _ = key(mut s, 'l', terminal.MOD_CTRL)
         let _ = key(mut s, terminal.KEY_TAB, 0)
         app = picture(mut s, 120, 36)
-        assert missing(app, ["No vaults yet.", "A vault keeps keys and passwords", "Ctrl+A  register one", "No vault chosen"]) == ""
+        assert missing(app, ["No vaults yet.", "A vault keeps keys and passwords", "bssh vault scan finds the key files", "Ctrl+A  register one", "Ctrl+G  look for such keys", "No vault chosen"]) == ""
         assert key(mut s, terminal.KEY_ENTER, 0) == .Redraw && s.note.text == "No vault is registered yet. Ctrl+A adds one." && s.leave is .Stay
+        assert key(mut s, 'g', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "scan"]
         assert key(mut s, 'a', terminal.MOD_CTRL) == .Quit && vault_call(mut s) == ["vault", "add"]
         // A file that cannot be used: why, in the words of `bssh vault list`.
         assert Shelf.write("/own/vaults.toml", "version = 1\n[vault.x]\ntype = \"infisical\"\nsecret = \"pasted\"\n")

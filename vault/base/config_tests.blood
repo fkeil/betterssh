@@ -42,7 +42,7 @@ test "what does not belong into vaults.toml" {
     let secret = why("$TWO\nclient_secret = \"hunter2\"")
     assert secret.contains("client_secret") && !secret.contains("hunter2")
     for (old, new) in [("version = 1", "version = 2"), ("version = 1\n", ""), ("\"home\"", "\"away\""), ("[vault.home]", "[vault.\"a b\"]"), ("[vault.home]", "[host.home]"), ("[vault.home]", "[vault]"), ("https://vw", "http://vw"),
-        ("https://vw", "https://me:pw@vw"), ("\"user.0b", "\"0b"), ("\"c-1\"", "\"c 1\""), ("\"p-1\"", "\"a/b\""), ("\"p-1\"", "7"), ("env        = \"prod\"\n", ""), ("\"/ssh\"", "\"ssh\""), ("\"/ssh\"", "\"/a/../b\""), ("\"prompt\"", "\"file\""), ("\"infisical\"\n", "\"kdbx\"\n")] {
+        ("https://vw", "https://me:pw@vw"), ("\"user.0b", "\"0b"), ("\"c-1\"", "\"c 1\""), ("\"p-1\"", "\"a/b\""), ("\"p-1\"", "7"), ("env        = \"prod\"\n", ""), ("\"/ssh\"", "\"ssh\""), ("\"/ssh\"", "\"/a/../b\""), ("\"prompt\"", "\"file\""), ("\"infisical\"\n", "\"kdbx\"\n"), ("\"infisical\"\n", "\"pass\"\n")] {
         assert TWO.contains(old) && why(std.text.replace(TWO, old, new)).len() > 0
     }
 }
@@ -100,6 +100,46 @@ test "a new key in hosts.toml" {
     // An entry that was not there before stays without a key.
     assert without_key(with_key(mine, "ben", "web1", 22, id)?, mine, "ben", "web1", 22)? == "$mine\n[host.web1]\naddress = \"web1\"\nport = 22\nuser = \"ben\"\n"
     assert (try with_key("a = ", "a", "b", 22, id)) is .Err(_) && (try with_key("[host.a]\n", "a", "b", 22, id)) is .Err(_)
+}
+
+priv fn both(file: str, user: str, host: str, port: u16) -> str {
+    match try noted_for(file, user, host, port) { .Ok(n) => "${if n.key is .Some(k) { k.text() } else { "-" }} ${if n.password is .Some(p) { p.text() } else { "-" }} ${std.text.join(n.host_keys, ",")}", .Err(e) => "${e.why}" }
+}
+test "a password in hosts.toml, and a key beside it" {
+    let (k, p, q) = (ResourceId.parse("infisical://lab/p/prod/ssh/K")?, ResourceId.parse("infisical://lab/p/prod/ssh/P")?, ResourceId.parse("vaultwarden://home/q")?)
+    let one = with_password("", "anna", "web1", 22, p, .Some("SHA256:a"))?
+    assert one == "version = 1\n\n[host.web1]\naddress = \"web1\"\nport = 22\nuser = \"anna\"\nauth = \"password\"\ncredential = \"infisical://lab/p/prod/ssh/P\"\nsecret_host_keys = [\"SHA256:a\"]\n"
+    assert both(one, "anna", "web1", 22) == "- infisical://lab/p/prod/ssh/P SHA256:a" && both(one, "anna", "web1", 23) == "- - "
+    // Another server with the same password, and then another password.
+    let two = with_password(with_password(one, "anna", "web1", 22, p, .Some("SHA256:b"))?, "anna", "web1", 22, p, .Some("SHA256:a"))?
+    assert both(two, "anna", "web1", 22) == "- infisical://lab/p/prod/ssh/P SHA256:b,SHA256:a"
+    assert both(with_password(two, "anna", "web1", 22, p, .None)?, "anna", "web1", 22) == "- infisical://lab/p/prod/ssh/P SHA256:b,SHA256:a"
+    assert both(with_password(two, "anna", "web1", 22, q, .None)?, "anna", "web1", 22) == "- vaultwarden://home/q "
+    let many = one
+    for i in 0..12u32 { many = with_password(many, "anna", "web1", 22, p, .Some("SHA256:$i"))? }
+    assert noted_for(many, "anna", "web1", 22)?.host_keys == ["SHA256:4", "SHA256:5", "SHA256:6", "SHA256:7", "SHA256:8", "SHA256:9", "SHA256:10", "SHA256:11"]
+    // The key comes first and the password stays, whichever of them was there before.
+    let after = with_key(two, "anna", "web1", 22, k)?
+    assert both(after, "anna", "web1", 22) == "infisical://lab/p/prod/ssh/K infisical://lab/p/prod/ssh/P SHA256:b,SHA256:a" && after.contains("password_fallback = \"infisical://lab/p/prod/ssh/P\"")
+    assert without_key(after, two, "anna", "web1", 22)? == two && both(with_password(after, "anna", "web1", 22, q, .Some("SHA256:c"))?, "anna", "web1", 22) == "infisical://lab/p/prod/ssh/K vaultwarden://home/q SHA256:c"
+    assert both(without_password(after, "anna", "web1", 22)?, "anna", "web1", 22) == "infisical://lab/p/prod/ssh/K - " && both(without_password(two, "anna", "web1", 22)?, "anna", "web1", 22) == "- - "
+    assert both(with_key(after, "anna", "web1", 22, q)?, "anna", "web1", 22) == "vaultwarden://home/q infisical://lab/p/prod/ssh/P SHA256:b,SHA256:a"
+    // An entry of the user's own keeps everything else.
+    let mine = with_password(LIST, "deploy", "web1.example.lan", 22, p, .None)?
+    assert mine.contains("group = \"x\" # mine") && both(mine, "deploy", "web1.example.lan", 22) == "vaultwarden://home/abc infisical://lab/p/prod/ssh/P "
+    assert both(LIST, "root", "db", 2222) == "- vaultwarden://home/def "
+}
+
+test "a KeePass file as a vault" {
+    let mine = Profile { name: "mine", kind: .Kdbx, path: "/home/u/pass words.kdbx", login: .Prompt }
+    let text = Vaults.read(TWO)?.with(mine)
+    assert text.contains("\n[vault.mine]\ntype = \"kdbx\"\npath = \"/home/u/pass words.kdbx\"\nlogin = \"prompt\"\n")
+    let v = Vaults.read(text)?
+    assert v.all[2] == mine && v.all[2].place() == "/home/u/pass words.kdbx" && !mine.is_writable() && [p.name.clone() for p in v.writable().all] == ["home", "lab"]
+    assert why(v.with_favourite(.Some("mine"))).contains("KeePass")
+    for path in ["passwords.kdbx", "~/x.kdbx", "C:x", "/a\nb"] { assert (try Profile { path: path.clone(), ..mine.clone() }.check()) is .Err(_) }
+    for path in ["C:\\Users\\u\\x.kdbx", "c:/x.kdbx", "\\\\server\\share\\x.kdbx"] { assert (try Profile { path: path.clone(), ..mine.clone() }.check()) is .Ok(_) }
+    for line in ["url = \"https://x\"", "client_id = \"x\"", "key_file = \"/x\""] { assert why("$text$line\n").contains("does not know") }
 }
 
 test "a file from Notepad, with a byte order mark" {

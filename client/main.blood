@@ -123,13 +123,17 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
     defer w.close()
     let trip = Trip { route, home: me.home.clone(), way: c.way.clone() }
     if here { enter(mut w, s)? }
+    let saves = program is .Some(.Shell) && terminal
     let entry = if here { Entry {} } else { reach(mut w, trip.route, trip.home, match c.task {
         .Sessions | .Attach(_) => .Some("where a session ends with its connection, so there is none to come back to."),
         .SecondFactor(_) => .Some("so bssh cannot tell or change what it wants besides a key or a password. Its administrator can."),
         _ => .None,
-    })? }
+    }, saves)? }
     match c.task {
-        .Run => { if program is .Some(.Shell) && terminal && entry.typed { offer_key(mut w, s, me, c)? } }
+        .Run => {
+            if saves && entry.typed { if !offer_key(mut w, s, me, c)? { offer_password(mut w, s, me, entry.refused)? } }
+            w.forget_password()
+        }
         .AddKey => { return if add_key(mut w, s, me, c, entry.typed)? { 0 } else { 1 } }
         .SecondFactor(wish) => { return if second_factor(mut w, s, me.home, wish, entry)? { 0 } else { 1 } }
         .Sessions => { show_sessions(mut w, s.host)?; return 0 }

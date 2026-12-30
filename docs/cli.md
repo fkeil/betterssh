@@ -193,7 +193,7 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
   the Windows client. On the server itself (10.1): `client/here.py`.
-- Vaults: `client/vault.py`, with servers of its own that behave like Infisical and Vaultwarden (platforms.md).
+- Vaults: `client/vault.py`, and `client/saved.py` for KeePass, `scan` and saved passwords, with servers of their own that behave like Infisical and Vaultwarden (platforms.md).
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
@@ -240,7 +240,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | `~` | `%USERPROFILE%`, so `%USERPROFILE%\.ssh\config`, `known_hosts` and the keys. `/` and `\` both work in paths |
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
-| Accounts never to ask about (section 11), and the registered vaults (section 14) | `%APPDATA%\bssh\no_key_offer`, `vaults.toml` |
+| Accounts never to ask about (sections 11 and 14), and the registered vaults (section 14) | `%APPDATA%\bssh\no_key_offer`, `no_password_offer`, `vaults.toml` |
 | The hosts of the list (section 13), and which login has its key in a vault | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
@@ -490,9 +490,9 @@ directory that only the user can write to. On the right of a host: `session left
 **What it shows.** For the chosen host: user, address, port, the way through jump hosts, the key files that are there, whether an agent is
 asked, whether the server spoke bssh's protocol the last time, and the fingerprints in known_hosts. All of it is worked out by the code that
 `bssh host` runs, with the same files, and nothing connects anywhere. If `bssh host` would stop with an error, the list says that error.
-The first line says how many vaults are registered, and Tab shows them (see **Vaults** below). For a host whose key is in one (section 14)
-the list names that vault, and so does the form that changes the host: there it is only shown, with the key files, in the order in which bssh
-tries them. No vault is asked for that. From 90 columns there are three panes, from 64 two, below that the list and a frame with
+The first line says how many vaults are registered, and Tab shows them (see **Vaults** below). For a host whose key or password is in one
+(section 14) the list names that vault, and so does the form that changes the host: there both are only shown, the key with the key files,
+in the order in which bssh tries them. No vault is asked for that. From 90 columns there are three panes, from 64 two, below that the list and a frame with
 a few lines about the chosen host, down to a few rows. What is opened (the keys, the form for a host, a question, the sessions) takes the place
 of the panes beside the list; the first line names it and the last line has its keys.
 
@@ -559,9 +559,12 @@ The list still takes Ctrl+S, and names it nowhere. (If a shell stands still afte
 
 **Vaults.** Tab, or a click on `Vaults: N` in the first line, shows the vaults that are registered: name and kind, and for the chosen one
 the address, the folder, the certificate authority if only one counts, whether its login is in the keychain or typed each time, whether it is
-the favourite, and which hosts of the list have their key there. All of it is what `vaults.toml` and `hosts.toml` say. Opening the page asks
-no vault and no keychain, so it says nothing about what is stored in a vault or whether its server answers. Without a vault the page says
-what vaults are good for and how one is added. A `vaults.toml` that cannot be used is named with the reason, as `bssh vault list` gives it.
+the favourite, and which hosts of the list have their key there and which their password. All of it is what `vaults.toml` and `hosts.toml`
+say. Opening the page asks no vault and no keychain, so it says nothing about what is stored in a vault or whether its server answers.
+A KeePass file has its path where the others have an address, and `read only` beside it: bssh saves nothing in it, so it is never the
+favourite, and `f` says so without starting anything. Without a vault the page says what vaults are good for, how one is added, and that
+`bssh vault scan` finds the key files without a passphrase. A `vaults.toml` that cannot be used is named with the reason, as
+`bssh vault list` gives it.
 
 | Key on that page | What it does |
 | --- | --- |
@@ -570,6 +573,8 @@ what vaults are good for and how one is added. A `vaults.toml` that cannot be us
 | Ctrl+A | `bssh vault add` |
 | Ctrl+R | `bssh vault remove VAULT`, which asks before it does |
 | f | `bssh vault favourite VAULT`, or `--none` if it is the favourite already |
+| Ctrl+G | import keys: `bssh vault scan`, which lists the key files without a passphrase in `~/.ssh` and puts those that you choose into a vault |
+| Ctrl+E | the entries of a KeePass file: `bssh vault link VAULT`, which lists those for logins with ssh and uses those that you choose |
 | ? | the keys |
 | Tab, Esc | back to the hosts |
 
@@ -577,8 +582,10 @@ Each of these leaves the list as a session does and runs that command as a progr
 it (`bssh: bssh vault test lab`): it may ask for the login of the vault, and its questions and answers are its own. Then
 `bssh: press Enter for the vaults.` waits, so that what it said can be read; only a favourite that was changed comes back at once. The page
 reads the files again and says what they say now. What a test found is in no file, so the page keeps it until the list is left:
-`Tested  fine, 2 min ago`, or `failed`. Ctrl-C at a question ends that program and not the list. Add, test and remove have the keys that
-they have for a host. No other letter does anything there, so text that is pasted by mistake starts no program.
+`Tested  fine, 2 min ago`, or `failed`. After a scan or a link it says how many more hosts of the list have a key or a password in a vault
+than before, which is what `hosts.toml` shows of them. Ctrl-C at a question ends that program and not the list. Add, test and remove have
+the keys that they have for a host; Ctrl+G and Ctrl+E are two of the keys that do no harm in a shell (below). No other letter does anything
+there, so text that is pasted by mistake starts no program.
 
 The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
 reads it.
@@ -611,13 +618,14 @@ keys stops a shell there, and a test presses each of them in bash and sees the n
 Enter is the one that no choice of key can make harmless: in the list it connects, in a shell it runs what is typed, or with Up the command
 of before. The window's title says where one is (section 15).
 
-**Not there yet.** From the page of the vaults: saving a secret, a new key and bringing key files in, which are `bssh vault save` and
-`bssh vault keygen` (section 14). What only a vault's server knows is not on the page: how much is stored there, and whether the login may save.
+**Not there yet.** From the page of the vaults: saving a single secret and a new key, which are `bssh vault save` and `bssh vault keygen`
+(section 14), and a scan of another directory than `~/.ssh`. What only a vault's server knows is not on the page: how much is stored there,
+and whether the login may save.
 
 ## 14. Vaults
 
-A vault keeps keys, passwords and API keys, so that nobody has to keep them in files. bssh knows **Infisical** and **Vaultwarden** so far. How it
-talks to them, what it checks and what each of them can see is in [vaults.md](vaults.md), with the screens in its section 7.9.
+A vault keeps keys, passwords and API keys, so that nobody has to keep them in files. bssh knows **Infisical**, **Vaultwarden** and **KeePass** files (KDBX 4) so far. It only
+reads KeePass files and never changes one. How it talks to them, what it checks and what each of them can see is in [vaults.md](vaults.md), with the screens in its section 7.9.
 
 | Command | What it does |
 | --- | --- |
@@ -625,14 +633,23 @@ talks to them, what it checks and what each of them can see is in [vaults.md](va
 | `bssh vault list`, `test [VAULT]` | shows them; tries certificate, login and reading |
 | `bssh vault favourite VAULT`, `--none` | the one that is offered first |
 | `bssh vault remove VAULT` | forgets it, and its login in the keychain. What is in the vault stays there |
-| `bssh vault save key FILE` | puts a key file into a vault. The file stays where it is |
+| `bssh vault save key FILE` | puts a key file into a vault, and asks then whether to delete the file. Enter means no |
 | `bssh vault save password [NAME]`, `save api [NAME]` | asks for the secret without showing it, or reads it from another program with `--stdin` |
 | `bssh vault keygen [NAME]` | makes a new key in a vault and prints its public half |
+| `bssh vault scan [DIRECTORY]` | lists the private keys without a passphrase in `~/.ssh` or that directory, and puts those into a vault that you choose |
+| `bssh vault link VAULT` | lists the entries of a KeePass file that are for logins with ssh, and uses those that you choose from then on |
 
 `--to VAULT` chooses the vault, and `--target user@host[:port]` says what it is for: what is saved carries the user and the host. A secret is never
 an argument. Everything that is saved is read back and compared before bssh says that it is there.
 
-In the list of hosts, Tab shows the registered vaults, and test, add, favourite and remove can be started from there (section 13).
+In the list of hosts, Tab shows the registered vaults, and test, add, favourite, remove, scan and link can be started from there (section 13).
+
+**A key file is deleted** only after its key came back from the vault as it was, only after a typed `yes` for exactly this file, and never without a terminal. Deleting does not make sure that
+the key is gone: an SSD, snapshots, a cloud folder or a backup may keep copies. bssh says that before it asks, and also if `ssh`, `scp` or `git` use the file.
+
+**In a KeePass entry** the field URL says for which login it is: `ssh://anna@web1` or `ssh://anna@web1:2222`, or `ssh://web1` with the user name beside it. The password is in its own field.
+A key is an attachment, and its passphrase is the password of the entry, as KeeAgent and KeePassXC have it. More addresses go into the fields `KP2A_URL`, `KP2A_URL_1` and so on.
+The file has to open with a password alone.
 
 **The login of a vault** is kept in the system's keychain if there is one and the user wants that, otherwise it is typed each time.
 
@@ -663,6 +680,31 @@ port, and takes it from there at the next login. For other logins no vault is as
 | The server does not take the key, or the key does not work | Takes it out of the vault again; in Vaultwarden it is in the trash then. What `hosts.toml` said before counts again |
 | Nobody can tell whether the server has the key | The key stays in the vault, and bssh says so |
 | The login of the vault has to be typed, and nobody can be asked (`BatchMode`, a script) | Says so, and goes on without this key |
+
+**A password goes into a vault, too.** If you say no to the key, or the server takes none, bssh asks once more before the shell begins:
+
+```
+bssh can keep the password for anna@web1 in the vault "lab", and send it the next time by itself.
+Save it? (yes/no/never) [no] yes
+client secret of the vault "lab":
+The password is in the vault "lab", and came back from there as it was. bssh sends it only to anna@web1:22, and only if the server has the host key SHA256:7Yb...
+```
+
+`never` writes the account to `no_password_offer`, a file like `no_key_offer` (section 11). The question comes only if a vault is registered that bssh can write to.
+
+bssh sends a saved password only to the user, address and port it was saved for, only if the item in the vault says the same, and only to a server with a host key that belongs to it.
+If the server has another key now, or the password was saved by hand and never used, bssh shows the fingerprints and asks:
+
+```
+The server has another host key than when the password for anna@web1 was saved.
+Then: SHA256:7Yb...
+Host key now: SHA256:q0D...
+Send the saved password to this server? (yes/no):
+```
+
+It is sent once. If it is wrong, bssh says so, asks for the right one, and offers to save that in its place. With `BatchMode=yes`, or where
+there is no terminal (a service, cron), it is not sent: only keys work there.
+Once a key works for the login, bssh asks whether to take the password out of the vault. If it stays, it is a way back in, and bssh asks each time before it sends it.
 
 **With a second factor** (section 12) the vault is asked once per login, not again for the code.
 

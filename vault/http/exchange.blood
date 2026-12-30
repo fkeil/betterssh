@@ -32,7 +32,7 @@ pub fn exchange(s: Server, a: vault.base.Ask, token: [u8], body: [u8], wait: (i3
     let r = try send_and_receive(s, a, out, wait)
     out.close()
     match move r {
-        .Ok(r) => move r,
+        .Ok(r) => r.to("${s.url.prefix}${a.path}"),
         // It says which server it was. Several vaults can be involved.
         .Err(e) => fail vault.base.trouble(e.why, "${s.url.place()}: ${e.text}"),
     }
@@ -40,6 +40,7 @@ pub fn exchange(s: Server, a: vault.base.Ask, token: [u8], body: [u8], wait: (i3
 priv fn send_and_receive(s: Server, a: vault.base.Ask, out: vault.base.Secret, wait: (i32, i32, u64) -> i32) -> vault.base.Reply
     needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error }
 {
+    if bssh.os.Os.tls_ready() != 1 { fail vault.base.trouble(.Tls, "bssh needs OpenSSL's libssl.so.3 for this, and it is not on this computer") }
     let fd = connect(s.url, wait)?
     defer bssh.os.Os.close(fd)
     bssh.os.Os.tune(fd)

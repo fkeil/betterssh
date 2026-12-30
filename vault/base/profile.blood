@@ -11,17 +11,18 @@ pub fn Login.word(l: Login) -> str { match l { .Keychain => "keychain", .Prompt 
 pub struct Profile {
     pub name: str
     pub kind: Kind
-    pub url: Url
+    /// Where the server is. A KeePass file has none.
+    pub url: Url = Url { host: "", port: 0, prefix: "" }
     /// The address as it was typed.
-    pub shown: str
+    pub shown: str = ""
     /// Only this certificate authority counts then.
     pub ca_file: Option<str> = .None
-    pub client_id: str
+    pub client_id: str = ""
     /// Vaultwarden wants to know which device it talks to.
     pub device_id: str = ""
     pub project: str = ""
     pub env: str = ""
-    /// The folder, with a `/` in front.
+    /// The folder, with a `/` in front, or the KeePass file.
     pub path: str = ""
     pub login: Login
     /// The user knows that the server can read what is saved there.
@@ -34,6 +35,7 @@ pub fn needs_of(k: Kind) -> Vec<Need> {
     match k {
         .Infisical => [Need { id: "client-secret", shown: "client secret" }],
         .Vaultwarden => [Need { id: "client-secret", shown: "API client_secret" }, Need { id: "master-password", shown: "master password" }],
+        .Kdbx => [Need { id: "database-password", shown: "database password" }],
         _ => [],
     }
 }
@@ -58,9 +60,17 @@ pub fn Vaults.read(text: [u8]) -> Vaults fails { Error } {
         if t.name.len() != 2 || t.name[0] != "vault" { fail flaw(VAULTS_FILE, t.line, "only tables like [vault.name] belong here") }
         v.all.push(read_profile(t)?)
     }
-    if v.favourite is .Some(f) { if v.find(f) is .None { fail flaw(VAULTS_FILE, 0, "the favourite \"$f\" is no vault in this file") } }
+    if v.favourite is .Some(f) {
+        let .Some(i) = v.find(f) else { fail flaw(VAULTS_FILE, 0, "the favourite \"$f\" is no vault in this file") }
+        if !v.all[i].is_writable() { fail flaw(VAULTS_FILE, 0, "the favourite \"$f\" is a KeePass file, in which bssh saves nothing") }
+    }
     v
 }
+/// Those that bssh can save something in: a KeePass file is only read.
+pub fn Vaults.writable(v: Vaults) -> Vaults { Vaults { all: [p.clone() for p in v.all if p.is_writable()], ..v.clone() } }
+pub fn Profile.is_writable(p: Profile) -> bool { p.kind != .Kdbx }
+/// Where it is, for people.
+pub fn Profile.place(p: Profile) -> str { if p.kind == .Kdbx { harmless(p.path, 200) } else { p.url.place() } }
 pub fn Vaults.find(v: Vaults, name: str) -> Option<u64> { v.all.find_index({ p => p.name == name }) }
 priv fn check_keys(t: Table, known: [str]) fails { Error } {
     // The value may be a secret, so it is not in the message.
@@ -75,13 +85,20 @@ priv fn read_profile(t: Table) -> Profile fails { Error } {
     let kind = match text_in(t, "type")? {
         "infisical" => Kind.Infisical,
         "vaultwarden" => Kind.Vaultwarden,
-        x => fail trouble(.UnsupportedProvider, "$VAULTS_FILE line ${t.line}: this version of bssh knows vaults of the types infisical and vaultwarden, not \"${harmless(x, 40)}\""),
+        "kdbx" => Kind.Kdbx,
+        x => fail trouble(.UnsupportedProvider, "$VAULTS_FILE line ${t.line}: this version of bssh knows vaults of the types infisical, vaultwarden and kdbx, not \"${harmless(x, 40)}\""),
     }
-    let more: Vec<str> = if kind == .Infisical { ["project_id", "env", "path", "server_can_read_ack"] } else { ["device_id"] }
-    for k in ["type", "url", "ca_file", "client_id", "login"] { more.push(k.clone()) }
+    let more: Vec<str> = match kind { .Infisical => ["url", "ca_file", "client_id", "project_id", "env", "path", "server_can_read_ack"], .Kdbx => ["path"], _ => ["url", "ca_file", "client_id", "device_id"] }
+    more.push("type")
+    more.push("login")
     check_keys(t, more)?
-    let shown = text_in(t, "url")?
     let login = match text_in(t, "login")? { "keychain" => Login.Keychain, "prompt" => Login.Prompt, _ => fail flaw(VAULTS_FILE, t.line, "login is \"keychain\" or \"prompt\"") }
+    if kind == .Kdbx {
+        let p = Profile { name, kind, path: text_in(t, "path")?, login }
+        p.check()?
+        return p
+    }
+    let shown = text_in(t, "url")?
     let p = Profile { name, kind, url: Url.parse(shown)?, shown, client_id: text_in(t, "client_id")?, login }
     if t.get("ca_file") is .Some(_) { p.ca_file = .Some(text_in(t, "ca_file")?) }
     if kind == .Infisical {
@@ -96,6 +113,11 @@ priv fn read_profile(t: Table) -> Profile fails { Error } {
 priv fn Profile.bad(p: Profile, what: str) -> Error { trouble(.ConfigInvalid, "The vault \"${p.name}\": $what") }
 /// Whether the parts can stand in an address and in a request.
 pub fn Profile.check(p: Profile) fails { Error } {
+    if p.kind == .Kdbx {
+        // Where bssh starts should not matter.
+        if !is_whole_path(p.path) { fail p.bad("the file has to be named with its whole path") }
+        return
+    }
     if !is_id(p.client_id) { fail p.bad("the client ID has characters in it that no client ID has") }
     match p.kind {
         .Infisical => {
@@ -110,6 +132,10 @@ pub fn Profile.check(p: Profile) fails { Error } {
         _ => {}
     }
 }
+priv fn is_whole_path(s: str) -> bool {
+    let b: [u8] = s
+    b.len() < 4096 && b.all({ c => c >= ' ' && c != 0x7f }) && (s.starts_with("/") || s.starts_with("\\\\") || (b.len() > 3 && is_letter(b[0]) && b[1] == ':' && b[2] is '\\' | '/'))
+}
 priv fn is_id(s: str) -> bool { s.len() > 0 && s.len() <= 200 && std.bytes.of_str(s).all({ c => is_letter(c) || c is '-' | '_' | '.' }) }
 pub fn is_folder(s: str) -> bool {
     if s == "/" { return true }
@@ -118,10 +144,14 @@ pub fn is_folder(s: str) -> bool {
 
 /// The file with one more vault in it.
 pub fn Vaults.with(v: Vaults, p: Profile) -> str {
-    let e: Vec<(str, str)> = [("type", quoted(p.kind.scheme())), ("url", quoted(p.shown))]
-    if p.ca_file is .Some(f) { e.push(("ca_file", quoted(f))) }
-    e.push(("client_id", quoted(p.client_id)))
-    if p.kind == .Infisical { e.push(("project_id", quoted(p.project))); e.push(("env", quoted(p.env))); e.push(("path", quoted(p.path))) } else { e.push(("device_id", quoted(p.device_id))) }
+    let e: Vec<(str, str)> = [("type", quoted(p.kind.scheme()))]
+    if p.kind != .Kdbx {
+        e.push(("url", quoted(p.shown)))
+        if p.ca_file is .Some(f) { e.push(("ca_file", quoted(f))) }
+        e.push(("client_id", quoted(p.client_id)))
+    }
+    if p.kind == .Infisical { e.push(("project_id", quoted(p.project))); e.push(("env", quoted(p.env))) }
+    if p.kind == .Vaultwarden { e.push(("device_id", quoted(p.device_id))) } else { e.push(("path", quoted(p.path))) }
     e.push(("login", quoted(p.login.word())))
     if p.told { e.push(("server_can_read_ack", "true")) }
     let text = if v.tables.len() < 2 && (v.tables.len() == 0 || v.tables[0].get("version") is .None) { with_first_line(v.text, "version = 1") } else { v.text.clone() }

@@ -82,6 +82,12 @@ pub fn Login.new(methods: Vec<Method>, keys: u64, prompts: u64) -> Login { Login
 /// The server asked at least one question.
 pub fn Login.was_asked(mut l: Login) { l.asked = true }
 
+/// The password of the last step came from a vault, so it is none of those that the user may type.
+pub fn Login.nobody_typed(mut l: Login) {
+    if l.at == .Some(.Password) { l.passwords = l.passwords.saturating_sub(1) }
+    if l.at == .Some(.Dialog) { l.dialogs = l.dialogs.saturating_sub(1) }
+}
+
 /// After the login: whether what the user typed was enough for it, without a key.
 pub fn Login.by_typing(l: Login) -> bool { !l.keyed && (l.at == .Some(.Password) || (l.at == .Some(.Dialog) && l.asked)) }
 

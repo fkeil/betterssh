@@ -120,6 +120,8 @@ pub extern service Os {
     /// Reads it. 0: the addresses are what they were at the last call. 1: they changed. 2: and that of `socket` is gone.
     fn network_changed(fd: i32, socket: i32) -> i32 = "bssh_os_network_changed"
 
+    /// 1 if there is TLS. On Linux this loads it.
+    fn tls_ready() -> i32 = "bssh_os_tls_ready"
     /// TLS to a server whose certificate has to be right for `host`. `pem`: the only certificates that count, or nothing for those that this
     /// computer trusts. `.None`: there is no certificate in `pem`.
     fn tls_new(host: [u8], pem: [u8]) -> Option<Tls> = "bssh_os_tls_new"
