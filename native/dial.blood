@@ -1,0 +1,343 @@
+/// A client's side of one connection, up to the verified flight of the server (sections 4.6, 8.2, 12.3 C0 to
+/// C4). [[Client]] decides what follows.
+namespace native
+
+/// Fixed for all connections of one client.
+pub struct Offers {
+    /// In order of preference.
+    pub suites: Vec<crypto.Alg>,
+    /// One or two different ones. The hybrid group is left out if libcrypto lacks it.
+    pub groups: Vec<crypto.Group>,
+    /// Ids of section 4.8 that the client can verify, in order of preference.
+    pub hostkey_algs: Vec<u8>,
+}
+pub fn Offers.default() -> Offers {
+    Offers {
+        suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm]
+        groups: [crypto.Group.X25519MlKem768, crypto.Group.X25519]
+        hostkey_algs: [1, 2, 3]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// No connection, or one that is over.
+    Off,
+    /// The caller opens the TCP connection.
+    Connecting,
+    Greeting,
+    ServerHello,
+    HostKey,
+    /// The caller looks the key up.
+    HostAnswer,
+    HostVerify,
+    HostFinished,
+    ResumeState,
+    ResumeFinished,
+    /// The server's flight verified. Nothing under our keys was sent yet.
+    Verified,
+    Login,
+    /// Second-factor management only.
+    EnrolOnly,
+    Select,
+    Open,
+}
+
+/// Why a handshake failed.
+@derive(Copy, Eq, Show)
+pub enum ShakeError {
+    /// Nothing to tell the server.
+    Quiet,
+    /// A Close in the clear: a hint, not a fact.
+    Hint { code: Code },
+    /// Worth a Close under the handshake keys.
+    Say { code: Code },
+    /// No usable `native=` token.
+    NoToken,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Went {
+    /// Wait for bytes, or for the caller.
+    Idle,
+    /// Look again.
+    On,
+    /// The line is `rx[from..to]`; this connection speaks SSH-2.
+    Ssh2 { from: u64, to: u64 },
+    /// [[Dial.host_key]] is there.
+    HostKey,
+    Verified,
+}
+
+pub linear struct Dial {
+    /// Counts up over the client's connections; 0 is none.
+    pub id: u32,
+    priv link: Link,
+    priv step: Step,
+    priv since: u64,
+    /// The banner was not read yet, but the ClientHello went out.
+    priv hello: Vec<u8>,
+    priv hello_at: u64,
+    priv offered: u8,
+    priv x25519: Option<crypto.Ephemeral>,
+    priv hybrid: Option<crypto.Ephemeral>,
+    priv transcript: Transcript,
+    priv secrets: Option<HandshakeSecrets>,
+    priv alg: crypto.Alg,
+    priv hostkey_alg: u8,
+    /// [[NO_INDEX]] unless the server resumes.
+    priv index: u8,
+    priv host_key: Vec<u8>,
+    priv host_signature: Vec<u8>,
+    priv session_id: [u8; 40],
+    priv peer_next: u64,
+    priv round_trip: u64,
+}
+
+priv fn Dial.build(id: u32, move link: Link, step: Step, now: u64) -> Dial {
+    Dial {
+        id, link: move link, step, since: now, hello: Vec.new<u8>(), hello_at: 0, offered: 0, x25519: .None, hybrid: .None,
+        transcript: Transcript.new(""), secrets: .None, alg: .ChaCha20Poly1305, hostkey_alg: 0, index: NO_INDEX, host_key: Vec.new<u8>(), host_signature: Vec.new<u8>(),
+        session_id: [0u8; 40], peer_next: 0, round_trip: 0,
+    }
+}
+pub fn Dial.none() -> Dial { Dial.build(0, Link.none(), .Off, 0) }
+pub fn Dial.new(id: u32, now: u64) -> Dial { Dial.build(id, Link.new(.Client), .Connecting, now) }
+
+pub fn Dial.close(move d: Dial) needs { crypto.Sys } {
+    let Dial { link, x25519, hybrid, secrets, .. } = move d
+    link.close()
+    if move x25519 is .Some(e) { e.close() }
+    if move hybrid is .Some(e) { e.close() }
+    if move secrets is .Some(s) { s.close() }
+}
+/// Wipes what only the handshake needed.
+pub fn Dial.forget(mut d: Dial) needs { crypto.Sys } {
+    let a = std.mem.replace(mut d.x25519, .None)
+    if move a is .Some(e) { e.close() }
+    let b = std.mem.replace(mut d.hybrid, .None)
+    if move b is .Some(e) { e.close() }
+    let s = std.mem.replace(mut d.secrets, .None)
+    if move s is .Some(x) { x.close() }
+}
+
+/// Queues the ClientHello, with the resume extension if there are credentials.
+pub fn Dial.greet(mut d: Dial, now: u64, offers: Offers, mut creds: Credentials) needs { crypto.Sys } fails { ShakeError } {
+    let built = try d.build_hello(offers, creds)
+    if built is .Err(_) { fail .Quiet }
+    d.offered = creds.len()
+    creds.offered()
+    let sent = try d.link.put(now, .Handshake, 0, d.hello.view_of()[HEADER_LEN..])
+    if sent is .Err(_) { fail .Quiet }
+    d.hello_at = now
+}
+
+priv fn Dial.build_hello(mut d: Dial, offers: Offers, creds: Credentials) needs { crypto.Sys } fails { crypto.Error } {
+    let b: Vec<u8> = Vec.with_capacity<u8>(2100)
+    b.push_bytes([0, 0, 0, 0, 0, 0, 1])
+    b.push_bytes(MAGIC)
+    b.push_bytes([1, 0, VERSION.to_u8()])
+    let random: [u8; 32] = [0u8; 32]
+    crypto.random(mut random)?
+    b.push_bytes(random)
+    b.push(offers.suites.len().to_u8())
+    for a in offers.suites { b.push_u16_be(suite_id(a)) }
+    let _ = push8(mut b, offers.hostkey_algs)
+    let count_at = b.len()
+    b.push(0)
+    for g in offers.groups {
+        if !g.is_supported() { continue }
+        let share = Vec.filled<u8>(g.client_share_len(), 0)
+        let e = crypto.Ephemeral.generate(g)?
+        let made = try e.public(mut share)
+        let old = if g == .X25519 { std.mem.replace(mut d.x25519, .Some(move e)) } else { std.mem.replace(mut d.hybrid, .Some(move e)) }
+        if move old is .Some(o) { o.close() }
+        if made is .Err(x) { fail x }
+        b.push_u16_be(group_id(g))
+        let _ = push16(mut b, share)
+        b[count_at] += 1
+    }
+    let n = creds.len()
+    if n == 0 { b.push_u16_be(0) } else {
+        let data = 1 + n.to_u64() * (IDENTITY_LEN + HASH_LEN)
+        b.push_u16_be((4 + data).to_u16())
+        b.push_u16_be(EXT_RESUME)
+        b.push_u16_be(data.to_u16())
+        b.push(n)
+        creds.push_ids(mut b)
+    }
+    let covered = b.len()
+    let len = covered - HEADER_LEN + n.to_u64() * HASH_LEN
+    b.copy_from_slice(0, handshake_header(false, len), 0, HEADER_LEN)
+    for i in 0..n {
+        if creds.psk(i) is .Some(psk) {
+            let mac = binder(psk, b.view_of()[0..covered])?
+            b.push_bytes(mac)
+        }
+    }
+    d.hello = move b
+}
+
+/// One step with what has arrived. `prefers_ssh2`: without a token, SSH-2 follows on this connection.
+pub fn Dial.next(mut d: Dial, now: u64, offers: Offers, mut creds: Credentials, prefers_ssh2: bool) -> Went needs { crypto.Sys } fails { ShakeError } {
+    match d.step {
+        .Off | .Connecting | .HostAnswer | .Verified | .Login | .EnrolOnly | .Select | .Open => return .Idle,
+        .Greeting => return d.read_greeting(now, offers, mut creds, prefers_ssh2)?,
+        _ => (),
+    }
+    let got = try d.link.next()
+    match got {
+        .Err(.BadFrame) => fail if d.step == .ServerHello { ShakeError.Quiet } else { ShakeError.Say { code: .BadMac } },
+        .Err(f) => fail .Say { code: f.code() },
+        .Ok(.None) => .Idle,
+        .Ok(.Some(f)) => {
+            if f.kind == .Close { fail .Hint { code: if CloseMsg.decode(d.link.body(f)) is .Some(m) { m.code } else { .ProtocolError } } }
+            if d.step == .ServerHello { d.round_trip = now.saturating_sub(d.hello_at) }
+            let r = try d.frame(f, creds)
+            match r {
+                .Ok(w) => w,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+priv fn Dial.read_greeting(mut d: Dial, now: u64, offers: Offers, mut creds: Credentials, prefers_ssh2: bool) -> Went needs { crypto.Sys } fails { ShakeError } {
+    match find_greeting(d.link.unread()) {
+        .Short => return .Idle,
+        .Bad => fail .Quiet,
+        .Line { from, to } => {
+            let line = d.link.unread()[from..to]
+            if !offers_native(line) {
+                if prefers_ssh2 && d.hello.len() == 0 { return .Ssh2 { from, to } }
+                fail .NoToken
+            }
+            d.transcript = Transcript.new(line)
+            d.link.skip(to)
+        }
+    }
+    if d.hello.len() == 0 { d.greet(now, offers, mut creds)? }
+    d.transcript.add("", d.hello)
+    d.step = .ServerHello
+    .On
+}
+
+/// A handshake frame. What libcrypto refuses here is the peer's doing as well: a bad share, a bad signature.
+priv fn Dial.frame(mut d: Dial, f: Frame, creds: Credentials) -> Went needs { crypto.Sys } fails { ShakeError } {
+    if d.step == .ServerHello {
+        let done = try d.server_hello(f, creds)
+        return match done { .Ok(w) => w, .Err(_) => fail .Quiet }
+    }
+    let done = try d.sealed(f)
+    match done { .Ok(w) => w, .Err(e) => fail e }
+}
+
+priv fn Dial.server_hello(mut d: Dial, f: Frame, creds: Credentials) -> Went needs { crypto.Sys } fails { crypto.Error } {
+    let .Some(h) = ServerHello.decode(d.link.body(f)) else { fail .Refused }
+    // Only what this very ClientHello offered. Its own bytes say what that was.
+    let .Some(mine) = ClientHello.decode(d.hello.view_of()[HEADER_LEN..]) else { fail .Backend }
+    if !lists(mine.suites, suite_id(h.alg)) { fail .Refused }
+    if h.resume_index == NO_INDEX { if std.bytes.find_byte_opt(mine.hostkey_algs, h.hostkey_alg) is .None { fail .Refused } }
+    else if h.resume_index >= d.offered { fail .Refused }
+    let psk: Option<[u8]> = if h.resume_index == NO_INDEX { .Some(NO_PSK) } else { creds.psk(h.resume_index) }
+    let .Some(psk) = psk else { fail .Refused }
+    let shared = Secret.zeros(h.group.secret_len())
+    defer shared.close()
+    let agreed: Result<(), crypto.Error> = if h.group == .X25519 {
+        if d.x25519 is .Some(e) { try e.agree(h.share, mut shared.room()) } else { .Err(.Refused) }
+    } else {
+        if d.hybrid is .Some(e) { try e.agree(h.share, mut shared.room()) } else { .Err(.Refused) }
+    }
+    if agreed is .Err(e) { fail e }
+    d.transcript.add("", d.link.whole(f))
+    d.alg = h.alg
+    d.hostkey_alg = h.hostkey_alg
+    d.index = h.resume_index
+    let s = HandshakeSecrets.derive(psk, shared.bytes(), d.transcript.hash()?)?
+    d.forget()
+    let old = std.mem.replace(mut d.secrets, .Some(move s))
+    if move old is .Some(o) { o.close() }
+    let k = Secret.zeros(KEY_IV_LEN)
+    defer k.close()
+    if d.secrets is .Some(s) { s.key_iv(.Server, mut k.room())? }
+    d.link.read_with(.Handshake, Traffic.from_key(d.alg, k.bytes(), false)?)
+    if d.secrets is .Some(s) { s.key_iv(.Client, mut k.room())? }
+    d.link.write_with(0, Traffic.from_key(d.alg, k.bytes(), true)?)
+    d.step = if d.index == NO_INDEX { .HostKey } else { .ResumeState }
+    .On
+}
+
+/// The server's `Finished` over the transcript so far, in constant time.
+priv fn Dial.check_finished(d: Dial, b: [u8]) needs { crypto.Sys } fails { ShakeError } {
+    let .Some(got) = decode_finished(MSG_SERVER_FINISHED, b) else { fail .Say { code: .ProtocolError } }
+    let want: Option<[u8; 32]> = if d.secrets is .Some(s) { try { s.finished(.Server, d.transcript.hash()?)? } } else { .None }
+    let .Some(mac) = want else { fail .Say { code: .InternalError } }
+    if !crypto.ct_eq(got, mac) { fail .Say { code: .HandshakeFailed } }
+}
+
+priv fn Dial.sealed(mut d: Dial, f: Frame) -> Went needs { crypto.Sys } fails { ShakeError } {
+    let b = d.link.body(f)
+    let broken = ShakeError.Say { code: .ProtocolError }
+    match d.step {
+        .HostKey => {
+            let .Some(blob) = decode_blob(MSG_HOST_KEY, b) else { fail broken }
+            let key: Option<keys.PublicKey> = try keys.PublicKey.from_blob(blob)
+            let .Some(k) = key else { fail .Say { code: .HandshakeFailed } }
+            let .Some(alg) = hostkey_of(d.hostkey_alg) else { fail broken }
+            if k.kind() != alg.kind() { fail .Say { code: .HandshakeFailed } }
+            d.host_key = blob.to_vec()
+            d.transcript.add("", d.link.whole(f))
+            let th: Option<[u8; 32]> = try d.transcript.hash()
+            let .Some(th) = th else { fail .Say { code: .InternalError } }
+            d.session_id = session_id(th)
+            d.step = .HostAnswer
+            .HostKey
+        }
+        .HostVerify => {
+            let .Some(sig) = decode_blob(MSG_HOST_VERIFY, b) else { fail broken }
+            let .Some(alg) = hostkey_of(d.hostkey_alg) else { fail broken }
+            let good: Option<()> = try { keys.PublicKey.from_blob(d.host_key)?.verify(alg, d.session_id, sig)? }
+            if good is .None { fail .Say { code: .HandshakeFailed } }
+            d.transcript.add("", d.link.whole(f))
+            d.host_signature = sig.to_vec()
+            d.step = .HostFinished
+            .On
+        }
+        .ResumeState => {
+            let .Some(n) = decode_state(b) else { fail broken }
+            d.peer_next = n
+            d.transcript.add("", d.link.whole(f))
+            d.step = .ResumeFinished
+            .On
+        }
+        .HostFinished | .ResumeFinished => {
+            d.check_finished(b)?
+            d.transcript.add("", d.link.whole(f))
+            d.step = .Verified
+            .Verified
+        }
+        _ => fail broken,
+    }
+}
+
+/// Sends ClientFinished, after ResumeState in a resume, and moves to the application keys. Answers the pair of
+/// this connection.
+pub fn Dial.finish(mut d: Dial, now: u64, recv_next: u64) -> Pair needs { crypto.Sys } fails { ShakeError } {
+    let r: Option<Pair> = try d.finish_inner(now, recv_next)
+    let .Some(p) = move r else { fail .Say { code: .InternalError } }
+    move p
+}
+priv fn Dial.finish_inner(mut d: Dial, now: u64, recv_next: u64) -> Pair needs { crypto.Sys } fails { crypto.Error, Fault } {
+    let th2 = d.transcript.hash()?
+    if d.index != NO_INDEX { d.link.put_handshake(now, mut d.transcript, encode_state(recv_next))? }
+    let taken = std.mem.replace(mut d.secrets, .None)
+    let .Some(hs) = move taken else { fail .Internal }
+    defer hs.close()
+    let mac = hs.finished(.Client, d.transcript.hash()?)?
+    d.link.put_handshake(now, mut d.transcript, encode_finished(MSG_CLIENT_FINISHED, mac))?
+    let app = AppSecrets.derive(hs, th2)?
+    defer app.close()
+    d.link.read_with(.Login, app.traffic(d.alg, .Server, false)?)
+    d.link.write_with(now, app.traffic(d.alg, .Client, true)?)
+    app.pair(d.transcript.hash()?)?
+}

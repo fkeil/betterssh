@@ -1,0 +1,9 @@
+/// The native protocol of docs/protocol.md without any I/O: bytes, events and the time go in; bytes, events
+/// and deadlines come out. The part of a resume that holds the session's secret is the package
+/// `native.session`, which this one does not depend on: code here cannot even name it (section 8.2).
+Package {
+    name: "native"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+}

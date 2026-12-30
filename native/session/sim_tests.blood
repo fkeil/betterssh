@@ -1,0 +1,140 @@
+/// A session on a bad network with an attacker in it who has no keys. Whatever happens to the bytes: what the
+/// programs on both sides get is what was sent, once and in order, and the session outlives every connection.
+namespace native.session
+
+priv linear struct Sim {
+    priv w: World,
+    priv rng: std.rand.Rng,
+    priv sent_up: Vec<u8>,
+    priv sent_down: Vec<u8>,
+}
+
+priv fn Sim.close(move s: Sim) needs { crypto.Sys } {
+    let Sim { w, .. } = move s
+    w.close()
+}
+
+/// The next `n` bytes of an endless text in which no position looks like another nearby.
+priv fn text(from: u64, n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in from..from + n { b.push((i * 167 + (i >> 8) * 59 + (i >> 16)).to_u8()) }
+    move b
+}
+priv fn starts(whole: [u8], part: [u8]) -> bool { part.len() <= whole.len() && std.bytes.eq(whole[0..part.len()], part) }
+
+priv fn Sim.size(mut s: Sim) -> u64 {
+    match s.rng.below(10) { 0 => 1 + s.rng.below(32768), 1 | 2 => 1 + s.rng.below(3000), _ => 1 + s.rng.below(60) }
+}
+priv fn Sim.talk(mut s: Sim) {
+    let n = s.size()
+    if s.rng.below(2) == 0 {
+        let b = text(s.sent_up.len(), n)
+        if s.w.say(b) { s.sent_up.push_bytes(b) }
+    } else {
+        let b = text(s.sent_down.len(), n)
+        if s.w.answer_with(b) { s.sent_down.push_bytes(b) }
+    }
+}
+
+/// One thing that a network or an attacker can do.
+priv fn Sim.harm(mut s: Sim) needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    let n = s.w.peers.len_linear()
+    // Mostly the newest connections: the others are over.
+    let i = n - 1 - s.rng.below(std.num.min(n, 3))
+    let up = s.rng.below(2) == 0
+    let len = if up { s.w.peers[i].up.len() } else { s.w.peers[i].down.len() }
+    match s.rng.below(9) {
+        // A bit flips.
+        0 | 1 => if len > 0 {
+            let at = s.rng.below(len)
+            let mask = 1u8 << s.rng.below(8).to_u8()
+            if up { s.w.peers[i].up[at] = s.w.peers[i].up[at] ^ mask } else { s.w.peers[i].down[at] = s.w.peers[i].down[at] ^ mask }
+        },
+        // The end of what is on the way is cut off, and the connection with it.
+        2 => if len > 0 {
+            let keep = s.rng.below(len)
+            if up { s.w.peers[i].up.truncate(keep); s.w.peers[i].up_ended = true } else { s.w.peers[i].down.truncate(keep); s.w.peers[i].down_ended = true }
+        },
+        3 => s.w.cut(i),
+        4 => s.w.client_loses(i),
+        // Silence without an end.
+        5 => s.w.peers[i].dead = true,
+        // Bytes that nobody sent, or that were sent before.
+        6 => if len > 0 {
+            let junk = if s.rng.below(2) == 0 { text(s.rng.below(1000), 1 + s.rng.below(40)) } else { s.w.peers[i].log.clone() }
+            if up { s.w.peers[i].up.push_bytes(junk) } else { s.w.peers[i].down.push_bytes(junk) }
+        },
+        // A connection of the attacker with what a client once said, or the start of it.
+        _ => {
+            let old = s.w.peers[s.rng.below(n)].log.clone()
+            if s.rng.below(2) == 0 { old.truncate(s.rng.below(old.len() + 1)) }
+            // Perhaps before the genuine client gets through.
+            if s.rng.below(3) == 0 { old = s.w.peers[i].up.clone() }
+            let _ = s.w.intrude(old)?
+        }
+    }
+}
+
+priv fn Sim.check(s: Sim) {
+    assert starts(s.sent_up, s.w.got_by_server)
+    assert starts(s.sent_down, s.w.got_by_client)
+    for e in s.w.events { assert !(e is .Ended { .. }) && e != .Ready { session_lost: true } }
+    for e in s.w.session_events { assert !(e is .Ended { .. }) }
+    assert s.w.sessions.len_linear() == 1
+}
+/// After everything due was done, nothing is due: a caller that sleeps until the deadline does not spin.
+priv fn Sim.check_deadlines(s: Sim) {
+    if s.w.client.deadline() is .Some(t) { assert t > s.w.now }
+    if s.w.sessions[0].deadline() is .Some(t) { assert t > s.w.now }
+    for i in 0..s.w.peers.len_linear() {
+        if s.w.peers[i].place == .Conn { if s.w.peers[i].conn.deadline() is .Some(t) { assert t > s.w.now } }
+    }
+}
+
+priv fn Sim.step(mut s: Sim, harmful: u64) needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    let what = s.rng.below(100)
+    if what < harmful { s.harm()? }
+    else if what < 30 { s.talk(); s.w.run_client(); let i = s.w.current(); if i != 0xFFFF { s.w.run_server(i)? } }
+    else if what < 32 { if s.w.hold_finish { s.w.release(s.rng.below(2) == 0)? } else { s.w.hold_finish = true } }
+    else if what < 34 {
+        let both = s.rng.below(2) == 0
+        if s.rng.below(2) == 0 { s.w.client.rekey(s.w.now, both) } else { s.w.sessions[0].rekey(s.w.now, both) }
+    }
+    else if what < 55 {
+        s.w.now += match s.rng.below(8) { 0 => s.rng.below(9000), 1 => s.rng.below(1500), _ => s.rng.below(60) }
+        s.w.tick()?
+        s.check_deadlines()
+    }
+    else {
+        // Some bytes arrive somewhere: often all, sometimes one.
+        let n = s.w.peers.len_linear()
+        let i = n - 1 - s.rng.below(std.num.min(n, 4))
+        let amount = match s.rng.below(4) { 0 => 1 + s.rng.below(8), 1 => 1 + s.rng.below(2000), _ => 0xFFFF_FFFF }
+        if s.rng.below(2) == 0 { s.w.deliver_up(i, amount)? } else { s.w.deliver_down(i, amount) }
+    }
+}
+
+@tag("fuzz")
+test "on a bad network with an attacker: every byte once and in order, and no end" (seed: u64) {
+    provide { crypto.Sys } {
+        for round in 0..4u64 {
+            let w = World.new(client_config(if round % 2 == 0 { .ChaCha20Poly1305 } else { .Aes256Gcm }, .X25519))?
+            let s = Sim { w: move w, rng: std.rand.seeded(seed * 100 + round), sent_up: Vec.new<u8>(), sent_down: Vec.new<u8>() }
+            defer s.close()
+            s.w.settle()?
+            // From a rough network to a hostile one.
+            for _ in 0..400u32 { s.step(4 + 6 * round)?; s.check() }
+            // The attacker gives up: everything arrives.
+            s.w.release(true)?
+            for i in 0..s.w.peers.len_linear() { s.w.peers[i].dead = false }
+            s.w.pass(1000)?
+            for _ in 0..40u32 {
+                if s.w.got_by_server.len() == s.sent_up.len() && s.w.got_by_client.len() == s.sent_down.len() { break }
+                s.w.pass(2000)?
+                s.check()
+            }
+            assert std.bytes.eq(s.w.got_by_server, s.sent_up)
+            assert std.bytes.eq(s.w.got_by_client, s.sent_down)
+        }
+    }
+}

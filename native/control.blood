@@ -1,0 +1,106 @@
+/// The small frames of the transport itself: Close (section 9), KeepAlive and Ack (section 7), Rekey (section 10).
+namespace native
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    Normal,
+    Detached,
+    ProtocolError,
+    BadMac,
+    UnsupportedVersion,
+    NoCommonAlgorithm,
+    HandshakeFailed,
+    Deadline,
+    Busy,
+    AuthLimit,
+    AccessRevoked,
+    Superseded,
+    ResumeStateLost,
+    KeepAliveTimeout,
+    TakenOver,
+    ServerShutdown,
+    AdminKill,
+    InternalError,
+}
+
+pub fn Code.to_u16(c: Code) -> u16 {
+    match c {
+        .Normal => 0x0000, .Detached => 0x0001, .ProtocolError => 0x0101, .BadMac => 0x0102, .UnsupportedVersion => 0x0103,
+        .NoCommonAlgorithm => 0x0104, .HandshakeFailed => 0x0105, .Deadline => 0x0106, .Busy => 0x0107, .AuthLimit => 0x0201,
+        .AccessRevoked => 0x0202, .Superseded => 0x0301, .ResumeStateLost => 0x0302, .KeepAliveTimeout => 0x0303,
+        .TakenOver => 0x0304, .ServerShutdown => 0x0401, .AdminKill => 0x0402, .InternalError => 0x0501,
+    }
+}
+/// A code that is not in the table counts as PROTOCOL_ERROR.
+pub fn Code.from_u16(x: u16) -> Code {
+    match x {
+        0x0000 => .Normal, 0x0001 => .Detached, 0x0102 => .BadMac, 0x0103 => .UnsupportedVersion, 0x0104 => .NoCommonAlgorithm,
+        0x0105 => .HandshakeFailed, 0x0106 => .Deadline, 0x0107 => .Busy, 0x0201 => .AuthLimit, 0x0202 => .AccessRevoked,
+        0x0301 => .Superseded, 0x0302 => .ResumeStateLost, 0x0303 => .KeepAliveTimeout, 0x0304 => .TakenOver,
+        0x0401 => .ServerShutdown, 0x0402 => .AdminKill, 0x0501 => .InternalError, _ => .ProtocolError,
+    }
+}
+
+/// What a client with a session does after a **verified** Close.
+@derive(Copy, Eq, Show)
+pub enum After {
+    /// The session is over.
+    SessionEnded,
+    /// The session lives on without this client, which must not reconnect.
+    SessionLeft,
+    /// Resume.
+    Resume,
+}
+/// The table of section 9. Codes that belong before a login can only be a bug of the peer once a session exists.
+pub fn Code.after(c: Code) -> After {
+    match c {
+        .Detached | .TakenOver => .SessionLeft,
+        .BadMac | .Superseded | .KeepAliveTimeout | .HandshakeFailed | .Busy => .Resume,
+        .Normal | .ProtocolError | .AccessRevoked | .ResumeStateLost | .ServerShutdown | .AdminKill | .InternalError
+        | .UnsupportedVersion | .NoCommonAlgorithm | .Deadline | .AuthLimit => .SessionEnded,
+    }
+}
+
+@derive(Copy)
+pub struct CloseMsg { pub code: Code, pub text: [u8] }
+
+pub fn CloseMsg.decode(b: [u8]) -> Option<CloseMsg> {
+    let at: u64 = 0
+    let code = Code.from_u16(u16_at(b, mut at)?)
+    let text = read8(b, mut at)?
+    whole(b, at, CloseMsg { code, text })
+}
+/// A longer text is cut to 255 bytes.
+pub fn CloseMsg.encode(m: CloseMsg, mut out: Vec<u8>) {
+    out.push_u16_be(m.code.to_u16())
+    let _ = push8(mut out, m.text[0..std.num.min(m.text.len(), 255)])
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeepAlive { pub pong: bool, pub token: u64, pub recv_next: u64 }
+
+pub fn KeepAlive.decode(b: [u8]) -> Option<KeepAlive> {
+    let at: u64 = 0
+    let pong = flag_at(b, mut at)?
+    let token = u64_at(b, mut at)?
+    let recv_next = u64_at(b, mut at)?
+    whole(b, at, KeepAlive { pong, token, recv_next })
+}
+pub fn KeepAlive.encode(m: KeepAlive, mut out: Vec<u8>) {
+    out.push(bit(m.pong))
+    out.push_u64_be(m.token)
+    out.push_u64_be(m.recv_next)
+}
+
+/// The `recv_next` of an Ack.
+pub fn decode_ack(b: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let next = u64_at(b, mut at)?
+    whole(b, at, next)
+}
+/// Whether the sender of a Rekey asks for one in return.
+pub fn decode_rekey(b: [u8]) -> Option<bool> {
+    let at: u64 = 0
+    let request = flag_at(b, mut at)?
+    whole(b, at, request)
+}

@@ -1,0 +1,10 @@
+/// The server's session process (protocol.md section 8.2): the only holder of a session's `resume_psk`, of the
+/// `Finished` keys of a resume and of the application keys. Nothing here parses what an unauthenticated peer
+/// sent; the net side is `native.ServerConn`, in a package that cannot see this one.
+Package {
+    name: "native.session"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "native", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+    test_deps: [Dep { name: "keys", allow_ffi: true }]
+}

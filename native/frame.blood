@@ -1,0 +1,158 @@
+/// The 6-byte header (section 4.1), what it may say in each phase (section 11.1), and the AEAD of one
+/// direction (section 4.2).
+namespace native
+
+pub const HEADER_LEN: u64 = 6
+pub const TAG_LEN: u64 = 16
+
+pub const ENC: u8 = 1
+pub const REPLAY: u8 = 4
+pub const ACKREQ: u8 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Handshake, Auth, Data, KeepAlive, Close, Ack, Rekey, Session }
+
+pub fn Kind.to_u8(k: Kind) -> u8 {
+    match k { .Handshake => 1, .Auth => 2, .Data => 3, .KeepAlive => 4, .Close => 5, .Ack => 6, .Rekey => 7, .Session => 8 }
+}
+pub fn Kind.from_u8(x: u8) -> Option<Kind> {
+    match x {
+        1 => .Some(.Handshake), 2 => .Some(.Auth), 3 => .Some(.Data), 4 => .Some(.KeepAlive), 5 => .Some(.Close),
+        6 => .Some(.Ack), 7 => .Some(.Rekey), 8 => .Some(.Session), _ => .None,
+    }
+}
+
+/// What has been agreed on in one direction of a connection.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// No keys yet.
+    Clear,
+    Handshake,
+    /// Application keys, before AuthSuccess.
+    Login,
+    /// After AuthSuccess, or after a resume.
+    Open,
+}
+
+/// The largest PayloadLength that `receiver` takes, `.None` if the type has no place in this phase.
+pub fn max_len(phase: Phase, kind: Kind, receiver: Role) -> Option<u32> {
+    match (phase, kind) {
+        (.Clear, .Handshake) => .Some(2048),
+        (.Clear, .Close) => .Some(258),
+        (.Handshake, .Handshake) => .Some(4096),
+        // The server sends no Close here (section 9).
+        (.Handshake, .Close) => if receiver == .Server { .Some(274) } else { .None },
+        (.Login, .Auth) => .Some(4096),
+        (.Login, .Data) | (.Login, .Session) => if receiver == .Server { .Some(4096) } else { .None },
+        (.Login, .Close) | (.Open, .Close) => .Some(274),
+        (.Open, .Data) => .Some(32832),
+        (.Open, .Session) => .Some(4096),
+        (.Open, .KeepAlive) => .Some(33),
+        (.Open, .Ack) => .Some(24),
+        (.Open, .Rekey) => .Some(17),
+        _ => .None,
+    }
+}
+/// Header and payload of the largest frame.
+pub const MAX_FRAME: u64 = 32838
+/// The same before AuthSuccess.
+pub const MAX_LOGIN_FRAME: u64 = 4102
+
+@derive(Copy, Eq, Show)
+pub struct Header { pub kind: Kind, pub flags: u8, pub len: u32 }
+
+pub fn Header.encode(h: Header) -> [u8; 6] {
+    [h.kind.to_u8(), h.flags, (h.len >> 24).to_u8(), (h.len >> 16).to_u8(), (h.len >> 8).to_u8(), h.len.to_u8()]
+}
+
+/// Steps 2 to 4 of section 4.1 on the first 6 bytes of `b`. `.None` is a header failure.
+/// The section does not say what REPLAY and ACKREQ mean outside Data frames: here they are refused.
+pub fn Header.check(b: [u8], phase: Phase, receiver: Role) -> Option<Header> {
+    if b.len() < HEADER_LEN { return .None }
+    let kind = Kind.from_u8(b[0])?
+    let flags = b[1]
+    let len = std.bytes.load_u32_be(b, 2)
+    let max = max_len(phase, kind, receiver)?
+    let (enc, min) = if phase == .Clear { (0u8, 0u32) } else { (ENC, TAG_LEN.to_u32()) }
+    let free: u8 = if kind == .Data { REPLAY | ACKREQ } else { 0 }
+    if flags & (0xFF ^ free) != enc || len < min || len > max { return .None }
+    .Some(Header { kind, flags, len })
+}
+
+/// A sender starts a new key at the latest here (section 10); the hard limit is 2^24 frames or 1 GiB.
+priv const REKEY_FRAMES: u64 = 0x80_0000
+priv const REKEY_BYTES: u64 = 0x2000_0000
+priv const REKEY_AGE: u64 = 3_600_000
+/// A receiver takes no more than this under one key.
+priv const MAX_FRAMES_IN: u64 = 0x200_0000
+
+/// One direction under one key. Without its traffic secret it cannot rekey and nobody can derive a
+/// `Finished` value from it: that is all the net side of a resume gets (section 8.2).
+pub linear struct Traffic {
+    priv alg: crypto.Alg,
+    priv sealing: bool,
+    priv aead: crypto.Aead,
+    priv iv: Secret,
+    priv secret: Option<Secret>,
+}
+
+/// The length of the `key || iv` that [[Traffic.from_key]] takes.
+pub const KEY_IV_LEN: u64 = 44
+
+pub fn Traffic.from_key(alg: crypto.Alg, key_iv: [u8], sealing: bool) -> Traffic needs { crypto.Sys } fails { crypto.Error } {
+    Traffic.start(alg, key_iv, sealing, .None)?
+}
+
+/// Takes a copy of `secret`.
+pub fn Traffic.from_secret(alg: crypto.Alg, secret: [u8], sealing: bool) -> Traffic needs { crypto.Sys } fails { crypto.Error } {
+    let k = Secret.zeros(KEY_IV_LEN)
+    defer k.close()
+    key_iv(secret, mut k.room())?
+    Traffic.start(alg, k.bytes(), sealing, .Some(secret))?
+}
+
+priv fn Traffic.start(alg: crypto.Alg, key_iv: [u8], sealing: bool, secret: Option<[u8]>) -> Traffic needs { crypto.Sys } fails { crypto.Error } {
+    if key_iv.len() != KEY_IV_LEN { fail crypto.Error.Backend }
+    let aead = if sealing { crypto.Aead.sealer(alg, key_iv[0..32])? } else { crypto.Aead.opener(alg, key_iv[0..32])? }
+    let kept: Option<Secret> = if secret is .Some(s) { .Some(Secret.copy_of(s)) } else { .None }
+    Traffic { alg, sealing, aead: move aead, iv: Secret.copy_of(key_iv[32..44]), secret: move kept }
+}
+
+pub fn Traffic.close(move t: Traffic) needs { crypto.Sys } {
+    let Traffic { aead, iv, secret, .. } = move t
+    aead.close()
+    iv.close()
+    if move secret is .Some(s) { s.close() }
+}
+
+/// The key of `next(secret)`.
+pub fn Traffic.next(t: Traffic) -> Traffic needs { crypto.Sys } fails { crypto.Error } {
+    let secret = Secret.zeros(32)
+    defer secret.close()
+    if t.secret is .Some(s) { label(s.bytes(), "upd", "", mut secret.room())? } else { fail crypto.Error.Backend }
+    Traffic.from_secret(t.alg, secret.bytes(), t.sealing)?
+}
+
+priv fn Traffic.nonce(t: Traffic, counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    let iv = t.iv.bytes()
+    for i in 0..4u64 { n[i] = iv[i] }
+    for i in 0..8u64 { n[4 + i] = iv[4 + i] ^ (counter >> (56 - 8 * i)).to_u8() }
+    n
+}
+priv fn aad(frame: [u8]) -> [u8; 6] { [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]] }
+
+/// `frame` is header, plaintext and room for the tag. `counter` must be new for this key.
+pub fn Traffic.seal(t: Traffic, counter: u64, mut frame: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    let head = aad(frame)
+    t.aead.seal(t.nonce(counter), head, mut frame[HEADER_LEN..])?
+}
+/// The reverse. On a wrong tag the payload is wiped.
+pub fn Traffic.open(t: Traffic, counter: u64, mut frame: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    let head = aad(frame)
+    t.aead.open(t.nonce(counter), head, mut frame[HEADER_LEN..])?
+}
+
+/// What a server discards before the login succeeded, and a client may send ahead (section 5.2).
+pub const EARLY_FRAMES: u64 = 16
+pub const EARLY_BYTES: u64 = 65536

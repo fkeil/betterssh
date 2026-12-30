@@ -1,0 +1,532 @@
+/// The frame header and every codec: limits, round trips, and random damage.
+namespace native
+
+priv const PHASES: [Phase; 4] = [.Clear, .Handshake, .Login, .Open]
+
+/// The table of section 11.1, written down a second time: phase, type, receiver, PayloadLength.
+priv fn limit(p: Phase, kind: u8, to: Role) -> u32 {
+    match (p, kind, to) {
+        (.Clear, 1, _) => 2048, (.Clear, 5, _) => 258,
+        (.Handshake, 1, _) => 4096, (.Handshake, 5, .Server) => 274,
+        (.Login, 2, _) => 4096, (.Login, 3, .Server) => 4096, (.Login, 8, .Server) => 4096, (.Login, 5, _) => 274,
+        (.Open, 3, _) => 32832, (.Open, 8, _) => 4096, (.Open, 4, _) => 33, (.Open, 5, _) => 274, (.Open, 6, _) => 24, (.Open, 7, _) => 17,
+        _ => 0,
+    }
+}
+priv fn header(kind: u8, flags: u8, len: u32) -> [u8; 6] {
+    [kind, flags, (len >> 24).to_u8(), (len >> 16).to_u8(), (len >> 8).to_u8(), len.to_u8()]
+}
+
+test "the header: every type, phase, side, flag and length limit" {
+    for p in PHASES {
+        for to in [Role.Client, Role.Server] {
+            for kind in 0..=255u8 {
+                let max = limit(p, kind, to)
+                let (enc, min): (u8, u32) = if p == .Clear { (0, 0) } else { (ENC, 16) }
+                for flags in 0..=255u8 {
+                    let free = kind == 3 && flags & 0xF2 == 0 && flags & 1 == enc
+                    let got = Header.check(header(kind, flags, min), p, to)
+                    assert (got is .Some(_)) == (max > 0 && (flags == enc || free))
+                }
+                let good = [min, max]
+                for len in good { assert (Header.check(header(kind, enc, len), p, to) is .Some(_)) == (max > 0) }
+                for len in [max + 1, 0x0001_0000u32 | max, 0x8000_0000, 0xFFFF_FFFF] { assert Header.check(header(kind, enc, len), p, to) is .None }
+                if p != .Clear { for len in 0..16u32 { assert Header.check(header(kind, enc, len), p, to) is .None } }
+            }
+        }
+    }
+    assert Header.check([1, 0, 0, 0, 0], .Clear, .Server) is .None
+}
+
+priv linear struct Pipe { priv a: Link, priv b: Link }
+/// Two ends with the same keys, `a` sending.
+priv fn pipe(phase: Phase, to: Role) -> Pipe needs { crypto.Sys } fails { crypto.Error } {
+    let p = Pipe { a: Link.new(to.peer()), b: Link.new(to) }
+    errdefer p.close()
+    if phase == .Open { p.a.open_up(); p.b.open_up() }
+    if phase != .Clear {
+        p.a.write_with(0, Traffic.from_secret(.ChaCha20Poly1305, NO_PSK, true)?)
+        p.b.read_with(phase, Traffic.from_secret(.ChaCha20Poly1305, NO_PSK, false)?)
+    }
+    move p
+}
+priv fn Pipe.close(move p: Pipe) needs { crypto.Sys } {
+    let Pipe { a, b } = move p
+    a.close()
+    b.close()
+}
+/// Gives `b` to the reading end as far as there is room; answers how much that was.
+priv fn Link.give(mut l: Link, b: [u8]) -> u64 {
+    let room = l.room()
+    let n = std.num.min(room.len(), b.len())
+    let _ = std.slice.copy_bytes(mut room[0..n], b[0..n])
+    l.filled(n)
+    n
+}
+priv fn Link.take(mut l: Link) -> Result<Option<Frame>, Fault> needs { crypto.Sys } { try l.next() }
+
+test "a frame arrives whole however it is split, and an unfinished one is never shown" {
+    provide { crypto.Sys } {
+        for (phase, kind) in [(Phase.Clear, Kind.Handshake), (Phase.Login, Kind.Auth), (Phase.Open, Kind.Data)] {
+            for cut in 0..40u64 {
+                let p = pipe(phase, .Server)?
+                defer p.close()
+                p.a.put(0, kind, 0, "0123456789")?
+                let first = p.a.output().len()
+                p.a.put(0, kind, 0, "second")?
+                let b = p.a.output().to_vec()
+                let at: u64 = 0
+                let seen: Vec<u8> = Vec.new<u8>()
+                for end in [std.num.min(cut, b.len()), b.len()] {
+                    loop {
+                        let r = p.b.take()
+                        assert r is .Ok(_)
+                        if r is .Ok(.Some(f)) { seen.push_bytes(p.b.body(f)); continue }
+                        if at == end { break }
+                        let n = p.b.give(b[at..end])
+                        assert n > 0
+                        at += n
+                    }
+                    assert p.b.is_mid_frame() == !(end == 0 || end == first || end == b.len())
+                }
+                assert std.bytes.eq(seen, "0123456789second")
+            }
+        }
+    }
+}
+
+test "the largest frame passes and one byte more is a header failure before anything is read or allocated" {
+    provide { crypto.Sys } {
+        for (phase, kind, to) in [(Phase.Clear, Kind.Handshake, Role.Server), (Phase.Handshake, Kind.Handshake, Role.Client),
+            (Phase.Login, Kind.Auth, Role.Server), (Phase.Open, Kind.Data, Role.Client), (Phase.Open, Kind.Data, Role.Server), (Phase.Open, Kind.Session, Role.Server)] {
+            let tag: u64 = if phase == .Clear { 0 } else { TAG_LEN }
+            let max = limit(phase, kind.to_u8(), to).to_u64()
+            for over in 0..2u64 {
+                let p = pipe(phase, to)?
+                defer p.close()
+                p.a.put(0, kind, 0, Vec.filled<u8>(max - tag + over, 7))?
+                let b = p.a.output().to_vec()
+                let at: u64 = 0
+                let r = p.b.take()
+                let head_only = p.b.give(b[0..HEADER_LEN])
+                at += head_only
+                r = p.b.take()
+                while r == .Ok(.None) && at < b.len() {
+                    let n = p.b.give(b[at..])
+                    assert n > 0
+                    at += n
+                    r = p.b.take()
+                }
+                if over == 1 {
+                    assert r == .Err(.BadFrame)
+                    assert at == HEADER_LEN
+                    assert p.b.room().len() == 0
+                } else if r is .Ok(.Some(f)) { assert p.b.body(f).len() == max - tag } else { assert false }
+            }
+        }
+    }
+}
+
+test "every header failure and every wrong tag looks the same, and nothing follows it" {
+    provide { crypto.Sys } {
+        for i in 0..40u64 {
+            let p = pipe(.Open, .Client)?
+            defer p.close()
+            p.a.put(0, .Data, REPLAY, "0123456789abcd")?
+            p.a.put(0, .Data, 0, "next")?
+            let b = p.a.output().to_vec()
+            if i >= 36 { break }
+            // A length that grows only a little makes the reader wait for the rest, so make it far too long, or
+            // shorter, which takes the tag from the wrong place.
+            b[i] = b[i] ^ (match i { 4 => 0xFF, 5 => 4, _ => 1 })
+            let n = p.b.give(b)
+            assert n == b.len()
+            assert p.b.take() == .Err(.BadFrame)
+            assert Fault.BadFrame.code() == .BadMac
+            // Nothing of the plaintext is left.
+            assert std.bytes.find(p.b.rx, 0, p.b.rx.len(), "0123456789") == p.b.rx.len()
+            assert p.b.take() == .Ok(.None)
+            assert p.b.room().len() == 0
+        }
+    }
+}
+
+test "a rekey changes the key and the counter, and the old key opens nothing after it" {
+    provide { crypto.Sys } {
+        let p = pipe(.Open, .Client)?
+        defer p.close()
+        p.a.put(0, .Data, 0, "one")?
+        p.a.rekey(0, true)?
+        assert p.a.frames_out == 0 && p.a.bytes_out == 0
+        p.a.put(0, .Data, 0, "two")?
+        p.b.give(p.a.output())
+        if p.b.take() is .Ok(.Some(f)) { assert std.bytes.eq(p.b.body(f), "one") } else { assert false }
+        if p.b.take() is .Ok(.Some(f)) {
+            assert f.kind == .Rekey
+            p.b.rekeyed(f)?
+            assert p.b.owes_rekey
+        } else { assert false }
+        if p.b.take() is .Ok(.Some(f)) { assert std.bytes.eq(p.b.body(f), "two") } else { assert false }
+    }
+}
+
+test "a sender changes its key by itself at the limits of section 10, and a receiver stops at its own" {
+    provide { crypto.Sys } {
+        for which in 0..3u8 {
+            let p = pipe(.Open, .Client)?
+            defer p.close()
+            match which { 0 => p.a.frames_out = REKEY_FRAMES, 1 => p.a.bytes_out = REKEY_BYTES, _ => () }
+            p.b.frames_in = p.a.frames_out
+            p.a.put(if which == 2 { REKEY_AGE } else { 0 }, .Data, 0, "x")?
+            p.b.give(p.a.output())
+            if p.b.take() is .Ok(.Some(f)) { assert f.kind == .Rekey; p.b.rekeyed(f)? } else { assert false }
+            if p.b.take() is .Ok(.Some(f)) { assert f.kind == .Data } else { assert false }
+        }
+        let p = pipe(.Open, .Client)?
+        defer p.close()
+        p.a.frames_out = MAX_FRAMES_IN
+        p.b.frames_in = MAX_FRAMES_IN
+        // Without the sender's own limit: seal by hand.
+        let mark = p.a.tx.len()
+        p.a.tx.push_bytes([0, 0, 0, 0, 0, 0, 1])
+        p.a.commit(mark, .Data, 0)?
+        p.b.give(p.a.output())
+        assert p.b.take() == .Err(.Protocol)
+    }
+}
+
+// The codecs. One example of every message; `recode` decodes and writes back.
+
+@derive(Copy, Eq, Show)
+priv enum Codec { Auth, FromClient, FromServer, Session, Close, KeepAlive, Ack, Rekey, ServerHello, ClientHello, Blob, Finished, State }
+
+/// `.None`: not a message. Otherwise what the encoder makes of what the decoder saw.
+priv fn recode(c: Codec, b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new<u8>()
+    match c {
+        .Auth => { let m = AuthMsg.decode(b)?; assert m.encode(mut out) }
+        .FromClient => { let (n, m) = ChannelMsg.decode(.Client, b)?; assert m.encode(.Client, n, mut out) }
+        .FromServer => { let (n, m) = ChannelMsg.decode(.Server, b)?; assert m.encode(.Server, n, mut out) }
+        .Session => { let m = SessionMsg.decode(b)?; read_lists(m); assert m.encode(mut out) }
+        .Close => {
+            let m = CloseMsg.decode(b)?
+            m.encode(mut out)
+            // Unknown codes become PROTOCOL_ERROR.
+            if m.code == .ProtocolError { out[0] = b[0]; out[1] = b[1] }
+        }
+        .KeepAlive => KeepAlive.decode(b)?.encode(mut out),
+        .Ack => out.push_u64_be(decode_ack(b)?),
+        .Rekey => out.push(bit(decode_rekey(b)?)),
+        .ServerHello => out = ServerHello.decode(b)?.encode(),
+        .ClientHello => { read_hello(ClientHello.decode(b)?, b); out.push_bytes(b) }
+        .Blob => out = encode_blob(MSG_HOST_KEY, decode_blob(MSG_HOST_KEY, b)?)?,
+        .Finished => {
+            let mac: [u8; 32] = [0u8; 32]
+            let got = decode_finished(MSG_CLIENT_FINISHED, b)?
+            for i in 0..32u64 { mac[i] = got[i] }
+            out.push_bytes(encode_finished(MSG_CLIENT_FINISHED, mac))
+        }
+        .State => out.push_bytes(encode_state(decode_state(b)?)),
+    }
+    .Some(move out)
+}
+/// Accepted lists have to be readable to their last byte.
+priv fn read_lists(m: SessionMsg) {
+    let at: u64 = 0
+    match m {
+        .ListReply { entries } => for i in 0..entries.n { assert entries.entry(i) is .Some(_) },
+        .AttachOk { ptys, .. } => { for _ in 0..ptys.n { assert ptys.pty(mut at) is .Some(_) }; assert at == ptys.raw.len() }
+        .MfaCodes { codes, .. } => { for _ in 0..codes.n { assert codes.code(mut at) is .Some(_) }; assert at == codes.raw.len() }
+        _ => (),
+    }
+}
+priv fn read_hello(h: ClientHello, b: [u8]) {
+    assert h.random.len() == 32 && h.versions.len() % 2 == 0 && h.suites.len() % 2 == 0
+    if h.x25519 is .Some(s) { assert s.len() == 32 }
+    if h.hybrid is .Some(s) { assert s.len() == 1216 }
+    if h.resume is .Some(r) {
+        assert r.n is 1 | 2
+        assert r.ids.len() == r.n.to_u64() * 20 && r.binders.len() == r.n.to_u64() * 32 && r.covered + r.binders.len() == b.len()
+    }
+}
+
+priv struct Sample { priv codec: Codec, priv bytes: Vec<u8> }
+
+priv fn add_auth(mut v: Vec<Sample>, m: AuthMsg) {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    assert m.encode(mut bytes)
+    v.push(Sample { codec: .Auth, bytes: move bytes })
+}
+priv fn add_channel(mut v: Vec<Sample>, from: Role, m: ChannelMsg) {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    assert m.encode(from, 7, mut bytes)
+    v.push(Sample { codec: if from == .Client { .FromClient } else { .FromServer }, bytes: move bytes })
+}
+priv fn add_session(mut v: Vec<Sample>, m: SessionMsg) {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    assert m.encode(mut bytes)
+    v.push(Sample { codec: .Session, bytes: move bytes })
+}
+
+priv const ID: str = "0123456789abcdef"
+
+/// Every message of every type.
+priv fn samples() -> Vec<Sample> {
+    let v: Vec<Sample> = Vec.new<Sample>()
+    let ask = AuthRequest { user: "me", sig_alg: "ssh-ed25519", pubkey: "a key", signature: .None }
+    add_auth(mut v, .Request { ask })
+    ask.signature = .Some("signature")
+    add_auth(mut v, .Request { ask })
+    add_auth(mut v, .KeyOk { fingerprint: NO_PSK })
+    add_auth(mut v, .Failure { attempts_left: 5, methods: 3, reason: 4 })
+    add_auth(mut v, .Success { grant: AuthSuccess { max_channels: 10, resume_timeout: 3600, replay_buffer: 1, idle_timeout: 90, flags: 15, failed_logins: 2 } })
+    add_auth(mut v, .Methods)
+    add_auth(mut v, .MethodsReply { methods: 2 })
+    add_auth(mut v, .Password { user: "me", password: "secret" })
+    let q = Prompt { kind: 2, echo: true, label: "Code" }
+    add_auth(mut v, .Prompt { text: "Hello", n: 2, prompts: [q, q, Prompt.blank(), Prompt.blank()] })
+    add_auth(mut v, .Prompt { text: "", n: 0, prompts: [Prompt.blank(); 4] })
+    add_auth(mut v, .Answer { n: 3, answers: ["one", "", "three", ""] })
+
+    let env: Vec<u8> = Vec.new<u8>()
+    assert push_env(mut env, "LANG", "C") && push_env(mut env, "EMPTY", "")
+    let pty = Pty { term: "xterm", cols: 80, rows: 24, xpixel: 1, ypixel: 2, modes: "\0" }
+    add_channel(mut v, .Client, .OpenSession { window: 9, mode: 1, command: "", pty: .Some(pty), env: List { n: 2, raw: env } })
+    add_channel(mut v, .Client, .OpenSession { window: 9, mode: 2, command: "ls", pty: .None, env: List.empty() })
+    add_channel(mut v, .Client, .OpenTcp { window: 9, host: "host", port: 80, origin_host: "::1", origin_port: 5 })
+    add_channel(mut v, .Server, .OpenOk { window: 9 })
+    add_channel(mut v, .Server, .OpenFail { reason: 4, text: "no" })
+    add_channel(mut v, .Client, .Data { stderr: false, bytes: "x" })
+    add_channel(mut v, .Server, .Data { stderr: true, bytes: "x" })
+    for from in [Role.Client, Role.Server] {
+        add_channel(mut v, from, .Window { add: 77 })
+        add_channel(mut v, from, .Eof)
+        add_channel(mut v, from, .Close)
+    }
+    add_channel(mut v, .Client, .Resize { cols: 1, rows: 2, xpixel: 3, ypixel: 4 })
+    add_channel(mut v, .Client, .Signal { name: "INT" })
+    add_channel(mut v, .Server, .Exit { signalled: true, status: 0, signal: "TERM", core: true, text: "bye" })
+    add_channel(mut v, .Server, .Gap { lost: 0xFFFF_FFFF_FF })
+
+    let entries: Vec<u8> = Vec.new<u8>()
+    for state in 0..3u8 { push_entry(mut entries, SessionEntry { handle: ID, state, age: 1, detached: 2, ptys: 1, cols: 80, rows: 24 }) }
+    let ptys: Vec<u8> = Vec.new<u8>()
+    for channel in 1..3u32 { assert push_pty(mut ptys, PtyEntry { channel, window: 5, term: "vt100", history: 100 }) }
+    let codes: Vec<u8> = Vec.new<u8>()
+    for c in ["aaaa-bbbb", "cccc-dddd"] { assert push_code(mut codes, c) }
+    add_session(mut v, .List)
+    add_session(mut v, .ListReply { entries: List { n: 3, raw: entries } })
+    add_session(mut v, .Attach { handle: ID, force: true, window: 5, cols: 1, rows: 2, xpixel: 3, ypixel: 4 })
+    add_session(mut v, .AttachOk { next_channel: 9, ptys: List { n: 2, raw: ptys } })
+    add_session(mut v, .AttachFail { reason: 2 })
+    add_session(mut v, .Detach)
+    add_session(mut v, .Opened { handle: ID })
+    add_session(mut v, .KeyRegister { shared_file_ok: true, sig_alg: "alg", pubkey: "key", comment: "me@host-1", signature: "sig" })
+    add_session(mut v, .KeyRegisterReply { status: 9, text: "text" })
+    add_session(mut v, .KeyRemove { pubkey: "key" })
+    add_session(mut v, .KeyRemoveReply { status: 3, text: "text" })
+    add_session(mut v, .MfaStatus)
+    add_session(mut v, .MfaStatusReply { policy: 2, totp: true, recovery_left: 8, fresh: false })
+    add_session(mut v, .MfaEnrolStart { ticket: "ticket" })
+    add_session(mut v, .MfaEnrolChallenge { status: 0, seed: "0123456789abcdefghij", digits: 6, period: 30, label: "me", issuer: "bssh" })
+    add_session(mut v, .MfaEnrolConfirm { code: "123456" })
+    add_session(mut v, .MfaCodes { status: 0, codes: List { n: 2, raw: codes } })
+    add_session(mut v, .MfaRemove)
+    add_session(mut v, .MfaReply { status: 5 })
+    add_session(mut v, .MfaNewRecovery)
+
+    let close: Vec<u8> = Vec.new<u8>()
+    CloseMsg { code: .Busy, text: "later" }.encode(mut close)
+    v.push(Sample { codec: .Close, bytes: move close })
+    let ping: Vec<u8> = Vec.new<u8>()
+    KeepAlive { pong: true, token: 1, recv_next: 2 }.encode(mut ping)
+    v.push(Sample { codec: .KeepAlive, bytes: move ping })
+    v.push(Sample { codec: .Ack, bytes: [0, 0, 0, 0, 0, 0, 1, 0] })
+    v.push(Sample { codec: .Rekey, bytes: [1] })
+    v.push(Sample { codec: .State, bytes: encode_state(5).to_vec() })
+    v.push(Sample { codec: .Finished, bytes: encode_finished(MSG_CLIENT_FINISHED, NO_PSK).to_vec() })
+    v.push(Sample { codec: .Blob, bytes: encode_blob(MSG_HOST_KEY, "blob") ?? Vec.new<u8>() })
+    v.push(Sample { codec: .ServerHello, bytes: ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX }.encode() })
+    v.push(Sample { codec: .ClientHello, bytes: hello_bytes() })
+    move v
+}
+/// Two groups, one of them unknown, an unknown extension and two identities.
+priv fn hello_bytes() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    b.push(1)
+    b.push_bytes("BSSH\x01\0\x01")
+    b.push_bytes(NO_PSK)
+    b.push_bytes([2, 0, 1, 0, 2, 1, 1, 2, 0x7F, 0x7F, 0, 3, 1, 2, 3, 0, 0x1D, 0, 32])
+    b.push_bytes(NO_PSK)
+    b.push_bytes([0, 6 + 4 + 105, 0, 9, 0, 2, 5, 5, 0, 1, 0, 105, 2])
+    for _ in 0..104u64 { b.push(3) }
+    move b
+}
+
+test "every message survives a round trip, and no shorter or longer form is one" {
+    for s in samples() {
+        let b = s.bytes
+        let again = recode(s.codec, b) ?? Vec.new<u8>()
+        assert std.bytes.eq(again, b)
+        for n in 0..b.len() {
+            // Channel data has no length of its own.
+            let is_data = s.codec is .FromClient | .FromServer && b[0] == 4
+            assert recode(s.codec, b[0..n]) is .None || is_data
+        }
+        let longer = b.clone()
+        longer.push(0)
+        assert recode(s.codec, longer) is .None || (s.codec is .FromClient | .FromServer && b[0] == 4)
+    }
+}
+
+test "a message is refused from the side that may not send it, and on channel 0" {
+    for s in samples() {
+        if !(s.codec is .FromClient | .FromServer) { continue }
+        let other: Codec = if s.codec == .FromClient { .FromServer } else { .FromClient }
+        let both = s.bytes[0] is 5 | 6 | 7 || (s.bytes[0] == 4 && s.bytes[5] == 0)
+        assert (recode(other, s.bytes) is .Some(_)) == both
+        let zero = s.bytes.clone()
+        zero[4] = 0
+        assert recode(s.codec, zero) is .None
+    }
+}
+
+@tag("fuzz")
+test "damaged messages never trap, and what is accepted is written back unchanged" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let all = samples()
+    for s in all {
+        for _ in 0..400u32 {
+            let b = s.bytes.clone()
+            for _ in 0..1 + rng.below(3) {
+                if b.len() == 0 { break }
+                let i = rng.below(b.len())
+                match rng.below(5) {
+                    0 => b[i] = rng.next().to_u8(),
+                    1 => b[i] = b[i] ^ (1u8 << rng.below(8).to_u8()),
+                    2 => b.truncate(i),
+                    3 => b.push(rng.next().to_u8()),
+                    _ => b[i] = [0u8, 1, 0x7F, 0xFF][rng.below(4)],
+                }
+            }
+            if recode(s.codec, b) is .Some(again) { assert std.bytes.eq(again, b) }
+        }
+    }
+    // Pure noise, for every decoder.
+    for s in all {
+        let b: Vec<u8> = Vec.new<u8>()
+        for _ in 0..rng.below(300) { b.push(rng.next().to_u8()) }
+        if recode(s.codec, b) is .Some(again) { assert std.bytes.eq(again, b) }
+    }
+}
+
+test "the limits of single fields" {
+    let long = Vec.filled<u8>(70_000, 'a')
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_bytes("before")
+    let q = Prompt { kind: 0, echo: false, label: long[0..255] }
+    let at_limit: Vec<AuthMsg> = [
+        AuthMsg.Password { user: long[0..64], password: long[0..512] }
+        AuthMsg.Answer { n: 4, answers: [long[0..512]; 4] }
+        AuthMsg.Prompt { text: long[0..1024], n: 4, prompts: [q; 4] }
+    ]
+    for m in at_limit { assert m.encode(mut out); out.truncate(6) }
+    let over: Vec<AuthMsg> = [
+        AuthMsg.Password { user: long[0..65], password: "x" }
+        AuthMsg.Password { user: "", password: "x" }
+        AuthMsg.Password { user: "me", password: "" }
+        AuthMsg.Password { user: "me", password: long[0..513] }
+        AuthMsg.Answer { n: 1, answers: [long[0..513], "", "", ""] }
+        AuthMsg.Answer { n: 5, answers: [""; 4] }
+        AuthMsg.Prompt { text: long[0..1025], n: 0, prompts: [Prompt.blank(); 4] }
+        AuthMsg.Prompt { text: "", n: 5, prompts: [Prompt.blank(); 4] }
+        AuthMsg.Prompt { text: "", n: 1, prompts: [Prompt { kind: 4, echo: false, label: "" }; 4] }
+        AuthMsg.Request { ask: AuthRequest { user: "me", sig_alg: long[0..256], pubkey: "", signature: .None } }
+        AuthMsg.Request { ask: AuthRequest { user: "me", sig_alg: "a", pubkey: "k", signature: .Some("") } }
+        AuthMsg.Failure { attempts_left: 0, methods: 4, reason: 0 }
+        AuthMsg.Failure { attempts_left: 0, methods: 0, reason: 5 }
+    ]
+    for m in over {
+        assert !m.encode(mut out)
+        // Nothing of a refused message stays behind.
+        assert std.bytes.eq(out, "before")
+    }
+    assert ChannelMsg.Data { stderr: false, bytes: long[0..32768] }.encode(.Client, 1, mut out)
+    out.truncate(6)
+    assert !ChannelMsg.Data { stderr: false, bytes: long[0..32769] }.encode(.Client, 1, mut out)
+    assert !ChannelMsg.Data { stderr: false, bytes: "" }.encode(.Client, 1, mut out)
+    assert !ChannelMsg.OpenFail { reason: 5, text: "" }.encode(.Server, 1, mut out)
+    let entries: Vec<u8> = Vec.new<u8>()
+    for _ in 0..33u32 { push_entry(mut entries, SessionEntry { handle: ID, state: 0, age: 1, detached: 2, ptys: 1, cols: 80, rows: 24 }) }
+    assert SessionMsg.ListReply { entries: List { n: 32, raw: entries.view_of()[0..32 * ENTRY_LEN] } }.encode(mut out)
+    out.truncate(6)
+    assert !SessionMsg.ListReply { entries: List { n: 33, raw: entries } }.encode(mut out)
+    assert !SessionMsg.AttachOk { next_channel: 1, ptys: List.empty() }.encode(mut out)
+    for c in ["a b", "a\n", "a\"", "a,b", "#"] {
+        assert !SessionMsg.KeyRegister { shared_file_ok: true, sig_alg: "alg", pubkey: "key", comment: std.bytes.of_str(c), signature: "sig" }.encode(mut out)
+    }
+    assert std.bytes.eq(out, "before")
+}
+
+test "the greeting of a server: lines before it, limits, and the token" {
+    for (line, want) in [("SSH-2.0-bssh_0.1 native=1\r\n", true), ("SSH-2.0-x native=2,1\n", true), ("SSH-2.0-x other=1 native=1\r\n", true),
+        ("SSH-2.0-OpenSSH_9.9\r\n", false), ("SSH-2.0-native=1\r\n", false), ("SSH-2.0-x native=11\r\n", false), ("SSH-2.0-x native=\r\n", false),
+        ("SSH-2.0-x xnative=1\r\n", false), ("SSH-2.0-x native=2\r\n", false), ("SSH-1.99-x native=1\r\n", false)] {
+        assert offers_native(std.bytes.of_str(line)) == want
+    }
+    let text = "hello\r\n\nSSH-2.0-x native=1\r\nrest"
+    let b = std.bytes.of_str(text)
+    assert find_greeting(b) == .Line { from: 8, to: 28 }
+    for n in 0..28u64 { assert find_greeting(b[0..n]) == .Short }
+    for (n, want) in [(32u64, true), (33u64, false)] {
+        let b: Vec<u8> = Vec.new<u8>()
+        for _ in 0..n { b.push_bytes("x\n") }
+        b.push_bytes("SSH-2.0-x\n")
+        assert (find_greeting(b) is .Line { .. }) == want
+    }
+    for (n, want) in [(254u64, true), (255u64, false)] {
+        let b = Vec.filled<u8>(n, 'x')
+        b.push('\n')
+        b.push_bytes("SSH-2.0-x\n")
+        assert (find_greeting(b) is .Line { .. }) == want
+    }
+    // An endless line is given up at once, not when it ends.
+    assert find_greeting(Vec.filled<u8>(255, 'x')) == .Bad
+    // Seventeen lines of 250 bytes are too much.
+    let much: Vec<u8> = Vec.new<u8>()
+    for _ in 0..17u32 { much.push_bytes(Vec.filled<u8>(249, 'x')); much.push('\n') }
+    much.push_bytes("SSH-2.0-x\n")
+    assert find_greeting(much) == .Bad
+    assert banner("0.1") is .Some(_)
+    for bad in ["a b", "a-b", "a\n", "\x7f"] { assert banner(bad) is .None }
+}
+
+test "the first bytes of a client" {
+    let line: [u8] = "SSH-2.0-OpenSSH_9.9\r\n"
+    for n in 0..line.len() { assert classify(line[0..n]) == .Short }
+    assert classify(line) == .Ssh2 { len: 21 }
+    assert classify([1]) == .Native
+    for x in 0..=255u8 {
+        if !(x is 1 | 'S') { assert classify([x]) == .Foreign }
+    }
+    for bad in ["GET / HTTP/1.1\r\n", "SSH-1", "SSH-2.0\n", "SSH-1.99-x\r\n", "S\n"] { assert classify(std.bytes.of_str(bad)) == .Foreign }
+    let long = std.bytes.of_str("SSH-2.0-")
+    long.push_bytes(Vec.filled<u8>(300, 'x'))
+    assert classify(long[0..254]) == .Short
+    assert classify(long[0..255]) == .Foreign
+}
+
+test "the codes of a Close" {
+    let known: u32 = 0
+    for x in 0..=0xFFFFu32 {
+        let c = Code.from_u16(x.to_u16())
+        if c.to_u16().to_u32() == x { known += 1 } else { assert c == .ProtocolError }
+    }
+    assert known == 18
+    // The table of section 9 for a client with a session.
+    for (x, want) in [(0x0000u16, After.SessionEnded), (0x0001, .SessionLeft), (0x0101, .SessionEnded), (0x0102, .Resume), (0x0107, .Resume),
+        (0x0202, .SessionEnded), (0x0301, .Resume), (0x0302, .SessionEnded), (0x0303, .Resume), (0x0304, .SessionLeft), (0x0401, .SessionEnded),
+        (0x0402, .SessionEnded), (0x0501, .SessionEnded), (0x7777, .SessionEnded)] {
+        assert Code.from_u16(x).after() == want
+    }
+}

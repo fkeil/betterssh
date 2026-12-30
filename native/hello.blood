@@ -1,0 +1,183 @@
+/// The handshake messages (section 4.7) and the names of algorithms in them.
+namespace native
+
+priv const MAGIC: str = "BSSH"
+priv const EXT_RESUME: u16 = 1
+priv const IDENTITY_LEN: u64 = 20
+pub const NO_INDEX: u8 = 0xFF
+
+pub fn suite_id(a: crypto.Alg) -> u16 { if a == .Aes256Gcm { 2 } else { 1 } }
+pub fn suite_of(id: u16) -> Option<crypto.Alg> {
+    match id { 1 => .Some(.ChaCha20Poly1305), 2 => .Some(.Aes256Gcm), _ => .None }
+}
+pub fn group_id(g: crypto.Group) -> u16 { if g == .X25519MlKem768 { 0x11EC } else { 0x001D } }
+pub fn group_of(id: u16) -> Option<crypto.Group> {
+    match id { 0x001D => .Some(.X25519), 0x11EC => .Some(.X25519MlKem768), _ => .None }
+}
+
+/// Host key algorithms of section 4.8.
+pub fn hostkey_id(a: keys.SigAlg) -> Option<u8> {
+    match a { .Ed25519 => .Some(1), .EcdsaP256 => .Some(2), .RsaSha512 => .Some(3), _ => .None }
+}
+pub fn hostkey_of(id: u8) -> Option<keys.SigAlg> {
+    match id { 1 => .Some(.Ed25519), 2 => .Some(.EcdsaP256), 3 => .Some(.RsaSha512), _ => .None }
+}
+
+/// The resume extension. `ids` is `n` times id and attempt, `binders` is `n` times 32 bytes.
+@derive(Copy)
+pub struct ResumeOffer {
+    pub n: u8,
+    pub ids: [u8],
+    pub binders: [u8],
+    /// Where the identities end, counted from the start of the payload.
+    pub covered: u64,
+}
+
+pub struct ClientHello {
+    /// `n` times u16.
+    pub versions: [u8],
+    pub random: [u8],
+    /// `n` times u16.
+    pub suites: [u8],
+    pub hostkey_algs: [u8],
+    pub x25519: Option<[u8]>,
+    pub hybrid: Option<[u8]>,
+    pub resume: Option<ResumeOffer>,
+}
+
+pub fn ClientHello.decode(b: [u8]) -> Option<ClientHello> {
+    let at: u64 = 0
+    if u8_at(b, mut at)? != 1 || !std.bytes.eq(take(b, mut at, 4)?, MAGIC) { return .None }
+    let versions = read_u16s(b, mut at)?
+    let random = take(b, mut at, 32)?
+    let suites = read_u16s(b, mut at)?
+    let hostkey_algs = read8(b, mut at)?
+    if hostkey_algs.len() == 0 { return .None }
+    let x25519: Option<[u8]> = .None
+    let hybrid: Option<[u8]> = .None
+    let first: u16 = 0
+    let n = span_at(b, mut at, 1, 2)?
+    for i in 0..n {
+        let id = u16_at(b, mut at)?
+        let share = read16(b, mut at)?
+        if i == 1 && id == first { return .None }
+        first = id
+        // A group this version does not know is skipped, whatever its share looks like.
+        if group_of(id) is .Some(g) {
+            if share.len() != g.client_share_len() { return .None }
+            if g == .X25519 { x25519 = .Some(share) } else { hybrid = .Some(share) }
+        }
+    }
+    let ext_len = u16_at(b, mut at)?
+    if ext_len.to_u64() != b.len() - at { return .None }
+    let resume: Option<ResumeOffer> = .None
+    while at < b.len() {
+        // The resume extension has to be the last one (section 4.7).
+        if resume is .Some(_) { return .None }
+        let kind = u16_at(b, mut at)?
+        let data = read16(b, mut at)?
+        if kind == EXT_RESUME { resume = .Some(read_offer(data, at - data.len())?) }
+    }
+    .Some(ClientHello { versions, random, suites, hostkey_algs, x25519, hybrid, resume })
+}
+priv fn read_u16s(b: [u8], mut at: u64) -> Option<[u8]> from { b } {
+    let n = u8_at(b, mut at)?
+    if n == 0 { return .None }
+    take(b, mut at, 2 * n.to_u64())
+}
+/// `from` is where `b` starts in the payload.
+priv fn read_offer(b: [u8], from: u64) -> Option<ResumeOffer> {
+    let at: u64 = 0
+    let n = span_at(b, mut at, 1, 2)?
+    let ids = take(b, mut at, n.to_u64() * IDENTITY_LEN)?
+    let covered = from + at
+    let binders = take(b, mut at, n.to_u64() * HASH_LEN)?
+    if at == b.len() { .Some(ResumeOffer { n, ids, binders, covered }) } else { .None }
+}
+/// Whether `n` times u16 has `x`.
+pub fn lists(list: [u8], x: u16) -> bool {
+    let at: u64 = 0
+    while u16_at(list, mut at) is .Some(y) { if x == y { return true } }
+    false
+}
+
+@derive(Copy)
+pub struct ServerHello {
+    pub random: [u8],
+    pub alg: crypto.Alg,
+    /// 0 when a resume identity was accepted.
+    pub hostkey_alg: u8,
+    pub group: crypto.Group,
+    pub share: [u8],
+    /// [[NO_INDEX]] for none.
+    pub resume_index: u8,
+}
+
+/// What does not follow version 1 to the letter, extensions included, is refused.
+pub fn ServerHello.decode(b: [u8]) -> Option<ServerHello> {
+    let at: u64 = 0
+    if u8_at(b, mut at)? != 2 || u16_at(b, mut at)? != VERSION { return .None }
+    let random = take(b, mut at, 32)?
+    let alg = suite_of(u16_at(b, mut at)?)?
+    let hostkey_alg = u8_at(b, mut at)?
+    let group = group_of(u16_at(b, mut at)?)?
+    let share = read16(b, mut at)?
+    let resume_index = u8_at(b, mut at)?
+    if u16_at(b, mut at)? != 0 || at != b.len() || share.len() != group.server_share_len() { return .None }
+    if (resume_index == NO_INDEX) == (hostkey_alg == 0) { return .None }
+    .Some(ServerHello { random, alg, hostkey_alg, group, share, resume_index })
+}
+pub fn ServerHello.encode(h: ServerHello) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(48 + h.share.len())
+    out.push(2)
+    out.push_u16_be(VERSION)
+    out.push_bytes(h.random)
+    out.push_u16_be(suite_id(h.alg))
+    out.push(h.hostkey_alg)
+    out.push_u16_be(group_id(h.group))
+    let _ = push16(mut out, h.share)
+    out.push(h.resume_index)
+    out.push_u16_be(0)
+    move out
+}
+
+pub const MSG_HOST_KEY: u8 = 3
+pub const MSG_HOST_VERIFY: u8 = 4
+pub const MSG_SERVER_FINISHED: u8 = 5
+pub const MSG_CLIENT_FINISHED: u8 = 6
+pub const MSG_RESUME_STATE: u8 = 7
+/// Lengths of the two Finished messages and of ResumeState.
+pub const FINISHED_LEN: u64 = 33
+pub const STATE_LEN: u64 = 9
+
+/// HostKey and HostVerify: a type and one blob.
+pub fn decode_blob(kind: u8, b: [u8]) -> Option<[u8]> {
+    let at: u64 = 0
+    if u8_at(b, mut at)? != kind { return .None }
+    let blob = read16(b, mut at)?
+    if at == b.len() && blob.len() > 0 { .Some(blob) } else { .None }
+}
+pub fn encode_blob(kind: u8, blob: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(3 + blob.len())
+    out.push(kind)
+    if push16(mut out, blob) { .Some(move out) } else { .None }
+}
+/// Either Finished message: its 32 bytes.
+pub fn decode_finished(kind: u8, b: [u8]) -> Option<[u8]> {
+    if b.len() == FINISHED_LEN && b[0] == kind { .Some(b[1..]) } else { .None }
+}
+pub fn encode_finished(kind: u8, mac: [u8; 32]) -> [u8; 33] {
+    let out: [u8; 33] = [0u8; 33]
+    out[0] = kind
+    for i in 0..32u64 { out[1 + i] = mac[i] }
+    out
+}
+pub fn decode_state(b: [u8]) -> Option<u64> {
+    if b.len() == STATE_LEN && b[0] == MSG_RESUME_STATE { .Some(std.bytes.load_u64_be(b, 1)) } else { .None }
+}
+pub fn encode_state(recv_next: u64) -> [u8; 9] {
+    let out: [u8; 9] = [0u8; 9]
+    out[0] = MSG_RESUME_STATE
+    for i in 0..8u64 { out[1 + i] = (recv_next >> (56 - 8 * i)).to_u8() }
+    out
+}

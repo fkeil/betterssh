@@ -1,0 +1,84 @@
+/// The server's first line and what each side makes of the other's first bytes (sections 3.1 to 3.3).
+namespace native
+
+pub const MAX_LINE: u64 = 255
+/// Lines and bytes before the identification line.
+priv const MAX_LINES: u64 = 32
+priv const MAX_GREETING: u64 = 4096
+/// The protocol version of this package.
+pub const VERSION: u16 = 1
+
+/// The line a server sends first. `.None` if `software` cannot stand in one.
+pub fn banner(software: str) -> Option<Vec<u8>> {
+    let line = "SSH-2.0-bssh_$software native=1\r\n"
+    for c in std.bytes.of_str(software) { if c <= ' ' || c > '~' || c == '-' { return .None } }
+    if line.len() > MAX_LINE { .None } else { .Some(std.bytes.of_str(line)) }
+}
+
+/// Whether an SSH identification line has a `native=` token that lists our version. The SSH-2 engine has to
+/// ask the same about its `V_S` in mode `auto` (section 3.3).
+pub fn offers_native(line: [u8]) -> bool {
+    if !std.bytes.starts_with(line, "SSH-2.0-") { return false }
+    let text = std.bytes.trim_ascii_end(line)
+    let at = std.bytes.find_byte(text, 0, text.len(), ' ')
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at + 1, text.len(), ' ')
+        let word = text[at + 1..end]
+        if std.bytes.starts_with(word, "native=") && lists_version(word[7..]) { return true }
+        at = end
+    }
+    false
+}
+priv fn lists_version(b: [u8]) -> bool {
+    let at: u64 = 0
+    while at <= b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), ',')
+        if std.bytes.eq(b[at..end], "1") { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// The server's identification line in what a client has read so far.
+@derive(Copy, Eq, Show)
+pub enum Greeting {
+    /// Read on.
+    Short,
+    /// Too many or too long lines, or a stream that is not SSH.
+    Bad,
+    /// `b[from..to]` is the first line that starts with `SSH-`, with its line end.
+    Line { from: u64, to: u64 },
+}
+pub fn find_greeting(b: [u8]) -> Greeting {
+    let at: u64 = 0
+    for _ in 0..MAX_LINES + 1 {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        if end - at >= MAX_LINE || at > MAX_GREETING { return .Bad }
+        if end == b.len() { return .Short }
+        if std.bytes.starts_with(b[at..end], "SSH-") { return .Line { from: at, to: end + 1 } }
+        at = end + 1
+    }
+    .Bad
+}
+
+/// What a client's first bytes are, for a server.
+@derive(Copy, Eq, Show)
+pub enum Opening {
+    Short,
+    /// Close without a word.
+    Foreign,
+    Native,
+    /// An SSH-2 client's line of this length, with its line end.
+    Ssh2 { len: u64 },
+}
+pub fn classify(b: [u8]) -> Opening {
+    if b.len() == 0 { return .Short }
+    if b[0] == Kind.Handshake.to_u8() { return .Native }
+    let end = std.bytes.find_byte(b, 0, b.len(), '\n')
+    // Every byte has to fit the pattern as it comes, not only once the line is whole.
+    let start: [u8] = "SSH-2.0-"
+    let n = std.num.min(end, start.len())
+    if !std.bytes.eq(b[0..n], start[0..n]) || end >= MAX_LINE { return .Foreign }
+    if end == b.len() { return .Short }
+    if end < start.len() { .Foreign } else { .Ssh2 { len: end + 1 } }
+}

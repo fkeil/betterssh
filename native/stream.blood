@@ -1,0 +1,186 @@
+/// The reliable stream of a session (sections 7.1, 7.2, 8.3): it outlives connections. Every Data frame stays
+/// in the replay ring, in the clear, until the peer acknowledged it, and is sealed anew whenever it is sent.
+namespace native
+
+/// Allowed sizes of a replay buffer, and what each side uses by default.
+pub const MIN_REPLAY: u64 = 0x4_0000
+pub const MAX_REPLAY: u64 = 0x400_0000
+pub const SERVER_REPLAY: u64 = 0x40_0000
+pub const CLIENT_REPLAY: u64 = 0x10_0000
+
+priv const RSEQ_LEN: u64 = 8
+/// `msg`, `channel` and body of the largest Data frame.
+priv const MAX_RECORD: u64 = 32808
+priv const ACK_BYTES: u64 = 0x1_0000
+priv const ACK_FRAMES: u64 = 32
+priv const ACK_DELAY: u64 = 500
+
+pub linear struct Stream {
+    priv role: Role,
+    /// Records of a 4-byte length and a frame without its `rseq`, wrapping at the end.
+    priv ring: Vec<u8>,
+    priv scratch: Vec<u8>,
+    /// The oldest frame kept, the next to put on the wire, the next to be queued. Each with its place in the
+    /// ring, counted from the start of the session.
+    priv kept: u64,
+    priv kept_at: u64,
+    priv sent: u64,
+    priv sent_at: u64,
+    priv next: u64,
+    priv next_at: u64,
+    /// Frames below this were on some wire before.
+    priv high: u64,
+    priv recv_next: u64,
+    /// What the next delayed Ack covers.
+    priv got_bytes: u64,
+    priv got_frames: u64,
+    priv got_since: Option<u64>,
+    priv ack_now: bool,
+    /// An Ack was asked for because the ring is filling up.
+    priv pressed: bool,
+}
+
+/// The session cannot go on: the peer asks for frames that are gone or were never sent.
+@derive(Copy, Eq, Show)
+pub struct StateLost {}
+
+/// `replay` is brought into the allowed range.
+pub fn Stream.new(role: Role, replay: u64) -> Stream {
+    let size = std.num.clamp(replay, MIN_REPLAY, MAX_REPLAY)
+    Stream {
+        role, ring: Vec.filled<u8>(size, 0), scratch: Vec.with_capacity<u8>(MAX_RECORD + 64), kept: 0, kept_at: 0, sent: 0, sent_at: 0, next: 0,
+        next_at: 0, high: 0, recv_next: 0, got_bytes: 0, got_frames: 0, got_since: .None, ack_now: false, pressed: false,
+    }
+}
+pub fn Stream.close(move s: Stream) needs { crypto.Sys } {
+    let Stream { ring, scratch, .. } = move s
+    crypto.cleanse(mut ring)
+    scratch.zeroize()
+}
+
+/// The `rseq` this side expects next: what goes into Ack, KeepAlive and ResumeState.
+pub fn Stream.recv_next(s: Stream) -> u64 { s.recv_next }
+
+priv fn Stream.free(s: Stream) -> u64 { s.ring.len() - (s.next_at - s.kept_at) }
+/// How many bytes of channel data [[Stream.push]] takes in one message now. 0: stop reading the sources.
+pub fn Stream.room(s: Stream) -> u64 {
+    std.num.min(s.free().saturating_sub(4 + 6), MAX_DATA)
+}
+
+priv fn Stream.put(mut s: Stream, b: [u8]) {
+    let at = s.next_at % s.ring.len()
+    let first = std.num.min(b.len(), s.ring.len() - at)
+    s.ring.copy_from_slice(at, b, 0, first)
+    s.ring.copy_from_slice(0, b, first, b.len() - first)
+    s.next_at += b.len()
+}
+/// The length of the record at `at`.
+priv fn Stream.len_at(s: Stream, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..4u64 { n = (n << 8) | s.ring[(at + i) % s.ring.len()].to_u64() }
+    n
+}
+
+/// Queues a message. False if the replay buffer has no room now or a field breaks a limit; nothing was queued
+/// then.
+pub fn Stream.push(mut s: Stream, channel: u32, m: ChannelMsg) -> bool {
+    s.scratch.clear()
+    s.scratch.push_u32_be(0)
+    if !m.encode(s.role, channel, mut s.scratch) { return false }
+    let n = s.scratch.len() - 4
+    if n > MAX_RECORD || 4 + n > s.free() { return false }
+    s.scratch.put_u32_be(0, n.to_u32())
+    let record = std.mem.take(mut s.scratch)
+    s.put(record)
+    s.scratch = move record
+    s.next += 1
+    true
+}
+
+/// Seals the next frame into `l`. False if there is none, `l` is full, or its payload would be over `max`.
+pub fn Stream.send_one(mut s: Stream, mut l: Link, now: u64, mut p: Pulse, max: u64) -> bool needs { crypto.Sys } fails { Fault } {
+    if s.sent == s.next { return false }
+    let n = s.len_at(s.sent_at)
+    if RSEQ_LEN + n + TAG_LEN > max || !l.fits_data(RSEQ_LEN + n) { return false }
+    let flags: u8 = if s.sent < s.high { REPLAY } else { 0 }
+    let filling = !s.pressed && s.next_at - s.kept_at > s.ring.len() / 4 * 3
+    if p.wants_probe(now) { p.probed(now, .Data { rseq: s.sent }); flags = flags | ACKREQ }
+    if filling { s.pressed = true; flags = flags | ACKREQ }
+    let mark = l.begin(now)?
+    l.tx.push_u64_be(s.sent)
+    let at = (s.sent_at + 4) % s.ring.len()
+    let first = std.num.min(n, s.ring.len() - at)
+    l.tx.push_bytes(s.ring.view_of()[at..at + first])
+    l.tx.push_bytes(s.ring.view_of()[0..n - first])
+    l.commit(mark, .Data, flags)?
+    s.sent += 1
+    s.sent_at += 4 + n
+    s.high = std.num.max(s.high, s.sent)
+    true
+}
+
+/// The body of a Data frame. Answers `msg`, `channel` and body, or `.None` for a duplicate, which has no effect.
+pub fn Stream.accept(mut s: Stream, now: u64, flags: u8, b: [u8]) -> Option<[u8]> from { b } fails { Fault } {
+    let at: u64 = 0
+    let .Some(rseq) = u64_at(b, mut at) else { fail .Protocol }
+    if rseq > s.recv_next || (rseq < s.recv_next && flags & REPLAY == 0) { fail .Protocol }
+    if flags & ACKREQ != 0 { s.ack_now = true }
+    if rseq < s.recv_next { return .None }
+    s.recv_next += 1
+    s.got_bytes += b.len()
+    s.got_frames += 1
+    if s.got_since is .None { s.got_since = .Some(now) }
+    .Some(b[RSEQ_LEN..])
+}
+
+/// When the next Ack has to go out, `.None` if there is nothing to acknowledge.
+pub fn Stream.ack_at(s: Stream) -> Option<u64> {
+    if s.ack_now || s.got_bytes >= ACK_BYTES || s.got_frames >= ACK_FRAMES { return .Some(0) }
+    if s.got_since is .Some(t) { .Some(t + ACK_DELAY) } else { .None }
+}
+pub fn Stream.put_ack(mut s: Stream, mut l: Link, now: u64) needs { crypto.Sys } fails { Fault } {
+    let b: Vec<u8> = std.mem.take(mut s.scratch)
+    b.clear()
+    b.push_u64_be(s.recv_next)
+    let done = try l.put(now, .Ack, 0, b)
+    s.scratch = move b
+    s.got_bytes = 0
+    s.got_frames = 0
+    s.got_since = .None
+    s.ack_now = false
+    if done is .Err(e) { fail e }
+}
+
+/// The peer has everything below `upto`. It must not go back, nor beyond what was sent.
+pub fn Stream.acked(mut s: Stream, upto: u64) fails { Fault } {
+    if upto < s.kept || upto > s.high { fail .Protocol }
+    s.forget(upto)
+}
+priv fn Stream.forget(mut s: Stream, upto: u64) {
+    if upto > s.kept { s.pressed = false }
+    while s.kept < upto {
+        s.kept_at += 4 + s.len_at(s.kept_at)
+        s.kept += 1
+    }
+    // After a resume the peer may know more than it said in its ResumeState (section 7.4).
+    if s.sent < s.kept { s.sent = s.kept; s.sent_at = s.kept_at }
+}
+
+/// A new connection carries the stream, and the peer's ResumeState said `upto` (section 8.3). Everything it
+/// lacks will be sent again. A lower value than an earlier Ack is only stale.
+/// Section 8.3 allows `upto` up to the own next `rseq`; frames that never left are refused here as well.
+pub fn Stream.resumed(mut s: Stream, upto: u64) fails { StateLost } {
+    if upto > s.high { fail StateLost {} }
+    s.forget(upto)
+    s.sent = s.kept
+    s.sent_at = s.kept_at
+    s.pressed = false
+}
+
+/// The login that the frames so far were sent behind did not succeed: they were never sent (section 5.2).
+pub fn Stream.unsend(mut s: Stream) {
+    s.sent = s.kept
+    s.sent_at = s.kept_at
+    s.high = s.kept
+    s.pressed = false
+}

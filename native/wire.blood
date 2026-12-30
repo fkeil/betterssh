@@ -1,0 +1,91 @@
+/// Small pieces that every codec uses. Integers are big-endian. A decoder answers `.None` for anything that
+/// is not exactly one well-formed message; what it accepts, its encoder writes back byte for byte.
+namespace native
+
+@derive(Copy, Eq, Show)
+pub enum Role { Client, Server }
+
+pub fn Role.peer(r: Role) -> Role { match r { .Client => .Server, .Server => .Client } }
+
+// The readers start at `at` and move it past what they return.
+priv fn take(b: [u8], mut at: u64, n: u64) -> Option<[u8]> from { b } {
+    if at > b.len() || n > b.len() - at { return .None }
+    let start = at
+    at += n
+    .Some(b[start..start + n])
+}
+priv fn u8_at(b: [u8], mut at: u64) -> Option<u8> {
+    let x = take(b, mut at, 1)?
+    .Some(x[0])
+}
+priv fn u16_at(b: [u8], mut at: u64) -> Option<u16> {
+    let x = take(b, mut at, 2)?
+    .Some(std.bytes.load_u16_be(x, 0))
+}
+priv fn u32_at(b: [u8], mut at: u64) -> Option<u32> {
+    let x = take(b, mut at, 4)?
+    .Some(std.bytes.load_u32_be(x, 0))
+}
+priv fn u64_at(b: [u8], mut at: u64) -> Option<u64> {
+    let x = take(b, mut at, 8)?
+    .Some(std.bytes.load_u64_be(x, 0))
+}
+/// A count byte, then the content.
+priv fn read8(b: [u8], mut at: u64) -> Option<[u8]> from { b } {
+    let n = u8_at(b, mut at)?
+    take(b, mut at, n.to_u64())
+}
+/// The same with a 16-bit count.
+priv fn read16(b: [u8], mut at: u64) -> Option<[u8]> from { b } {
+    let n = u16_at(b, mut at)?
+    take(b, mut at, n.to_u64())
+}
+/// A byte that may only be 0 or 1.
+priv fn flag_at(b: [u8], mut at: u64) -> Option<bool> {
+    match u8_at(b, mut at)? { 0 => .Some(false), 1 => .Some(true), _ => .None }
+}
+/// A byte from `lo` to `hi`.
+priv fn span_at(b: [u8], mut at: u64, lo: u8, hi: u8) -> Option<u8> {
+    let x = u8_at(b, mut at)?
+    if x < lo || x > hi { .None } else { .Some(x) }
+}
+
+/// `m`, if the message ended with it.
+priv fn whole<T>(b: [u8], at: u64, move m: T) -> Option<T> { if at == b.len() { .Some(move m) } else { .None } }
+
+priv fn all_zero(b: [u8]) -> bool {
+    let sum: u8 = 0
+    for x in b { sum = sum | x }
+    sum == 0
+}
+
+/// False if `b` is too long for its count.
+priv fn push8(mut out: Vec<u8>, b: [u8]) -> bool {
+    if b.len() > 0xFF { return false }
+    out.push(b.len().to_u8())
+    out.push_bytes(b)
+    true
+}
+priv fn push16(mut out: Vec<u8>, b: [u8]) -> bool {
+    if b.len() > 0xFFFF { return false }
+    out.push_u16_be(b.len().to_u16())
+    out.push_bytes(b)
+    true
+}
+/// Zeros until `out` has grown by `n` since `from`.
+priv fn pad(mut out: Vec<u8>, from: u64, n: u64) -> bool {
+    if out.len() - from > n { return false }
+    out.resize_u8(from + n, 0)
+    true
+}
+/// The end of every encoder: takes back what does not follow the rules the decoder checks.
+priv fn settle(mut out: Vec<u8>, from: u64, good: bool) -> bool {
+    if !good { out.truncate_zeroize(from) }
+    good
+}
+priv fn bit(b: bool) -> u8 { if b { 1 } else { 0 } }
+
+/// Up to 255 items behind a count byte, checked when they were read. `raw` starts after the count.
+@derive(Copy)
+pub struct List { pub n: u8, pub raw: [u8] }
+pub fn List.empty() -> List { List { n: 0, raw: "" } }

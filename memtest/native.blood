@@ -1,0 +1,193 @@
+/// The secrets of the native protocol: everything the key schedule derives, resume credentials, passwords and
+/// what was typed.
+namespace memtest
+
+/// `Label` of protocol.md section 4.5, computed here once more so that the probe knows what to look for.
+priv fn learn_label(secret: [u8], name: str, ctx: [u8], mut out: [u8]) needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let info: Vec<u8> = Vec.new<u8>()
+    info.push_u16_be(out.len().to_u16())
+    info.push((6 + name.len()).to_u8())
+    info.push_bytes("bssh1 ")
+    info.push_bytes(name)
+    info.push(ctx.len().to_u8())
+    info.push_bytes(ctx)
+    crypto.hkdf_expand(secret, info, mut out)?
+    // An IV is no secret by itself, and 12 bytes could turn up by chance.
+    if out.len() >= 16 { Probe.learn(out) }
+}
+/// A traffic secret, its key, the `Finished` key and the secret after a rekey.
+priv fn learn_traffic(secret: [u8], name: str, th: [u8]) needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let a: [u8; 32] = [0u8; 32]
+    let b: [u8; 32] = [0u8; 32]
+    learn_label(secret, name, th, mut a)?
+    learn_label(a, "key", "", mut b)?
+    learn_label(a, "finished", "", mut b)?
+    learn_label(a, "upd", "", mut b)?
+    learn_label(b, "key", "", mut a)?
+    crypto.cleanse(mut a)
+    crypto.cleanse(mut b)
+}
+@inline(never)
+priv fn learn_schedule(psk: [u8], shared: [u8], th: [u8]) needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let zero: [u8; 32] = [0u8; 32]
+    let empty: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, "", mut empty)?
+    // early, hs and master, and the salts between them.
+    let a: [u8; 32] = [0u8; 32]
+    let b: [u8; 32] = [0u8; 32]
+    crypto.hkdf_extract(zero, psk, mut a)?
+    Probe.learn(a)
+    learn_label(a, "binder", empty, mut b)?
+    learn_label(a, "derived", empty, mut b)?
+    crypto.hkdf_extract(b, shared, mut a)?
+    Probe.learn(a)
+    learn_traffic(a, "c hs", th)?
+    learn_traffic(a, "s hs", th)?
+    learn_label(a, "derived", empty, mut b)?
+    crypto.hkdf_extract(b, zero, mut a)?
+    Probe.learn(a)
+    learn_traffic(a, "c app", th)?
+    learn_traffic(a, "s app", th)?
+    learn_label(a, "resume", th, mut b)?
+    crypto.cleanse(mut a)
+    crypto.cleanse(mut b)
+}
+
+@inline(never)
+priv fn use_schedule(alg: crypto.Alg, seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let psk: [u8; 32] = [0u8; 32]
+    let shared: [u8; 64] = [0u8; 64]
+    let th: [u8; 32] = [7u8; 32]
+    Probe.fresh(seed, mut psk)
+    Probe.fresh(seed + 100, mut shared)
+    learn_schedule(psk, shared, th)?
+    let hs = native.HandshakeSecrets.derive(psk, shared, th)?
+    defer hs.close()
+    crypto.cleanse(mut psk)
+    crypto.cleanse(mut shared)
+    let app = native.AppSecrets.derive(hs, th)?
+    defer app.close()
+    let pair = app.pair(th)?
+    defer pair.close()
+    let _ = native.binder(pair.psk(), "hello")?
+    let k = native.Secret.zeros(native.KEY_IV_LEN)
+    defer k.close()
+    for sender in [native.Role.Client, .Server] {
+        let _ = hs.finished(sender, th)?
+        hs.key_iv(sender, mut k.room())?
+        let from = native.Link.new(sender)
+        defer from.close()
+        let to = native.Link.new(sender.peer())
+        defer to.close()
+        // Handshake keys, then application keys, then new ones.
+        from.write_with(0, native.Traffic.from_key(alg, k.bytes(), true)?)
+        from.open_up()
+        from.write_with(0, app.traffic(alg, sender, true)?)
+        to.open_up()
+        to.read_with(.Open, app.traffic(alg, sender, false)?)
+        let sent: Option<()> = try { from.rekey(0, false)?; from.put(0, .Ack, 0, "12345678")? }
+        let room = to.room()
+        let n = std.slice.copy_bytes(mut room[0..from.output().len()], from.output())
+        // The last tag is wrong: the frame after the Rekey is refused.
+        room[n - 1] = room[n - 1] ^ 1
+        to.filled(n)
+        if (try to.next()) is .Ok(.Some(f)) { if (try to.rekeyed(f)) is .Err(_) { fail crypto.Error.Backend } }
+        if sent is .None || (try to.next()) != .Err(.BadFrame) { fail crypto.Error.Backend }
+    }
+    Probe.copies()
+}
+
+/// The session process with a session's credentials: refused, accepted, aborted, wrong at the end, wiped.
+@inline(never)
+priv fn use_resumption(seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let shared: [u8; 32] = [0u8; 32]
+    let th: [u8; 32] = [7u8; 32]
+    Probe.fresh(seed, mut shared)
+    learn_schedule(native.NO_PSK, shared, th)?
+    let hs = native.HandshakeSecrets.derive(native.NO_PSK, shared, th)?
+    defer hs.close()
+    crypto.cleanse(mut shared)
+    let app = native.AppSecrets.derive(hs, th)?
+    defer app.close()
+    let pair = app.pair(th)?
+    defer pair.close()
+    let r = native.session.Resumption.new(app.pair(th)?)
+    defer r.close()
+    let share: [u8; 32] = [0u8; 32]
+    let e = crypto.Ephemeral.generate(.X25519)?
+    defer e.close()
+    e.public(mut share)?
+    let keys: [u8; 88] = [0u8; 88]
+    let ticket: Option<native.session.Ticket> = .None
+    for attempt in 1..4u32 {
+        let b: Vec<u8> = Vec.filled<u8>(60, 1)
+        b.push_bytes(pair.id)
+        b.push_u32_be(attempt)
+        let mac = native.binder(pair.psk(), b)?
+        b.push_bytes(mac)
+        let ask = native.ResumeAsk { banner: "banner", hello: b, n: 1, group: .X25519, share, alg: .ChaCha20Poly1305 }
+        if r.check(ask)? != (.Good { index: 0 }) { fail crypto.Error.Backend }
+        let out: [u8; 32] = [0u8; 32]
+        let got = r.accept(ask, mut out)?
+        ticket = .Some(got.ticket)
+        // The second one is left half done and makes way for the third.
+        if attempt != 2 { let _ = r.proceed(got.ticket, "hello", 0, mut keys)? }
+    }
+    let seen = Probe.copies()
+    if ticket is .Some(t) {
+        let state = Vec.filled<u8>(6, 0)
+        state.push_bytes(native.encode_state(0))
+        let finished = Vec.filled<u8>(6, 0)
+        finished.push_bytes(native.encode_finished(native.MSG_CLIENT_FINISHED, native.NO_PSK))
+        if r.finish(t, state, finished)? { fail crypto.Error.Backend }
+    }
+    let _ = r.wipe()
+    seen
+}
+
+priv fn session_case(seed: u64, how: u32) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let r: Option<u64> = try use_session(seed, how)
+    r ?? { fail crypto.Error.Backend }
+}
+/// `how` 0: to the end, with a resume. 1: the password is on its way when both ends give up. 2: a frame is
+/// damaged after something secret was typed. 3: after a resume, with everything still in use, neither the
+/// password nor the credentials of the login exist any more.
+@inline(never)
+priv fn use_session(seed: u64, how: u32) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error, keys.Error } {
+    let password: [u8; 24] = [0u8; 24]
+    // Far enough into the frame that the next, shorter one does not overwrite it in the receive buffer.
+    let typed: [u8; 124] = [0u8; 124]
+    Probe.fresh(seed, mut password)
+    if how != 3 { Probe.fresh(seed + 100, mut typed[100..]) }
+    let b = smoke.both.Both.new(password)?
+    defer b.close()
+    crypto.cleanse(mut password)
+    b.stop_at_login = how == 1
+    let seen: u64 = 0
+    b.run({ psk => Probe.learn(psk); seen = Probe.copies() })?
+    if how == 1 { crypto.cleanse(mut typed); return Probe.copies() }
+    crypto.cleanse(mut b.password)
+    let queued = b.client.send(1, .Data { stderr: false, bytes: typed })
+    crypto.cleanse(mut typed)
+    if !queued { fail crypto.Error.Backend }
+    if how == 2 {
+        // The server got what was typed. The next frame is damaged.
+        b.run({ _ => () })?
+        crypto.cleanse(mut b.got)
+        let _ = b.client.send(1, .Eof)
+        let _ = b.client.next(b.now)
+        let out = b.client.output(b.id)
+        let room = b.sessions[0].room()
+        let n = std.slice.copy_bytes(mut room[0..out.len()], out)
+        room[n - 1] = room[n - 1] ^ 1
+        b.sessions[0].filled(n)
+        let _ = b.sessions[0].next(b.now)
+        return seen
+    }
+    b.run({ _ => () })?
+    b.reconnect()
+    b.run({ _ => () })?
+    crypto.cleanse(mut b.got)
+    if b.sessions[0].resumption.id() is .None || (how == 3 && Probe.copies() > 0) { fail crypto.Error.Backend }
+    seen
+}

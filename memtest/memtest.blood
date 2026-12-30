@@ -250,11 +250,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             if g.is_supported() { case(mut t, "key exchange $g", || try use_kex(g, 40)) }
         }
         for x in ssh2.Algorithms.standard().ciphers {
-            case(mut t, "SSH-2 with ${x.name()}", || try use_ssh2(ssh2pair.Choice { kex: .Curve25519, cipher: x, mac: .Sha256 }, 50))
+            case(mut t, "SSH-2 with ${x.name()}", || try use_ssh2(ssh2pair.Choice { kex: .Curve25519, cipher: x, mac: .Sha256 }, 60))
         }
         for k in ssh2.Algorithms.standard().kex {
-            case(mut t, "SSH-2 with ${k.name()}", || try use_ssh2(ssh2pair.Choice { kex: k, cipher: .Aes256Ctr, mac: .Sha512Etm }, 51))
+            case(mut t, "SSH-2 with ${k.name()}", || try use_ssh2(ssh2pair.Choice { kex: k, cipher: .Aes256Ctr, mac: .Sha512Etm }, 61))
         }
+        for alg in [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm] { case(mut t, "key schedule, $alg", || try use_schedule(alg, 50)) }
+        case(mut t, "resume credentials", || try use_resumption(51))
+        case(mut t, "login, data and resume", || try session_case(52, 0))
+        case(mut t, "a login that breaks off", || try session_case(53, 1))
+        case(mut t, "a session that fails", || try session_case(54, 2))
+        case(mut t, "after a resume", || try session_case(55, 3))
         match std.sys.Env.var("MEMTEST_DIR") {
             .Some(dir) => files(mut t, dir)?,
             .None => { t.bad += 1; std.sys.Stdio.eprintln("FAIL set MEMTEST_DIR") }

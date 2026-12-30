@@ -237,7 +237,7 @@ hello frames it is hashed into the transcript.
 
 1. Read exactly 6 bytes.
 2. Check PacketType is known and has a row in §11.1 for the connection's current phase.
-3. Check Flags: reserved bits zero, COMP zero, ENC as expected.
+3. Check Flags: reserved bits zero, COMP zero, ENC as expected, REPLAY and ACKREQ only on Data frames.
 4. Check PayloadLength against the limit for this type and state (§11.1). For encrypted frames it MUST
    be at least 16.
 5. Only then read the payload into a contiguous region of the preallocated receive buffer.
@@ -570,7 +570,7 @@ an existing one (§8.8).
 - **Pipelining.** The client MAY send Data or Session frames right after an `AuthRequest` that carries
   a signature, without waiting for the answer. The server handles frames strictly in order. Data and
   Session frames it reaches while no login has succeeded yet are discarded without any effect
-  (limit: 16 frames or 64 KiB, then `Close(PROTOCOL_ERROR)`). On `AuthFailure` or `AuthPrompt` the
+  (limit: 16 frames or 64 KiB of payload, then `Close(PROTOCOL_ERROR)`; the client counts whole frames). On `AuthFailure` or `AuthPrompt` the
   client treats all Data and Session frames sent so far as never sent and restarts `rseq` at 0. TCP
   ordering makes this unambiguous. The same holds after `AuthPassword`. A frame the client sends before
   `AuthSuccess` arrived has a PayloadLength of at most 4096 (§11.1); a larger CH_OPEN waits.
@@ -1103,7 +1103,13 @@ Consequences:
   AEAD keys of its own connection. It cannot forge the `ClientFinished` that moves a session, it sees
   neither application keys nor `resume_psk`, and its binder questions go through the limits of §11.3.
 - The session process parses nothing free-form for this: 16-byte ids, 32-byte binders, a key share of
-  exactly the size of its group, and opaque bytes that it only hashes.
+  exactly the size of its group, and opaque bytes that it only hashes. It reads ids and `attempt`s **from
+  the bytes under the binder**, at their fixed distance from the end of the hello, never from separate
+  fields: otherwise a net process that lies could push the counter up and lock the owner out.
+- The net process never reads from the socket past the frame it needs, so everything after
+  `ClientFinished` is left for the session process.
+- Between the helper's update of its id table and the switch of the stream nothing else is handled for
+  that session.
 - In a **full** handshake the net process does hold that connection's secrets until login, because it
   ends the encryption (auth.md §A4.1). It derives the first pair, hands everything to the session
   process at `AuthSuccess`, wipes its copy and exits. A net process never holds anything of another
@@ -1827,6 +1833,7 @@ hold one maximal frame contiguously). No allocation happens per frame.
 | `ClientFinished` after accept | 20 s |
 | `AuthSuccess` after accept | 120 s (a person may be typing a password or a one-time code) |
 | Enrol-only connection (auth.md §A7.3) | 10 minutes |
+| Client: from opening the connection until the server's flight verified | 20 s, then the attempt has failed (while resuming: retry with backoff) |
 
 A deadline that passes between `ServerHello` and `ClientFinished` closes the connection without a
 frame (§9). A client never waits for a person inside that window: the question about an unknown host
@@ -1947,7 +1954,7 @@ server closes the TCP connection without a frame (§9).
 | | Data, Session → discarded (§5.2) | S4 |
 | S4D DIALOG | `AuthAnswer` → `AuthSuccess` (S5, or S5E with the enrol-only flag), `AuthPrompt` or `AuthFailure` | S5, S5E, S4D or S4 |
 | | the answer uses up the last attempt → `Close(AUTH_LIMIT)` | closed |
-| | after an `AuthPrompt` with `n` = 0 the server sends its next Auth message unasked; an `AuthAnswer` to it is a PROTOCOL_ERROR | S4D |
+| | after an `AuthPrompt` with `n` = 0 (a text only) the server waits for an `AuthAnswer` with `n` = 0, like after any other prompt (auth.md §A3) | S4D |
 | | Data, Session → discarded (§5.2); any other Auth message | S4D; PROTOCOL_ERROR |
 | S5E ENROL_ONLY | Second-factor management messages (auth.md §A10) → reply; enrolment complete | S5E; S5 |
 | | anything else except KeepAlive, Rekey, Close; or 10 minutes | PROTOCOL_ERROR; `Close(DEADLINE)` |
@@ -2004,6 +2011,7 @@ server closes the TCP connection without a frame (§9).
 | | `AuthPrompt` (after a password, or after a signed request when a second factor follows) → show it, send `AuthAnswer` | C3 |
 | | `AuthSuccess` with the enrol-only flag → set up the second factor (auth.md §A10), then continue | C5 |
 | | `AuthSuccess` | C5 |
+| | connection lost before the answer to a login that a CH_OPEN was sent behind (§5.2) → ended. The command may have run: the client says so and repeats it only after asking. A session it may have left behind gives way as in §8.6. | ended |
 | C4 WAIT_RESUME | `ResumeState`, `ServerFinished` valid → (in a race: close the old connection first, §7.4) send `ResumeState`, `ClientFinished`, retransmit; the server's first frame is `SessionOpened` (§8.8.1) | C6 |
 | C5 SELECT | sent CH_OPEN, `SessionOpened` received | C6 |
 | | connection lost after a CH_OPEN or `SessionAttach` was sent | C7 (resume, §8.8.1) |
@@ -2155,6 +2163,23 @@ the attack cannot touch, and disconnects otherwise:
 CBC with EtM, the other broken mode, is not offered. Cost of the second row: a peer without strict KEX,
 without AES-GCM and with EtM MACs. OpenSSH got GCM and EtM in the same release (6.2), so no OpenSSH
 version is in that set (checked in its release notes). See Q10.
+
+**Older peers are steered to a safe pair instead of being refused.** OpenSSH before 9.6 has no strict KEX and
+likes ChaCha20 best, so with the full lists the table would refuse it by default.
+
+- **Server:** it sends its own `KEXINIT` only after the client's has arrived. If that lacks the strict marker, the
+  server leaves `chacha20-poly1305@openssh.com` and the EtM MACs out of its lists, also at later re-keys. Both
+  `KEXINIT` messages are in the signed exchange hash, so removing the marker on the way fails the
+  host key check. If the client's `KEXINIT` has not come 1 s after its version line, the server sends the full
+  lists; the table above still applies.
+  A client whose version line says OpenSSH 9.6 or later gets the full lists at once, because those versions always send
+  the marker and waiting costs a round trip. The version line is in the signed hash too, and a false claim only leads
+  to the refusal of the table.
+- **Client:** it does not wait, or two waiting sides would never start. When the table ends a connection, it
+  connects **once** more with the reduced lists.
+
+Re-keying does not start before the login is through: OpenSSH's client cannot handle it there. A bssh client sends
+no `EXT_INFO`, because it has nothing to announce.
 
 SSH-2 sessions have no resume. Host keys, `known_hosts`, `authorized_keys` and the option handling of
 §5.7 are shared with native.

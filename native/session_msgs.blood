@@ -1,0 +1,269 @@
+/// The bodies of Session frames: protocol.md section 8.8.1, auth.md sections A6.1 and A10.
+namespace native
+
+pub const HANDLE_LEN: u64 = 16
+priv const ENTRY_LEN: u64 = 30
+priv const MAX_ENTRIES: u8 = 32
+priv const MAX_PTYS: u8 = 8
+priv const MAX_COMMENT: u64 = 64
+
+@derive(Copy)
+pub enum SessionMsg {
+    List,
+    /// `entries`: see [[List.entry]].
+    ListReply { entries: List },
+    Attach { handle: [u8], force: bool, window: u32, cols: u16, rows: u16, xpixel: u16, ypixel: u16 },
+    /// `ptys`: see [[List.pty]].
+    AttachOk { next_channel: u32, ptys: List },
+    /// 1: not found. 2: in use. 3: limit. 4 and 5 belong to the local attach.
+    AttachFail { reason: u8 },
+    Detach,
+    Opened { handle: [u8] },
+    KeyRegister { shared_file_ok: bool, sig_alg: [u8], pubkey: [u8], comment: [u8], signature: [u8] },
+    KeyRegisterReply { status: u8, text: [u8] },
+    KeyRemove { pubkey: [u8] },
+    KeyRemoveReply { status: u8, text: [u8] },
+    MfaStatus,
+    MfaStatusReply { policy: u8, totp: bool, recovery_left: u8, fresh: bool },
+    MfaEnrolStart { ticket: [u8] },
+    MfaEnrolChallenge { status: u8, seed: [u8], digits: u8, period: u8, label: [u8], issuer: [u8] },
+    MfaEnrolConfirm { code: [u8] },
+    /// `codes`: see [[List.code]].
+    MfaCodes { status: u8, codes: List },
+    MfaRemove,
+    MfaReply { status: u8 },
+    MfaNewRecovery,
+}
+
+@derive(Copy)
+pub struct SessionEntry {
+    pub handle: [u8],
+    /// 0: detached. 1: attached. 2: attached to this connection.
+    pub state: u8,
+    pub age: u32,
+    pub detached: u32,
+    pub ptys: u8,
+    pub cols: u16,
+    pub rows: u16,
+}
+@derive(Copy)
+pub struct PtyEntry { pub channel: u32, pub window: u32, pub term: [u8], pub history: u32 }
+
+pub fn SessionMsg.sender(m: SessionMsg) -> Role {
+    match m {
+        .List | .Attach { .. } | .Detach | .KeyRegister { .. } | .KeyRemove { .. } | .MfaStatus | .MfaEnrolStart { .. }
+        | .MfaEnrolConfirm { .. } | .MfaRemove | .MfaNewRecovery => .Client,
+        _ => .Server,
+    }
+}
+/// The messages of auth.md section A10.
+pub fn SessionMsg.is_mfa(m: SessionMsg) -> bool {
+    match m {
+        .MfaStatus | .MfaStatusReply { .. } | .MfaEnrolStart { .. } | .MfaEnrolChallenge { .. } | .MfaEnrolConfirm { .. }
+        | .MfaCodes { .. } | .MfaRemove | .MfaReply { .. } | .MfaNewRecovery => true,
+        _ => false,
+    }
+}
+
+pub fn SessionMsg.decode(b: [u8]) -> Option<SessionMsg> {
+    let at: u64 = 0
+    let m = SessionMsg.read(u8_at(b, mut at)?, b, mut at)?
+    if at == b.len() { .Some(m) } else { .None }
+}
+
+priv fn SessionMsg.read(kind: u8, b: [u8], mut at: u64) -> Option<SessionMsg> {
+    match kind {
+        0x01 => .Some(SessionMsg.List),
+        0x02 => {
+            let n = span_at(b, mut at, 0, MAX_ENTRIES)?
+            let raw = take(b, mut at, n.to_u64() * ENTRY_LEN)?
+            for i in 0..n.to_u64() { if raw[i * ENTRY_LEN + HANDLE_LEN] > 2 { return .None } }
+            .Some(SessionMsg.ListReply { entries: List { n, raw } })
+        }
+        0x03 => {
+            let handle = take(b, mut at, HANDLE_LEN)?
+            let force = flag_at(b, mut at)?
+            let window = u32_at(b, mut at)?
+            let (cols, rows, xpixel, ypixel) = read_size(b, mut at)?
+            .Some(SessionMsg.Attach { handle, force, window, cols, rows, xpixel, ypixel })
+        }
+        0x04 => {
+            let next_channel = u32_at(b, mut at)?
+            let n = span_at(b, mut at, 1, MAX_PTYS)?
+            let raw = b[at..]
+            for _ in 0..n {
+                if u32_at(b, mut at)? == 0 { return .None }
+                take(b, mut at, 4)?
+                read8(b, mut at)?
+                take(b, mut at, 4)?
+            }
+            .Some(SessionMsg.AttachOk { next_channel, ptys: List { n, raw } })
+        }
+        0x05 => .Some(SessionMsg.AttachFail { reason: span_at(b, mut at, 1, 5)? }),
+        0x06 => .Some(SessionMsg.Detach),
+        0x07 => .Some(SessionMsg.Opened { handle: take(b, mut at, HANDLE_LEN)? }),
+        0x08 => {
+            let shared_file_ok = flag_at(b, mut at)?
+            let sig_alg = read8(b, mut at)?
+            let pubkey = read16(b, mut at)?
+            let comment = read8(b, mut at)?
+            if !is_comment(comment) { return .None }
+            .Some(SessionMsg.KeyRegister { shared_file_ok, sig_alg, pubkey, comment, signature: read16(b, mut at)? })
+        }
+        0x09 => {
+            let status = span_at(b, mut at, 0, 9)?
+            .Some(SessionMsg.KeyRegisterReply { status, text: read8(b, mut at)? })
+        }
+        0x0A => .Some(SessionMsg.KeyRemove { pubkey: read16(b, mut at)? }),
+        0x0B => {
+            let status = u8_at(b, mut at)?
+            if !(status is 0 | 1 | 3 | 5) { return .None }
+            .Some(SessionMsg.KeyRemoveReply { status, text: read8(b, mut at)? })
+        }
+        0x0C => .Some(SessionMsg.MfaStatus),
+        0x0D => {
+            let policy = span_at(b, mut at, 0, 2)?
+            let totp = flag_at(b, mut at)?
+            let recovery_left = u8_at(b, mut at)?
+            .Some(SessionMsg.MfaStatusReply { policy, totp, recovery_left, fresh: flag_at(b, mut at)? })
+        }
+        0x0E => .Some(SessionMsg.MfaEnrolStart { ticket: read8(b, mut at)? }),
+        0x0F => {
+            let status = span_at(b, mut at, 0, 5)?
+            let seed = take(b, mut at, 20)?
+            let digits = span_at(b, mut at, 6, 6)?
+            let period = span_at(b, mut at, 30, 30)?
+            let label = read8(b, mut at)?
+            .Some(SessionMsg.MfaEnrolChallenge { status, seed, digits, period, label, issuer: read8(b, mut at)? })
+        }
+        0x10 => .Some(SessionMsg.MfaEnrolConfirm { code: read8(b, mut at)? }),
+        0x11 => {
+            let status = span_at(b, mut at, 0, 5)?
+            let n = u8_at(b, mut at)?
+            if status != 0 && n != 0 { return .None }
+            let raw = b[at..]
+            for _ in 0..n { read8(b, mut at)? }
+            .Some(SessionMsg.MfaCodes { status, codes: List { n, raw } })
+        }
+        0x12 => .Some(SessionMsg.MfaRemove),
+        0x13 => .Some(SessionMsg.MfaReply { status: span_at(b, mut at, 0, 5)? }),
+        0x14 => .Some(SessionMsg.MfaNewRecovery),
+        _ => .None,
+    }
+}
+
+priv fn is_comment(b: [u8]) -> bool {
+    if b.len() > MAX_COMMENT { return false }
+    for c in b {
+        let letter = (c | 0x20) >= 'a' && (c | 0x20) <= 'z'
+        let digit = c >= '0' && c <= '9'
+        if !(letter || digit || c is '@' | '.' | '_' | '+' | ':' | '-') { return false }
+    }
+    true
+}
+
+/// Entry `i` of a SessionListReply.
+pub fn List.entry(l: List, i: u8) -> Option<SessionEntry> {
+    let (b, at) = (l.raw, i.to_u64() * ENTRY_LEN)
+    let handle = take(b, mut at, HANDLE_LEN)?
+    let state = u8_at(b, mut at)?
+    let age = u32_at(b, mut at)?
+    let detached = u32_at(b, mut at)?
+    let ptys = u8_at(b, mut at)?
+    let cols = u16_at(b, mut at)?
+    .Some(SessionEntry { handle, state, age, detached, ptys, cols, rows: u16_at(b, mut at)? })
+}
+/// Builds the `raw` of a SessionListReply.
+pub fn push_entry(mut raw: Vec<u8>, e: SessionEntry) {
+    raw.push_bytes(e.handle)
+    raw.push(e.state)
+    raw.push_u32_be(e.age)
+    raw.push_u32_be(e.detached)
+    raw.push(e.ptys)
+    raw.push_u16_be(e.cols)
+    raw.push_u16_be(e.rows)
+}
+
+/// The next channel of a SessionAttachOk. Start with `at` 0.
+pub fn List.pty(l: List, mut at: u64) -> Option<PtyEntry> {
+    let b = l.raw
+    let channel = u32_at(b, mut at)?
+    let window = u32_at(b, mut at)?
+    let term = read8(b, mut at)?
+    let history = u32_at(b, mut at)?
+    .Some(PtyEntry { channel, window, term, history })
+}
+/// Builds the `raw` of a SessionAttachOk. False if `term` is too long.
+pub fn push_pty(mut raw: Vec<u8>, p: PtyEntry) -> bool {
+    let from = raw.len()
+    raw.push_u32_be(p.channel)
+    raw.push_u32_be(p.window)
+    let good = push8(mut raw, p.term)
+    raw.push_u32_be(p.history)
+    settle(mut raw, from, good)
+}
+
+/// The next recovery code. Start with `at` 0.
+pub fn List.code(l: List, mut at: u64) -> Option<[u8]> {
+    let b = l.raw
+    let code = read8(b, mut at)?
+    .Some(code)
+}
+/// Builds the `raw` of an MfaCodes. False if the code is too long.
+pub fn push_code(mut raw: Vec<u8>, code: [u8]) -> bool { push8(mut raw, code) }
+
+/// Appends the message. False, with `out` as it was, if a field breaks a limit.
+pub fn SessionMsg.encode(m: SessionMsg, mut out: Vec<u8>) -> bool {
+    let from = out.len()
+    let good = m.write(mut out) && SessionMsg.decode(out.view_of()[from..]) is .Some(_)
+    settle(mut out, from, good)
+}
+
+priv fn SessionMsg.write(m: SessionMsg, mut out: Vec<u8>) -> bool {
+    match m {
+        .List => { out.push(0x01); true }
+        .ListReply { entries } => { out.push_bytes([0x02, entries.n]); out.push_bytes(entries.raw); true }
+        .Attach { handle, force, window, cols, rows, xpixel, ypixel } => {
+            out.push(0x03)
+            out.push_bytes(handle)
+            out.push(bit(force))
+            out.push_u32_be(window)
+            push_size(mut out, cols, rows, xpixel, ypixel)
+            handle.len() == HANDLE_LEN
+        }
+        .AttachOk { next_channel, ptys } => {
+            out.push(0x04)
+            out.push_u32_be(next_channel)
+            out.push(ptys.n)
+            out.push_bytes(ptys.raw)
+            true
+        }
+        .AttachFail { reason } => { out.push_bytes([0x05, reason]); true }
+        .Detach => { out.push(0x06); true }
+        .Opened { handle } => { out.push(0x07); out.push_bytes(handle); true }
+        .KeyRegister { shared_file_ok, sig_alg, pubkey, comment, signature } => {
+            out.push_bytes([0x08, bit(shared_file_ok)])
+            push8(mut out, sig_alg) && push16(mut out, pubkey) && push8(mut out, comment) && push16(mut out, signature)
+        }
+        .KeyRegisterReply { status, text } => { out.push_bytes([0x09, status]); push8(mut out, text) }
+        .KeyRemove { pubkey } => { out.push(0x0A); push16(mut out, pubkey) }
+        .KeyRemoveReply { status, text } => { out.push_bytes([0x0B, status]); push8(mut out, text) }
+        .MfaStatus => { out.push(0x0C); true }
+        .MfaStatusReply { policy, totp, recovery_left, fresh } => {
+            out.push_bytes([0x0D, policy, bit(totp), recovery_left, bit(fresh)])
+            true
+        }
+        .MfaEnrolStart { ticket } => { out.push(0x0E); push8(mut out, ticket) }
+        .MfaEnrolChallenge { status, seed, digits, period, label, issuer } => {
+            out.push_bytes([0x0F, status])
+            out.push_bytes(seed)
+            out.push_bytes([digits, period])
+            seed.len() == 20 && push8(mut out, label) && push8(mut out, issuer)
+        }
+        .MfaEnrolConfirm { code } => { out.push(0x10); push8(mut out, code) }
+        .MfaCodes { status, codes } => { out.push_bytes([0x11, status, codes.n]); out.push_bytes(codes.raw); true }
+        .MfaRemove => { out.push(0x12); true }
+        .MfaReply { status } => { out.push_bytes([0x13, status]); true }
+        .MfaNewRecovery => { out.push(0x14); true }
+    }
+}
