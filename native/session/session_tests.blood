@@ -439,3 +439,21 @@ test "server: once everything due was done, nothing is due, in every state" {
         }
     }
 }
+
+test "the pong goes before the answer to a message behind the ping" {
+    provide { crypto.Sys } {
+        for state in [In.EnrolOnly, .Select, .Open] {
+            let h = at(state)?
+            defer h.close()
+            h.l.put(5, .KeepAlive, 0, ping_with(7))?
+            let ask: native.SessionMsg = .MfaStatus
+            assert h.l.put_session(5, ask)?
+            let n = { let room = h.s.room(); pour(mut room, h.l.output()) }
+            h.s.filled(n)
+            assert h.s.next(5) == .Some(.Session) && h.s.reply(5, .MfaStatusReply { policy: 0, totp: false, recovery_left: 0, fresh: false })
+            let first = h.hear()?
+            let .Some(second) = h.l.next()? else { assert false; return }
+            assert first is .Some((.KeepAlive, _)) && second.kind == .Session
+        }
+    }
+}
