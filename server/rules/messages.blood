@@ -54,25 +54,31 @@ pub enum Msg {
     /// Helper to checker: a [[Msg.Key]] or a [[Msg.Password]] without password, and where it comes from.
     Request { address: str, what: Vec<u8> },
     /// May a session go on on another connection? The same questions as at its login (protocol.md 8.3 item 4), without a proof.
-    /// `blob` is empty for a login with a password, and `stamp` that of [[Msg.Ready]].
-    Again { user: str, alg: str, blob: Vec<u8>, stamp: Vec<u8> },
+    /// `blob` is empty for a login with a password, and `stamp` that of [[Msg.Ready]]. `bare`: the login has shown no second factor,
+    /// so the answer is no if one is needed by now.
+    Again { user: str, alg: str, blob: Vec<u8>, stamp: Vec<u8>, bare: bool },
     /// The key's line, whose options count. Empty if a password was the question. `restricted`: as protocol.md 8.8.5 means it.
     /// `new`: the key was registered over a connection, and this is the first login with it (auth.md A6.4).
-    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool, restricted: bool, new: bool },
+    /// `verified`: the key is one of FIDO, and has asked for a PIN or a finger.
+    Allowed { line: Vec<u8>, waive_touch: bool, need_verified: bool, restricted: bool, new: bool, verified: bool },
     /// `why` is for the log. `known`: there is such an account, so its name may be written there.
     Denied { why: str, known: bool },
 
     /// Helper to login process. A key has been checked, a password has not; `until` is how many milliseconds are left. `grant`
-    /// is that of [[Msg.Yes]], `new` that of [[Msg.Allowed]].
-    Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32, grant: Vec<u8>, new: bool },
-    /// Everything is ready for the session. `stamp` changes with the account's password; empty if none was used.
-    Ready { stamp: Vec<u8> },
-    /// `text` and `reason` as in [[Msg.No]], `why` for the log.
-    Refused { text: str, why: str, reason: u8 },
+    /// is that of [[Msg.Yes]], `new`, `restricted` and `verified` those of [[Msg.Allowed]]. `code`: what was typed as the second
+    /// factor, if it was asked for with a password. `asked`: a client of SSH-2 has been told that its key is not enough, and
+    /// has begun the dialog.
+    Login { user: str, address: str, line: Vec<u8>, blob: Vec<u8>, password: Vec<u8>, dialog: bool, until: u32, grant: Vec<u8>, new: bool, restricted: bool, verified: bool, code: Vec<u8>, asked: bool },
+    /// Everything is ready for the session. `stamp` changes with the account's password; empty if none was used. `ticket`: for
+    /// [[Factor.Ticket]], what it is known by.
+    Ready { stamp: Vec<u8>, factor: Factor, ticket: Vec<u8> },
+    /// `text` and `reason` as in [[Msg.No]], `why` for the log. `again`: the key was good, so the same client may try another code.
+    Refused { text: str, why: str, reason: u8, again: bool },
 
     /// Login process to session process: who it has to become before it looks at anything else.
     Become { user: str },
-    Start { line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8>, grant: Vec<u8> },
+    /// `keys_ms`: for how long its client may register keys, see [[ALWAYS]].
+    Start { line: Vec<u8>, blob: Vec<u8>, texts: Vec<u8>, environment: Vec<u8>, grant: Vec<u8>, keys_ms: u32 },
     /// Session process to a process that looks up a name, and the numeric addresses that it found, in their order.
     Find { host: str },
     Found { addresses: Vec<str> },
@@ -98,7 +104,7 @@ pub enum Msg {
     /// the first one.
     About { handle: Vec<u8>, terminals: u8, cols: u16, rows: u16 },
     Attach { handle: Vec<u8>, force: bool },
-    Visit { granted: Vec<u8>, force: bool },
+    Visit { granted: Vec<u8>, force: bool, keys_ms: u32 },
     /// `reason`: that of a SessionAttachFail, or 0 for a yes.
     Welcome { reason: u8 },
     NoVisit,
@@ -110,7 +116,38 @@ pub enum Msg {
     KeyResult { status: u8, text: str },
     /// Session to helper, for the log.
     KeyNews { blob: Vec<u8>, added: bool },
+
+    // The second factor (auth.md A7 to A10).
+
+    /// Helper to checker: which dialog does somebody with this name get who comes with a password?
+    Policy { user: str },
+    /// `code`: a code belongs to it. `offer`: whoever has a ticket may show it, but need not. `known` as in [[Msg.Denied]].
+    Dialogue { code: bool, offer: bool, known: bool },
+    /// To the net process: the question for a code, or another one about the second factor. The answer is a [[Msg.Answers]]. There may be a
+    /// secret in `text`.
+    AskCode { text: Vec<u8>, label: str },
+    /// Login process to net process: the key was right, and a dialog must follow. Only for SSH-2, where the client begins it.
+    More,
+    /// Login process to helper and net process: somebody is at it to set up a second factor, which takes longer than a login.
+    MoreTime,
+    /// Session to helper: what its client wants (auth.md A10). `text`: a ticket or a code. `serial` as in [[Msg.List]].
+    Factor { serial: u32, what: FactorWork, text: Vec<u8> },
+    /// Helper to the process that does it. `fresh`: this connection has shown a code not long ago. `ticket`: what the one is known
+    /// by that was shown at the login, or for the seed that a code is to confirm.
+    FactorOrder { what: FactorWork, user: str, text: Vec<u8>, seed: Vec<u8>, ticket: Vec<u8>, fresh: bool },
+    /// Its answer, and the helper's to the session, which does not get `ticket`. `status` is one of auth.md A10. `all`: seed, label and
+    /// issuer, or recovery codes.
+    FactorResult { serial: u32, status: u8, policy: u8, enrolled: bool, left: u8, fresh: bool, ticket: Vec<u8>, all: Vec<Vec<u8>> },
 }
+/// What a login has shown besides its first factor: nothing, because nothing was needed; a code; a FIDO key that has asked for a PIN or a
+/// finger; or a ticket, which is good for setting up a second factor and nothing else.
+@derive(Copy, Eq, Show)
+pub enum Factor { None, Code, Key, Ticket }
+@derive(Copy, Eq, Show)
+pub enum FactorWork { Status, Start, Confirm, Remove, NewCodes }
+/// Without a second factor there is no such limit.
+pub const ALWAYS: u32 = 0xffff_ffff
+
 /// `Prove`: somebody has logged in with it.
 @derive(Copy, Eq, Show)
 pub enum KeyWork { Add, Remove, Prove }
@@ -129,7 +166,7 @@ pub const ANSWERS: u8 = 4
 /// The receiver wipes what it unpacks, the sender what it packs, where that may hold a password.
 pub fn Msg.pack(m: Msg) -> Vec<u8> {
     // Room for everything: a buffer that grows leaves copies behind.
-    let b = Vec.with_capacity<u8>(match m { .Password { .. } | .Answers { .. } | .Login { .. } | .FirstSsh2 { .. } | .Step { .. } => MAX_MESSAGE, _ => 256 })
+    let b = Vec.with_capacity<u8>(match m { .Password { .. } | .Answers { .. } | .Login { .. } | .FirstSsh2 { .. } | .Step { .. } => MAX_MESSAGE, .Factor { .. } | .FactorOrder { .. } | .FactorResult { .. } | .AskCode { .. } => 8192, _ => 256 })
     match m {
         .Key { user, alg, blob, message, signature } => {
             b.push(1)
@@ -159,16 +196,17 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Client { id, address, port } => { b.push(13); b.push_u32_be(id); keys.push_string(mut b, address); b.push_u32_be(port) }
         .Ended { id, how } => { b.push(14); b.push_u32_be(id); b.push(match how { .LoggedIn => 0, .Failed => 1, .NoTry => 2, .TooLate => 3 }) }
         .Request { address, what } => { b.push(15); keys.push_string(mut b, address); keys.push_string(mut b, what) }
-        .Allowed { line, waive_touch, need_verified, restricted, new } => {
+        .Allowed { line, waive_touch, need_verified, restricted, new, verified } => {
             b.push(16)
             keys.push_string(mut b, line)
             push_bool(mut b, waive_touch)
             push_bool(mut b, need_verified)
             push_bool(mut b, restricted)
             push_bool(mut b, new)
+            push_bool(mut b, verified)
         }
         .Denied { why, known } => { b.push(17); keys.push_string(mut b, why); push_bool(mut b, known) }
-        .Login { user, address, line, blob, password, dialog, until, grant, new } => {
+        .Login { user, address, line, blob, password, dialog, until, grant, new, restricted, verified, code, asked } => {
             b.push(18)
             keys.push_string(mut b, user)
             keys.push_string(mut b, address)
@@ -178,17 +216,19 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
             push_bool(mut b, dialog)
             b.push_u32_be(until)
             keys.push_string(mut b, grant)
-            push_bool(mut b, new)
+            for x in [new, restricted, verified, asked] { push_bool(mut b, x) }
+            keys.push_string(mut b, code)
         }
-        .Ready { stamp } => { b.push(19); keys.push_string(mut b, stamp) }
-        .Refused { text, why, reason } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why); b.push(reason) }
-        .Start { line, blob, texts, environment, grant } => {
+        .Ready { stamp, factor, ticket } => { b.push(19); keys.push_string(mut b, stamp); b.push(match factor { .None => 0, .Code => 1, .Key => 2, .Ticket => 3 }); keys.push_string(mut b, ticket) }
+        .Refused { text, why, reason, again } => { b.push(20); keys.push_string(mut b, text); keys.push_string(mut b, why); b.push(reason); push_bool(mut b, again) }
+        .Start { line, blob, texts, environment, grant, keys_ms } => {
             b.push(21)
             keys.push_string(mut b, line)
             keys.push_string(mut b, blob)
             keys.push_string(mut b, texts)
             keys.push_string(mut b, environment)
             keys.push_string(mut b, grant)
+            b.push_u32_be(keys_ms)
         }
         .Signed { id, input } => { b.push(22); b.push_u32_be(id); keys.push_string(mut b, input) }
         .Become { user } => { b.push(23); keys.push_string(mut b, user) }
@@ -208,12 +248,12 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         .Alone { left } => { b.push(31); push_bool(mut b, left) }
         .NoRoom => b.push(32),
         .GiveWay => b.push(33),
-        .Again { user, alg, blob, stamp } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp) }
+        .Again { user, alg, blob, stamp, bare } => { b.push(34); keys.push_string(mut b, user); keys.push_string(mut b, alg); keys.push_string(mut b, blob); keys.push_string(mut b, stamp); push_bool(mut b, bare) }
         .List { serial } => { b.push(35); b.push_u32_be(serial) }
         .Sessions { serial, entries } => { b.push(36); b.push_u32_be(serial); keys.push_string(mut b, entries) }
         .About { handle, terminals, cols, rows } => { b.push(37); keys.push_string(mut b, handle); b.push(terminals); b.push_u32_be(cols.to_u32()); b.push_u32_be(rows.to_u32()) }
         .Attach { handle, force } => { b.push(38); keys.push_string(mut b, handle); push_bool(mut b, force) }
-        .Visit { granted, force } => { b.push(39); keys.push_string(mut b, granted); push_bool(mut b, force) }
+        .Visit { granted, force, keys_ms } => { b.push(39); keys.push_string(mut b, granted); push_bool(mut b, force); b.push_u32_be(keys_ms) }
         .Welcome { reason } => { b.push(40); b.push(reason) }
         .NoVisit => b.push(41),
         .KeyOrder { what, user, address, blob, comment } => {
@@ -226,8 +266,37 @@ pub fn Msg.pack(m: Msg) -> Vec<u8> {
         }
         .KeyResult { status, text } => { b.push(43); b.push(status); keys.push_string(mut b, text) }
         .KeyNews { blob, added } => { b.push(44); keys.push_string(mut b, blob); push_bool(mut b, added) }
+        .Policy { user } => { b.push(45); keys.push_string(mut b, user) }
+        .Dialogue { code, offer, known } => { b.push(46); for x in [code, offer, known] { push_bool(mut b, x) } }
+        .AskCode { text, label } => { b.push(47); keys.push_string(mut b, text); keys.push_string(mut b, label) }
+        .More => b.push(48),
+        .MoreTime => b.push(49),
+        .Factor { serial, what, text } => { b.push(50); b.push_u32_be(serial); b.push(number_of(what)); keys.push_string(mut b, text) }
+        .FactorOrder { what, user, text, seed, ticket, fresh } => {
+            b.push(51)
+            b.push(number_of(what))
+            keys.push_string(mut b, user)
+            keys.push_string(mut b, text)
+            keys.push_string(mut b, seed)
+            keys.push_string(mut b, ticket)
+            push_bool(mut b, fresh)
+        }
+        .FactorResult { serial, status, policy, enrolled, left, fresh, ticket, all } => {
+            b.push(52)
+            b.push_u32_be(serial)
+            b.push_bytes([status, policy, left])
+            push_bool(mut b, enrolled)
+            push_bool(mut b, fresh)
+            keys.push_string(mut b, ticket)
+            push_list(mut b, all)
+        }
     }
     b
+}
+
+priv fn number_of(w: FactorWork) -> u8 { match w { .Status => 0, .Start => 1, .Confirm => 2, .Remove => 3, .NewCodes => 4 } }
+priv fn work_at(b: [u8], mut at: u64) -> FactorWork fails { Bad } {
+    match byte_at(b, mut at)? { 0 => .Status, 1 => .Start, 2 => .Confirm, 3 => .Remove, 4 => .NewCodes, _ => fail Bad.Message }
 }
 
 @derive(Copy, Eq, Show)
@@ -295,18 +364,19 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         13 => .Client { id: number_at(b, mut at)?, address: text_at(b, mut at, false)?, port: number_at(b, mut at)? },
         14 => .Ended { id: number_at(b, mut at)?, how: match byte_at(b, mut at)? { 0 => How.LoggedIn, 1 => .Failed, 2 => .NoTry, 3 => .TooLate, _ => fail Bad.Message } },
         15 => .Request { address: text_at(b, mut at, false)?, what: bytes_at(b, mut at)? },
-        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, restricted: bool_at(b, mut at)?, new: bool_at(b, mut at)? },
+        16 => .Allowed { line: bytes_at(b, mut at)?, waive_touch: bool_at(b, mut at)?, need_verified: bool_at(b, mut at)?, restricted: bool_at(b, mut at)?, new: bool_at(b, mut at)?, verified: bool_at(b, mut at)? },
         17 => .Denied { why: text_at(b, mut at, false)?, known: bool_at(b, mut at)? },
         18 => .Login {
             user: user_at(b, mut at)?, address: text_at(b, mut at, false)?, line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?,
             password: bytes_at(b, mut at)?,
-            dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?, grant: bytes_at(b, mut at)?, new: bool_at(b, mut at)?,
+            dialog: bool_at(b, mut at)?, until: number_at(b, mut at)?, grant: bytes_at(b, mut at)?,
+            new: bool_at(b, mut at)?, restricted: bool_at(b, mut at)?, verified: bool_at(b, mut at)?, asked: bool_at(b, mut at)?, code: bytes_at(b, mut at)?,
         },
-        19 => .Ready { stamp: bytes_at(b, mut at)? },
-        20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)?, reason: byte_at(b, mut at)? },
+        19 => .Ready { stamp: bytes_at(b, mut at)?, factor: match byte_at(b, mut at)? { 0 => Factor.None, 1 => .Code, 2 => .Key, 3 => .Ticket, _ => fail Bad.Message }, ticket: bytes_at(b, mut at)? },
+        20 => .Refused { text: text_at(b, mut at, true)?, why: text_at(b, mut at, false)?, reason: byte_at(b, mut at)?, again: bool_at(b, mut at)? },
         21 => .Start {
             line: bytes_at(b, mut at)?, blob: bytes_at(b, mut at)?, texts: bytes_at(b, mut at)?,
-            environment: bytes_at(b, mut at)?, grant: bytes_at(b, mut at)?,
+            environment: bytes_at(b, mut at)?, grant: bytes_at(b, mut at)?, keys_ms: number_at(b, mut at)?,
         },
         22 => .Signed { id: number_at(b, mut at)?, input: bytes_at(b, mut at)? },
         23 => .Become { user: user_at(b, mut at)? },
@@ -326,12 +396,12 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         31 => .Alone { left: bool_at(b, mut at)? },
         32 => .NoRoom,
         33 => .GiveWay,
-        34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)? },
+        34 => .Again { user: user_at(b, mut at)?, alg: text_at(b, mut at, false)?, blob: bytes_at(b, mut at)?, stamp: bytes_at(b, mut at)?, bare: bool_at(b, mut at)? },
         35 => .List { serial: number_at(b, mut at)? },
         36 => .Sessions { serial: number_at(b, mut at)?, entries: bytes_at(b, mut at)? },
         37 => .About { handle: bytes_at(b, mut at)?, terminals: byte_at(b, mut at)?, cols: short_at(b, mut at)?, rows: short_at(b, mut at)? },
         38 => .Attach { handle: bytes_at(b, mut at)?, force: bool_at(b, mut at)? },
-        39 => .Visit { granted: bytes_at(b, mut at)?, force: bool_at(b, mut at)? },
+        39 => .Visit { granted: bytes_at(b, mut at)?, force: bool_at(b, mut at)?, keys_ms: number_at(b, mut at)? },
         40 => .Welcome { reason: byte_at(b, mut at)? },
         41 => .NoVisit,
         42 => .KeyOrder {
@@ -340,6 +410,17 @@ pub fn Msg.unpack(b: [u8]) -> Msg fails { Bad } {
         },
         43 => .KeyResult { status: byte_at(b, mut at)?, text: text_at(b, mut at, false)? },
         44 => .KeyNews { blob: bytes_at(b, mut at)?, added: bool_at(b, mut at)? },
+        45 => .Policy { user: user_at(b, mut at)? },
+        46 => .Dialogue { code: bool_at(b, mut at)?, offer: bool_at(b, mut at)?, known: bool_at(b, mut at)? },
+        47 => .AskCode { text: bytes_at(b, mut at)?, label: text_at(b, mut at, false)? },
+        48 => .More,
+        49 => .MoreTime,
+        50 => .Factor { serial: number_at(b, mut at)?, what: work_at(b, mut at)?, text: bytes_at(b, mut at)? },
+        51 => .FactorOrder { what: work_at(b, mut at)?, user: user_at(b, mut at)?, text: bytes_at(b, mut at)?, seed: bytes_at(b, mut at)?, ticket: bytes_at(b, mut at)?, fresh: bool_at(b, mut at)? },
+        52 => .FactorResult {
+            serial: number_at(b, mut at)?, status: byte_at(b, mut at)?, policy: byte_at(b, mut at)?, left: byte_at(b, mut at)?,
+            enrolled: bool_at(b, mut at)?, fresh: bool_at(b, mut at)?, ticket: bytes_at(b, mut at)?, all: list_at(b, mut at)?,
+        },
         _ => fail Bad.Message
     }
     if at != b.len() { fail Bad.Message }

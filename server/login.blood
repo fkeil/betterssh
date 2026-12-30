@@ -4,34 +4,36 @@
 namespace server
 
 /// A yes, with what the session has to know.
-priv struct Welcome { texts: Vec<u8>, environment: Vec<u8> }
+priv struct Welcome { texts: Vec<u8>, environment: Vec<u8>, proof: Proof }
 /// `reason`: that of protocol.md 5.1.
-priv struct Refusal { text: str, why: str, reason: u8 = 0 }
+/// `again`: that of [[server.rules.Msg.Refused]].
+struct Refusal { text: str, why: str, reason: u8 = 0, again: bool = false }
 
-priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, std.sys.Stdio } {
+priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, std.sys.Stdio, std.sys.Clock } {
     let helper = FIRST
     let net = FIRST + 2
     let .Some(s) = read_shared(FIRST + 4) else { return 1 }
     let _ = crypto.harden()
     let .Some(m) = wait_for(helper, server.os.Os.ms() + 5000) else { return 1 }
-    let .Login { user, address, line, blob, password, dialog, until, grant, new } = m else { return 1 }
+    let .Login { user, address, line, blob, password, dialog, until, grant, new, restricted, verified, code, asked } = m else { return 1 }
     let .Some(a) = account(s, user) else { return 1 }
-    let order = Order { user: user.clone(), address: address.clone(), key: blob.len() > 0, dialog, until: server.os.Os.ms() + until.to_u64() }
-    let result: Result<Welcome, Refusal> = .Ok(Welcome { texts: [], environment: [] })
-    if s.settings.use_pam { result = ask_pam(s, order, password, a, net) } else if a.uid != 0 { result = ask_nologin() }
-    let proves: Vec<u8> = if new { blob.clone() } else { [] }
-    let start: server.rules.Msg = .Start { line: line.clone(), blob: blob.clone(), texts: [], environment: [], grant: grant.clone() }
+    let order = Order { user: user.clone(), address: address.clone(), blob: blob.clone(), key: blob.len() > 0, native: grant.len() > 0, dialog, restricted, verified, asked, until: server.os.Os.ms() + until.to_u64() }
+    let result = if s.settings.use_pam { ask_pam(s, order, password, code, a, helper, net) } else { without_pam(s, order, a, helper, net) }
+    let start: server.rules.Msg = .Start { line: line.clone(), blob: blob.clone(), texts: [], environment: [], grant: grant.clone(), keys_ms: 0 }
     wipe(move m)
     match result {
-        .Err(r) => { let _ = tell(helper, .Refused { text: r.text.clone(), why: r.why.clone(), reason: r.reason }) }
+        .Err(r) => { let _ = tell(helper, .Refused { text: r.text.clone(), why: r.why.clone(), reason: r.reason, again: r.again }) }
         .Ok(w) => {
             // If the helper has given up on this connection meanwhile, nobody is let in.
-            if tell(helper, .Ready { stamp: if order.key { [] } else { stamp_of(order.user) } }) {
+            if tell(helper, .Ready { stamp: if order.key { [] } else { stamp_of(order.user) }, factor: w.proof.factor, ticket: w.proof.mark.clone() }) {
                 server.os.Os.close(helper)
                 if start is .Start { line, blob, grant, .. } { 
                     let texts = w.texts.clone()
                     if !order.key && grant.len() == 0 && s.settings.password_login == .UntilKey { texts.push_bytes(how_to_add_a_key(order.user)) }
-                    run_session(order, .Start { line: line.clone(), blob: blob.clone(), texts, environment: w.environment.clone(), grant: grant.clone() }, proves)
+                    let (granted, keys_ms) = match w.proof.factor { .None => (grant.clone(), server.rules.ALWAYS), .Ticket => (enrol_only(grant), 0u32), _ => (grant.clone(), FRESH) }
+                    // Whoever has no second factor yet, though he needs one, is not in, so it is no proof of a new key.
+                    let proves: Vec<u8> = if new && w.proof.factor != .Ticket { blob.clone() } else { [] }
+                    run_session(order, .Start { line: line.clone(), blob: blob.clone(), texts, environment: w.environment.clone(), grant: granted, keys_ms }, proves)
                 }
             }
         }
@@ -40,25 +42,35 @@ priv fn login_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, std
     0
 }
 
-priv struct Order { user: str, address: str, key: bool, dialog: bool, until: u64 }
+/// `blob`: the key, empty for a password. The others are those of [[server.rules.Msg.Login]].
+struct Order { user: str, address: str, blob: Vec<u8>, key: bool, native: bool, dialog: bool, restricted: bool, verified: bool, asked: bool, until: u64 }
 
+/// Only a key can be the first factor here.
+priv fn without_pam(s: Shared, o: Order, a: server.os.Account, helper: i32, net: i32) -> Result<Welcome, Refusal> needs { server.os.Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } {
+    let proof = match o.second_factor(s, a, [], net) { .Ok(p) => p, .Err(r) => return .Err(r) }
+    if a.uid != 0 { if ask_nologin() is .Some(r) { return .Err(r) } }
+    if proof.factor == .Ticket && !o.native { proof = match o.set_up(s, a, proof.mark, helper, net) { .Ok(p) => p, .Err(r) => return .Err(r) } }
+    .Ok(Welcome { texts: [], environment: [], proof })
+}
 /// What pam_nologin does with PAM, and sshd itself without: while the file is there, only root gets in. Whoever has come this
 /// far has proven who he is, so he may read why.
-priv fn ask_nologin() -> Result<Welcome, Refusal> needs { server.os.Os } {
+priv fn ask_nologin() -> Option<Refusal> needs { server.os.Os } {
     match try server.os.read_file("/etc/nologin", 4096) {
-        .Err(.Missing) => .Ok(Welcome { texts: [], environment: [] }),
-        .Err(.Unreadable) => refused("/etc/nologin exists"),
-        .Ok(text) => refused_with(server.rules.printable(text, true), "/etc/nologin exists", 0),
+        .Err(.Missing) => .None,
+        .Err(.Unreadable) => .Some(Refusal { text: "", why: "/etc/nologin exists" }),
+        .Ok(text) => .Some(Refusal { text: server.rules.printable(text, true), why: "/etc/nologin exists" }),
     }
 }
 
 priv const EXPIRED: str = "Your password has expired."
 
-priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: i32) -> Result<Welcome, Refusal> needs { server.os.Os, server.os.Pam } {
+priv fn ask_pam(s: Shared, o: Order, password: [u8], code: [u8], a: server.os.Account, helper: i32, net: i32) -> Result<Welcome, Refusal> needs { server.os.Os, server.os.Pam, crypto.Sys, std.sys.Stdio, std.sys.Clock } {
     let questions = server.os.Questions { channel: net, ask: server.rules.ASK, answers: server.rules.ANSWERS, until: o.until }
     let t = server.os.Transaction { service: s.settings.pam_service.clone(), user: o.user.clone(), from: o.address.clone() }
     if !server.os.pam_begin(t, if o.dialog { .Some(questions) } else { .None }) { return refused("PAM does not start") }
     if !o.key && server.os.Pam.authenticate(password) != server.os.PAM_SUCCESS { return refused(server.os.pam_reason()) }
+    // Everything that tells about the account comes after this.
+    let proof = match o.second_factor(s, a, code, net) { .Ok(p) => p, .Err(r) => return .Err(r) }
     let rc = server.os.Pam.account()
     if rc == server.os.PAM_NEW_PASSWORD {
         if !s.settings.password_change { return refused_with("$EXPIRED\n", "the password has expired, and PasswordChange is no", 2) }
@@ -70,6 +82,7 @@ priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: 
     }
     // A module may change the name. The checks before this were for the name that the client gave.
     if server.os.Pam.is_for(o.user) == 0 { return refused("PAM has changed the user name") }
+    if proof.factor == .Ticket && !o.native { proof = match o.set_up(s, a, proof.mark, helper, net) { .Ok(p) => p, .Err(r) => return .Err(r) } }
     // From here on the limits are what PAM's modules make of those the server was started with.
     server.os.Os.old_limits()
     // The session keeps these, and those that a module adds.
@@ -78,7 +91,7 @@ priv fn ask_pam(s: Shared, o: Order, password: [u8], a: server.os.Account, net: 
     server.os.Os.end_with_child()
     if server.os.Pam.open() != server.os.PAM_SUCCESS { return refused("the PAM session does not open: ${server.os.pam_reason()}") }
     server.os.Os.keep_limits()
-    .Ok(Welcome { texts: server.os.pam_texts(), environment: server.os.pam_environment() })
+    .Ok(Welcome { texts: server.os.pam_texts(), environment: server.os.pam_environment(), proof })
 }
 priv fn refused(why: str) -> Result<Welcome, Refusal> { refused_with("", why, 0) }
 priv fn refused_with(text: str, why: str, reason: u8) -> Result<Welcome, Refusal> { .Err(Refusal { text: text.clone(), why: server.rules.printable(why, false), reason }) }

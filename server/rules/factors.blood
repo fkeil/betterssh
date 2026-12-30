@@ -1,0 +1,333 @@
+/// The second factor of one account (auth.md A8): the seed of its authenticator app, recovery codes, the ticket that lets it be
+/// set up, and how many wrong codes there were. All of that is one small file. Times are seconds of the wall clock, because they
+/// have to mean the same after a restart.
+namespace server.rules
+
+pub const SEED_LEN: u64 = 20
+priv const STEP: u64 = 30
+/// Recovery codes, and the letters of one and of a ticket: 60 and 80 bits.
+pub const CODES: u64 = 10
+pub const CODE_LEN: u64 = 12
+pub const TICKET_LEN: u64 = 16
+priv const TICKET_LIFE: u64 = 86400
+/// A clock that has been set back by more than this makes tickets worthless.
+priv const CLOCK_ERROR: u64 = 300
+/// Wrong codes in a row until the second factor is locked, for how long at first, and at most.
+priv const MISSES: u32 = 5
+priv const LOCKED: u64 = 900
+priv const LOCKED_MOST: u64 = 86400
+/// How many keys are counted by themselves. The others share one entry.
+priv const COUNTED: u64 = 16
+/// The largest file.
+pub const MAX_FACTORS: u64 = 8192
+
+/// Only its salted hash is kept.
+@derive(Copy)
+pub struct Sealed { salt: [u8; 16], hash: [u8; 32] }
+@derive(Copy)
+pub struct Ticket { sealed: Sealed, pub made: u64, pub until: u64 }
+/// `who`: a password, one key, or all further keys.
+priv struct Misses { who: str, n: u32, until: u64 }
+
+pub struct Factors {
+    /// Empty: there is no second factor.
+    priv seed: Vec<u8> = []
+    /// Codes of this time step and of earlier ones are worth nothing.
+    priv step: u64 = 0
+    priv codes: Vec<Sealed> = []
+    pub ticket: Option<Ticket> = .None
+    priv misses: Vec<Misses> = []
+}
+
+/// What came of something that was typed.
+@derive(Copy, Eq, Show)
+pub enum Tried {
+    /// The code of an app.
+    Code
+    /// A recovery code, which is gone now. So many are left.
+    Recovery(u64)
+    /// The ticket. It stays until the second factor is set up.
+    Ticket
+    Wrong
+    /// It was right, but it or a later one has been used.
+    Used
+    /// The second factor is locked for this first factor, so nothing was looked at.
+    Locked
+    /// Wrong, and that locks it for so many minutes.
+    WrongAndLocked(u64)
+}
+pub fn Tried.is_good(t: Tried) -> bool { t is .Code | .Recovery(_) | .Ticket }
+
+/// Of an account without a file.
+pub fn no_factors() -> Factors { Factors {} }
+pub fn Factors.is_enrolled(f: Factors) -> bool { f.seed.len() > 0 }
+pub fn Factors.codes_left(f: Factors) -> u64 { f.codes.len() }
+pub fn Factors.has_ticket(f: Factors, now: u64) -> bool { if f.ticket is .Some(t) { t.made <= now + CLOCK_ERROR && now < t.until } else { false } }
+/// Whether there is nothing worth a file.
+pub fn Factors.is_empty(f: Factors) -> bool { !f.is_enrolled() && f.ticket is .None && f.misses.len() == 0 }
+pub fn Factors.wipe(mut f: Factors) needs { crypto.Sys } { crypto.cleanse(mut f.seed); f.seed = [] }
+
+/// How the misses of a key are found: by its hash, so that nobody can choose to share those of another.
+pub fn miss_name(blob: [u8]) -> str needs { crypto.Sys } {
+    if blob.len() == 0 { return "password" }
+    let sum: [u8; 32] = [0u8; 32]
+    if (try crypto.digest(.Sha256, blob, mut sum)) is .Err(_) { return OTHERS }
+    std.enc.hex_str(sum[0..16])
+}
+priv const OTHERS: str = "others"
+
+/// Judges what somebody has typed whose first factor `who` was right. Whatever the answer is, the file has to have the new state
+/// before anybody hears it: that is what makes a code worthless the second time, and wrong ones count. `tickets`: one is as good.
+pub fn Factors.judge(mut f: Factors, who: str, typed: [u8], tickets: bool, now: u64) -> Tried needs { crypto.Sys } {
+    f.misses.retain { m => m.until + LOCKED_MOST > now }
+    let name = if f.misses.any({ m => m.who == who }) || f.misses.len() < COUNTED { who.clone() } else { OTHERS }
+    let at = f.misses.find_index { m => m.who == name }
+    if at is .Some(i) { if f.is_locked(i, now) { return .Locked } }
+    let b = plain(typed)
+    let t = f.compare(b, tickets, now)
+    crypto.cleanse(mut b)
+    if t.is_good() { f.misses.retain { m => m.who != name }; return t }
+    let i = at ?? f.misses.len()
+    if at is .None { f.misses.push(Misses { who: name, n: 0, until: now }) }
+    f.misses[i].n = std.num.min(f.misses[i].n + 1, 1000)
+    f.misses[i].until = now
+    if f.misses[i].n % MISSES != 0 { return t }
+    let twice = std.num.min(f.misses[i].n / MISSES - 1, 10)
+    let long = std.num.min(LOCKED << twice, LOCKED_MOST)
+    f.misses[i].until = now + long
+    .WrongAndLocked(long / 60)
+}
+priv fn Factors.is_locked(f: Factors, i: u64, now: u64) -> bool { f.misses[i].n % MISSES == 0 && now < f.misses[i].until }
+/// For the administrator: how many first factors are locked, and until when at the latest.
+pub fn Factors.locks(f: Factors, now: u64) -> (u64, u64) {
+    let (n, until): (u64, u64) = (0, 0)
+    for i in 0u64..f.misses.len() { if f.is_locked(i, now) { n += 1; until = std.num.max(until, f.misses[i].until) } }
+    (n, until)
+}
+pub fn Factors.unlock(mut f: Factors) { f.misses.clear() }
+
+/// What people type between the letters does not count, nor whether they are capital ones.
+priv fn plain(typed: [u8]) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(64)
+    for c in typed {
+        if c == ' ' || c == '-' { continue }
+        // Longer than anything that could be right.
+        if b.len() == 32 { break }
+        b.push(std.text.ascii_upper(c))
+    }
+    b
+}
+priv fn Factors.compare(mut f: Factors, b: [u8], tickets: bool, now: u64) -> Tried needs { crypto.Sys } {
+    if b.len() == 6 && f.is_enrolled() {
+        let .Some(step) = step_of(f.seed, b, now, f.step) else { return .Wrong }
+        if step <= f.step { return .Used }
+        f.step = step
+        return .Code
+    }
+    if b.len() == CODE_LEN && f.is_enrolled() {
+        // All of them, whichever it is.
+        let found: Option<u64> = .None
+        for i in 0u64..f.codes.len() { if f.codes[i].is(b) { found = .Some(i) } }
+        let .Some(i) = found else { return .Wrong }
+        f.codes = [f.codes[k] for k in 0u64..f.codes.len() if k != i]
+        return .Recovery(f.codes.len())
+    }
+    if b.len() == TICKET_LEN && tickets && f.has_ticket(now) { if f.ticket is .Some(t) { if t.sealed.is(b) { return .Ticket } } }
+    .Wrong
+}
+/// Which of the time steps that are good now has this code: a new one, if there is any.
+priv fn step_of(seed: [u8], code: [u8], now: u64, used: u64) -> Option<u64> needs { crypto.Sys } {
+    let found: Option<u64> = .None
+    let t = now / STEP
+    for step in [t.saturating_sub(1), t, t + 1] {
+        let .Some(right) = totp(seed, step) else { continue }
+        if crypto.ct_eq(right, code) && (found ?? 0) <= used { found = .Some(step) }
+        crypto.cleanse(mut right)
+    }
+    found
+}
+/// RFC 6238 with HMAC-SHA-1 and six digits.
+pub fn totp(seed: [u8], step: u64) -> Option<[u8; 6]> needs { crypto.Sys } {
+    let sum: [u8; 20] = [0u8; 20]
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0u64..8 { b[i] = (step >> (56 - 8 * i) & 0xff).to_u8() }
+    if (try crypto.hmac_sha1(seed, b, mut sum)) is .Err(_) { return .None }
+    let at = (sum[19] & 15).to_u64()
+    let n = ((sum[at] & 0x7f).to_u32() << 24) | (sum[at + 1].to_u32() << 16) | (sum[at + 2].to_u32() << 8) | sum[at + 3].to_u32()
+    crypto.cleanse(mut sum)
+    let code: [u8; 6] = [0u8; 6]
+    for i in 0u64..6 { code[5 - i] = '0' + (n % 10).to_u8(); n = n / 10 }
+    .Some(code)
+}
+
+priv fn Sealed.of(text: [u8]) -> Option<Sealed> needs { crypto.Sys } {
+    let salt: [u8; 16] = [0u8; 16]
+    if (try crypto.random(mut salt)) is .Err(_) { return .None }
+    .Some(Sealed { salt, hash: salted(salt, text)? })
+}
+priv fn Sealed.is(s: Sealed, text: [u8]) -> bool needs { crypto.Sys } { if salted(s.salt, text) is .Some(h) { crypto.ct_eq(h, s.hash) } else { false } }
+priv fn salted(salt: [u8; 16], text: [u8]) -> Option<[u8; 32]> needs { crypto.Sys } {
+    let b = Vec.with_capacity<u8>(16 + text.len())
+    b.push_bytes(salt)
+    b.push_bytes(text)
+    let hash: [u8; 32] = [0u8; 32]
+    let good = (try crypto.digest(.Sha256, b, mut hash)) is .Ok(_)
+    crypto.cleanse(mut b)
+    if good { .Some(hash) } else { .None }
+}
+/// `n` letters and digits that nobody can guess, five bits each.
+priv fn letters(n: u64) -> Option<Vec<u8>> needs { crypto.Sys } {
+    let b: [u8; 10] = [0u8; 10]
+    if (try crypto.random(mut b)) is .Err(_) { return .None }
+    let out = Vec.filled<u8>(16, 0)
+    let _ = std.enc.base32_encode_into(b, .StandardNoPad, mut out)
+    crypto.cleanse(mut b)
+    out.truncate(n)
+    .Some(out)
+}
+
+/// A new ticket in the place of any old one, for one person to set up a second factor within a day.
+pub fn Factors.give_ticket(mut f: Factors, now: u64) -> Option<Vec<u8>> needs { crypto.Sys } {
+    let text = letters(TICKET_LEN)?
+    f.ticket = .Some(Ticket { sealed: Sealed.of(text)?, made: now, until: now + TICKET_LIFE })
+    .Some(text)
+}
+/// What the ticket is known by to somebody who has shown it already. Empty: there is none that is good.
+pub fn Factors.ticket_mark(f: Factors, now: u64) -> Vec<u8> { if f.has_ticket(now) { if f.ticket is .Some(t) { return t.sealed.hash.to_vec() } }; [] }
+/// Whether that is still there: nobody else has used it up meanwhile.
+pub fn Factors.has_mark(f: Factors, mark: [u8], now: u64) -> bool { mark.len() > 0 && std.bytes.eq(f.ticket_mark(now), mark) }
+
+pub fn new_seed() -> Option<Vec<u8>> needs { crypto.Sys } {
+    let b = Vec.filled<u8>(SEED_LEN, 0)
+    if (try crypto.random(mut b)) is .Err(_) { .None } else { .Some(b) }
+}
+/// `seed` is the second factor from now on, if `code` shows that somebody's app has it. New recovery codes, or `.None`: nothing has
+/// changed. Any ticket is used up.
+pub fn Factors.enrol(mut f: Factors, seed: [u8], code: [u8], now: u64) -> Option<Vec<Vec<u8>>> needs { crypto.Sys } {
+    let b = plain(code)
+    let step: Option<u64> = if b.len() == 6 { step_of(seed, b, now, 0) } else { .None }
+    crypto.cleanse(mut b)
+    let used = step?
+    let all = f.new_codes()?
+    f.wipe()
+    f.seed = seed.to_vec()
+    f.step = used
+    f.ticket = .None
+    f.misses.clear()
+    .Some(all)
+}
+/// They take the place of the old ones.
+pub fn Factors.new_codes(mut f: Factors) -> Option<Vec<Vec<u8>>> needs { crypto.Sys } {
+    let (all, sealed): (Vec<Vec<u8>>, Vec<Sealed>) = ([], [])
+    for _ in 0u64..CODES { let text = letters(CODE_LEN)?; sealed.push(Sealed.of(text)?); all.push(text) }
+    f.codes = sealed
+    .Some(all)
+}
+pub fn wipe_codes(mut all: Vec<Vec<u8>>) needs { crypto.Sys } { for i in 0u64..all.len() { crypto.cleanse(mut all[i]) } }
+/// The second factor goes. A ticket for a new one stays.
+pub fn Factors.remove(mut f: Factors) needs { crypto.Sys } { f.wipe(); f.codes = []; f.step = 0; f.misses.clear() }
+
+// The file: a line for each item, and a last one, without which it is not whole.
+
+priv const HEAD: str = "bssh-factors 1"
+
+/// The caller wipes it.
+pub fn Factors.write(f: Factors) -> Vec<u8> {
+    // Room for everything: a buffer that grows leaves copies behind.
+    let b = Vec.with_capacity<u8>(MAX_FACTORS)
+    b.push_bytes("$HEAD\n")
+    if f.is_enrolled() {
+        b.push_bytes("seed ")
+        push_hex(mut b, f.seed)
+        b.push_bytes("\nused ${f.step}\n")
+        for c in f.codes { b.push_bytes("code ${std.enc.hex_str(c.salt)} ${std.enc.hex_str(c.hash)}\n") }
+    }
+    if f.ticket is .Some(t) { b.push_bytes("ticket ${std.enc.hex_str(t.sealed.salt)} ${std.enc.hex_str(t.sealed.hash)} ${t.made} ${t.until}\n") }
+    for m in f.misses { b.push_bytes("wrong ${m.who} ${m.n} ${m.until}\n") }
+    b.push_bytes("end\n")
+    b
+}
+/// `.None`: it is damaged, and what it says counts for nothing.
+pub fn Factors.read(b: [u8]) -> Option<Factors> needs { crypto.Sys } {
+    let f = Factors {}
+    let good = read_lines(mut f, b) ?? false
+    if !good { f.wipe(); return .None }
+    .Some(f)
+}
+priv fn read_lines(mut f: Factors, b: [u8]) -> Option<bool> needs { crypto.Sys } {
+    let at: u64 = 0
+    let n: u64 = 0
+    let used = false
+    while at < b.len() {
+        let end = std.bytes.find_byte_opt(b[at..], '\n')? + at
+        let line = b[at..end]
+        at = end + 1
+        n += 1
+        if n == 1 { if !std.bytes.eq(line, HEAD) { return .None }; continue }
+        if std.bytes.eq(line, "end") { return .Some(at == b.len() && f.is_enrolled() == used && (f.is_enrolled() || f.codes.len() == 0)) }
+        // Not as a string like the others: it could not be wiped.
+        if line.len() == 5 + 2 * SEED_LEN && std.bytes.eq(line[0..5], "seed ") && f.seed.len() == 0 {
+            f.seed = Vec.filled<u8>(SEED_LEN, 0)
+            for i in 0u64..SEED_LEN { f.seed[i] = (nibble(line[5 + 2 * i])? << 4) | nibble(line[6 + 2 * i])? }
+            continue
+        }
+        let w = std.text.split(std.text.from_utf8_lossy(line), " ")
+        match w[0] {
+            "used" if w.len() == 2 && !used => { f.step = whole_number(w[1])?; used = true }
+            "code" if w.len() == 3 && f.codes.len() < CODES => f.codes.push(sealed(w[1], w[2])?),
+            "ticket" if w.len() == 5 && f.ticket is .None => { f.ticket = .Some(Ticket { sealed: sealed(w[1], w[2])?, made: whole_number(w[3])?, until: whole_number(w[4])? }) }
+            "wrong" if w.len() == 4 && f.misses.len() <= COUNTED => {
+                let count = whole_number(w[2])?
+                if w[1].len() == 0 || count == 0 || count > 1000 { return .None }
+                f.misses.push(Misses { who: w[1].clone(), n: count.to_u32(), until: whole_number(w[3])? })
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+priv fn whole_number(v: str) -> Option<u64> {
+    let n: Option<u64> = try std.text.parse_u64(v)
+    // So that no sum with it runs over.
+    if (n ?? 0) > 0xffff_ffff_ffff { .None } else { n }
+}
+priv fn sealed(salt: str, hash: str) -> Option<Sealed> {
+    let (.Ok(a), .Ok(b)) = (try std.enc.hex_decode_vec(salt), try std.enc.hex_decode_vec(hash)) else { return .None }
+    if a.len() != 16 || b.len() != 32 { return .None }
+    let s = Sealed { salt: [0u8; 16], hash: [0u8; 32] }
+    for i in 0u64..16 { s.salt[i] = a[i] }
+    for i in 0u64..32 { s.hash[i] = b[i] }
+    .Some(s)
+}
+priv fn nibble(c: u8) -> Option<u8> { if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None } }
+priv fn push_hex(mut b: Vec<u8>, all: [u8]) { for x in all { for d in [x >> 4, x & 15] { b.push(if d < 10 { '0' + d } else { 'a' + d - 10 }) } } }
+
+/// What an app takes, also as a picture: the format of the `otpauth` addresses that they all read. The caller wipes it.
+pub fn seed_address(seed: [u8], label: str, issuer: str) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(1024)
+    b.push_bytes("otpauth://totp/")
+    push_percent(mut b, issuer)
+    b.push(':')
+    push_percent(mut b, label)
+    b.push_bytes("?secret=")
+    let at = b.len()
+    for _ in 0u64..32 { b.push(0) }
+    let _ = std.enc.base32_encode_into(seed, .StandardNoPad, mut b.slice_mut(at, at + 32))
+    b.push_bytes("&issuer=")
+    push_percent(mut b, issuer)
+    b
+}
+priv fn push_percent(mut b: Vec<u8>, s: str) {
+    for c in std.bytes.of_str(s) {
+        // Longer names are cut, so that the buffer never grows.
+        if b.len() > 900 { return }
+        if (c >= '0' && c <= '9') || (std.text.ascii_lower(c) >= 'a' && std.text.ascii_lower(c) <= 'z') || c == '-' || c == '.' || c == '_' { b.push(c) }
+        else { b.push('%'); push_hex(mut b, [c]) }
+    }
+}
+/// `ABCDEFGH` as `ABCD-EFGH`, which is easier to copy by hand. The caller wipes it.
+pub fn in_groups(text: [u8]) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(2 * text.len() + 1)
+    for i in 0u64..text.len() { if i > 0 && i % 4 == 0 { b.push('-') }; b.push(text[i]) }
+    b
+}

@@ -154,14 +154,44 @@ priv fn obey(mut c: ssh2.Conn, m: server.rules.Msg) needs { crypto.Sys } fails {
             c.accept_login()?
         }
         .No { text, .. } => { if text.len() > 0 { c.banner(text)? }; c.refuse_login()? }
-        .Ask { name, instruction, questions } => c.ask(name, instruction, [ssh2.Prompt { text: q.text.clone(), echo: q.echo } for q in questions])?,
+        .Ask { name, instruction, questions } => {
+            // Not every `ssh` shows its user the instruction. So the text goes with the first question, as sshd does it with PAM's.
+            let all = [ssh2.Prompt { text: q.text.clone(), echo: q.echo } for q in questions]
+            if all.len() == 0 { return c.ask(name, instruction, all)? }
+            all[0].text = with_text(std.bytes.of_str(instruction), all[0].text)
+            c.ask(name, "", all)?
+        }
+        .AskCode { text, label } => {
+            let all: Vec<ssh2.Prompt> = [ssh2.Prompt { text: with_text(text, std.bytes.of_str(label)), echo: false }]
+            let sent = try c.ask("", "", all)
+            crypto.cleanse(mut all[0].text)
+            sent?
+        }
+        .More => {
+            // The checker has already looked at what the key's line asks for.
+            c.waive_touch()?
+            c.partial_login(ssh2.Methods { publickey: false, password: false, interactive: true })?
+        }
+        .MoreTime => c.more_time(SETTING_UP.to_u64()),
         _ => fail ssh2.Error.Protocol
     }
+}
+/// A question behind a text, in lines of their own. The caller wipes it.
+priv fn with_text(text: [u8], question: [u8]) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(text.len() + 1 + question.len())
+    b.push_bytes(text)
+    if text.len() > 0 { if text[text.len() - 1] != '\n' { b.push('\n') } }
+    b.push_bytes(question)
+    b
 }
 /// The secrets of a message that is not needed any more.
 priv fn wipe(move m: server.rules.Msg) needs { crypto.Sys } {
     match move m {
-        .Password { password, .. } | .Login { password, .. } => { let p = move password; crypto.cleanse(mut p) }
+        .Password { password, .. } => { let p = move password; crypto.cleanse(mut p) }
+        .Login { password, code, .. } => { let (p, c) = (move password, move code); crypto.cleanse(mut p); crypto.cleanse(mut c) }
+        .Factor { text: secret, .. } | .AskCode { text: secret, .. } => { let x = move secret; crypto.cleanse(mut x) }
+        .FactorOrder { text, seed, .. } => { let (t, s) = (move text, move seed); crypto.cleanse(mut t); crypto.cleanse(mut s) }
+        .FactorResult { all, .. } => { let a = move all; wipe_all(mut a) }
         .Answers { all } => { let a = move all; wipe_all(mut a) }
         .FirstSsh2 { inputs: secret, .. } | .Step { parcel: secret } => { let x = move secret; crypto.cleanse(mut x) }
         _ => {}

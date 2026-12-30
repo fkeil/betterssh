@@ -1,0 +1,93 @@
+/// What root does about the second factor of an account, on the server itself (auth.md A7.3, A8.6). It needs nothing but the
+/// store, so it works without a running server, and whatever a running one does with the same file waits for it.
+namespace server
+
+priv const MFA_USAGE: str = "usage: bssh-server [-f FILE] mfa status [USER]\n       bssh-server [-f FILE] mfa ticket USER   a new enrolment code, good for 24 hours\n       bssh-server [-f FILE] mfa unlock USER   after too many wrong codes\n       bssh-server [-f FILE] mfa reset USER    the second factor is gone, and codes for it"
+
+priv fn admin_main(path: str, args: [str]) -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } {
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    let one = args.len() == 2
+    if !(what is "status" | "ticket" | "unlock" | "reset") || !(one || (what == "status" && args.len() == 1)) { log(MFA_USAGE); return 2 }
+    let _ = crypto.harden()
+    let .Some(text) = read_config(path) else { return 1 }
+    let settings = read_settings(text) catch { e => { log("$path line ${e.line}: ${e.text}"); return 1 } }
+    let s = Shared { settings, host_keys: [] }
+    if !one { return show_all(s) }
+    let .Some(a) = account(s, args[1]) else { log("there is no account ${args[1]}"); return 1 }
+    if what == "status" { return show_one(s, a) }
+    // A damaged file is a reason for a reset, not against one.
+    if what == "reset" { return forget(s, a) }
+    let x = match open_shelf(s, a.uid, true) { .Ok(x) => x, .Err(why) => { log(why); hint(s); return 1 } }
+    defer x.close()
+    if what == "unlock" {
+        x.f.unlock()
+        if !x.save() { log("${x.path} cannot be written"); return 1 }
+        say("Codes for ${a.name} count again.")
+        return 0
+    }
+    let .Some(ticket) = x.f.give_ticket(seconds_now()) else { log("no random numbers"); return 1 }
+    defer crypto.cleanse(mut ticket)
+    if !x.save() { log("${x.path} cannot be written"); return 1 }
+    let shown = server.rules.in_groups(ticket)
+    say("Enrolment code for ${a.name}, good once and for 24 hours:\n\n    ${std.text.from_utf8_lossy(shown)}\n")
+    crypto.cleanse(mut shown)
+    if x.f.is_enrolled() { say("${a.name} has a second factor already. With this code it can be replaced after a login with it.") }
+    if mfa_rule(s, a) is .Ok(rule) { if rule.mfa == .Off { say("Note: Mfa is off for ${a.name} in $path, so nobody asks for it yet.") } }
+    0
+}
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? {} }
+priv fn hint(s: Shared) needs { std.sys.Stdio } { log("The directory must belong to root and to nobody else: install -d -m 700 ${s.settings.mfa_store}") }
+
+priv fn forget(s: Shared, a: server.os.Account) -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let dir = s.settings.mfa_store.clone()
+    let store = match try server.os.open_store(dir, true) { .Ok(x) => x, .Err(e) => { log(trouble(e, dir)); hint(s); return 1 } }
+    defer store.close()
+    if !store.remove("${a.uid}") { log("$dir/${a.uid} cannot be removed"); return 1 }
+    say("${a.name} has no second factor any more, and no enrolment code.")
+    0
+}
+priv fn show_one(s: Shared, a: server.os.Account) -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } {
+    let rule = match mfa_rule(s, a) { .Ok(r) => match r.mfa { .Off => "off", .Available => "available", .Required => "required" }, .Err(why) => "unknown, $why" }
+    let x = match open_shelf(s, a.uid, false) { .Ok(x) => x, .Err(why) => { log("${a.name}: Mfa $rule, $why"); return 1 } }
+    defer x.close()
+    let now = seconds_now()
+    let what = if x.f.is_enrolled() { "set up, ${x.f.codes_left()} recovery codes" } else { "not set up" }
+    let ticket = if x.f.has_ticket(now) { ", an enrolment code waits" } else { "" }
+    let (n, until) = x.f.locks(now)
+    let locks = if n > 0 { ", locked for ${(until - now) / 60 + 1} minutes at most" } else { "" }
+    say("${a.name}: Mfa $rule, $what$ticket$locks")
+    0
+}
+/// Everybody the store knows of.
+priv fn show_all(s: Shared) -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio, std.sys.Clock } {
+    let dir = s.settings.mfa_store.clone()
+    let store = match try server.os.open_store(dir, false) { .Ok(x) => x, .Err(e) => { log(trouble(e, dir)); hint(s); return 1 } }
+    let names = store.names()
+    store.close()
+    let code: i32 = 0
+    for n in names {
+        let uid: Option<u64> = try std.text.parse_u64(n)
+        let .Some(uid) = uid else { continue }
+        let .Some(a) = server.os.account_of(uid.to_u32()) else { say("$n: there is no such account any more"); continue }
+        code = std.num.max(code, show_one(s, a))
+    }
+    code
+}
+
+/// At the start: what makes the second factor close the server for people, or not count for whom it was meant for.
+priv fn check_mfa(s: server.rules.Settings, path: str) needs { server.os.Os, std.sys.Stdio } {
+    if !s.uses_mfa() { return }
+    match try server.os.open_store(s.mfa_store, false) {
+        .Ok(x) => x.close(),
+        .Err(e) => log("$path: ${trouble(e, s.mfa_store)}: nobody gets in who may need a second factor. To make it: install -d -m 700 ${s.mfa_store}"),
+    }
+    let all: Vec<server.rules.Whom> = [x.0.clone() for x in s.mfa]
+    for x in s.mfa_after { all.push(x.0.clone()) }
+    for x in all {
+        match x {
+            .User(n) => if server.os.account(n) is .None { log("$path: user=$n: there is no such account") },
+            .Group(n) => if server.os.Os.is_group(n) == 0 { log("$path: group=$n: there is no such group") },
+            .All => {}
+        }
+    }
+}

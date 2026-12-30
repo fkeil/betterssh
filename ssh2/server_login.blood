@@ -221,13 +221,18 @@ priv fn settle(mut c: Conn, v: Verdict) needs { crypto.Sys } fails { Error } {
 /// Puts questions into a dialog. Their answers come as [[Event.Answers]].
 pub fn Conn.ask(mut c: Conn, name: str, instruction: str, prompts: Vec<Prompt>) needs { crypto.Sys } fails { Error } {
     if !has_trial(c) || c.login.trial != .Dialog || prompts.len() > MAX_QUESTIONS.to_u64() { fail Error.Misuse }
-    let m = message(USERAUTH_60, 256)
+    // There may be a secret in what is asked, so the message is wiped, and does not grow.
+    let size = 32 + name.len() + instruction.len()
+    for q in prompts { size += q.text.len() + 5 }
+    let m = message(USERAUTH_60, size)
     keys.push_string(mut m, name)
     keys.push_string(mut m, instruction)
     keys.push_string(mut m, "")
     m.push_u32_be(prompts.len().to_u32())
     for q in prompts { keys.push_string(mut m, q.text); push_bool(mut m, q.echo) }
-    send(mut c, m, "", 0) catch { e => fail stopped(mut c, e) }
+    let sent = try send(mut c, m, "", 0)
+    crypto.cleanse(mut m)
+    if sent is .Err(e) { fail stopped(mut c, e) }
     drop_payload(mut c)
     c.login.questions = .Some(prompts.len().to_u32())
     c.login.phase = .Answers

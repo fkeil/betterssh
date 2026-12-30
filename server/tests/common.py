@@ -77,6 +77,9 @@ def eventually(f, seconds=5):
 
 
 class Server:
+    # A shell has been seen to get the test's home. What comes after that may change the settings, but not this one.
+    seen = False
+
     def __init__(self, exe, settings="", base=None, client="ssh"):
         self.client = client
         self.dir = tempfile.mkdtemp(prefix="bssh-test.", dir=base)
@@ -124,12 +127,13 @@ class Server:
         if not eventually(lambda: "listening" in self.log() or self.process.poll() is not None, 20) or self.process.poll() is not None:
             print(self.log())
             sys.exit("the server does not start")
-        if os.getuid() != 0:
+        if os.getuid() != 0 and not self.seen:
             # Not a login shell yet, and its own start files are the test's.
             r = self.ssh("echo $HOME $HISTFILE", key="first")
             if r[1].decode() != self.home + "\n":
                 self.stop()
                 sys.exit("a shell of this test would see the real home: %r" % (r,))
+            self.seen = True
         # Its processes start in their own time.
         self.at_rest = None
         while self.at_rest is None or not self.is_at_rest():

@@ -1,0 +1,139 @@
+/// Changing the second factor over a connection of bssh's own protocol (auth.md A10): the helper's part and the session's. The
+/// session, which is the account's, only asks. The helper knows what the login of this connection has shown, and has a process
+/// of root do the rest (`server/factor.blood`).
+namespace server
+
+/// How often one login may ask at all, begin to set up an app, and get the first code of it wrong.
+priv const QUESTIONS: u32 = 50
+priv const STARTS: u32 = 5
+
+/// What the helper keeps about that for one login. The seed is that of an app that nobody has shown a code of yet; `ticket`: what the
+/// enrolment code is known by that goes with it, or with the login.
+struct Papers { asked: u32 = 0, starts: u32 = 0, wrong: u32 = 0, ticket: Vec<u8> = [], seed: Vec<u8> = [], until: u64 = 0 }
+fn Papers.forget_seed(mut p: Papers) needs { crypto.Sys } { crypto.cleanse(mut p.seed); p.seed = [] }
+
+/// How long the client may register keys from now on, for the session.
+fn Pass.keys_ms(p: Pass, now: u64) -> u32 {
+    match p.factor {
+        .None => server.rules.ALWAYS,
+        .Ticket => 0,
+        // It says little about who set it up, but as much about who is here now as at the login.
+        .Key => (p.at + FRESH.to_u64()).saturating_sub(now).to_u32(),
+        .Code => p.fresh.saturating_sub(now).to_u32(),
+    }
+}
+/// The last login that has shown a second factor is too long ago to go on without another (auth.md A13).
+fn Pass.is_too_old(p: Pass, s: server.rules.Settings, now: u64) -> bool { s.mfa_max_age_ms > 0 && p.factor != .None && now >= p.at + s.mfa_max_age_ms }
+
+/// A client of session `k` asks for something. False if the session is not what it was.
+fn Helper.on_factor(mut h: Helper, k: u64, serial: u32, what: server.rules.FactorWork, text: [u8], now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    if h.lives[k].child >= 0 || text.len() > 255 { return false }
+    h.lives[k].papers.asked += 1
+    let no: Option<u8> = .None
+    if h.lives[k].papers.asked > QUESTIONS { no = .Some(LATER) } else if what != .Status && h.lives[k].pass.restricted { no = .Some(NOT_BY_POLICY) }
+    if what == .Start {
+        h.lives[k].papers.forget_seed()
+        h.lives[k].papers.starts += 1
+        h.lives[k].papers.wrong = 0
+        if no is .None && h.lives[k].papers.starts > STARTS { no = .Some(LATER) }
+    }
+    if what == .Confirm && no is .None && (h.lives[k].papers.seed.len() == 0 || now >= h.lives[k].papers.until) { h.lives[k].papers.forget_seed(); no = .Some(BAD_TICKET) }
+    if no is .Some(status) { return h.say_factor(k, serial, factor_answer(status)) }
+
+    let v = h.lives[k]
+    let order: server.rules.Msg = .FactorOrder {
+        what, user: v.held.user.clone(), text: text.to_vec(), seed: if what == .Confirm { v.papers.seed.clone() } else { [] },
+        ticket: v.papers.ticket.clone(), fresh: v.pass.factor == .Code && now < v.pass.fresh,
+    }
+    defer wipe(move order)
+    let .Some((mine, its)) = server.os.pair() else { return h.say_factor(k, serial, factor_answer(LATER)) }
+    let pid = if tell(mine, order) { server.os.Os.spawn("=mfa", [its, h.shared]) } else { -1i32 }
+    server.os.Os.close(its)
+    if pid < 0 { server.os.Os.close(mine); return h.say_factor(k, serial, factor_answer(LATER)) }
+    h.lives[k].job = .Factor { serial, what }
+    h.lives[k].pid = pid
+    h.lives[k].child = mine
+    h.lives[k].child_until = now + CHECK_MS
+    true
+}
+priv fn Helper.say_factor(h: Helper, k: u64, serial: u32, move m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys } {
+    let .FactorResult { status, policy, enrolled, left, fresh, all, .. } = move m else { return false }
+    let said: server.rules.Msg = .FactorResult { serial, status, policy, enrolled, left, fresh, ticket: [], all }
+    let sent = tell(h.lives[k].steady, said)
+    wipe(move said)
+    sent
+}
+/// The process has answered. `.None`: it has not, so nobody knows whether it has changed anything.
+fn Helper.factor_done(mut h: Helper, k: u64, m: Option<server.rules.Msg>, serial: u32, what: server.rules.FactorWork, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let answer = m ?? factor_answer(LATER)
+    let .FactorResult { status, enrolled, ticket, all, .. } = answer else { return false }
+    let who = "${h.lives[k].held.user} from ${h.lives[k].at()}"
+    if status == LATER { log("Second factor of $who: ${if m is .None { "the process for it has ended or takes too long" } else { "the store cannot be used" }}") }
+    match (what, status) {
+        (.Start, DONE) if all.len() == 3 => {
+            h.lives[k].papers.ticket = ticket.clone()
+            h.lives[k].papers.seed = all[0].clone()
+            h.lives[k].papers.until = now + SETTING_UP.to_u64()
+        }
+        (.Confirm, BAD_CODE) => {
+            h.lives[k].papers.wrong += 1
+            if h.lives[k].papers.wrong >= FIRST_CODES { h.lives[k].papers.forget_seed() }
+        }
+        (.Confirm, DONE) => {
+            log("Second factor of $who set up")
+            h.lives[k].papers.forget_seed()
+            h.lives[k].papers.ticket = []
+            // From here on this login has shown one, whatever it was before.
+            h.lives[k].pass.factor = .Code
+            h.lives[k].pass.fresh = now + FRESH.to_u64()
+            h.lives[k].pass.granted = with_flags(h.lives[k].pass.granted, 0, native.LOGIN_ENROL_ONLY)
+        }
+        (.Confirm, _) => h.lives[k].papers.forget_seed(),
+        (.Remove, DONE) if enrolled => log("Second factor of $who removed"),
+        (.NewCodes, DONE) => log("New recovery codes for $who"),
+        _ => {}
+    }
+    let sent = h.say_factor(k, serial, answer.clone())
+    wipe(answer.clone())
+    sent
+}
+
+// In the session.
+
+/// The client has asked, and may not ask for anything of this kind before it has the answer.
+fn Stay.is_asking(h: Stay) -> bool { h.papers is .Some(_) }
+/// The answer now, or `.None` if it comes later.
+fn Stay.ask_factor(mut h: Stay, what: server.rules.FactorWork, text: [u8]) -> Option<server.rules.Msg> needs { server.os.Os, crypto.Sys } {
+    let m: server.rules.Msg = .Factor { serial: h.serial, what, text: text.to_vec() }
+    let sent = h.helper >= 0 && tell(h.helper, m)
+    wipe(move m)
+    if !sent { return .Some(factor_answer(LATER)) }
+    h.papers = .Some(what)
+    .None
+}
+/// The helper's answer. One to somebody who is gone meanwhile counts for nothing.
+fn Stay.on_factor_result(mut h: Stay, mut c: Channels, m: server.rules.Msg, now: u64) needs { server.os.Os, crypto.Sys } {
+    let .FactorResult { serial, status, .. } = m else { return }
+    let .Some(what) = h.papers else { return }
+    if serial != h.serial { return }
+    h.papers = .None
+    if what == .Confirm && status == DONE { if h.desk is .Some(d) { h.desk = .Some(Desk { until: now + FRESH.to_u64(), ..d }) } }
+    if !say_result(mut c, what, m, now) { c.s.end(now, .ProtocolError) }
+}
+priv fn say_result(mut c: Channels, what: server.rules.FactorWork, m: server.rules.Msg, now: u64) -> bool needs { crypto.Sys } {
+    let .FactorResult { status, policy, enrolled, left, fresh, all, .. } = m else { return false }
+    match what {
+        .Status => c.s.reply(now, .MfaStatusReply { policy, totp: enrolled, recovery_left: left, fresh }),
+        .Remove => c.s.reply(now, .MfaReply { status }),
+        .Start => {
+            if status != DONE || all.len() != 3 { return c.s.reply(now, .MfaEnrolChallenge { status: if status == DONE { LATER } else { status }, seed: [0u8; 20], digits: 6, period: 30, label: "", issuer: "" }) }
+            c.s.reply(now, .MfaEnrolChallenge { status, seed: all[0], digits: 6, period: 30, label: start_of(all[1], 255), issuer: start_of(all[2], 255) })
+        }
+        .Confirm | .NewCodes => {
+            let raw = Vec.with_capacity<u8>(1024)
+            defer crypto.cleanse(mut raw)
+            for code in all { if !native.push_code(mut raw, code) { return false } }
+            c.s.reply(now, .MfaCodes { status, codes: native.List { n: all.len().to_u8(), raw } })
+        }
+    }
+}

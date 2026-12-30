@@ -13,7 +13,8 @@ priv fn checker_main() -> i32 needs { server.os.Os, server.os.Pam, crypto.Sys, k
             check_key(s, from, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: message.clone(), signature: signature.clone() })
         }
         .Password { user, .. } => check_password_door(s, user),
-        .Again { user, alg, blob, stamp } => check_again(s, from, address, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }, stamp),
+        .Policy { user } => which_dialog(s, user),
+        .Again { user, alg, blob, stamp, bare } => check_again(s, from, address, Offer { user: user.clone(), alg: alg.clone(), blob: blob.clone(), message: [], signature: [] }, stamp, bare),
         _ => return 1
     }
     if tell(FIRST, said) { 0 } else { 1 }
@@ -48,13 +49,15 @@ priv fn check_key(s: Shared, from: std.sys.IpAddr, o: Offer) -> server.rules.Msg
     if line.len() > 0 { line.push(' ') }
     line.push_bytes(key.to_text())
     if line.len() > server.rules.MAX_LINE { return no("the key's line in $path is too long") }
+    let verified = false
     if o.signature.len() > 0 || o.message.len() > 0 {
         if !server.rules.is_login_request(o.message, o.user, o.alg, o.blob, s.host_keys) { return no("a signature over something else") }
         let proof: Option<keys.Presence> = try key.verify(alg, o.message, o.signature)
         let .Some(p) = proof else { return no("a wrong signature") }
         if !g.accepts(p) { return no("the key's line asks for a touch or a PIN") }
+        verified = p.verified
     }
-    .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted(), new: g.is_new() }
+    .Allowed { line, waive_touch: !g.touch_required, need_verified: g.verify_required, restricted: !g.is_unrestricted(), new: g.is_new(), verified }
 }
 /// The line that lets this key in from there, and its file. The account's files are read by the account.
 priv fn find_grant(s: Shared, a: server.os.Account, key: keys.UserKey, from: std.sys.IpAddr) -> Result<(hostfiles.Grant, str), server.rules.Msg> needs { server.os.Os, keys.Files, std.sys.Clock } {
@@ -105,13 +108,14 @@ priv fn check_password_door(s: Shared, user: str) -> server.rules.Msg needs { se
             }
         }
     }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }
 }
 
 /// Whether a session may go on on another connection (protocol.md 8.3 item 4). For a password this does not ask whether the
 /// account has a key by now: that key most likely came from this session.
-priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, stamp: [u8]) -> server.rules.Msg needs { server.os.Os, server.os.Pam, crypto.Sys, keys.Files, std.sys.Clock } {
+priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, stamp: [u8], bare: bool) -> server.rules.Msg needs { server.os.Os, server.os.Pam, crypto.Sys, keys.Files, std.sys.Clock } {
     let a = match usable(s, o.user) { .Ok(a) => a.clone(), .Err(m) => return m.clone() }
+    if bare && needs_factor(s, a, o.blob.len() > 0) { return no("it needs a second factor by now") }
     if s.settings.use_pam {
         let t = server.os.Transaction { service: s.settings.pam_service.clone(), user: o.user.clone(), from: address.clone() }
         // Nobody can be asked here, so a password that has expired since counts as a no.
@@ -127,5 +131,5 @@ priv fn check_again(s: Shared, from: std.sys.IpAddr, address: str, o: Offer, sta
     // The system may not say; then this part is left out.
     let now = stamp_of(o.user)
     if stamp.len() > 0 && now.len() > 0 && !std.bytes.eq(stamp, now) { return no("the password has changed") }
-    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false }
+    .Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false }
 }

@@ -12,6 +12,7 @@ priv const UNSAFE_PATH: u8 = 4
 priv const WRITE_FAILED: u8 = 5
 priv const BAD_PROOF: u8 = 7
 priv const UNSUPPORTED: u8 = 8
+priv const NEED_FRESH: u8 = 9
 
 /// How often one connection may ask (protocol.md 11.3), and how long the file may take.
 priv const CHANGES: u32 = 4
@@ -19,15 +20,17 @@ priv const KEEPING: u64 = 15000
 
 // In the session.
 
-/// A connection over which keys may change: its session id, and how often that was asked.
+/// A connection over which keys may change: its session id, how often that was asked, and until when it may be: a second factor is
+/// not good for that for long (auth.md A13).
 @derive(Copy)
-struct Desk { session: [u8; 40], asked: u32 = 0 }
+struct Desk { session: [u8; 40], asked: u32 = 0, until: u64 }
 /// The process at work, for the connection with this number.
 struct Keeper { fd: i32, pid: i32, until: u64, serial: u32, adds: bool, blob: Vec<u8> }
 
 /// Only over the connection of the login itself, not after a resume.
-fn desk_of(granted: native.AuthSuccess, session: [u8; 40]) -> Option<Desk> {
-    if granted.flags & native.LOGIN_MAY_REGISTER != 0 { .Some(Desk { session }) } else { .None }
+fn desk_of(granted: native.AuthSuccess, session: [u8; 40], keys_ms: u32) -> Option<Desk> needs { server.os.Os } {
+    let until = if keys_ms == server.rules.ALWAYS { 0xffff_ffff_ffff_ffff } else { server.os.Os.ms() + keys_ms.to_u64() }
+    if granted.flags & native.LOGIN_MAY_REGISTER != 0 { .Some(Desk { session, until }) } else { .None }
 }
 /// The client waits for an answer, and until then sends nothing that needs one of these.
 fn Stay.is_keeping(h: Stay) -> bool { if h.keeper is .Some(k) { k.serial == h.serial } else { false } }
@@ -39,6 +42,7 @@ fn Session.change_keys(x: Session, mut h: Stay, m: native.SessionMsg, now: u64) 
     h.desk = .Some(Desk { asked: desk.asked + 1, ..desk })
     let (blob, comment, adds): (Vec<u8>, str, bool) = match m {
         .KeyRegister { sig_alg, pubkey, comment, signature, .. } => {
+            if now >= desk.until { return .Some(NEED_FRESH) }
             if check_proof(desk.session, x.u.account.name, sig_alg, pubkey, signature) is .Some(no) { return .Some(no) }
             (pubkey.to_vec(), std.text.from_utf8_lossy(comment), true)
         }

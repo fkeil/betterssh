@@ -2,7 +2,8 @@
 ///
 ///     query | key | password HEX | methods | answer HEX...
 ///     open N shell|exec|sub PTY(0|1) HEX | tcp N HOST PORT | data N HEX | flood N BYTES | eof N | close N | window N ADD | signal N NAME | resize N COLS ROWS
-///     list | attach HANDLE FORCE(0|1) COLS ROWS WINDOW | detach | mfa
+///     list | attach HANDLE FORCE(0|1) COLS ROWS WINDOW | detach
+///     mfa | enrol HEX | confirm HEX | unenrol | newcodes
 ///     register KEYFILE COMMENT [login|session|user|alg|damaged|nonsense] | remove KEYFILE
 ///     cut | offline | online | wake | rekey | leave | quit | fork INPUT OUTPUT | hold | take
 ///
@@ -137,7 +138,7 @@ priv fn say_auth(m: native.AuthMsg) needs { std.sys.Stdio } {
         .Failure { attempts_left, methods, reason } => say("failure $attempts_left $methods $reason"),
         .Success { grant } => say("success ${grant.flags} ${grant.resume_timeout} ${grant.max_channels}"),
         .MethodsReply { methods } => say("methods $methods"),
-        .Prompt { text, n, prompts } => { let labels = ""; for p in prompts[0..n.to_u64()] { labels = "$labels ${hex(p.label)}" }; say("prompt ${hex(text)}$labels") }
+        .Prompt { text, n, prompts } => { let labels = ""; for p in prompts[0..n.to_u64()] { labels = "$labels ${hex(p.label)}" }; say("${if n > 0 && prompts[0].kind == 2 { "code" } else { "prompt" }} ${hex(text)}$labels") }
         _ => say("nonsense"),
     }
 }
@@ -158,7 +159,10 @@ priv fn say_session(m: native.SessionMsg) needs { std.sys.Stdio } {
         .AttachFail { reason } => say("attachfail $reason"),
         .KeyRegisterReply { status, text } => say("register $status ${std.text.from_utf8_lossy(text)}"),
         .KeyRemoveReply { status, text } => say("remove $status ${std.text.from_utf8_lossy(text)}"),
-        .MfaStatusReply { policy, .. } => say("mfa $policy"),
+        .MfaStatusReply { policy, totp, recovery_left, fresh } => say("mfa $policy ${bit(totp)} $recovery_left ${bit(fresh)}"),
+        .MfaEnrolChallenge { status, seed, label, issuer, .. } => say("challenge $status ${hex(seed)} ${std.text.from_utf8_lossy(label)} ${std.text.from_utf8_lossy(issuer)}"),
+        .MfaCodes { status, codes } => { let all = ""; let at: u64 = 0; while codes.code(mut at) is .Some(x) { all = "$all ${std.text.from_utf8_lossy(x)}" }; say("codes $status$all") }
+        .MfaReply { status } => say("removed $status"),
         _ => say("session"),
     }
 }
@@ -243,6 +247,10 @@ fn Drive.obey(mut d: Drive, mut c: native.Client, w: Vec<str>, now: u64) -> bool
             c.send_session(now, .KeyRegister { shared_file_ok: false, sig_alg: if wrong == "alg" { "rsa-sha2-256" } else { "ssh-ed25519" }, pubkey: blob, comment: w[2], signature })
         }
         "mfa" => c.send_session(now, .MfaStatus),
+        "enrol" => { let b = bytes_at(w, 1); c.send_session(now, .MfaEnrolStart { ticket: b }) }
+        "confirm" => { let b = bytes_at(w, 1); c.send_session(now, .MfaEnrolConfirm { code: b }) }
+        "unenrol" => c.send_session(now, .MfaRemove),
+        "newcodes" => c.send_session(now, .MfaNewRecovery),
         "cut" => { for x in d.wires.clone() { server.os.Os.shut(x.1, 1); d.lose(mut c, x.0, now) }; if d.online { c.network_changed(now, false) }; true }
         "offline" => { d.online = false; true }
         "online" => { d.online = true; true }

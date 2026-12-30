@@ -587,7 +587,7 @@ def rules():
     def requests():
         d = session()
         d.do("list", "mfa")
-        check("rules: the lists are empty", eventually(lambda: {"mfa 0", "list 0"} <= set(d.said)), d.said)
+        check("rules: the lists are empty", eventually(lambda: {"mfa 0 0 0 0", "list 0"} <= set(d.said)), d.said)
         d.do("rekey")
         d.type(1, "new keys")
         check("rules: goes on with new keys", d.has(1, b"new keys"), d.said)

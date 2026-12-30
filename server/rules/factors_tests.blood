@@ -1,0 +1,177 @@
+/// Second factors without files or processes: what is right, what is worth nothing any more, and what a damaged file says.
+namespace server.rules
+
+/// RFC 6238 appendix B; its seed is that of the RFC.
+priv const SEED: [u8] = b"12345678901234567890"
+priv const NOW: u64 = 1_800_000_000
+
+priv fn code_at(seconds: u64) -> [u8; 6] needs { crypto.Sys } { totp(SEED, seconds / 30) ?? [0u8; 6] }
+priv fn enrolled() -> (Factors, Vec<Vec<u8>>) needs { crypto.Sys } {
+    let f = Factors {}
+    // With the oldest code that is good, so that the two after it still are.
+    let codes = f.enrol(SEED, code_at(NOW - 30), NOW) ?? []
+    (f, codes)
+}
+/// As after a restart.
+priv fn again(f: Factors) -> Factors needs { crypto.Sys } { let .Some(g) = Factors.read(f.write()) else { assert false; return Factors {} }; g }
+
+test "the codes of RFC 6238" {
+    provide { crypto.Sys } {
+        for (t, code) in [(59u64, "287082"), (1111111109, "081804"), (1111111111, "050471"), (1234567890, "005924"), (2000000000, "279037"), (20000000000, "353130")] {
+            assert std.bytes.eq(totp(SEED, t / 30) ?? [0u8; 6], code)
+        }
+        let a = seed_address(SEED, "ann@host 1", "host 1")
+        assert std.bytes.eq(a, "otpauth://totp/host%201:ann%40host%201?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=host%201")
+        assert seed_address(SEED, "x".repeat(5000), "y".repeat(5000)).len() < 1024
+        assert std.bytes.eq(in_groups("ABCDEFGHIJ"), "ABCD-EFGH-IJ") && in_groups("").len() == 0
+    }
+}
+
+test "a code is good for 30 seconds more or less, once, and never again, also not after a restart" {
+    provide { crypto.Sys } {
+        for (off, good) in [(0u64, true), (30, true), (60, true), (90, false), (120, false)] {
+            let (f, _) = enrolled()
+            f.step = 0
+            assert (f.judge("password", code_at(NOW - 60 + off + 30), true, NOW) == .Code) == (off != 90 && good)
+        }
+        let (f, _) = enrolled()
+        // The one that has set it up is used.
+        assert f.judge("password", code_at(NOW - 30), true, NOW) == .Used
+        assert f.judge("password", code_at(NOW + 30), true, NOW) == .Code
+        f = again(f)
+        // Neither the same one, nor an older one that nobody has used.
+        assert f.judge("a key", code_at(NOW + 30), true, NOW) == .Used && f.judge("password", code_at(NOW), true, NOW) == .Used
+        assert f.judge("password", code_at(NOW + 60), true, NOW + 60) == .Code
+        // Blanks do not count.
+        let c = code_at(NOW + 90)
+        let typed: Vec<u8> = [' ', c[0], c[1], c[2], ' ', c[3], c[4], '-', c[5]]
+        assert f.judge("password", typed, true, NOW + 90) == .Code
+        // A clock that has gone back: what was good then is not good now, and nothing else is.
+        for t in [NOW - 1000, 0u64] { assert !f.judge("clock", code_at(t), true, t).is_good() }
+        for wrong in [Vec<u8>.new(), b"0", b"1234567", b"12345a", Vec.filled<u8>(500, '1')] { f.unlock(); assert f.judge("password", wrong, true, NOW + 200) == .Wrong }
+    }
+}
+
+test "a recovery code is good once, and new ones make the old ones worthless" {
+    provide { crypto.Sys } {
+        let (f, codes) = enrolled()
+        assert codes.len() == 10 && f.codes_left() == 10
+        for c in codes { assert c.len() == 12 }
+        assert f.judge("password", codes[3], true, NOW) == .Recovery(9)
+        f = again(f)
+        assert f.judge("password", codes[3], true, NOW) == .Wrong && f.codes_left() == 9
+        let small = [std.text.ascii_lower(c) for c in in_groups(codes[4])]
+        assert f.judge("password", small, true, NOW) == .Recovery(8)
+        let new = f.new_codes() ?? []
+        assert f.judge("password", codes[5], true, NOW) == .Wrong && f.judge("password", new[5], true, NOW) == .Recovery(9)
+    }
+}
+
+test "five wrong codes lock the second factor for one first factor, longer each time" {
+    provide { crypto.Sys } {
+        let (f, codes) = enrolled()
+        let now = NOW
+        for (minutes, again_after) in [(15u64, 900u64), (30, 1800), (60, 3600), (120, 7200), (240, 14400), (480, 28800), (960, 57600), (1440, 86400), (1440, 86400)] {
+            for i in 0u32..4 { assert f.judge("password", "000000", true, now) == .Wrong; f = again(f) }
+            assert f.judge("password", "nonsense", true, now) == .WrongAndLocked(minutes)
+            f = again(f)
+            assert f.locks(now) == (1, now + again_after)
+            // Nothing helps now, and nothing is used up. Others are not locked.
+            assert f.judge("password", codes[0], true, now + again_after - 1) == .Locked && f.codes_left() == 10
+            assert f.judge("a key", "000000", true, now) is .Wrong | .WrongAndLocked(_)
+            f.misses.retain { m => m.who != "a key" }
+            now += again_after
+        }
+        assert f.judge("password", codes[0], true, now) == .Recovery(9) && f.misses.len() == 0
+        // A quiet day after a lock, and it begins again.
+        for _ in 0u32..5 { let _ = f.judge("password", "000000", true, now) }
+        for _ in 0u32..4 { assert f.judge("password", "000000", true, now + 900 + 86400) == .Wrong }
+        assert f.judge("password", "000000", true, now + 900 + 86400) == .WrongAndLocked(15)
+        f.unlock()
+        assert f.judge("password", codes[1], true, now + 900 + 86400) == .Recovery(8)
+    }
+}
+
+test "sixteen first factors are counted, and the others together" {
+    provide { crypto.Sys } {
+        let (f, codes) = enrolled()
+        for i in 0u32..21 { assert f.judge("key$i", "000000", true, NOW) is .Wrong | .WrongAndLocked(_) }
+        assert f.misses.len() == 17
+        f = again(f)
+        assert f.judge("key29", codes[0], true, NOW) == .Locked && f.judge("key3", codes[0], true, NOW) == .Recovery(9)
+        assert miss_name("") == "password" && miss_name("a").len() == 32 && miss_name("a") != miss_name("b")
+    }
+}
+
+test "a ticket sets up a second factor once, within a day" {
+    provide { crypto.Sys } {
+        let f = Factors {}
+        assert f.is_empty() && f.judge("password", "AAAAAAAAAAAAAAAA", true, NOW) == .Wrong
+        f.unlock()
+        let old = f.give_ticket(NOW) ?? []
+        let t = f.give_ticket(NOW) ?? []
+        assert t.len() == 16 && f.judge("password", old, true, NOW) == .Wrong
+        f = again(f)
+        assert f.judge("password", t, false, NOW) == .Wrong
+        // Seeing it does not use it up.
+        for _ in 0u32..2 { assert f.judge("password", in_groups(t), true, NOW + 86399) == .Ticket }
+        for wrong in [NOW + 86400, NOW - 301, 0u64] { f.unlock(); assert !f.has_ticket(wrong) && f.judge("password", t, true, wrong) == .Wrong }
+        let mark = f.ticket_mark(NOW)
+        assert f.has_mark(mark, NOW) && !f.has_mark("", NOW) && !f.has_mark(mark, NOW + 86400)
+        // A code that is no proof changes nothing.
+        let before = f.write()
+        for wrong in [b"000000".to_vec(), b"0".to_vec(), code_at(NOW - 90).to_vec()] { assert f.enrol(SEED, wrong, NOW) is .None && std.bytes.eq(f.write(), before) }
+        assert f.enrol(SEED, code_at(NOW), NOW) is .Some(_) && f.is_enrolled() && !f.has_mark(mark, NOW)
+        assert f.judge("password", t, true, NOW) == .Wrong
+        // Another second factor in the place of the first.
+        let other = Vec.filled<u8>(20, 7)
+        let c = totp(other, NOW / 30) ?? [0u8; 6]
+        assert f.enrol(other, c, NOW) is .Some(_) && f.judge("password", code_at(NOW + 30), true, NOW) == .Wrong && f.judge("password", totp(other, NOW / 30 + 1) ?? c, true, NOW) == .Code
+        let _ = f.give_ticket(NOW)
+        f.remove()
+        assert !f.is_enrolled() && f.codes_left() == 0 && f.has_ticket(NOW) && !again(f).is_enrolled()
+    }
+}
+
+priv fn rule_of(s: Settings, user: str, groups: Vec<str>) -> (Mfa, MfaAfter) { let r = s.mfa_of(user, groups); (r.mfa, r.after) }
+test "whose second factor is asked for: the user's line, then the strictest of the groups', then everybody's" {
+    let s = Settings.parse("Mfa available\nMfa required group=staff group=admins\nMfa off user=robot group=machines\nMfa required user=ann\nMfa off user=ann\nMfaAfter password\nMfaAfter any group=admins\nMfaAfter password group=staff user=ann")?
+    assert s.uses_mfa()
+    assert rule_of(s, "ben", []) == (.Available, .Password) && rule_of(s, "ben", ["users"]) == (.Available, .Password)
+    assert rule_of(s, "ben", ["staff", "machines"]) == (.Required, .Password) && rule_of(s, "ben", ["machines", "staff", "admins"]) == (.Required, .Any)
+    assert rule_of(s, "ben", ["machines"]) == (.Off, .Password) && rule_of(s, "robot", ["staff"]) == (.Off, .Password)
+    assert rule_of(s, "ann", ["admins", "machines"]) == (.Required, .Password)
+    // Nothing is set, or nothing but no.
+    for text in ["", "Mfa off", "Mfa off user=ann", "MfaAfter password"] {
+        let s = Settings.parse(text)?
+        assert !s.uses_mfa() && s.mfa_of("ann", ["staff"]).mfa == .Off
+    }
+    assert Settings.parse("Mfa off\nMfa required group=staff")?.uses_mfa()
+    let t = Settings.parse("MfaMaxAge 7d\nMfaSkVerified no\nMfaStore /srv/mfa")?
+    assert t.mfa_max_age_ms == 604800000 && !t.mfa_sk_verified && t.mfa_store == "/srv/mfa" && Settings.standard().mfa_sk_verified && Settings.parse("MfaMaxAge 0")?.mfa_max_age_ms == 0
+    for bad in ["Mfa", "Mfa yes", "Mfa required ann", "Mfa required user=", "Mfa required host=a", "Mfa required user=ann staff", "MfaAfter key", "MfaMaxAge soon", "MfaMaxAge 400d", "MfaStore here", "MfaSkVerified maybe"] {
+        assert (try Settings.parse(bad)) is .Err(_)
+    }
+}
+
+test "a file that is damaged says nothing" {
+    provide { crypto.Sys } {
+        let (f, _) = enrolled()
+        let _ = f.give_ticket(NOW)
+        for i in 0u32..20 { let _ = f.judge("key$i", "000000", true, NOW) }
+        let b = f.write()
+        assert b.len() < MAX_FACTORS && Factors.read(b) is .Some(_) && std.bytes.eq(again(f).write(), b)
+        for n in 0u64..b.len() { assert Factors.read(b.view_of()[0..n]) is .None }
+        // One byte more or another one: never more than it was.
+        for i in 0u64..b.len() {
+            for x in [0u8, '\n', '9', 0xff] {
+                let c = b.clone()
+                c[i] = x
+                if Factors.read(c) is .Some(g) { assert g.is_enrolled() && g.codes_left() == 10 }
+            }
+        }
+        for bad in ["", "end\n", "bssh-factors 2\nend\n", "bssh-factors 1\nend\nend\n", "bssh-factors 1\nused 5\nend\n", "bssh-factors 1\nnonsense\nend\n", "bssh-factors 1\nwrong password 0 5\nend\n",
+            "bssh-factors 1\nseed 0000000000000000000000000000000000000000\nend\n"] { assert Factors.read(bad) is .None }
+        assert Factors.read("bssh-factors 1\nend\n") is .Some(_)
+    }
+}
