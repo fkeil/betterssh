@@ -3,6 +3,9 @@
 Status: design draft for review. Nothing here is implemented yet. Statements marked **unconfirmed**
 were not checked against a source or a real implementation.
 
+Passwords, key registration, second factors and FIDO keys are specified in [auth.md](auth.md), whose
+sections are numbered A1 to A15. It is part of this specification.
+
 Key words MUST, SHOULD and MAY are used as in RFC 2119.
 
 ## 1. Overview
@@ -17,7 +20,9 @@ The bssh client speaks both, so it also connects to ordinary SSH servers.
 Design in one paragraph: the native handshake is the TLS 1.3 pattern (SIGMA-I): ephemeral key
 exchange, server signature over the transcript with its SSH host key, `Finished` MACs, HKDF key
 schedule. Resume is the TLS 1.3 `psk_dhe_ke` pattern with a ratcheting secret. User authentication is
-an SSH-format public-key signature that a standard ssh-agent can produce. Above that sits one
+an SSH-format public-key signature that a standard ssh-agent can produce. A server may also accept
+the account's password, by default only until the account has a key, and lets the user register a key
+over the connection, and may ask for a second factor (auth.md). Above that sits one
 reliable, exactly-once stream of channel messages that survives reconnects. A client process that
 lost or never had the session's state (a restarted client, another device) can list the account's
 sessions and attach to one after a normal login; no secret is stored for this (§8.8).
@@ -57,6 +62,8 @@ any number of connections, and replay old traffic. The attacker may also:
 
 - run a malicious server that a user connects to, or a malicious client;
 - hold valid credentials for a different account on the same server;
+- guess passwords online, from many addresses at once and with lists of leaked passwords, against
+  every account name it can think of (auth.md §A5);
 - steal a host key or user key **after** a session ended (forward secrecy must hold).
 
 ### 2.2 Goals
@@ -74,6 +81,11 @@ any number of connections, and replay old traffic. The attacker may also:
 | A restricted key never reaches a session of a less restricted key | Sessions keep the grant they were created with; attach rule of §8.8.5 |
 | A dead link is noticed in seconds, not tens of seconds | Probes and a racing resume (§7.3, §7.4) |
 | Bounded server cost before authentication | Fixed buffers, deadlines, connection limits (§11) |
+| Password guessing is slow, and cannot lock the real user out | Limits per connection, source and account name, fixed delay (auth.md §A5) |
+| The server does not reveal which accounts exist, which have a key, or which may use a password | One method list for everyone, one failure answer, a time floor (auth.md §A2, auth.md §A3, auth.md §A5) |
+| A password's length is not visible on the wire | Fixed-size password frames (auth.md §A3) |
+| The process that parses network input cannot check passwords or read keys by itself | Separate privileged helper (auth.md §A4) |
+| A second factor, where the server asks for one, cannot be set up or bypassed by someone who holds only the first | Enrolment ticket, one answer after a password, single-use codes (auth.md §A7 to §A9) |
 
 ### 2.3 Not protected
 
@@ -85,6 +97,14 @@ any number of connections, and replay old traffic. The attacker may also:
 - **A compromised endpoint.** An attacker who reads client memory gets the live keys and the resume
   secret. An attacker with root on the server gets everything.
 - **The server's host key is visible to anyone who connects**, as in SSH.
+- **A password is given to the server.** Unlike a signature it is a reusable secret. A server the user
+  accepted on first use without checking the fingerprint, or a compromised server, learns the password
+  and can use it wherever else it is valid. No protocol can prevent this while the server has to check
+  the password against the system's own database. This is the main reason to move to a key.
+- **Weak passwords.** The limits of auth.md §A5 slow guessing down; they do not make a guessable password
+  safe. An internet-facing server with `PasswordLogin always` is as strong as its weakest password.
+- **That a password login takes place**, and how many prompt rounds it has, is visible from frame sizes
+  and timing. The password's length is not.
 - **Harvest-now-decrypt-later** is only covered when the hybrid post-quantum group is negotiated (§4.3).
   Authentication is not post-quantum.
 
@@ -431,7 +451,13 @@ Auth frames (PacketType `0x02`) are sent under the application keys. Payload sta
 **AuthKeyOk** (type `0x02`, server): `fingerprint 32 bytes` = SHA-256 of the queried `pubkey`. Answer
 to a query: this key would be accepted for this user.
 
-**AuthFailure** (type `0x03`, server): `attempts_left u8`.
+**AuthFailure** (type `0x03`, server)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| attempts_left | u8 | Attempts left on this connection |
+| methods | u8 | Bit 0: public key. Bit 1: password. The same value for every user name (auth.md §A3). |
+| reason | u8 | 0: refused. 1: too many attempts, try later (auth.md §A5). 2: the password is right but expired and cannot be changed through this server. 3: the password change failed. 4: a second factor must be set up first (auth.md §A7.3). Reasons 2 and 3 are sent only after a correct password, reason 4 only after a valid key signature. |
 
 **AuthSuccess** (type `0x04`, server)
 
@@ -441,6 +467,11 @@ to a query: this key would be accepted for this user.
 | resume_timeout | u32 | Seconds a detached session is kept. 0: resume is off. |
 | replay_buffer | u32 | Server's replay buffer in bytes (informational) |
 | idle_timeout | u16 | Seconds without any frame after which the server gives up the connection (§7.3). The client's idle ping interval MUST be shorter. |
+| flags | u8 | Bit 0: this login used a password. Bit 1: this connection may register a key (auth.md §A6). Bit 2: the server recommends registering a key now (`until-key` and the account has none). Bit 3: enrol only, the connection may do nothing but set up a second factor (auth.md §A7.3). Other bits zero. |
+| failed_logins | u16 | Failed password attempts for this account since its last successful login, capped at 65535. For the user to see. |
+
+The messages for methods, passwords and prompts (types `0x05` to `0x09`) are in auth.md §A3. A signed
+`AuthRequest` may be answered with `AuthPrompt` when a second factor follows (auth.md §A9).
 
 `AuthSuccess` does not create a session. The connection is then authenticated and has no session yet
 (state SELECT, §12): the client either opens a first channel, which creates a session, or attaches to
@@ -450,16 +481,17 @@ an existing one (§8.8).
 
 - A query (no signature) lets the client find an acceptable key before it decrypts a key file or asks
   an agent or hardware token to sign. Clients with one key skip it.
-- Each `AuthRequest`, with or without signature, counts as an attempt. Default limit: 6 per connection.
-  Then the server sends `Close(AUTH_LIMIT)`.
+- Each `AuthRequest`, with or without signature, and each `AuthPassword` counts as an attempt. Default
+  limit: 6 per connection, of which at most 3 with a password. Then the server sends
+  `Close(AUTH_LIMIT)`.
 - The server answers an unknown user exactly like a known user with an unlisted key, and SHOULD take
   similar time (do a dummy verification).
 - **Pipelining.** The client MAY send Data or Session frames right after an `AuthRequest` that carries
   a signature, without waiting for the answer. The server handles frames strictly in order. Data and
-  Session frames it reaches while no `AuthRequest` has succeeded yet are discarded without any effect
-  (limit: 16 frames or 64 KiB, then `Close(PROTOCOL_ERROR)`). On `AuthFailure` the client treats all
-  Data and Session frames sent so far as never sent and restarts `rseq` at 0. TCP ordering makes this
-  unambiguous.
+  Session frames it reaches while no login has succeeded yet are discarded without any effect
+  (limit: 16 frames or 64 KiB, then `Close(PROTOCOL_ERROR)`). On `AuthFailure` or `AuthPrompt` the
+  client treats all Data and Session frames sent so far as never sent and restarts `rseq` at 0. TCP
+  ordering makes this unambiguous. The same holds after `AuthPassword`.
 
 ### 5.3 What is signed
 
@@ -544,7 +576,8 @@ is declined (§8.4) the key has to be loaded again, which may mean a passphrase 
 | `ecdsa-sha2-nistp256`, `-nistp384`, `-nistp521` | SHOULD |
 | `rsa-sha2-256`, `rsa-sha2-512` with RSA keys of at least 2048 bits | SHOULD |
 | `ssh-rsa` (SHA-1 signature), `ssh-dss` | MUST NOT |
-| `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`, certificates | Not in v1 (Q6) |
+| `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com` (FIDO keys) | Server MUST verify them (auth.md §A11). The client uses them through an agent only (auth.md §A11.4). |
+| Certificates, `webauthn-sk-*`, ML-DSA | Not in v1 (Q6, auth.md §A12) |
 
 ### 5.7 authorized_keys
 
@@ -553,7 +586,8 @@ protocols.
 
 - Match by comparing the public key blob byte for byte.
 - Options honoured: `command=`, `from=`, `restrict`, `no-pty`, `pty`, `no-port-forwarding`,
-  `port-forwarding`, `permitopen=`, `environment=` (only if the server allows it), `expiry-time=`.
+  `port-forwarding`, `permitopen=`, `environment=` (only if the server allows it), `expiry-time=`,
+  and for FIDO keys `no-touch-required` and `verify-required` (auth.md §A11.2).
 - Options accepted with no effect, because the feature does not exist: `no-agent-forwarding`,
   `no-X11-forwarding`, `no-user-rc`, `agent-forwarding`, `X11-forwarding`, `user-rc`.
 - **Any other option makes that line unusable** (fail closed). A line that restricts a key must never
@@ -564,6 +598,27 @@ protocols.
   administrators file `%ProgramData%\ssh\administrators_authorized_keys` as in Win32-OpenSSH
   (**unconfirmed** detail, to be matched against Win32-OpenSSH).
 - At most 1 MiB and 1000 lines are read per attempt.
+- A comment that starts with `bssh-new:` marks a key registered through auth.md §A6 that has not yet been
+  used for a login. Such a key logs in like any other. The tag only matters for the password policy
+  (auth.md §A2).
+- After a successful signature check the account itself is checked as for a password login (PAM account
+  phase, Windows account state, auth.md §A4): a locked or expired account cannot log in with a key either.
+
+### 5.8 Passwords, key registration, second factors, FIDO keys
+
+Specified in [auth.md](auth.md):
+
+| Topic | Where |
+| --- | --- |
+| When a server accepts a password (`until-key`, `always`, `never`) | auth.md §A2 |
+| Native messages `AuthMethods`, `AuthPassword`, `AuthPrompt`, `AuthAnswer` | auth.md §A3 |
+| Password checking (PAM, Windows) and process separation | auth.md §A4 |
+| Limits against online guessing | auth.md §A5 |
+| `KeyRegister`: adding a key with proof of possession | auth.md §A6 |
+| Second factor: policy, TOTP, dialog, management messages | auth.md §A7 to §A10 |
+| FIDO security keys, passkeys | auth.md §A11, §A12 |
+| When a second factor is asked again | auth.md §A13 |
+| Attack table for all of the above | auth.md §A14 |
 
 ## 6. Channels
 
@@ -889,10 +944,20 @@ retransmitted and new Data [c_app]           -->
    - stops reading the previous connection, discards what it has not yet read from it, and closes it
      with `Close(SUPERSEDED)`;
    - replaces the stored resume credentials by the new pair;
-   - re-checks authorisation: the account still exists and is not locked, the public key of the last
-     full authentication for this session (login or attach) is still in `authorized_keys` and not
-     expired, and `from=` matches the new source address. If not, `Close(ACCESS_REVOKED)` and the
-     session ends.
+   - re-checks authorisation. Always: the account still exists and passes the account check of auth.md §A4
+     (not locked, not expired). If the last full authentication for this session (login or attach)
+     used a **key**: that key is still in `authorized_keys` and not expired, and `from=` matches the
+     new source address. If it used a **password**: the password has not been changed since (the
+     helper compares a digest of the account's password record, or its last-change time, taken at
+     login; where the system gives neither, this part is skipped), the server's `PasswordLogin` is not
+     `never`, and the account is not barred by `PasswordLoginPrivileged`. That the account has since
+     got a key does **not** end a password session: the key was most likely registered from it. If a
+     check fails, `Close(ACCESS_REVOKED)` and the session ends. No second factor is asked at a resume
+     (auth.md §A13).
+
+`MfaMaxAge` (auth.md §A13) is checked earlier, when the `ClientHello` arrives: if it is set and the
+session's last full login is older, the server does not accept the resume identity and declines as in
+§8.4, wipes the session's resume credentials and keeps the session reachable by attach.
 
 A session accepts at most 2 resume handshakes in progress at once. A further one is refused with
 `Close(BUSY)`, never with a decline, because a decline tells the client its session is gone.
@@ -904,8 +969,8 @@ Channels, windows and processes are untouched by a resume.
 If the server knows none of the identities (expired, server restarted) or no binder verifies, it sets
 `resume_index = 0xFF` and continues with a **full handshake** on the same connection: `HostKey`,
 `HostVerify`, `ServerFinished`. The client then knows, authenticated by the host key, that the session
-is gone. It tells the user, and may log in again on this connection (which needs the private key or
-agent again) and start a new shell. The session may in fact still exist, attached elsewhere or
+is gone. It tells the user, and may log in again on this connection (a full login: key or agent,
+or password, and the second factor if one is set) and start a new shell. The session may in fact still exist, attached elsewhere or
 explicitly detached (§8.8). The client MAY then show the session list, but MUST NOT attach to anything
 without the user asking for it.
 
@@ -979,7 +1044,7 @@ The client side is simpler: when its replay buffer is full it stops accepting in
 Resume needs the secret that lives in one client process. A client that was restarted, or runs on
 another device, has none. It gets to a running session by logging in normally and then **attaching**.
 Nothing is stored on the client for this: the resume secret is never persisted. The price is that an
-attach needs the private key or agent again.
+attach needs a full login again (key or agent, or password, and the second factor if one is set).
 
 #### 8.8.1 Session handle and Session frames
 
@@ -1002,6 +1067,11 @@ starts with a `u8` type.
 | `0x05` | SessionAttachFail | server | | `reason u8`: 1 NOT_FOUND, 2 IN_USE, 3 LIMIT |
 | `0x06` | SessionDetach | client | OPEN | empty |
 | `0x07` | SessionOpened | server | | `handle 16 bytes` |
+| `0x08` | KeyRegister | client | SELECT, OPEN | auth.md §A6 |
+| `0x09` | KeyRegisterReply | server | | auth.md §A6 |
+| `0x0A` | KeyRemove | client | SELECT, OPEN | auth.md §A6 |
+| `0x0B` | KeyRemoveReply | server | | auth.md §A6 |
+| `0x0C` to `0x14` | Second-factor management (`MfaStatus`, `MfaEnrolStart`, ...) | both | SELECT, OPEN, enrol only | auth.md §A10 |
 
 SessionListReply entry (30 bytes):
 
@@ -1053,7 +1123,7 @@ This is distinct from `Close(NORMAL)`, which ends the session and its processes.
 
 #### 8.8.3 Listing
 
-`SessionList` returns the sessions of the authenticated account that this key is allowed to attach
+`SessionList` returns the sessions of the authenticated account that this login is allowed to attach
 (§8.8.5) and that have at least one pty channel. At most 32, newest first. Rate limit: one request per
 second per connection.
 
@@ -1063,15 +1133,16 @@ What a list reveals, and to whom:
 | --- | --- |
 | How many sessions the account has, their age, whether a client is attached, how long they have been detached, number and size of terminals, the handle | Commands, titles, working directories, output, source addresses, which key created or last attached a session |
 
-The reader is someone who just authenticated as that account with a key that may attach these
+The reader is someone who just authenticated as that account with a login that may attach these
 sessions, so the list tells them nothing they could not get by attaching. Source addresses are left
 out on purpose although they would help a user spot a foreign login: they would also tell a thief
 where the owner works from.
 
 #### 8.8.4 Attach
 
-Preconditions: the connection did a **full** handshake and user authentication (never a resume) and
-has no session (state SELECT). `SessionAttach` in any other state is a protocol error. The client MAY
+Preconditions: the connection did a **full** handshake and user authentication, by key or by password,
+including the second factor where the policy asks for one (never a resume), and has no session
+(state SELECT). A connection in the enrol-only state cannot attach. `SessionAttach` in any other state is a protocol error. The client MAY
 pipeline it directly after `AuthRequest`.
 
 The server answers `SessionAttachFail` and stays in SELECT when:
@@ -1086,8 +1157,9 @@ Otherwise it does all of the following as one step:
 1. **Previous client.** A connection that carries the session gets `Close(TAKEN_OVER)` and is dropped.
    Resume handshakes in progress for the session are dropped.
 2. **Credentials.** The session's resume credentials become those of the attaching connection (§4.5).
-   The old ones are wiped, so the previous client process can never resume this session. The key of
-   this authentication becomes the session's key for later re-checks (§8.3).
+   The old ones are wiped, so the previous client process can never resume this session. The
+   credential of this authentication (the key, or the fact that it was a password login) becomes the
+   session's for later re-checks (§8.3).
 3. **Reliable stream.** It starts again: both `rseq` counters are 0, both replay buffers are emptied.
    The new process has no receive state, so nothing of the old stream can continue. Input the previous
    client had sent but the server had not yet received is gone for good and is **never** delivered
@@ -1117,9 +1189,16 @@ and has no `permitopen` list. `from=` and `expiry-time=` do not make a key restr
 whether the key can authenticate at all, from this address and at this time, and that was just
 checked. `environment=` does not either.
 
+A **password login** has no `authorized_keys` line. Its grant is: no forced command, pty and port
+forwarding allowed (within the server's own settings), no key blob, and a fixed `grant_hash` that no
+line can produce. It counts as **unrestricted**: whoever has the account's password can run anything
+as the account anyway. Under `until-key` a password login is only possible while the account has no
+closing key (auth.md §A2), so it cannot reach sessions of an account that has moved to keys. Under `always`
+it can; see §8.9.
+
 A connection may attach to (and list) a session only if it authenticated as the **same account** and
 
-- its key is unrestricted, **or**
+- it logged in with an unrestricted key or with a password, **or**
 - its key is the key that created the session, byte for byte, and the options field of its line still
   hashes to the session's `grant_hash`.
 
@@ -1190,10 +1269,11 @@ is the distinct code that ends the old client.
 | --- | --- |
 | Attacker knows or guesses a session handle | Useless. The handle is a name. Attach needs a full authentication as the account and the grant rule. |
 | Attacker with a stolen **unrestricted** key of the account | Can list the sessions, take over a live terminal, read up to one history ring of recent output per terminal and type into it. Such a key could already run anything as the account, including reading the memory of its processes, so no new right is gained, but it is now one step instead of several. The owner's client is told `TAKEN_OVER`, so a takeover of an attached session is visible. A takeover of a detached session is visible only as "gone from my list or attached elsewhere". **New risk, accepted; see Q14.** |
+| Attacker who guessed or stole the account's **password** | Where a password login is possible for the account (auth.md §A2) it is unrestricted, so the row above applies. With `until-key` this ends when the account gets a key; with `always` it never does. |
 | Restricted key (for example a backup key with a forced command) tries to reach an administrator's shell | The list shows only sessions it created itself under the same options. Attach to anything else answers NOT_FOUND. |
 | A key's options are tightened after it created a session | `grant_hash` no longer matches, so that key cannot attach. The session keeps its old grant until it ends. |
 | A key is removed from `authorized_keys` | It cannot authenticate, so it cannot attach. A client still connected with it is not cut off (as in OpenSSH); its next resume is refused (§8.3). |
-| Attach attempted on a resumed connection, or `SessionAttach` replayed | Protocol error: attach is only valid on a connection whose user signature covers this connection's `session_id`. Frames cannot be replayed across connections (§8.7). |
+| Attach attempted on a resumed connection, or `SessionAttach` replayed | Protocol error: attach is only valid on a connection that did its own full login, whose signature covers this connection's `session_id` or whose password dialog ran inside this connection's keys. Frames cannot be replayed across connections (§8.7). |
 | Keystrokes queued in the old client are executed later, after someone else attached | Cannot happen: the reliable stream restarts and the old client's credentials are wiped (§8.8.4). |
 | The old client keeps resuming and the new one keeps attaching | Cannot loop: the old client cannot resume (credentials wiped) and MUST NOT attach by itself. |
 | Attach used to grab a running file transfer or port forward | They are closed at attach, never handed over. |
@@ -1222,9 +1302,9 @@ A TCP end without a Close is a connection loss, not a session end.
 | `0x0103` | UNSUPPORTED_VERSION | server | no session yet | reports |
 | `0x0104` | NO_COMMON_ALGORITHM (suite, group or host key) | server | no session yet | reports |
 | `0x0105` | HANDSHAKE_FAILED (signature or Finished wrong) | both | no | retries with backoff |
-| `0x0106` | DEADLINE (pre-auth deadline passed) | server | no session yet | retries with backoff |
+| `0x0106` | DEADLINE (pre-auth deadline passed, or an enrol-only connection ran out of time) | server | no session yet | retries with backoff |
 | `0x0107` | BUSY (connection limits, §11.3; too many resume handshakes, §8.3) | server | no | retries with backoff |
-| `0x0201` | AUTH_LIMIT (too many attempts) | server | no session yet | reports |
+| `0x0201` | AUTH_LIMIT (too many attempts on this connection, key or password) | server | no session yet | reports; MUST NOT retry a password automatically |
 | `0x0202` | ACCESS_REVOKED | server | yes | ends |
 | `0x0301` | SUPERSEDED (this session was resumed on a newer connection) | server | no | see §8.8.7 |
 | `0x0302` | RESUME_STATE_LOST | both | yes | ends |
@@ -1262,9 +1342,11 @@ Diffie-Hellman. A fresh key exchange happens on every resume. See Q5.
 | --- | --- | --- |
 | Before keys | Handshake (`ClientHello`, `ServerHello`), Close | 2048, 258 |
 | Handshake keys | Handshake | 4096 |
-| Before `AuthSuccess` | Auth | 4096 |
+| Before `AuthSuccess` | Auth, except the two below | 4096 |
+| Before `AuthSuccess` | Auth: `AuthPassword` | exactly 656 (640 + tag) |
+| Before `AuthSuccess` | Auth: `AuthAnswer` | exactly 2128 (2112 + tag) |
 | Authenticated | Data | 32832 (32768 data + 13 + 16, rounded up) |
-| Authenticated | Session | 2048 |
+| Authenticated | Session | 4096 (a `KeyRegister` with a large RSA key and signature) |
 | Authenticated | Auth | not allowed after success |
 | Any encrypted | KeepAlive, Ack, Rekey, Close | 33, 24, 17, 274 |
 
@@ -1282,7 +1364,13 @@ hold one maximal frame contiguously). No allocation happens per frame.
 | --- | --- |
 | First byte after accept | 10 s |
 | Complete `ClientHello` after first byte | 10 s |
-| `AuthSuccess` after accept | 30 s |
+| `ClientFinished` after accept | 20 s |
+| `AuthSuccess` after accept | 120 s (a person may be typing a password or a one-time code) |
+| Enrol-only connection (auth.md §A7.3) | 10 minutes |
+
+A client that knows it will need a password or a code SHOULD ask the person before it connects, so
+that the 120 s are rarely used. The longer deadline lets an attacker hold an unauthenticated slot four
+times longer than before; the per-source and total limits of §11.3 are what bounds that.
 
 ### 11.3 Connection limits
 
@@ -1291,7 +1379,10 @@ hold one maximal frame contiguously). No allocation happens per frame.
 | Unauthenticated connections in total | 100, with random early drop from 10 upward (like OpenSSH `MaxStartups 10:30:100`) |
 | Unauthenticated connections per source address (/32, /64 for IPv6) | 8 |
 | Penalty after failed authentication or deadline, per source | Refuse new connections for a growing time (like OpenSSH `PerSourcePenalties`) |
-| Authentication attempts per connection | 6 |
+| Authentication attempts per connection | 6, of which password attempts 3 |
+| Password attempts per source, per account name, in total | See auth.md §A5 |
+| Wrong one-time codes per account | See auth.md §A8.2 |
+| `KeyRegister` and `KeyRemove` requests | 4 per connection |
 | Channels per session | 64, of which pty channels 8 |
 | Sessions per user (attached and detached) | 32 |
 | Resume handshakes in progress per session | 2 |
@@ -1309,7 +1400,8 @@ client is native, otherwise it just closes.
 | Accept, banner | One fixed buffer slot, about 30 bytes sent |
 | `ClientHello` (full) | One X25519 key generation and exchange, optionally one ML-KEM encapsulation, one host key signature |
 | `ClientHello` (resume) | One hash and HMAC to check the binder, then as above without the signature |
-| Each auth attempt | One read of `authorized_keys`, one signature verification |
+| Each key attempt | One read of `authorized_keys`, one signature verification |
+| Each password attempt | One password check (a deliberately slow hash, or a directory lookup). Bounded by auth.md §A5: at most 8 run at once. |
 
 TCP's handshake already proves the client can receive at its address, so no cookie exchange is added.
 The host key signature is the main cost, which is why Ed25519 is the required host key type and RSA
@@ -1335,16 +1427,28 @@ state. KeepAlive and Rekey are accepted in every state after `AuthSuccess`.
 | S3 WAIT_RESUME | `ResumeState` then `ClientFinished`, both valid → take over the session's stream (§8.3) | S6 |
 | | connection closed or deadline: nothing changes | closed |
 | S4 AUTH | `AuthRequest` query → `AuthKeyOk` or `AuthFailure` | S4 |
-| | `AuthRequest` signed, valid → `AuthSuccess` | S5 |
+| | `AuthRequest` signed, valid, no second factor needed → `AuthSuccess` | S5 |
+| | `AuthRequest` signed, valid, second factor needed → `AuthPrompt` | S4D |
+| | `AuthRequest` signed, valid, second factor required but not set up → `AuthPrompt` asking for an enrolment code; without a valid one `AuthFailure` reason 4 (auth.md §A7.3) | S4D |
 | | `AuthRequest` signed, invalid → `AuthFailure`, or `Close(AUTH_LIMIT)` | S4 or closed |
+| | `AuthMethods` (once) → `AuthMethodsReply` | S4 |
+| | `AuthPassword`, dialog complete and accepted → `AuthSuccess` | S5 |
+| | `AuthPassword`, more input needed (system prompt, or a code prompt that is sent whatever the password was) → `AuthPrompt` | S4D |
+| | `AuthPassword` refused → `AuthFailure`, or `Close(AUTH_LIMIT)` | S4 or closed |
 | | Data, Session → discarded (§5.2) | S4 |
+| S4D DIALOG | `AuthAnswer` → `AuthSuccess` (S5, or S5E with the enrol-only flag), `AuthPrompt` or `AuthFailure` | S5, S5E, S4D or S4 |
+| | Data, Session → discarded (§5.2); any other Auth message | S4D; PROTOCOL_ERROR |
+| S5E ENROL_ONLY | Second-factor management messages (auth.md §A10) → reply; enrolment complete | S5E; S5 |
+| | anything else except KeepAlive, Rekey, Close; or 10 minutes | PROTOCOL_ERROR; `Close(DEADLINE)` |
 | S5 SELECT (authenticated, no session) | Data with `rseq` 0 carrying CH_OPEN → create session, send `SessionOpened` | S6 |
 | | `SessionList` → `SessionListReply` | S5 |
 | | `SessionAttach` permitted → attach (§8.8.4), `SessionAttachOk` | S6 |
 | | `SessionAttach` not permitted → `SessionAttachFail` | S5 |
+| | `KeyRegister`, `KeyRemove`, second-factor management → reply (auth.md §A6, §A10) | S5 |
 | | any other Data, Ack, `SessionDetach` | PROTOCOL_ERROR |
 | S6 OPEN | Data, Ack | S6 |
 | | `SessionList` → `SessionListReply` | S6 |
+| | `KeyRegister`, `KeyRemove`, second-factor management → reply (auth.md §A6, §A10) | S6 |
 | | `SessionDetach` → §8.8.2, `Close(DETACHED)` or `Close(NORMAL)` | closed |
 | | `SessionAttach` | PROTOCOL_ERROR |
 | | connection lost, BAD_MAC, dead by §7.3 → session detached | closed |
@@ -1376,6 +1480,9 @@ state. KeepAlive and Rekey are accepted in every state after `AuthSuccess`.
 | | `ServerHello` with a resume index (only if offered) | C4 |
 | C2 WAIT_HOST | `HostKey`, `HostVerify`, `ServerFinished` in this order, all valid → send `ClientFinished`. If a resume was offered, the session is lost: tell the user. | C3 |
 | C3 AUTH | send `AuthRequest`; `AuthKeyOk` → send signed request; `AuthFailure` → next key or give up | C3 |
+| | no key left or none configured: `AuthMethods` → `AuthMethodsReply`; if password is offered and the user agrees, send `AuthPassword` | C3 |
+| | `AuthPrompt` (after a password, or after a signed request when a second factor follows) → show it, send `AuthAnswer` | C3 |
+| | `AuthSuccess` with the enrol-only flag → set up the second factor (auth.md §A10), then continue | C5 |
 | | `AuthSuccess` | C5 |
 | C4 WAIT_RESUME | `ResumeState`, `ServerFinished` valid → (in a race: close the old connection first, §7.4) send `ResumeState`, `ClientFinished`, retransmit | C6 |
 | C5 SELECT | sent CH_OPEN, `SessionOpened` received | C6 |
@@ -1411,7 +1518,7 @@ OpenSSH's current defaults (`myproposal.h`, master).
 | MAC (CTR ciphers only) | `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256`, `hmac-sha2-512` | OpenSSH `PROTOCOL`, RFC 6668 |
 | Compression | `none` | |
 | Extensions | `ext-info-c` / `ext-info-s` with `server-sig-algs`; `kex-strict-c-v00@openssh.com` / `kex-strict-s-v00@openssh.com` | RFC 8308; `draft-miller-sshm-strict-kex` |
-| User authentication | `publickey` and `publickey-hostbound-v00@openssh.com` with the algorithms of §5.6; `none` only to return the method list | RFC 4252, OpenSSH `PROTOCOL` |
+| User authentication | `publickey` and `publickey-hostbound-v00@openssh.com` with the algorithms of §5.6, including the two `sk-*` types; `password` and `keyboard-interactive` by policy (below); `none` only to return the method list | RFC 4252, RFC 4256, OpenSSH `PROTOCOL`, `PROTOCOL.u2f` |
 | Channels | `session` with `pty-req`, `env`, `shell`, `exec`, `subsystem` (`sftp`), `window-change`, `signal`, `exit-status`, `exit-signal`; `direct-tcpip` | RFC 4254 |
 | Re-key | After 1 GiB or 1 hour, and whenever the peer starts one | RFC 4253 §9, RFC 4344 §3 |
 
@@ -1420,28 +1527,55 @@ rule is no primitives outside libcrypto), `diffie-hellman-group-exchange-*`, any
 (`ssh-rsa`, `hmac-sha1`, `diffie-hellman-group14-sha1`), `ssh-dss`, CBC ciphers, `zlib`, UMAC, the
 ML-DSA host key types OpenSSH has started to list.
 
-Refused **by the bssh server** with the proper failure reply: `password`, `keyboard-interactive`,
-`tcpip-forward`,
-`x11-req`, `auth-agent-req@openssh.com`, unknown channel types and global requests. A global request
+Refused **by the bssh server** with the proper failure reply: `tcpip-forward`, `x11-req`, `auth-agent-req@openssh.com`, unknown channel types and global requests. A global request
 with `want reply` (for example `keepalive@openssh.com`) MUST get `SSH_MSG_REQUEST_FAILURE`, because
 OpenSSH uses the reply as its liveness check.
 
-**Password login, client side only.** The bssh client can log in to other SSH-2 servers with
-`password` (RFC 4252 §8) and `keyboard-interactive` (RFC 4256), because many servers start out that
-way. The bssh server does not accept passwords in v1, and the native protocol has no password message.
+**Password login on the SSH-2 side, server.** The bssh server offers `password` (RFC 4252 §8) and
+`keyboard-interactive` (RFC 4256) under exactly the policy, checks and limits of auth.md §A2, auth.md §A4 and auth.md §A5.
 
-- The client offers these methods only when the user chose password login for this host, or after every
+- The list of methods that can continue in `SSH_MSG_USERAUTH_FAILURE` is the same for every user name:
+  `publickey,password,keyboard-interactive` unless `PasswordLogin never`, then `publickey`.
+- An attempt for an account that may not use a password is answered like a wrong password, after the
+  same delay.
+- `keyboard-interactive` carries the prompt dialog of auth.md §A4 (one-time codes, a forced password
+  change). `password` handles a single password only: `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ` is never
+  sent, and an expired password fails there with the text "use keyboard-interactive".
+- Empty passwords are refused. At most 3 password or keyboard-interactive attempts per connection.
+- A second factor works with an ordinary OpenSSH client: after `publickey`, partial success and then
+  `keyboard-interactive` for the code; after a password, both in one `keyboard-interactive` dialog and
+  never a partial success (auth.md §A9.3).
+- There is no key registration message in SSH-2. Those clients add a key the ordinary way, by editing
+  `authorized_keys` in a shell (`ssh-copy-id`). Such a line has no `bssh-new:` tag and counts at once
+  (auth.md §A2).
+
+**Password login, bssh client.** The client can log in with a password to bssh servers (native, auth.md §A3)
+and to other SSH-2 servers (`password`, `keyboard-interactive`). `docs/vaults.md` §10 describes what
+the user sees and when a stored password is used. Protocol rules, for both protocols:
+
+- The client offers a password only when the user chose password login for this host, or after every
   configured key failed and the user agreed at a prompt. Never silently.
 - A password is sent only after the host key was verified against `known_hosts`, or accepted by the user
-  in this session. A changed host key always stops the connection (§4.9). `none` ciphers do not exist
-  here, so the password never crosses the network in clear.
+  in this session. A **stored** password needs a key already in `known_hosts` (`docs/vaults.md` §10.1).
+  A changed host key always stops the connection (§4.9). `none` ciphers do not exist here, so the
+  password never crosses the network in clear.
 - A stored password is bound to the account, host name and port it was saved for. It is never sent to
-  another host, and never as an answer to a `keyboard-interactive` prompt other than a single hidden
-  prompt; anything else (a one-time code, several prompts) goes to the user. Prompt text comes from the
+  another host, and never as an answer to a prompt other than a single hidden password prompt; anything
+  else (a one-time code, several prompts, a new password) goes to the user. Prompt text comes from the
   server: show it with control characters removed and marked as coming from the server.
-- `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ` ends the attempt with an explanation in v1.
+- No automatic retry after a rejected password, and none after `AUTH_LIMIT` or reason "try later".
+- Over SSH-2 the client pads the packet that carries a password or an answer so that its length is a
+  multiple of 256 bytes (RFC 4253 §6 allows up to 255 bytes of padding), because some SSH-2 ciphers
+  leave the packet length visible. Natively the frames have a fixed size (auth.md §A3).
+- `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ` from another server ends the attempt with an explanation in v1.
 - The password is wiped after the authentication result, like a private key (§5.5).
-- After a successful password login the client offers to switch the host to a key (`docs/vaults.md`).
+- On a bssh server with `PasswordLogin until-key`, the password stops working for the account once a
+  key login has succeeded (auth.md §A6.4). A password kept "as a fallback" is therefore no way back in
+  on such a server, and the client says so when it offers to keep it. (`docs/vaults.md` §10.6 was
+  written for servers that keep accepting passwords and needs this added.)
+- After a successful password login the client offers to switch the host to a key. On a bssh server it
+  uses `KeyRegister` (auth.md §A6); elsewhere the shell route of `docs/vaults.md` §10.4. In both cases it
+  then proves the key on a new connection before it relies on it.
 
 **Strict KEX (Terrapin, CVE-2023-48795).** As a client bssh sends `kex-strict-c-v00@openssh.com`, as a
 server `kex-strict-s-v00@openssh.com`, in the first `KEXINIT` only. When both sides sent their marker:
@@ -1487,7 +1621,8 @@ libcrypto offers both pieces (`EVP_chacha20`, `EVP_MAC` "POLY1305"), as OpenSSH 
   so that probes and keystrokes are not queued behind megabytes of bulk data and so that a dead
   connection is not handed much output that then has to be retransmitted.
 - **History rings** are allocated when a pty channel opens, never on the output path.
-- The server SHOULD keep host private keys in a separate process that only signs, as OpenSSH does.
+- The server keeps host private keys in a separate process that only signs, and checks passwords and
+  reads `authorized_keys` in another one (auth.md §A4). These are MUSTs once password login is enabled.
 
 ## 15. Fixed decisions that need care
 
@@ -1501,6 +1636,8 @@ These were given as fixed. They are safe as specified here, with these condition
 | Payload decrypted in place | OpenSSL hands out plaintext before the tag is verified | Rule 7 of §4.1 |
 | Resume without the private key | The resume secret is a bearer secret in client memory | Never sent, never stored, ratcheted, bound to a fresh key exchange, access re-checked (§8). Attach from a new process uses a fresh login instead (§8.8). |
 | Private key wiped right after login | A declined resume needs the key again | Stated in §5.5 and §8.4; an agent avoids the prompt |
+| Password login for first contact (changed decision; earlier: keys only) | Passwords are guessable, reusable and handed to the server | Default `until-key`, uniform answers, guessing limits, fixed-size frames, privileged accounts off, key registration with proof (auth.md §A2 to auth.md §A14) |
+| Optional second factor (added decision) | A factor that the holder of the first one can enrol or probe adds nothing | Off by default; first enrolment needs a ticket from the administrator; no "password accepted" signal; seeds readable only by the helper (auth.md §A7 to §A13) |
 | Crypto only from OpenSSL 3 libcrypto | ML-KEM needs 3.5+; sntrup761 is not available at all | Hybrid group optional; SSH-2 list without sntrup761 (§4.3, §13) |
 
 ## 16. Open questions
@@ -1512,7 +1649,7 @@ These were given as fixed. They are safe as specified here, with these condition
 | Q3 | Require the hybrid post-quantum group? | Offer it whenever libcrypto has ML-KEM, prefer it on both sides, do not require it in v1. Add a client option to require it. |
 | Q4 | Default for pty output when the replay buffer overflows while detached: keep only the newest output (history ring) with a gap marker, or block the program? | Keep newest with marker (§8.6): "the shell stays alive" should mean jobs keep running. Make `block` a per-server and per-session option. Uncertain. |
 | Q5 | Is the hash ratchet enough for rekeying, or is an in-band fresh key exchange needed for sessions that stay connected for weeks? | Ratchet only in v1. If wanted later, the cheapest form is to run the resume handshake over a new TCP connection on a timer. |
-| Q6 | FIDO (`sk-*`) keys and OpenSSH certificates for users and hosts? | Not in v1. `sk-*` verification is small and the signature input of §5.3 already suits it; do it first after v1. |
+| Q6 | (Changed: the server verifies FIDO `sk-*` keys in v1, auth.md §A11.) Remaining: OpenSSH certificates for users and hosts, and direct FIDO device access in the client. | Certificates not in v1. Client: through an agent in v1, libfido2 and the Windows WebAuthn API after it. |
 | Q7 | (Decided: attach from a new client process is in v1, by fresh login, §8.8.) Remaining: should the server track terminal state so that an attach restores the screen exactly? | Not in v1. History ring plus redraw (§8.8.6) is cheap and honest about its limits. A state tracker is the right fix later and would also improve resume after a gap. |
 | Q8 | Do third-party agents (1Password, Bitwarden, Keeper) sign a userauth request with a 40-byte session id, and what do they display? | Test before freezing. If one refuses, fall back to a 32-byte id `SHA-256("bssh-v1" || 0x00 || TH_hk)`; separation from SSH-2 then rests on hash collision resistance instead of length. |
 | Q9 | Allow RSA host keys in native? | Allow but warn, and require Ed25519 to exist. RSA signing is the costliest pre-auth step. |
@@ -1523,3 +1660,13 @@ These were given as fixed. They are safe as specified here, with these condition
 | Q14 | Who may attach by default: any unrestricted key of the account, or only the key that created the session? | Any unrestricted key (§8.8.5), with a server option `AttachPolicy same-key`. A stolen key then also yields live terminals, which is why this is listed. |
 | Q15 | Are the liveness constants right (1.5 s race floor, 3 × RTO, 8 s server detach, 15 s idle ping)? | Measure on real mobile and satellite links before freezing; they are local timers, so changing them later breaks nothing. |
 | Q16 | Should the session list show the last source address or a client-chosen label? | No address in v1 (§8.8.3). A label set by the creating client would help the UI and reveals little; add it if the client design wants it. |
+| Q17 | Should `until-key` put a time limit on an account that never registers a key (for example password login closes 30 days after the first password login)? | Not in v1: it needs per-account state and can lock out rarely used accounts. Administrators who want enforcement use `never` and hand out keys. |
+| Q18 | Is the `bssh-new:` comment tag the right way to hold "registered but not yet proven" (it edits one word of `authorized_keys` in place at first key login)? | Yes for v1: it needs no server database and survives restarts. The alternative, server-side state, is cleaner but adds a store that must be kept in step with a file users also edit by hand. Review this. |
+| Q19 | Should a password login be allowed to attach to sessions (§8.8.5), in particular under `PasswordLogin always`? | Yes under `until-key`. Under `always`, recommend `AttachPolicy same-key` (Q14), which then also keeps password logins to sessions created by password logins. |
+| Q20 | Which PAM service name, and does a shipped `bssh` PAM file that includes the system's `sshd` stack work on the main distributions and on macOS? Which Windows logon call and logon type? | **Unconfirmed**, needs a test on each platform before the helper is written. |
+| Q21 | Should the server tell a user with a correct password that the account has a key and passwords are closed? | No. It would confirm the password to a guesser. The client explains the possibility after any password failure on a bssh server. |
+| Q22 | Should an unrestricted key be allowed to enrol a first second factor without an administrator's ticket (auth.md §A7.3)? | No in v1. It is convenient on a personal server, but an account that began with a password can then be taken through the chain password, own key, own code. |
+| Q23 | Should `MfaMaxAge` have a default, so that a session kept alive by resumes must pass the second factor again after some days (auth.md §A13)? | Off in v1; suggest 7 days in the documentation for servers with `Mfa required`. |
+| Q24 | Is a FIDO key's user-verification flag, without attestation, enough to count as two factors (auth.md §A11.3)? | Yes by default, with `MfaSkVerified no` for administrators who must be able to prove it. |
+| Q25 | Passkeys: is anything beyond hardware keys and (later) Windows Hello realistic for a terminal program (auth.md §A12)? | Not today. Do not announce synced passkeys. Re-check when a platform offers them to native programs. |
+| Q26 | A code prompt shows that an account name has a second-factor setting (auth.md §A9.1). Hide it by asking every name? | Only where `Mfa` is set server-wide; per-user settings accept the small leak. Asking everyone would make users without a second factor type something meaningless. |

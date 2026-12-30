@@ -1,0 +1,820 @@
+# bssh authentication beyond plain keys: passwords, key registration, second factors
+
+Status: design draft for review, part of [protocol.md](protocol.md). Nothing here is implemented.
+Statements marked **unconfirmed** were not checked against a source or a real system.
+
+protocol.md §5 defines public-key login and the `Auth` frame. This file adds what a server needs when
+it also accepts passwords and second factors. Notation, frame format and state names are those of
+protocol.md. Sections here are numbered A1, A2, ... so that references cannot be confused.
+
+| Section | Content |
+| --- | --- |
+| A1 | Terms and settings at a glance |
+| A2 | Password policy (`until-key`, `always`, `never`) |
+| A3 | Native messages: methods, password, prompt dialog |
+| A4 | Checking a password; which process may do what |
+| A5 | Online guessing |
+| A6 | Registering a key over the connection |
+| A7 | Second factor: policy |
+| A8 | TOTP and recovery codes |
+| A9 | The login dialog with a second factor, native and SSH-2 |
+| A10 | Managing second factors: messages |
+| A11 | FIDO security keys (`sk-*`) |
+| A12 | Passkeys |
+| A13 | When a second factor is asked again |
+| A14 | Attack table |
+| A15 | Not in v1 |
+
+## A1. Terms and settings
+
+- **First factor**: a public-key signature (protocol.md §5.3) or a password.
+- **Second factor**: a TOTP code or a recovery code. A FIDO key used with its PIN or biometric counts
+  as both factors at once (A11).
+- **Helper**: the privileged process that checks credentials (A4). Every limit and every piece of
+  state in this file lives there, never in the process that parses network input.
+- **Account name as sent**: the user name in the client's message, whether or not such an account
+  exists. Limits and dialog shape are keyed on it so that unknown names behave like known ones.
+
+| Setting | Values (default first) | Scope |
+| --- | --- | --- |
+| `PasswordLogin` | `until-key`, `always`, `never` | server |
+| `PasswordLoginPrivileged` | `no`, `yes` | server |
+| `PasswordChange` | `yes`, `no` (may an expired password be changed during login) | server |
+| `Mfa` | `off`, `available`, `required` | server, group, user (A7) |
+| `MfaAfter` | `any`, `password` | server, group, user |
+| `MfaSkVerified` | `yes`, `no` (does a FIDO key with user verification satisfy the second factor) | server |
+| `MfaMaxAge` | `0` (off), or a duration | server |
+
+All of it applies to both protocols.
+
+## A2. Password policy
+
+### A2.1 The three values
+
+| `PasswordLogin` | A password is accepted for an account |
+| --- | --- |
+| `until-key` (default) | only while the account has no **closing key** (below) |
+| `always` | always |
+| `never` | never; the methods are not offered at all |
+
+**Privileged accounts.** For accounts with uid 0, and on Windows for members of the built-in
+Administrators group (SID `S-1-5-32-544`), a password is refused unless `PasswordLoginPrivileged yes`.
+With `yes` they follow `PasswordLogin`. Default `no`: these are the names every attacker tries first,
+and a first key for them can be installed from an ordinary account or the console. (**Unconfirmed:**
+how reliably group membership is read on Windows for domain accounts and filtered tokens.)
+
+### A2.2 Closing key
+
+The helper reads the account's `authorized_keys` exactly as it does for a key login (protocol.md §5.7,
+same files, same permission checks, same parser). A line is a **closing key** when all hold:
+
+1. it parses, the key type is one the server accepts for login, and every option is known;
+2. it is not a `cert-authority` line;
+3. it is **unrestricted** as defined in protocol.md §8.8.5 (no forced command, pty allowed, port
+   forwarding allowed, no `permitopen`);
+4. its comment does not start with `bssh-new:` (a key registered through A6 that has not yet been used
+   for a login).
+
+`from=` and `expiry-time=` are **ignored** for this test: a key that is limited to some addresses, or
+has expired, still closes password login.
+
+The evaluation has three outcomes:
+
+| Outcome | When | Password under `until-key` |
+| --- | --- | --- |
+| KEYED | The file passes the permission checks and has at least one closing key | closed |
+| NOT_KEYED | The file does not exist; or passes the checks and has no closing key; or fails the permission checks | open |
+| UNKNOWN | The file or its directories cannot be examined: I/O error, home not mounted, timeout, more than 1 MiB or 1000 lines | closed |
+
+It depends only on the account, never on the connection (not on the source address, not on what the
+client offered). Its result is never told to the client (A3.2, A5).
+
+### A2.3 The cases, and which way each fails
+
+| Case | Result | Open or closed, and why |
+| --- | --- | --- |
+| The user declines to register a key | NOT_KEYED for as long as they decline | **Open.** `until-key` invites, it does not force. Every password login sets "key recommended" in `AuthSuccess`. An administrator who wants enforcement uses `never` (Q17 in protocol.md). |
+| Only restricted lines (for example a backup key with `command=`) | NOT_KEYED | **Open.** A restricted key is a tool's credential, not the person's login. Closing here would lock a person out on the day they add a backup job. A restricted key cannot register keys either (A6). |
+| Only unparsable lines, unknown options or unsupported key types | NOT_KEYED | **Open.** Such lines log nobody in. Counting them would turn a typing mistake into a lockout. Only the account or root can write the file, so a remote attacker cannot cause this. |
+| Only expired keys | KEYED | **Closed.** Expiry is how someone ended access on purpose. The passing of time must never widen access. |
+| Only keys with `from=` that does not match the current address | KEYED | **Closed.** Otherwise limiting a key to the office would open password guessing to the rest of the world. |
+| A registered key not yet proven (`bssh-new:`) | NOT_KEYED | **Open**, so that a registration that did not work cannot lock the user out (A6.4). |
+| The last closing key is removed | NOT_KEYED | **Open again.** Removing a line is a deliberate act of the account or root. It is also the way back in after a lost key (below). |
+| The file fails the permission checks (writable by others, wrong owner) | NOT_KEYED | **Open.** Key login is impossible in this state, so closing would lock the account completely. Whoever could cause it can already write the file. The server logs it at every login. |
+| The file cannot be read for a system reason | UNKNOWN | **Closed.** An outage (a network home directory that is down) must not turn a server that uses keys into a password server. It ends by itself when the outage ends. |
+| The account is privileged and `PasswordLoginPrivileged no` | | **Closed**, whatever the file says. |
+
+### A2.4 Getting back in after losing the key
+
+With `until-key`, a user whose only key is lost cannot log in remotely with the password. That is the
+point of the policy: a remote "I lost my key" path would simply be password login. The ways back:
+
+1. **A second key.** The client SHOULD suggest registering two (for example one in a vault and one on
+   a hardware token).
+2. **A session that still runs.** A resume needs no key (protocol.md §8). From that shell the user
+   removes the lost key's line. If no other closing key remains, password login is open again.
+3. **The console or an administrator** removes the lost key's line. That has to happen anyway: a lost
+   key must be taken out of `authorized_keys`. Removing it is what reopens the password.
+
+Nothing reopens by itself.
+
+## A3. Native messages for methods, passwords and prompts
+
+All are `Auth` frames (PacketType `0x02`, protocol.md §5.1), encrypted under the application keys, sent
+only after the client verified the server (protocol.md §4.6).
+
+| Type | Name | Sender |
+| --- | --- | --- |
+| `0x05` | AuthMethods | client |
+| `0x06` | AuthMethodsReply | server |
+| `0x07` | AuthPassword | client |
+| `0x08` | AuthPrompt | server |
+| `0x09` | AuthAnswer | client |
+
+### A3.1 Layouts
+
+**AuthMethods**: empty. At most once per connection. Not an attempt.
+
+**AuthMethodsReply**: `methods u8`, as in `AuthFailure` (bit 0 public key, bit 1 password).
+
+**AuthPassword**: the plaintext is **exactly 640 bytes**.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| msg | u8 | `0x07` |
+| user | opaque8 | 1 to 64 bytes |
+| password | opaque16 | 1 to 512 bytes. Empty is refused before any check. |
+| padding | rest | Zero bytes up to 640 |
+
+**AuthPrompt**
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| msg | u8 | `0x08` |
+| text | opaque16 | Information for the user, up to 1024 bytes, may be empty |
+| n | u8 | 0 to 4 prompts. With 0 the message only informs; the next Auth message from the server follows without an answer. |
+| per prompt: kind | u8 | 0: free text from the system. 1: the account password. 2: one-time code (TOTP code, recovery code or enrolment ticket, A8). 3: new password. |
+| per prompt: echo | u8 | 0: hide the input. 1: show it. |
+| per prompt: label | opaque8 | Text shown before the input |
+
+**AuthAnswer**: the plaintext is **exactly 2112 bytes**.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| msg | u8 | `0x09` |
+| n | u8 | Must equal `n` of the prompt |
+| answers | n × opaque16 | Each 0 to 512 bytes |
+| padding | rest | Zero bytes up to 2112 |
+
+A frame of either fixed type with another length is a protocol error before decryption (protocol.md
+§11.1). So the clear length header shows *that* a password or an answer is sent, never how long it is.
+The user name's length is hidden with it.
+
+The client MUST remove control characters from `text` and `label` before display and mark them as
+coming from the server. It answers `kind` 1 from a stored password and `kind` 2 from a vault's code
+generator only under the rules of `docs/vaults.md`; `kind` 0 and 3 always go to the person.
+
+### A3.2 Which methods are announced
+
+`methods` in `AuthMethodsReply` and in every `AuthFailure` is computed from the server settings only:
+public key always, password unless `PasswordLogin never`. It is the same for every user name, existing
+or not, keyed or not, privileged or not. An attempt that the policy forbids for that account is
+answered exactly like a wrong password (A5.3).
+
+A client without any key sends `AuthMethods` first, so that it prompts the person only when a
+password can work at all.
+
+### A3.3 Binding to the connection, and its limit
+
+A password frame is protected by this connection's AEAD keys. Those come from the key exchange that the
+host key signed, and the client sends nothing before it has verified that signature and the host key
+(protocol.md §4.6, §4.9). So:
+
+- a network attacker cannot read, replay or redirect the frame: its keys exist on this connection only;
+- the password reaches exactly the party that holds the host key the client accepted.
+
+That party **learns the password**. A signature is useless elsewhere; a password is not. No binding can
+change this while the server must check the password against the system's database (a PAKE would need
+its own verifier store and would not work with PAM or Windows logon). Hence the client rules in
+protocol.md §13 and the push towards a key.
+
+### A3.4 Flow, attempts, pipelining
+
+- `AuthPassword` counts as an attempt: at most 3 per connection, within the 6 of protocol.md §5.2.
+- The answer to `AuthPassword` is `AuthSuccess`, `AuthFailure` or `AuthPrompt`. After `AuthPrompt`
+  with `n > 0` the only valid client message is `AuthAnswer` (state S4D, protocol.md §12.1).
+- At most 8 `AuthPrompt` rounds per attempt.
+- Pipelining is as for keys (protocol.md §5.2): the client MAY send Data or Session frames behind
+  `AuthPassword`; they take effect only if the very next Auth message from the server is
+  `AuthSuccess`. After `AuthFailure` or `AuthPrompt` the client treats them as never sent.
+- The password and all answers are wiped on both sides when the attempt ends.
+
+## A4. Checking a password; which process may do what
+
+### A4.1 Processes
+
+| Process | Privileges | Does | Never does |
+| --- | --- | --- | --- |
+| Listener | root / LocalSystem, tiny | Accepts sockets, applies connection limits, starts a net process per connection | Parses protocol bytes |
+| **Net process** (one per connection, until login) | Unprivileged dedicated account, no file system access, sandboxed where the platform allows | All parsing of network input, handshake, AEAD | Reads host keys, `authorized_keys`, password or second-factor data; decides a login |
+| **Signer** | Owns the host private keys | Signs a 40-byte `session_id` (protocol.md §4.7) | Anything else |
+| **Helper** | root / LocalSystem | Password check, account check, reading `authorized_keys` (as the account's uid), key registration (as the account's uid), second-factor state, all counters and delays of A5 | Parses network frames. It accepts only fixed-layout requests from the net process over a local channel. |
+| Session process | The logged-in account | Channels, ptys, forwards (after login) | Touches helper state |
+
+Consequences:
+
+- A bug in parsing network input gives an attacker an unprivileged, sandboxed process. From there the
+  only questions it can ask are "is this signature good for this account" and "is this password good
+  for this account", and the helper applies the limits of A5 to those questions as to anyone.
+- The net process does see the password it relays (it holds the connection keys). It wipes it after
+  handing it on. This cannot be avoided without ending encryption in the helper.
+- The helper is the only reader of second-factor seeds (A8.4) and the only writer of counters.
+
+### A4.2 Linux and macOS: PAM
+
+The helper runs one PAM transaction per attempt with service name `bssh`:
+
+1. `pam_authenticate`. PAM's conversation is carried to the client as `AuthPrompt` / `AuthAnswer`
+   rounds. The password from `AuthPassword` answers the first hidden prompt. Further prompts (a code
+   from a PAM module, extra questions) become prompts of `kind` 0.
+2. `pam_acct_mgmt`: locked, expired, not allowed at this time, and so on. **Also run for key logins**
+   and for resume re-checks (protocol.md §5.7, §8.3).
+3. If it reports that the password must be changed and `PasswordChange yes`: `pam_chauthtok`, with its
+   prompts as `kind` 3. If the change fails or `PasswordChange no`: `AuthFailure` with reason 2 or 3.
+4. On success `pam_setcred`, and `pam_open_session` when the session process starts.
+
+PAM text messages (information and errors) go into `text` of the next `AuthPrompt`.
+
+**Unconfirmed, to test per platform (protocol.md Q20):** that a shipped `/etc/pam.d/bssh` which
+includes the system's `sshd` or common stack behaves like `sshd` on the main Linux distributions, and
+the equivalent on macOS (OpenPAM with `pam_opendirectory`).
+
+### A4.3 Windows
+
+The helper runs as LocalSystem and calls the Windows logon API with the user name, optional domain and
+password, obtaining a token for the session process. Account state (disabled, locked, expired, logon
+hours) comes back as distinct errors and is treated like the PAM account phase.
+
+**Unconfirmed:** the exact call and logon type (`LogonUserExExW` or `LsaLogonUser`; network-cleartext
+or interactive), and how a token is obtained for a **key** login without a password (S4U logon, as
+Win32-OpenSSH does). A password that must be changed cannot be changed through bssh on Windows in v1:
+`AuthFailure` reason 2.
+
+### A4.4 What is not supported in v1
+
+See A15.
+
+## A5. Online guessing
+
+A password method that faces the internet will be attacked continuously. These rules are enforced by
+the helper, for both protocols together.
+
+### A5.1 Limits
+
+| Limit | Default | Notes |
+| --- | --- | --- |
+| Password attempts per connection | 3 | Then `Close(AUTH_LIMIT)` |
+| Failed password attempts per source (/32, IPv6 /64) | 10 in 10 minutes | Then every password attempt from that source is refused unchecked for 10 minutes, doubling up to 24 h. Key login from that source keeps working. |
+| Password checks per account name as sent | Bucket of 5, one more every 30 s | When empty: refused unchecked with reason "try later". |
+| The same, for a **known source** of that account | Own bucket of 3, one more every 20 s | A known source is a /32 or /64 from which this account logged in successfully within 30 days; at most 8 per account. |
+| Password checks running at once, whole server | 8 | More: "try later". A check is a deliberately slow hash. |
+| Minimum time before any failure answer | 2 s after the request, plus 0 to 0.5 s random | Success is answered at once. |
+
+The per-name counters are a fixed-size table indexed by a keyed hash of the name as sent, so unknown
+names cost no memory and are limited like real ones. Two names may share a slot; the effect is only a
+shared limit.
+
+### A5.2 No remote lockout
+
+Nothing here locks an account. An attacker who floods one account name empties the general bucket,
+which slows **new** sources to one try per 30 s. The owner at a known source has a separate bucket and
+is not affected; at a new place the owner may have to wait up to 30 s and is told "try later". A key
+login is never limited by password failures.
+
+Two things outside bssh can still lock accounts: a PAM module such as `pam_faillock`, and a Windows
+domain lockout policy. Both count the checks bssh passes on. The bucket bounds how fast that goes, it
+does not stop it. Administrators should know this before enabling password login on a domain.
+
+### A5.3 One answer for every kind of "no"
+
+The following are all answered with `AuthFailure` reason 0 (SSH-2: plain failure), after the same
+minimum time, with the same `methods`:
+
+- wrong password;
+- unknown account;
+- account that may not use a password: KEYED or UNKNOWN under `until-key`, privileged, locked;
+- empty password;
+- a second factor that was wrong or missing, when the first factor was a password (A9).
+
+For unknown accounts and accounts that may not use a password the helper does **not** run the system's
+password check with that name. It would reveal nothing useful, and for a real account it would feed
+lockout counters (A5.2) through a door that is supposed to be closed. It only waits.
+
+**Residual leak:** if the system's check takes longer than the 2 s floor (a slow directory server), a
+failure for a checkable account arrives later than for the others. The floor is configurable. OpenSSH
+has the same kind of leak.
+
+"Try later" (reason 1) depends only on the name as sent and the source, so it reveals nothing either.
+
+### A5.4 Logging
+
+- Never log a password, an answer to a prompt, a code, or their lengths.
+- A failed attempt is logged with time, source address, method and reason. The **user name is logged
+  only if it is an existing account**. Otherwise the entry says "unknown user": people type passwords
+  into the user field.
+- Unknown names are not written to system login records (`btmp`, the Windows security log's account
+  field) for the same reason.
+- A successful password login is logged with a note that a password was used. `failed_logins` in
+  `AuthSuccess` shows the user how many attempts failed since they last got in.
+- Close and failure texts sent to the client never contain the name or the reason behind a refusal.
+
+## A6. Registering a key over the connection
+
+So that a client does not have to edit `authorized_keys` through a shell. SSH-2 clients keep the
+ordinary route (`ssh-copy-id`, an editor).
+
+### A6.1 Messages
+
+`Session` frames (PacketType `0x08`, protocol.md §8.8.1), allowed in states SELECT and OPEN.
+
+**KeyRegister** (type `0x08`, client)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| flags | u8 | Bit 0: accept a key file that is shared by several accounts (Windows administrators, A6.3). Other bits zero. |
+| sig_alg | opaque8 | As in `AuthRequest` |
+| pubkey | opaque16 | SSH wire format. Types of protocol.md §5.6. |
+| comment | opaque8 | 0 to 64 bytes from `A-Z a-z 0-9 @ . _ + : -` |
+| signature | opaque16 | Proof of possession, below |
+
+**KeyRegisterReply** (type `0x09`, server): `status u8`, `text opaque8`.
+
+| Status | Meaning | File changed? |
+| --- | --- | --- |
+| 0 ADDED | Line appended with the `bssh-new:` tag | yes |
+| 1 ALREADY | The same key is already there on an unrestricted line | no |
+| 2 RESTRICTED_EXISTS | The same key is there on a line with options. No second line is added. | no |
+| 3 NOT_ALLOWED | This connection may not register keys (A6.2) | no |
+| 4 UNSAFE_PATH | The permission checks of protocol.md §5.7 fail; `text` names the path. The server does not change permissions. | no |
+| 5 WRITE_FAILED | Disk full, read-only, quota | no (verified by reading back) |
+| 6 SHARED_FILE | The key file is shared with other accounts; resend with flag bit 0 after asking the user | no |
+| 7 BAD_PROOF | Signature wrong | no |
+| 8 UNSUPPORTED | Key type or size not accepted | no |
+| 9 NEED_FRESH | The account has a second factor and this connection did not just pass it (A13) | no |
+
+**KeyRemove** (type `0x0A`, client): `pubkey opaque16`. Removes a line only if it holds exactly this key
+**and** still carries the `bssh-new:` tag. For rolling back a registration that could not be proven.
+**KeyRemoveReply** (type `0x0B`): `status u8` (0 removed, 1 no such pending line, 3 not allowed,
+5 write failed), `text opaque8`.
+
+At most 4 of these requests per connection.
+
+### A6.2 Who may register
+
+The connection must have done a **full** handshake and login itself (not a resume), and that login was
+
+- a password login, or
+- a login with an **unrestricted** key (protocol.md §8.8.5).
+
+A restricted key never may. If the account has a second factor enrolled, or `Mfa required` applies to
+it, the connection must have passed a second factor at this login and be at most 10 minutes old
+(A13); otherwise NEED_FRESH. `AuthSuccess` flag bit 1 tells the client whether it may register.
+
+### A6.3 Proof of possession
+
+`signature` is made with the new key over the input of protocol.md §5.3 with two changes: the method
+string is `"publickey"` and the last field (server host key) is absent.
+
+- It contains this connection's 40-byte `session_id`, so it proves possession **now, to this server,
+  on this connection**. It is useless on any other connection and in SSH-2.
+- It differs from a login signature (method `publickey-hostbound-v00@openssh.com`), so neither can
+  stand in for the other.
+- A standard ssh-agent signs it, including for destination-constrained and FIDO keys: the agent
+  accepts both method strings (checked in OpenSSH `ssh-agent.c`).
+
+It prevents registering a key the client does not hold, which would leave a line nobody can prove and
+a user who believes they have a key.
+
+### A6.4 How the server appends, and when the password closes
+
+The helper does the file work **with the account's own uid and gid**, never as root, so that links and
+odd ownership inside the home directory can only affect the account itself.
+
+1. Run the permission checks of protocol.md §5.7 on the path. Fail: UNSAFE_PATH.
+2. Create `~/.ssh` (mode 0700) and the file (0600) only if missing. Take an exclusive lock on the file.
+3. Look for the same key type and blob on any line: ALREADY or RESTRICTED_EXISTS.
+4. If the file does not end in a newline, add one. Append the line
+   `<type> <base64> bssh-new:<comment>` with a single write. Never rewrite, rename or truncate.
+5. Sync, read back, compare. Then run the login evaluation for this key as a dry run. If it would not
+   log in, remove the line again and report why.
+6. On Windows, members of Administrators use `%ProgramData%\ssh\administrators_authorized_keys`, which
+   is **shared by all administrator accounts**: SHARED_FILE unless flag bit 0 is set. UTF-8 without
+   BOM; a UTF-16 file is reported, not converted.
+
+**Proving the key.** The client then opens a **new** connection with a full handshake, offers only
+this key and no password, and requires `AuthSuccess` (as `docs/vaults.md` §10.5). Only after that does
+it rely on the key.
+
+**When password login closes under `until-key`.** At the first successful public-key login with the
+new key on a connection other than the one that registered it, the helper replaces `bssh-new:` by
+`bssh-key:` in place (same length, written at the line's offset under the file lock, after checking
+the bytes are still the expected ones). From that moment the line is a closing key (A2.2) and the
+password is closed. Not earlier:
+
+| Event | Password login |
+| --- | --- |
+| `KeyRegister` answered ADDED | still open |
+| The client's test login with the key fails for any reason | still open; the client sends `KeyRemove` |
+| The registering connection drops before the test | still open; the line stays, tagged, and works as a key |
+| The test login succeeds | closed from now on |
+| The tag cannot be rewritten (read-only file system) | still open; logged |
+
+The connection that registered the key, and its session, are not affected by the closing.
+
+A key added by any other means (a shell, `ssh-copy-id`, the route of `docs/vaults.md` §10.4) has no tag
+and closes password login as soon as the line is in the file. That is safe for the same reason: the
+test "is this a closing key" is the code that decides a login, so a key that closes the password is a
+key the server would accept.
+
+**Unsure:** the in-place tag (protocol.md Q18). The user can edit the tag by hand; that only affects
+their own account and is equivalent to declining a key.
+
+## A7. Second factor: policy
+
+Off by default.
+
+| `Mfa` | Meaning |
+| --- | --- |
+| `off` (default) | No second factor is asked. Enrolment is refused. |
+| `available` | A user may enrol. Once enrolled, the second factor is asked. |
+| `required` | The second factor is asked. A user who is not enrolled cannot log in without an enrolment ticket (A7.3). |
+
+Set per server, per group and per user. The most specific wins: user, then group, then server. If
+several groups of a user have a setting, the strictest applies.
+
+### A7.1 After which first factor
+
+| `MfaAfter` | A second factor is needed after |
+| --- | --- |
+| `any` (default) | a password, and a key |
+| `password` | a password only. Key logins need none. |
+
+In both cases a FIDO key that proves user verification needs no further factor when
+`MfaSkVerified yes` (A11.3).
+
+Summary of "is a second factor needed for this login":
+
+| `Mfa` for the account | Enrolled | First factor | Needed? |
+| --- | --- | --- | --- |
+| `off` | | any | no |
+| `available` | no | any | no |
+| `available` | yes | password | yes |
+| `available` | yes | key | yes if `MfaAfter any` |
+| `required` | yes or no | password | yes |
+| `required` | yes or no | key | yes if `MfaAfter any` |
+| any | | FIDO key with user verification, `MfaSkVerified yes` | no, already satisfied |
+
+### A7.2 Automation accounts
+
+Programs cannot type codes. They are exempted explicitly, never implicitly:
+
+- `Mfa off` for the user or a group such as `automation`; or
+- `MfaAfter password` for the server or group, with the account using a key and password login closed
+  for it.
+
+A restricted key (forced command) is **not** exempt by itself. An exemption nobody wrote down is how
+second factors get bypassed.
+
+### A7.3 First enrolment needs a ticket
+
+A second factor proves little if whoever holds the first factor can set it up. So:
+
+**The first second factor of an account can only be enrolled with an enrolment ticket.** A ticket is a
+one-time code created by root on the server (`bssh-server mfa ticket <user>`), valid 24 hours, single
+use, 16 characters from the base-32 alphabet (80 bits), stored only as a salted hash in the helper's
+state. The administrator gives it to the user by another channel.
+
+This holds for every first factor and for `available` as well as `required`:
+
+| Who tries to enrol | Without a ticket | With a ticket |
+| --- | --- | --- |
+| Password login, also a first-contact one | refused | allowed |
+| Key login, also unrestricted | refused | allowed |
+| Login that already passed a second factor, at most 10 minutes ago | allowed (replace, add recovery codes) | |
+| Login with a recovery code | allowed (the phone is lost) | |
+
+Why so strict: with a first-contact password, a thief could otherwise log in, register a key of their
+own (A6), log in with it and enrol their own code. Every step is legitimate for a real new user, and
+nothing in a home directory can tell the two apart, because the thief has a shell there. Only
+something from outside the account can: the ticket. On a personal server the owner creates it with
+`sudo`.
+
+**`required`, not enrolled:**
+
+| First factor | Outcome |
+| --- | --- |
+| Key | The server sends `AuthPrompt` (kind 2) asking for an enrolment code. Without a valid one: `AuthFailure` reason 4 "a second factor must be set up; ask the administrator for an enrolment code". Telling a key holder this reveals nothing guessable. |
+| Password, no ticket | The dialog of A9 asks for a code like for everyone; the login fails with the general answer. |
+| Either, valid ticket given at the code prompt | `AuthSuccess` with flag bit 3 "enrol only": the connection may use only the messages of A10 until enrolment is complete, and is closed after 10 minutes otherwise. The ticket is used up when enrolment completes, not before. |
+
+Under `required`, a login that did not pass a second factor does not exist, so a password thief can
+register no key and enrol nothing.
+
+**Unsure:** whether personal servers want a setting that lets an unrestricted key enrol without a
+ticket. It is convenient and it reopens the chain above for accounts that began with a password.
+Recommendation: not in v1.
+
+## A8. TOTP and recovery codes
+
+### A8.1 Parameters
+
+RFC 6238 with HMAC-SHA-1, 6 digits, 30-second steps, a 160-bit seed from the system random source.
+These are the values every authenticator app and vault supports; the weakness of SHA-1 as a collision
+target does not matter for HMAC.
+
+### A8.2 Checking a code
+
+- **Tolerance:** the steps `T-1`, `T` and `T+1` are accepted (clock difference of up to about 30 s
+  either way). The server's clock must be synchronised; there is no drift learning in v1.
+- **Single use:** the helper stores, per account, the highest step ever accepted and accepts only a
+  strictly higher one. Check and update are one operation in the single helper process, so two
+  connections presenting the same code at the same moment cannot both pass. A code seen on the wire
+  or over a shoulder is therefore useless afterwards.
+- **Guess limit, separate from passwords:** a code is evaluated only when the first factor was
+  correct. Wrong codes are counted per account: after 5 in a row the second factor is locked for
+  15 minutes, doubling up to 24 h, and reset by a success. Someone without the first factor can
+  therefore never lock a second factor. Someone with it gets about 5 tries at a 3-in-a-million chance
+  per lock period, and each lock is logged.
+- Recovery codes and enrolment tickets fall under the same counter.
+
+### A8.3 Enrolment with proof
+
+1. The client asks to enrol (A10), with a ticket or a fresh second factor (A7.3).
+2. The helper creates a seed and keeps it **pending** in memory for at most 10 minutes. It sends the
+   seed to the client over the encrypted connection, with a label and issuer for the
+   `otpauth://totp/` form that apps and vaults import.
+3. The client stores the seed (app or vault) and sends a current code.
+4. Only if the code is valid does the helper write the seed to its state, make it active, use up the
+   ticket and return the recovery codes. A pending seed that is never confirmed is wiped and changes
+   nothing: a mistyped setup cannot lock anyone out.
+
+### A8.4 Storage
+
+| Item | Where | Form |
+| --- | --- | --- |
+| Seed, last accepted step, failure counter | `/var/lib/bssh/mfa/<uid>`, owner root, mode 0600. Windows: `%ProgramData%\bssh\mfa\<SID>`, access for SYSTEM only. | Seed in clear (the server must compute with it) |
+| Recovery codes | same file | Salted SHA-256 of each code |
+| Enrolment tickets | same directory | Salted SHA-256, expiry time |
+
+Only the helper reads these. The account itself cannot: a program running as the user, or someone who
+stole a shell, does not get the seed. (This is the difference to PAM modules that keep the seed in the
+home directory.) A backup of the server that includes this directory contains the seeds.
+
+### A8.5 Recovery codes
+
+Ten codes, each 12 characters from the base-32 alphabet (60 bits), shown once at enrolment. Each works
+once in place of a TOTP code and is deleted on use. A login with a recovery code may replace the
+second factor (A7.3). New codes can be generated with a fresh second factor; that invalidates the old
+ones.
+
+### A8.6 Reset
+
+`bssh-server mfa reset <user>` (root) deletes the account's second-factor state. Under `required` the
+user then needs a new ticket. There is no remote reset.
+
+## A9. The login dialog with a second factor
+
+### A9.1 Principle: when the result may reveal the first factor
+
+| First factor | May the server say "first factor accepted, now the code"? | Why |
+| --- | --- | --- |
+| Key | **Yes.** | A signature cannot be guessed. Saying it was valid tells the holder of the key nothing new and anyone else nothing at all. |
+| Password | **No.** | It would let an attacker confirm guessed passwords without having the second factor. A confirmed password is valuable by itself: people reuse them, and it reduces the account to one six-digit code. |
+
+So after a password the server asks for the code **whatever the password was**, and gives one answer
+at the end.
+
+Whether a code prompt appears is decided from the **account name as sent** alone (the `Mfa` and
+`MfaAfter` settings that apply to that name, and whether it is enrolled; unknown names get the server
+default). It never depends on the password. What remains visible: that a name is in a group with a
+second factor, or has enrolled. Where every account has the same setting, nothing is visible.
+
+A code is evaluated only if the password was right (A8.2). If the password was wrong the answer is the
+general failure after the general delay, and no second-factor state was touched.
+
+### A9.2 Native
+
+Key first:
+
+```
+AuthRequest (signed)           -->
+                               <-- AuthPrompt { kind 2 "Verification code" }
+AuthAnswer { code }            -->
+                               <-- AuthSuccess | AuthFailure
+```
+
+Password first, for a name whose dialog has a code:
+
+```
+AuthPassword                   -->
+                               <-- AuthPrompt { kind 2 "Verification code" }     (always)
+AuthAnswer { code }            -->
+                               <-- AuthSuccess | AuthFailure (reason 0, after the delay)
+```
+
+The code prompt accepts a TOTP code, a recovery code or an enrolment ticket; they differ in length.
+Prompts from the system itself (a forced password change, A4.2) come after a correct password and
+before the code prompt is answered with a verdict; they show that the password was accepted, exactly
+as they do in OpenSSH.
+
+Both dialogs count as one attempt. A key attempt whose code was wrong still counts against A8.2.
+
+### A9.3 SSH-2, with an ordinary OpenSSH client
+
+| First factor | What the server does | Standard |
+| --- | --- | --- |
+| `publickey` succeeds, second factor needed | `SSH_MSG_USERAUTH_FAILURE` with `partial success = true` and the method list `keyboard-interactive`. Then one `keyboard-interactive` round asking for the code. | RFC 4252 §5.1, RFC 4256 |
+| Password, name whose dialog has a code | Only through `keyboard-interactive`: first round "Password:", second round "Verification code:", then the verdict. No partial success is ever signalled for a password. | RFC 4256 |
+| `password` method, name whose dialog has a code | Always fails like a wrong password. | |
+| Password, no code in the dialog | `password` or `keyboard-interactive`, one round. | |
+
+OpenSSH tries `keyboard-interactive` before `password` by default, so users see no difference
+(**unconfirmed** for other clients; one that only knows `password` cannot log in to an account with a
+second factor).
+
+Enrolment for SSH-2 users under `required`: the code prompt accepts the ticket; the server then shows
+the seed as an `otpauth://` line in a `keyboard-interactive` information text, asks for a first code
+and, if it is right, shows the recovery codes and completes the login. Voluntary changes are made in
+a shell with `bssh-mfa`, which talks to the helper locally and asks for a current code.
+
+## A10. Managing second factors: messages
+
+`Session` frames (PacketType `0x08`), allowed in SELECT, OPEN and the "enrol only" state.
+
+| Type | Name | Sender | Body |
+| --- | --- | --- | --- |
+| `0x0C` | MfaStatus | client | empty |
+| `0x0D` | MfaStatusReply | server | `policy u8` (0 off, 1 available, 2 required), `enrolled u8` (bit 0: TOTP), `recovery_left u8`, `fresh u8` (1: this connection may change factors now) |
+| `0x0E` | MfaEnrolStart | client | `ticket opaque8` (empty when the connection is fresh) |
+| `0x0F` | MfaEnrolChallenge | server | `status u8`, `seed 20 bytes`, `digits u8` (6), `period u8` (30), `label opaque8`, `issuer opaque8` |
+| `0x10` | MfaEnrolConfirm | client | `code opaque8` |
+| `0x11` | MfaCodes | server | `status u8`, `n u8`, n × `code opaque8` (the recovery codes; n is 0 unless status is 0) |
+| `0x12` | MfaRemove | client | empty |
+| `0x13` | MfaReply | server | `status u8` |
+| `0x14` | MfaNewRecovery | client | empty; answered with `MfaCodes` |
+
+Status: 0 done, 1 a fresh second factor is needed, 2 ticket wrong or expired, 3 code wrong, 4 not
+allowed by policy, 5 try later.
+
+Rules:
+
+- `MfaEnrolStart` without a valid ticket needs a fresh second factor (A13) and then **replaces** the
+  current seed when confirmed.
+- `MfaRemove` and `MfaNewRecovery` need a fresh second factor. `MfaRemove` is refused with status 4
+  under `required`.
+- At most 5 `MfaEnrolStart` per connection. Wrong tickets and codes count against A8.2.
+- The seed and the recovery codes cross the connection once, encrypted. The client shows them or
+  hands them to a vault and wipes them.
+
+## A11. FIDO security keys
+
+`sk-*` keys move into v1 on the **server** side, because verifying them needs only primitives bssh
+already has. (This changes Q6 of protocol.md.)
+
+### A11.1 Formats
+
+From OpenSSH `PROTOCOL.u2f` (read for this document).
+
+| | `sk-ssh-ed25519@openssh.com` | `sk-ecdsa-sha2-nistp256@openssh.com` |
+| --- | --- | --- |
+| Public key blob | `sshstring` type, `sshstring` public key (32 bytes), `sshstring` application | `sshstring` type, `sshstring` curve (`nistp256`), `sshstring` point Q, `sshstring` application |
+| Signature blob | `sshstring` type, `sshstring` signature (64 bytes), `u8` flags, `u32` counter | `sshstring` type, `sshstring` { `mpint` r, `mpint` s }, `u8` flags, `u32` counter |
+
+What the authenticator signed, and what the server rebuilds:
+
+```
+SHA-256(application) || flags || u32(counter) || SHA-256(message)
+```
+
+where `message` is the signature input of protocol.md §5.3 (or A6.3 for a registration). Ed25519
+verifies over these 69 bytes; ECDSA P-256 verifies over their SHA-256.
+
+### A11.2 Checks
+
+| Check | Rule |
+| --- | --- |
+| Application | The string in the key blob MUST start with `ssh:`. Other values (web origins) make the line unusable. |
+| User presence (flag bit `0x01`, a touch) | MUST be set, unless the key's line has the option `no-touch-required`. |
+| User verification (flag bit `0x04`, PIN or biometric checked by the device) | MUST be set if the line has `verify-required`. Otherwise it is optional and, when set, noted for A11.3. |
+| Other flag bits | Bits `0x40` and `0x80` (attested data, extensions) MUST be clear; no extension is defined for SSH. |
+| Counter | The helper remembers the highest counter seen per key. A lower or equal non-zero value is **logged as a warning**, not refused. |
+
+Both options are added to the list honoured in protocol.md §5.7. Neither makes a key restricted in the
+sense of protocol.md §8.8.5.
+
+**What the counter is good for.** It lets a server notice a cloned authenticator: two devices with the
+same key will eventually show a counter that goes backwards. It is weak evidence. Many authenticators
+always report 0, some share one counter across all their keys, and two connections that sign at
+nearly the same time can arrive out of order. So v1 logs and never refuses on it.
+
+### A11.3 Does such a key satisfy the second factor?
+
+| Signature shows | Counts as |
+| --- | --- |
+| Touch only | One factor (possession), like any key. A second factor is asked where the policy needs one. |
+| Touch and user verification | Both factors, when `MfaSkVerified yes` (default): something the user has, unlocked by something the user knows or is, checked on the device and stated inside the signed data. No code is asked. |
+
+The limit of this, stated plainly: the server sees a flag, **not an attestation**. SSH key formats do
+not carry the proof that the key lives in real hardware. A user could register a software-made key
+that sets the flag. They would weaken only their own account, but an administrator who must be able
+to *prove* two factors cannot rely on it and sets `MfaSkVerified no`, which makes these keys ordinary
+keys followed by a code.
+
+### A11.4 What the client needs
+
+| Platform | Route | State |
+| --- | --- | --- |
+| Any | **ssh-agent** holding the `sk-*` key. The agent talks to the device; bssh sends the same sign request as for any key (protocol.md §5.4). | **v1.** This is the only client route in v1. |
+| Linux, macOS | Direct use of USB or NFC authenticators through libfido2 | Later. A second native dependency next to libcrypto. |
+| Windows | The system WebAuthn API (`webauthn.dll`). Ordinary programs cannot talk to FIDO devices directly on current Windows, so this is the only route there. It also reaches Windows Hello. | Later. **Unconfirmed:** that the API signs an arbitrary caller-supplied message for application `ssh:` in the way Win32-OpenSSH relies on. |
+| Any | Creating `sk-*` keys | v1: with OpenSSH's `ssh-keygen -t ed25519-sk` (add `-O verify-required` for A11.3). bssh does not create them in v1. |
+
+## A12. Passkeys
+
+A passkey is a FIDO2 credential that can be found without a key file and is usually synced by a
+platform or a password manager. What a terminal program can really do with one:
+
+| Environment | Reality |
+| --- | --- |
+| Hardware security key (any OS) | Works today as an `sk-*` key (A11), including "discoverable" keys that OpenSSH can load from the device. In effect this is a passkey on a token. |
+| Windows Hello | Reachable through the system WebAuthn API by a desktop program, with application `ssh:`. This is the platform passkey that fits. Later than v1 on the bssh client (A11.4); through an agent as soon as the agent supports it. |
+| Apple (iCloud Keychain passkeys) | The system API only releases a passkey to an app that is signed and **associated with the web domain that is the passkey's relying party**, which the domain owner must publish. A command-line tool for arbitrary servers has no such domain. **Not possible** without a bssh-owned domain and a signed app bundle, and then all servers would share that one relying party. |
+| Linux | No system passkey API. Only authenticators that libfido2 reaches (USB, NFC). |
+| Phone as authenticator (QR code and Bluetooth, "hybrid") | Implemented inside browsers and operating systems. No route for a terminal program (**unconfirmed** that none exists as a library). |
+| Passkeys stored in a password manager | Offered to browsers and to the OS credential interfaces, not to arbitrary programs. The managers' SSH agents serve SSH keys, not passkeys. |
+| `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` | A signature format for assertions that went through a browser: besides flags and counter it carries the origin, the browser's client-data JSON and extensions. A server that accepts it must parse that JSON before login, and someone must run a web page on the relying-party domain to produce it. |
+
+**Recommendation: not in v1, and no promise for the general case.** What v1 does deliver is the same
+security property by another route: a hardware key with user verification (A11.3). After v1, in this
+order: direct Windows Hello and libfido2 support in the client; then, if there is demand, verifying
+the `webauthn-sk-*` format together with a documented way to produce it. Synced passkeys from Apple,
+Google or password managers should not be announced until one of those platforms offers them to
+native programs for a relying party the program can legitimately claim.
+
+## A13. When a second factor is asked again
+
+| Event | Second factor? | Why |
+| --- | --- | --- |
+| New login | yes, by policy | |
+| Attach (protocol.md §8.8) | yes | An attach is a new full login by construction. |
+| Resume after a lost connection | **no** | It continues the same authenticated session. It needs the resume secret, which exists only in the memory of the client process that passed the second factor, is never sent, and changes on every connection (protocol.md §8.1). Whoever can steal it can already use the live session. Asking for a code on every network drop would make the main use case unusable and add nothing against that attacker. |
+| Key registration, enrolling, replacing or removing a factor, new recovery codes | a **fresh** one | "Fresh" means: this connection itself did a full login that passed a second factor (TOTP, recovery code, or a verified FIDO key), and `AuthSuccess` is at most 10 minutes old. A resumed connection is never fresh. The client opens a new connection for such a change; it costs two round trips. |
+
+**Maximum age.** A session that is resumed again and again never passes a second factor again. With
+`MfaMaxAge` set (off by default), a session whose last full login is older loses its resume
+credentials at the next resume attempt and becomes attach-only: the user logs in fully and attaches,
+terminals survive (protocol.md §8.8.4). A connection that never dropped is not interrupted. Whether
+the default should be a value such as 7 days is open (protocol.md Q23).
+
+## A14. Attack table
+
+| Attack or event | Result |
+| --- | --- |
+| Online guessing against one account from many addresses | Bounded by the per-name bucket: about 2 guesses per minute in the long run, whatever the number of sources (A5.1). The owner is not locked out (A5.2). |
+| Guessing across many account names (spraying) | Each source is cut off after 10 failures; unknown names are limited like real ones. A weak password on some account is still found eventually: that is what `until-key`, `never` and a second factor are for. |
+| Probing which accounts exist, have a key, or are privileged | One method list, one failure answer, one delay (A3.2, A5.3). Residual timing leak with slow password back ends. A code prompt reveals that a name has a second-factor setting (A9.1). |
+| Locking a user out by failing on purpose | Not possible through bssh's own limits. Possible through PAM or domain lockout policies outside bssh (A5.2). |
+| Reading the password length from the wire | Fixed-size frames natively; padding to 256 bytes over SSH-2 by the bssh client. Other SSH-2 clients do as they do. |
+| Server impersonation on first contact | A user who accepts an unverified host key gives the password to whoever answered (A3.3). Stored passwords are only sent to a host key already known (`docs/vaults.md` §10.1). |
+| Compromised or malicious server | Learns every password typed into it. Keys and FIDO keys do not have this problem. |
+| Compromised net process (parsing bug before login) | Unprivileged and sandboxed. It can relay guesses to the helper, under the same limits. It sees the passwords of its own connection only. It cannot read seeds, host keys or `authorized_keys`. |
+| Stolen password, account without a key, `until-key` | Full access to the account, including registering a key (A6) and attaching to its sessions. This is what a password-only account is. It ends when the owner has a key, or with `Mfa required`. |
+| Stolen password, then enrolling the thief's own second factor | Refused without an enrolment ticket (A7.3). |
+| Stolen password, account with a second factor | The code prompt cannot be passed; the password is not even confirmed (A9.1). |
+| Stolen password and a code seen once | The code's time step is used up (A8.2). |
+| Guessing codes | Only with the right first factor; 5 tries per lock period (A8.2). |
+| Burning someone's second factor by sending wrong codes | Needs the first factor. Without it no counter moves. |
+| Stolen key, `MfaAfter any` | Asked for a code. `MfaAfter password` deliberately exempts keys. |
+| Registering a key one does not hold; replaying a registration | Proof of possession over this connection's `session_id` (A6.3). |
+| A registration that does not work locks the user out | Password stays open until a login with the new key succeeded (A6.4). |
+| A restricted key registers an unrestricted key for itself | Refused (A6.2). |
+| Symlink or ownership tricks in the home directory during registration | File work runs with the account's own uid (A6.4). |
+| Theft of the server's second-factor directory or a backup of it | Seeds are in clear: all TOTP factors of that server must be re-enrolled. Recovery codes and tickets are hashed. Passwords are not stored by bssh at all. |
+| Software key that claims user verification | Passes as two factors under `MfaSkVerified yes`; no attestation (A11.3). |
+| Cloned FIDO authenticator | May show as a counter going backwards: logged, not refused (A11.2). |
+| Password typed into the user-name field | Not logged (A5.4). |
+| Many slow password checks to exhaust the CPU | At most 8 at once (A5.1). |
+| Holding unauthenticated connections open for the 120 s login time | Per-source and total connection limits (protocol.md §11.3). The longer deadline does make this cheaper for an attacker than the 30 s of a key-only server. |
+
+## A15. Not in v1
+
+- PAM modules that need more than text prompts (fingerprint readers, graphical dialogs), more than 4
+  prompts per round, 8 rounds, or answers over 512 bytes.
+- Changing an expired password on Windows; `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ`.
+- Kerberos/GSSAPI, host-based authentication, smart-card logon, certificates.
+- A second factor other than TOTP and recovery codes after a password (for example "password plus a
+  touch-only FIDO key"). The FIDO route in v1 is the key as first factor (A11).
+- Creating `sk-*` keys and talking to authenticators directly from the bssh client (A11.4).
+- Passkeys in the general sense (A12).
+- Remote reset of a second factor; self-service enrolment without a ticket.
+- Sealing TOTP seeds with a TPM or similar.

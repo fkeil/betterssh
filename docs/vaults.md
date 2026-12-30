@@ -1103,8 +1103,8 @@ about vault keys: bssh can print a suggested ssh_config block, but does not writ
 
 ## 10. Password login and switching to a key
 
-Protocol rules are in [protocol.md](protocol.md): native password login to bssh servers (§5.9, with limits
-in §5.11), and "Password login, bssh client" in section 13 for SSH-2 servers. In both cases it is opt-in,
+The rules for bssh servers are in [auth.md](auth.md): password policy (A2), messages (A3) and guessing limits
+(A5). For SSH-2 servers see "Password login" in section 13 of [protocol.md](protocol.md). In both cases it is opt-in,
 after the host key was verified, and the password is offered for **first contact**, followed by the offer to
 register a key.
 
@@ -1155,10 +1155,11 @@ server and nowhere else.
 
 ### 10.4 Installing the public key
 
-**Branch 1, bssh server:** send the native `KeyRegister` message (protocol.md §5.12) over the authenticated
+**Branch 1, bssh server:** send the native `KeyRegister` message (auth.md A6) over the authenticated
 connection. No shell probe, no file editing; the server writes the line, tagged `bssh-new:` until the key is
 first used. Rollback uses `KeyRemove`. If the server refuses registration, show its reason and stay on
-password. Then continue at 10.5.
+password. On Windows, reply `SHARED_FILE` means the key file belongs to all administrators: ask before resending.
+Then continue at 10.5.
 
 **Branch 2, any other SSH-2 server:** only the public key is sent, on standard input. First probe the system
 with a harmless command (`uname -s`, then a PowerShell query). If neither answers as expected, **do not
@@ -1217,25 +1218,38 @@ The password connection stays open until step 3 passes.
 | Vault read fails | vault locked or unreachable | Host stays on password |
 
 **bssh servers and password policy.** Under the server's `until-key` policy, the first successful key login
-ends password login for the account (protocol.md §5.8). Say this **before** testing the key, and confirm; the
+ends password login for the account (auth.md A2, A6.4). Say this **before** testing the key, and confirm; the
 new key must already be saved and read back.
 
-**Rollback.** On failure (bssh server: `KeyRemove`), offer to remove the line just added: only the line with that exact
-`bssh:<random>` comment, writing through the existing file (not renaming over it) after a fresh backup, then
+**Rollback, bssh server.** Send `KeyRemove` on the password connection. The server removes the line only while it
+is still tagged `bssh-new:`. If that connection is gone, the line stays as a working key and the password
+stays open until the key is first used: say so.
+
+**Rollback, other servers.** On failure, offer to remove the line just added: only the line with that exact
+`bssh:<user>@<client>:<random>` comment, writing through the existing file (not renaming over it) after a fresh backup, then
 compare. If removal fails, show the backup path. The new vault item is kept unless the user chooses to
 delete it. If the connection drops mid-way, the next run finds the key already present and continues.
 
 ### 10.6 After the switch
 
-Ask what to do with the stored password. Default **Keep**, as a way back in: it stays in the vault and
-hosts.toml records `password_fallback`, used only when the user asks (`bssh --password <host>`). **Remove**
+Ask what to do with the stored password. The default depends on whether it still works:
+
+| Server | Default | Why |
+| --- | --- | --- |
+| bssh with `until-key` (the server's default) | **Remove** | The password no longer opens a remote login once a key is in use. It may still be the account's password at the console or for `sudo`: say so, and let the user keep it for that. |
+| bssh with `always`, and every other SSH server | **Keep** | It is still a way back in. |
+
+After the switch on an `until-key` server, a lost key means console access or the administrator
+(auth.md A2.4). Recommend registering a second key, kept in another place.
+
+**Keep:** it stays in the vault and hosts.toml records `password_fallback`, used only when the user asks
+(`bssh --password <host>`). **Remove**
 deletes the password item (or just this target if the item lists several), after confirmation: Vaultwarden
 `PUT /api/ciphers/<id>/delete` (moves to trash), Infisical
 [`DELETE /api/v4/secrets/<NAME>`](https://infisical.com/docs/api-reference/endpoints/secrets/delete), Keeper
 `delete_secret`. KeePass: the user removes it.
 
-On a bssh server with `until-key`, the stored password stops working once a key is in use: say so and
-suggest removing it. **bssh never changes the server's login settings.** For other servers it shows this and
+**bssh never changes the server's login settings.** For other servers it shows this and
 runs nothing:
 
 ```
@@ -1329,10 +1343,8 @@ When done, run: bssh vault test-key web1
 
 ## 11. Multi-factor authentication (client side)
 
-Optional. The server side (which factors it demands, enrolment, recovery) belongs to
-[protocol.md](protocol.md); its password dialog (§5.10, `AuthPrompt` / `AuthAnswer`, and
-`keyboard-interactive` on SSH-2) is where one-time codes are asked. Server MFA was still being written when
-this section was, so 11.7 lists what the client needs from it.
+Optional. The server side is in [auth.md](auth.md): policy (A7), codes and recovery (A8), the login dialog
+(A9), enrolment messages (A10) and FIDO keys (A11). 11.7 maps what the client needs to those sections.
 
 ### 11.1 Where a TOTP seed can live
 
@@ -1373,8 +1385,10 @@ bssh offers the vault code only when **all** hold:
 
 1. the seed item's target list and the hosts.toml entry both equal the user, host and port connected to;
 2. the host key matched `known_hosts`;
-3. the first factor (key or password) was already accepted on this connection;
-4. the prompt is recognisably a one-time code: on bssh servers, marked as such by the protocol (11.7); on
+3. the first factor was already sent on this connection. After a key, the server must have accepted it.
+   After a password, a bssh server asks for the code whatever the password was and never says which part was
+   wrong (auth.md A9.1), so acceptance cannot be required; nor may the client claim it on screen;
+4. the prompt is recognisably a one-time code: on bssh servers, `kind` 2 of `AuthPrompt` (auth.md A3.1); on
    SSH-2, exactly one `keyboard-interactive` prompt whose text matches a fixed list
    (`Verification code:` as sent by
    [pam_google_authenticator](https://github.com/google/google-authenticator-libpam), `One-time password`,
@@ -1408,8 +1422,12 @@ and asks before saving; the user may accept.
 
 ### 11.4 Enrolment on a bssh server
 
-The server creates the seed and recovery codes. The client:
+The server creates the seed and recovery codes (auth.md A8.3, A10). The **first** enrolment of an account needs
+a one-time **ticket** that the administrator makes on the server with `sudo bssh-server mfa ticket <user>`
+(auth.md A7.3). Replacing a factor or renewing recovery codes needs a login, at most 10 minutes old, that
+passed the present second factor. The client:
 
+0. Asks for the ticket (hidden input) if the account has no second factor yet. The ticket is never saved.
 1. Draws a QR code of the `otpauth://` URI on the terminal's alternate screen (Unicode half blocks, with a
    quiet zone) and prints the base32 secret below. No QR encoder was found in Blood: add
    [qrcodegen](https://github.com/nayuki/QR-Code-generator) (MIT, C) to the shim. Refuse when output is not a
@@ -1427,8 +1445,7 @@ The server creates the seed and recovery codes. The client:
 `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`
 ([PROTOCOL.u2f](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.u2f)). The "private key"
 file holds the application (`ssh:`), flags and a **key handle**; the secret stays in the device.
-protocol.md 5.6 currently lists sk keys as **not in v1**, so server and client support must be added there
-first.
+The bssh server verifies these keys in v1 (auth.md A11). The client uses them in v1 only through an ssh-agent.
 
 | Route | Linux | macOS | Windows | v1 |
 | --- | --- | --- | --- | --- |
@@ -1462,12 +1479,17 @@ first.
 - Bitwarden's SDK shows passkey data inside login items (`fido2_credentials`). Extracting it to sign with
   would make bssh an authenticator of its own, outside what the vendor supports: not recommended.
 
-### 11.7 Needed from protocol.md
+### 11.7 Where the server design covers this
 
-A prompt **kind** field (password, one-time code, recovery code, new password, other) so that filling never
-depends on text; enrolment messages (seed URI out, confirmation code in, recovery codes out, cancel);
-removing or replacing a factor after re-authentication; sk public key and signature formats; a stated clock
-window and rejection of reused codes.
+| Client need | auth.md |
+| --- | --- |
+| Prompt kind, so that filling never depends on text | A3.1 (`kind`: 0 free text, 1 password, 2 one-time code, recovery code or ticket, 3 new password) |
+| Enrolment: seed out, code in, recovery codes out | A8.3, A10 |
+| Removing or replacing a factor after a fresh check | A10, A13 |
+| Clock window (one step either way) and single use of codes | A8.2 |
+| Security key signature formats and checks | A11.1, A11.2 |
+
+The server issues SHA-1, 6 digits, 30 s. The other formats in 11.1 are for codes of other SSH servers.
 
 ### 11.8 Screens
 
@@ -1475,6 +1497,7 @@ window and rejection of reused codes.
 
 ```
 $ bssh mfa enrol web1
+Enrolment ticket from the server's administrator (hidden):
 [QR code]
 Secret (if you cannot scan): JBSW Y3DP EHPK 3PXP
 Save this secret in a vault too? [y/N]: y
@@ -1484,7 +1507,7 @@ Code from your authenticator:
 Server accepted it. Two-factor login is on.
 
 Recovery codes (shown only now, each works once):
-  xxxx-xxxx   xxxx-xxxx   ...
+  xxxx-xxxx-xxxx   xxxx-xxxx-xxxx   ...
 Save them? Best somewhere other than the secret. [1] lab  [2] home  [3] work  [n]o:
 Press Enter to clear the screen.
 ```
@@ -1496,6 +1519,9 @@ $ bssh web1
 Key accepted. The server asks for a one-time code.
 [Enter] use the code from "work" (18 s left), or type a code:
 ```
+
+After a password the first line is only `The server asks for a one-time code.`, and a failure reads
+`Login failed: the password or the code was not accepted.`
 
 With `totp_fill = "auto"`: `Sending the one-time code from "work".` A prompt that is not recognised:
 
@@ -1531,7 +1557,7 @@ If there is no factor and no recovery code, bssh cannot bypass it:
 
 ```
 Without your second factor or a recovery code you cannot log in to this account.
-Ask the server's administrator to reset it (see protocol.md), or use console access.
+Ask the server's administrator to reset it (sudo bssh-server mfa reset <user>), or use console access.
 ```
 
 ---
