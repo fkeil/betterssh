@@ -1,0 +1,100 @@
+/// A session on an SSH-2 connection, which ends with it.
+namespace server
+
+priv fn run(mut x: Session, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } { while turn(mut x, mut c, 3600000)? {} }
+/// Everything that can be done now, and then a wait of at most `most` ms for more. False once the connection is over.
+priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let none: [i32; 0] = []
+    let now = server.os.Os.ms()
+    c.tick(now)?
+    loop {
+        while c.next()? is .Some(e) { x.on(mut c, move e)? }
+        match x.wire.go_on(mut c) { .Again => {}, .Done => break, .Gone => return false }
+    }
+    let was_full = c.output().len() > 0
+    for i in 0u64..x.tasks.len() { serve(mut x.tasks[i], mut c, mut x.scratch, now)? }
+    x.tasks.retain { t => !t.over }
+    if !x.wire.push(mut c) { return false }
+
+    x.fds.clear()
+    x.ready.clear()
+    x.watch(x.wire.fd, x.wire.events(c))
+    x.watch(x.signer, 1)
+    // The network has taken now what it did not take above, so the engine may have something to go on with.
+    let soon = if was_full && c.output().len() == 0 { 0 } else { most }
+    for i in 0u64..x.tasks.len() { soon = x.watch_task(i, c.room(x.tasks[i].ch), now, soon) }
+    if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return false }
+    x.reap()
+    if x.ready[1] != 0 {
+        match move hear(x.signer, mut none) {
+            .Msg(.Signature { bytes }) if c.is_deciding() => c.host_signature(bytes)?,
+            .Nothing => {}
+            // Without the signer the connection lasts until its keys have to change.
+            .Gone => { server.os.Os.close(x.signer); x.signer = -1 }
+            _ => return false
+        }
+    }
+    if x.ready[0] & 1 != 0 { if x.wire.pull(mut c) < 0 { return false } }
+    true
+}
+
+fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    match move e {
+        .Data { ch, .. } => {
+            let .Some(i) = x.find(ch) else { return }
+            if x.tasks[i].fds[0] < 0 && x.tasks[i].started { return c.consumed(ch, c.data().len())? }
+            x.tasks[i].input.push_bytes(c.data())
+        }
+        .SignHost { alg, hash } => { if !tell(x.signer, .Sign { alg: alg.name(), hash }) { fail ssh2.Error.Backend } }
+        // 4: resource shortage (RFC 4254 section 5.1).
+        .OpenSession { ch } if x.tasks.len() >= TASKS => c.refuse_channel(ch, 4)?,
+        .OpenSession { ch } => { x.tasks.push(Task.new(ch)); c.accept_channel(ch)? }
+        .OpenTcp { ch, host, port, .. } => { if x.connect(ch, host, port) is .Some(why) { c.refuse_channel(ch, why)? } }
+        .Pty { ch, term, size, modes } => {
+            let .Some(i) = x.find(ch) else { return c.reply(false)? }
+            let good = x.give_terminal(i, term, size, modes)
+            c.reply(good)?
+        }
+        .Env { ch, name, value } => {
+            let .Some(i) = x.find(ch) else { return c.reply(false)? }
+            let good = x.accepts(name, value)
+            if good { x.tasks[i].environment.push((name, value)) }
+            c.reply(good)?
+        }
+        .Shell { ch } => x.run_on(mut c, ch, [], false)?,
+        .Exec { ch, command } => x.run_on(mut c, ch, command, false)?,
+        .Subsystem { ch, name } => {
+            let .Some(program) = x.subsystem(name) else { return c.reply(false)? }
+            x.run_on(mut c, ch, program, true)?
+        }
+        .Resize { ch, size } => { if x.find(ch) is .Some(i) { x.tasks[i].resize(size.cols, size.rows, size.width, size.height) } }
+        .Signal { ch, name } => { if x.find(ch) is .Some(i) { x.tasks[i].signal(name) } }
+        .Eof { ch } => { if x.find(ch) is .Some(i) { x.tasks[i].input_over = true } }
+        .Closed { ch } => { if x.find(ch) is .Some(i) { x.tasks[i].closed_by_client() } }
+        // Logins are over, and this side asks for nothing.
+        _ => {}
+    }
+}
+fn Session.run_on(mut x: Session, mut c: ssh2.Conn, ch: u32, command: [u8], subsystem: bool) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let .Some(i) = x.find(ch) else { return c.reply(false)? }
+    let good = x.start(i, command, subsystem)
+    c.reply(good)?
+    let text = x.greeting()
+    if text.len() > 0 { let _ = c.send_data(ch, false, text)? }
+}
+/// Says what a task has to say.
+priv fn serve(mut t: Task, mut c: ssh2.Conn, mut buffer: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    loop {
+        match t.next(c.room(t.ch), mut buffer, now) {
+            .Nothing => return,
+            .Open => c.accept_channel(t.ch)?,
+            .Refuse(why) => c.refuse_channel(t.ch, why)?,
+            .Took(n) => c.consumed(t.ch, n)?,
+            .Data { stderr, n } => { let _ = c.send_data(t.ch, stderr, buffer.view_of()[0..n])? }
+            .Ended(how) if how < 256 => c.send_exit(t.ch, how)?,
+            .Ended(how) => c.send_exit_signal(t.ch, signal_name(how - 256), false)?,
+            .Eof => c.send_eof(t.ch)?,
+            .Close => c.close_channel(t.ch)?,
+        }
+    }
+}

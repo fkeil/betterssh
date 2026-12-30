@@ -1,0 +1,213 @@
+/// What is behind a channel: a program, with or without a terminal, or a connection to somewhere else. It is the same for both
+/// protocols: a task answers what it has to say next, and the session says it to the client.
+namespace server
+
+/// Channels, with those that the client has closed and that are still being written out.
+priv const TASKS: u64 = 64
+/// Terminals in one session (protocol.md 11.3).
+priv const TERMINALS: u64 = 8
+
+@derive(Copy)
+priv enum Word {
+    Nothing
+    /// The connection stands. Before that, or [[Word.Refuse]], nothing else is said.
+    Open
+    /// With a reason of RFC 4254 section 5.1. It is the last word.
+    Refuse(u32)
+    /// So much of the client's data has been passed on.
+    Took(u64)
+    /// The first `n` bytes of the buffer.
+    Data { stderr: bool, n: u64 }
+    /// The exit status, or 256 and the number of a signal.
+    Ended(u32)
+    Eof
+    Close
+}
+
+pub struct Task {
+    ch: u32
+    /// To what is behind the channel, from it, and its stderr. -1 when that is over. A terminal has one descriptor for both ways.
+    fds: [i32; 3] = [-1; 3]
+    /// From the client, and written up to `at`. What is left is at most a channel's window.
+    input: std.bytes.Bytes
+    at: u64 = 0
+    input_over: bool = false
+    said_eof: bool = false
+    done: bool = false
+    /// The client has closed the channel, and may use its number again. What it sent before is still to be written.
+    closed: bool = false
+    /// Nothing is left to do.
+    over: bool = false
+
+    // A program.
+    pid: i32 = 0
+    started: bool = false
+    /// When it ended, and how.
+    ended: Option<u64> = .None
+    how: u32 = 0
+    said_end: bool = false
+    /// Its end is told after its last output (protocol.md 6.5), and not at once, as sshd does it.
+    end_last: bool = false
+    environment: Vec<(str, Vec<u8>)> = []
+    terminal: Option<server.os.Terminal> = .None
+    term: str = ""
+    /// As in OpenSSH, a client may not send signals to what it did not choose.
+    chosen: bool = true
+
+    // A connection. While `dialing`, `finder` leads to the process that looks up the name, until `found_by`; after that one
+    // address after the other is tried, and `tried` counts them.
+    dialing: bool = false
+    port: u16 = 0
+    finder: i32 = -1
+    finder_pid: i32 = 0
+    found_by: u64 = 0
+    addresses: Vec<str> = []
+    tried: u64 = 0
+}
+pub fn Task.new(ch: u32) -> Task { Task { ch, input: std.bytes.Bytes.new() } }
+
+pub fn Task.stop(t: Task) needs { server.os.Os } {
+    if t.pid > 0 && t.ended is .None { server.os.Os.kill_group(t.pid, HUP) }
+    server.os.close_all(t.fds)
+    server.os.Os.close(t.finder)
+    if t.terminal is .Some(x) { if !t.started { server.os.Os.close(x.fd) } }
+}
+/// The client has closed the channel. As OpenSSH: nothing is read any more, but what has arrived still goes to the program, which
+/// then sees its end. [[Task.next]] does that.
+fn Task.closed_by_client(mut t: Task) needs { server.os.Os } {
+    t.closed = true
+    t.input_over = true
+    if !t.started { t.stop(); t.over = true }
+    for k in 1u64..3 { server.os.Os.close(t.fds[k]); t.fds[k] = -1 }
+}
+fn Task.resize(t: Task, cols: u32, rows: u32, width: u32, height: u32) needs { server.os.Os } {
+    if t.terminal is .Some(x) { if !t.done { server.os.Os.resize(if t.started { t.fds[0] } else { x.fd }, cols, rows, width, height) } }
+}
+fn Task.signal(t: Task, name: str) needs { server.os.Os } {
+    let sig: i32 = match name { "HUP" => 1, "INT" => 2, "QUIT" => 3, "KILL" => 9, "USR1" => 10, "USR2" => 12, "TERM" => 15, _ => 0 }
+    if sig != 0 && t.pid > 0 && t.ended is .None && t.chosen { server.os.Os.kill_group(t.pid, sig) }
+}
+priv fn signal_name(n: u32) -> str {
+    match n {
+        1 => "HUP", 2 => "INT", 3 => "QUIT", 4 => "ILL", 6 => "ABRT", 8 => "FPE", 9 => "KILL", 10 => "USR1", 11 => "SEGV", 12 => "USR2",
+        13 => "PIPE", 14 => "ALRM", 15 => "TERM", _ => "SIG@openssh.com",
+    }
+}
+
+/// Moves what can be moved without waiting, until there is something to say. Say it and ask again, until there is nothing.
+/// `room`: how much data the client takes now.
+fn Task.next(mut t: Task, room: u64, mut buffer: Vec<u8>, now: u64) -> Word needs { server.os.Os, crypto.Sys } {
+    if t.over || (t.done && !t.closed) { return .Nothing }
+    if t.dialing { return finish_dial(mut t, now) }
+    if !t.started { return .Nothing }
+    // Towards the program.
+    let taken: u64 = 0
+    while t.fds[0] >= 0 && t.at < t.input.len() {
+        let n = server.os.Os.write(t.fds[0], t.input.view_range(t.at, t.input.len()))
+        if n == server.os.BLOCKED { break }
+        // Nobody reads there any more. A terminal still has to be read.
+        if n < 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; break }
+        t.at += n.to_u64()
+        taken += n.to_u64()
+    }
+    if t.fds[0] < 0 { taken += t.input.len() - t.at; t.at = t.input.len() }
+    // A program that is always a little behind must not make it grow. What moves here is less than what was written.
+    if t.at == t.input.len() { t.input.clear(); t.at = 0 } else if t.at >= 65536 && t.at >= t.input.len() - t.at { t.input.consume(t.at); t.at = 0 }
+    if t.closed {
+        if t.input.len() == 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; t.over = true }
+        return .Nothing
+    }
+    if taken > 0 { return .Took(taken) }
+    // The end of the input is the end of a pipe or of one direction of a connection. A terminal knows no such thing.
+    if t.input_over && t.input.len() == 0 && t.fds[0] >= 0 && t.terminal is .None {
+        if t.pid == 0 { server.os.Os.shut(t.fds[0], 0) }
+        server.os.Os.close(t.fds[0])
+        t.fds[0] = -1
+    }
+    if t.ended is .Some(_) && !t.said_end && !t.end_last { t.said_end = true; return .Ended(t.how) }
+    // From the program.
+    for which in 1u64..3 {
+        if t.fds[which] < 0 || room == 0 { continue }
+        let n = server.os.Os.read(t.fds[which], mut buffer.slice_mut(0, std.num.min(buffer.len(), room)))
+        if n == server.os.BLOCKED { continue }
+        if n >= 0 { return .Data { stderr: which == 2, n: n.to_u64() } }
+        server.os.Os.close(t.fds[which])
+        t.fds[which] = -1
+    }
+    if t.ended is .Some(at) {
+        // Something in the background may hold the terminal open for ever. What the program wrote last has long arrived.
+        if t.terminal is .Some(_) && t.fds[1] >= 0 && room > 0 && now > at + 200 { server.os.Os.close(t.fds[1]); t.fds[1] = -1 }
+    }
+    if t.fds[1] >= 0 || t.fds[2] >= 0 { return .Nothing }
+    if t.ended is .Some(_) && !t.said_end { t.said_end = true; return .Ended(t.how) }
+    if !t.said_eof { t.said_eof = true; return .Eof }
+    // A connection is over once both directions are: after its end from the client, or when nobody takes what the client sends.
+    if if t.pid == 0 { t.fds[0] >= 0 } else { t.ended is .None } { return .Nothing }
+    server.os.Os.close(t.fds[0])
+    t.fds[0] = -1
+    t.done = true
+    .Close
+}
+
+/// How long it may take to find a host's addresses.
+priv const FINDING: u64 = 20000
+/// Some name servers list hundreds.
+priv const ADDRESSES: u64 = 16
+
+/// Starts with a connection: a numeric address at once, a name in a process of its own, because the system's functions for that
+/// wait for the network.
+priv fn find(mut t: Task, host: str) needs { server.os.Os, crypto.Sys } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(_) { t.addresses = [host.clone()]; return dial(mut t) }
+    let .Some((mine, its)) = server.os.pair() else { return }
+    let pid = server.os.Os.spawn("=find", [its])
+    server.os.Os.close(its)
+    if pid < 0 || !tell(mine, .Find { host: host.clone() }) { server.os.Os.close(mine); return }
+    t.finder = mine
+    t.finder_pid = pid
+    t.found_by = server.os.Os.ms() + FINDING
+}
+/// Finds the addresses of one name and ends. It runs as the account.
+priv fn find_main() -> i32 needs { server.os.Os, crypto.Sys } {
+    server.os.Os.follow_parent(KILL)
+    let .Some(.Find { host }) = wait_for(FIRST, server.os.Os.ms() + 5000) else { return 1 }
+    let all = server.os.addresses(host)
+    all.truncate(ADDRESSES)
+    if tell(FIRST, .Found { addresses: all }) { 0 } else { 1 }
+}
+/// The next address that lets itself be tried. If there is none left, the descriptor stays closed.
+priv fn dial(mut t: Task) needs { server.os.Os } {
+    t.fds[0] = -1
+    while t.fds[0] < 0 && t.tried < t.addresses.len() {
+        t.fds[0] = std.num.max(server.os.Os.dial(t.addresses[t.tried], t.port.to_u32()), -1)
+        t.tried += 1
+    }
+}
+priv fn finish_dial(mut t: Task, now: u64) -> Word needs { server.os.Os, crypto.Sys } {
+    if t.finder >= 0 {
+        let none: [i32; 0] = []
+        match move hear(t.finder, mut none) {
+            .Msg(.Found { addresses }) => { t.addresses = addresses }
+            .Nothing if now < t.found_by => return .Nothing,
+            // It still has the channel, so it is still there.
+            .Nothing => server.os.Os.kill(t.finder_pid, KILL),
+            _ => {}
+        }
+        server.os.Os.close(t.finder)
+        t.finder = -1
+        dial(mut t)
+    }
+    loop {
+        // 2: the connection fails.
+        if t.fds[0] < 0 { t.over = true; return .Refuse(2) }
+        if server.os.Os.wait_for(t.fds[0], 2, 0) == 0 { return .Nothing }
+        if server.os.Os.is_connected(t.fds[0]) == 1 { break }
+        server.os.Os.close(t.fds[0])
+        dial(mut t)
+    }
+    t.fds[1] = server.os.Os.dup(t.fds[0])
+    // 4: resource shortage.
+    if t.fds[1] < 0 { server.os.Os.close(t.fds[0]); t.fds[0] = -1; t.over = true; return .Refuse(4) }
+    t.dialing = false
+    t.started = true
+    .Open
+}
