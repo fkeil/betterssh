@@ -159,6 +159,16 @@ test "a client's probes: the first frame of a burst, then a ping when it is quie
     assert p.check(46_000) == .Dead
 }
 
+test "a ping that had to wait for room: patience from when it was due, the round trip from when it went out" {
+    let p = Pulse.new(.Server, 0, IDLE_TIMEOUT, 0)
+    p.sample(50)
+    p.ping(70_000)
+    p.went_out(75_000)
+    assert p.deadline() == 78_000 && p.check(77_999) == .Nothing && p.check(78_000) == .Dead
+    p.pong(75_050, p.token)
+    assert p.probe is .None && p.srtt == 50_000
+}
+
 test "a server's probes: one in 2 s, 8 s of patience, a ping at 70 s, the end at idle_timeout" {
     let p = Pulse.new(.Server, 0, IDLE_TIMEOUT, 0)
     p.sample(50)
