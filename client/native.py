@@ -455,37 +455,18 @@ def giving_up_and_idle_waiting():
 @case
 def another_host_at_the_reconnect():
     """It gets nothing, and the session goes on once the right one is back."""
-    where = [good]
-    ends = []
-
-    def go(c, n):
-        d = socket.create_connection(("127.0.0.1", where[0]))
-        ends.append((c, d))
-
-        def pass_on(a, b):
-            with contextlib.suppress(OSError):
-                while data := a.recv(65536):
-                    b.sendall(data)
-            for s in (a, b):
-                with contextlib.suppress(OSError):
-                    s.shutdown(socket.SHUT_RDWR)
-
-        threading.Thread(target=pass_on, args=(c, d), daemon=True).start()
-        pass_on(d, c)
-
-    port, count = raw_server(go)
-    home = home_for(port)
-    p = begin(home, "-v", "-p", port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
+    net = Net(good)
+    home = home_for(net.port)
+    p = begin(home, "-v", "-p", net.port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
     equal(p.stdout.readline(), b"1\n")
-    where[0] = stranger
-    for s in ends[0]:
-        with contextlib.suppress(OSError):
-            s.shutdown(socket.SHUT_RDWR)
+    # On a busy machine the client may already be on its second connection. All of them are cut.
+    net.target = stranger
+    net.cut()
     try:
-        wait_for(lambda: len(count) >= 4, "some tries", 20)
+        wait_for(lambda: len(net.count) >= 4, "some tries", 20)
     except Wrong as e:
-        raise Wrong(f"{e}: {len(count)}, {len(ends)}\n{finish(p)}") from None
-    where[0] = good
+        raise Wrong(f"{e}: {len(net.count)}\n{finish(p)}") from None
+    net.target = good
     out, err, code = finish(p)
     equal((out.split(), code), ([b"%d" % i for i in range(2, 61)], 9), err)
     equal(err.count("another host key answers"), 1, err)

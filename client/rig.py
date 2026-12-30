@@ -64,10 +64,17 @@ def private():
 # --- servers ---
 
 
+held = []
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port for a program that has to be told one. It stays bound here, so that the system gives it to nobody else, neither in this
+    run nor in one beside it; who sets SO_REUSEADDR, as sshd and bssh do, can listen there because this socket does not."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    held.append(s)
+    return s.getsockname()[1]
 
 
 def wait_for(f, what, seconds=10):
@@ -169,10 +176,11 @@ class Net:
     """The network on the way to a port: it can be slow, silent in one direction or both, or gone."""
 
     def __init__(self, target, delay=0):
-        self.target, self.delay, self.links, self.closed, self.silent = target, delay, [], False, ()
+        self.target, self.delay, self.links, self.closed, self.silent, self.cuts = target, delay, [], False, (), 0
         self.port, self.count = raw_server(self.carry)
 
     def carry(self, c, n):
+        cuts = self.cuts
         if self.closed:
             c.close()
             return
@@ -182,6 +190,8 @@ class Net:
             if way not in self.silent:
                 link[way].set()
         self.links.append(link)
+        if self.cuts != cuts:  # It was on its way during the cut.
+            self.end(link)
         for s in (c, d):
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for way, a, b in (("up", c, d), ("down", d, c)):
@@ -214,11 +224,15 @@ class Net:
     def cut(self, closed=False):
         """Ends all connections. `closed`: new ones do not come through either, until open()."""
         self.closed = closed
+        self.cuts += 1
         for link in self.links:
-            for s in link["ends"]:
-                with contextlib.suppress(OSError):
-                    s.shutdown(socket.SHUT_RDWR)
+            self.end(link)
         self.links.clear()
+
+    def end(self, link):
+        for s in link["ends"]:
+            with contextlib.suppress(OSError):
+                s.shutdown(socket.SHUT_RDWR)
 
     def open(self):
         self.closed = False

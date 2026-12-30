@@ -586,12 +586,12 @@ def more_connections_than_channels():
 def many_forwards():
     home = known_home()
     echo, _ = raw_server(lambda c, n: copy_back(c))
-    # Two listeners each, for both kinds of address. The first ports of a range that is free.
-    first = next(p for p in range(20000, 30000, 200) if not any(listens(q) for q in range(p, p + 150)))
-    p = subprocess.Popen([bssh, *[x for q in range(first, first + 150) for x in ("-L", f"{q}:127.0.0.1:{echo}")], "-p", str(plain), "127.0.0.1", "echo go; cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    # Two listeners each, for both kinds of address.
+    ports = [free_port() for _ in range(150)]
+    p = subprocess.Popen([bssh, *[x for q in ports for x in ("-L", f"{q}:127.0.0.1:{echo}")], "-p", str(plain), "127.0.0.1", "echo go; cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          env=home_env(home), start_new_session=True)
     equal(p.stdout.read(3), b"go\n")
-    for q in (first, first + 149):
+    for q in (ports[0], ports[-1]):
         with socket.create_connection(("127.0.0.1", q)) as s:
             s.sendall(b"x")
             equal(s.recv(1), b"x")
