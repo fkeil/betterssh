@@ -274,6 +274,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
         case(mut t, "a login that breaks off", || try session_case(53, 1))
         case(mut t, "a session that fails", || try session_case(54, 2))
         case(mut t, "after a resume", || try session_case(55, 3))
+        case(mut t, "a link that is over", || try use_shut(.Aes256Gcm, 56))
+        case(mut t, "a link that is over, ChaCha20", || try use_shut(.ChaCha20Poly1305, 57))
         for how in 0..4u32 { case(mut t, "a message that is too long, $how", || try use_oversized(58, how)) }
         for alg in [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm] {
             case(mut t, "handover, $alg", || try use_handover(alg, 56, 0))

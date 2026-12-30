@@ -310,8 +310,16 @@ pub fn Link.put_close(mut l: Link, now: u64, code: Code, text: [u8]) needs { cry
     }
     l.shut = true
 }
-/// Nothing more goes in or out.
-pub fn Link.shut(mut l: Link) { l.shut = true }
+/// Nothing more goes in or out, except what waits for the socket already. The keys are gone at once: whoever keeps a link that is over,
+/// a client for its last bytes or a session that nobody is attached to, may keep it for long.
+pub fn Link.shut(mut l: Link) needs { crypto.Sys } {
+    l.shut = true
+    // No room for a Close either, which would go out in the clear now.
+    l.cap = 0
+    let (reader, writer) = (std.mem.replace(mut l.reader, .None), std.mem.replace(mut l.writer, .None))
+    if move reader is .Some(t) { t.close() }
+    if move writer is .Some(t) { t.close() }
+}
 
 // Rekeying (section 10).
 
