@@ -449,8 +449,31 @@ def nothing_left():
 # --- the run ---
 
 
+def stop_all():
+    for p in started:
+        if p.poll() is not None:
+            continue
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGTERM) if os.getpgid(p.pid) == p.pid else p.terminate()
+
+
+def stopped(number, _):
+    """Without this a script that `timeout` ends leaves clients behind, which look for their servers for an hour."""
+    stop_all()
+    end = time.time() + 2
+    while time.time() < end and any(p.poll() is None for p in started):
+        time.sleep(0.05)
+    for p in started:
+        if p.poll() is None:
+            p.kill()
+    shutil.rmtree(dir, ignore_errors=True)
+    os._exit(128 + number)
+
+
 def main(setup):
     """Runs all cases at the same time. `setup` starts the servers that they share."""
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, stopped)
     try:
         for target, mode in (("bssh.main", "--dev"), ("ssh2drive.main", "--release"), ("bssh.testserver.main", "--dev"), ("server.main", "--dev"), ("nativedrive.main", "--dev")):
             name = {"bssh.main": bssh, "ssh2drive.main": drive, "bssh.testserver.main": hostile, "server.main": real, "nativedrive.main": native_drive}[target]
@@ -504,11 +527,7 @@ def main(setup):
         print(f"FAILED: {failed}" if failed else f"PASS with {subprocess.run(['ssh', '-V'], capture_output=True, text=True).stderr.strip()}")
         sys.exit(1 if failed else 0)
     finally:
-        for p in started:
-            if p.poll() is not None:
-                continue
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(p.pid, signal.SIGTERM) if os.getpgid(p.pid) == p.pid else p.terminate()
+        stop_all()
         if os.environ.get("KEEP"):
             shutil.copytree(dir, os.environ["KEEP"], ignore_dangling_symlinks=True, symlinks=True, ignore=lambda d, n: [x for x in n if stat.S_ISSOCK(os.lstat(os.path.join(d, x)).st_mode)])
         shutil.rmtree(dir, ignore_errors=True)

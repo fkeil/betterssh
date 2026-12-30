@@ -77,7 +77,7 @@ def secret(t):
 
 
 def recovery(t):
-    codes = re.findall(r"[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}", page(t))
+    codes = re.findall(r"[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}", page(t))[-10:]  # A console paints the same page over itself.
     equal(len(codes), 10, page(t))
     return codes
 
