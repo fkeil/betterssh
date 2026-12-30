@@ -246,7 +246,7 @@ program runs, bssh switches off what the program had switched on.
 ## 10. Coming back to a session
 
 A session on a bssh server can go on without a client: after `~d`, after the computer with the client is gone, or after a pause that was
-too long for it. The server keeps it for its `ResumeTimeout`, 60 minutes unless the administrator says otherwise.
+too long for it. The server keeps it for its `ResumeTimeout`, 24 hours unless the administrator says otherwise.
 
 ```
 $ bssh sessions server
