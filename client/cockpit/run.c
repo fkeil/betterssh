@@ -22,6 +22,65 @@ void bssh_cockpit_plain_signals(void) {
         if (sigaction(all[i], NULL, &now) == 0 && now.sa_handler != SIG_IGN) sigaction(all[i], &usual, NULL);
 }
 
+/* The title of the window says `bssh` while the list is shown. The terminal puts the one from before aside and takes it out again, as in a
+   session (client/plan/focus.blood); the list's own is taken away first, for a terminal that keeps none. */
+static const char KEEP_TITLE[] = "\x1b[22;2t", OLD_TITLE[] = "\x1b]2;\x1b\\\x1b[23;2t";
+static const int ENDING[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+enum { ENDINGS = sizeof ENDING / sizeof *ENDING };
+static struct sigaction theirs[ENDINGS];
+static volatile sig_atomic_t title_kept, on_guard;
+
+static void old_title(void) {
+    if (!title_kept) return;
+    title_kept = 0;
+    if (write(1, OLD_TITLE, sizeof OLD_TITLE - 1) < 0) return;
+}
+
+/* A kill: the old title first, then the library, which puts the terminal back and lets the signal end the program. */
+static void title_first(int sig, siginfo_t *about, void *more) {
+    int e = errno;
+    old_title();
+    errno = e;
+    for (size_t i = 0; i < ENDINGS; i++) {
+        if (ENDING[i] != sig) continue;
+        if (theirs[i].sa_flags & SA_SIGINFO) theirs[i].sa_sigaction(sig, about, more);
+        else theirs[i].sa_handler(sig);
+    }
+}
+
+static int is_mine(const struct sigaction *a) { return (a->sa_flags & SA_SIGINFO) && a->sa_sigaction == title_first; }
+
+/* Before the list is painted (`shown` 1) and after it (0), on every way out of it. */
+void bssh_cockpit_title(int32_t shown) {
+    struct sigaction now;
+    if (shown) {
+        on_guard = 0;
+        title_kept = write(1, KEEP_TITLE, sizeof KEEP_TITLE - 1) > 0;
+        return;
+    }
+    /* The library is done with the terminal: its way of ending counts again, if it has not taken that away itself. */
+    for (size_t i = 0; i < ENDINGS; i++)
+        if (sigaction(ENDING[i], NULL, &now) == 0 && is_mine(&now)) sigaction(ENDING[i], &theirs[i], NULL);
+    old_title();
+}
+
+/* Called while the list is painted, when the library catches the signals that end a program. Only the first call does something. */
+void bssh_cockpit_title_after_kill(void) {
+    struct sigaction now, mine;
+    if (on_guard) return;
+    on_guard = 1;
+    for (size_t i = 0; i < ENDINGS; i++) {
+        if (sigaction(ENDING[i], NULL, &now) != 0 || is_mine(&now)) continue;
+        /* Nobody catches it: then nobody puts the terminal back either, and the title is the least of it. */
+        if (!(now.sa_flags & SA_SIGINFO) && (now.sa_handler == SIG_DFL || now.sa_handler == SIG_IGN)) continue;
+        theirs[i] = now;
+        mine = now;
+        mine.sa_sigaction = title_first;
+        mine.sa_flags = (now.sa_flags | SA_SIGINFO) & ~SA_RESETHAND;
+        sigaction(ENDING[i], &mine, NULL);
+    }
+}
+
 /* The file in which a client that the list starts says what the list cannot see (client/list.blood). `path` ends with a 0. */
 void bssh_cockpit_note_file(const uint8_t *path, size_t n) {
     if (n > 0 && path[n - 1] == 0) setenv("BSSH_LIST_NOTE", (const char *)path, 1);
@@ -95,6 +154,10 @@ static volatile LONG client_runs;
 static volatile ULONGLONG client_ended;
 static BOOL WINAPI not_for_the_list(DWORD what) { return what == CTRL_C_EVENT && (client_runs || GetTickCount64() - client_ended < 2000); }
 void bssh_cockpit_plain_signals(void) { SetConsoleCtrlHandler(not_for_the_list, TRUE); }
+
+/* On Windows the list gives the window no title (`run.blood`), so there is none to bring back. */
+void bssh_cockpit_title(int32_t shown) { (void)shown; }
+void bssh_cockpit_title_after_kill(void) {}
 
 void bssh_cockpit_note_file(const uint8_t *path, size_t n) {
     if (n > 0 && path[n - 1] == 0) SetEnvironmentVariableA("BSSH_LIST_NOTE", (const char *)path);

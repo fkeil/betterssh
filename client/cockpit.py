@@ -619,6 +619,59 @@ def a_session_is_left_running_and_found_again():
     w.quit()
 
 
+# --- the title of the window ---
+
+
+@case
+def the_title_of_the_window_comes_back():
+    """The window is called `bssh` while the list is shown, and afterwards what it was called before, on every way out of the list.
+    On Windows the list gives it no title, and so leaves none behind."""
+    home = sample()
+    # A shell has named the window, as that of Debian and Ubuntu does at every prompt.
+    named = None if WINDOWS else "printf '\\033]2;somebody@here: ~\\033\\\\'; exec \"$@\""
+    before, own, aside = ("", "", []) if WINDOWS else ("somebody@here: ~", "bssh", ["somebody@here: ~"])
+
+    def titled(w, title, kept):
+        w.until(lambda: w.screen.title == title, f"the title {title!r} (it is {w.screen.title!r})")
+        equal(w.screen.titles, kept, f"the titles that the terminal keeps, with {title!r}")
+        return w
+
+    def left(w):
+        """After the end of the program, when everything that it wrote is read."""
+        equal((w.screen.title, w.screen.titles), (before, []), "the title after the list, and what the terminal still keeps")
+
+    w = titled(Window(home, shell=named).in_list(), own, aside)
+    # Into a session: the list gives the title back, and the session puts that one aside.
+    w.pick("sshd").key("\r").in_session().prompt()
+    titled(w, "sshd - bssh (Ctrl+] ? for keys)", [before])
+    titled(w.key("exit\r").in_list(), own, aside)
+    # Asking a server for its sessions is a program of its own too.
+    w.key("\x07").see("so there is none to come back to.", "press Enter for the host list.").key("\r")
+    titled(w.in_list(), own, aside)
+    w.quit()
+    left(w)
+    # The other keys that leave it.
+    for key in ("\x1b", "\x03"):
+        w = titled(Window(home, shell=named).in_list(), own, aside)
+        w.quit(key=key)
+        left(w)
+    if WINDOWS:
+        return
+    # A terminal that keeps no title: the list's own does not stay.
+    w = Window(home, shell=named)
+    w.screen.keeps_titles = False
+    titled(w.in_list(), "bssh", [])
+    w.quit()
+    equal(w.screen.title, "")
+    # A kill from outside.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+        w = titled(Window(home, shell=named).in_list(), "bssh", aside)
+        os.kill(w.p.pid, sig)
+        w.end(-sig)
+        left(w)
+        equal((sig.name, w.screen.modes & ITS_MODES, w.screen.other is None), (sig.name, set(), True), "what is left switched on")
+
+
 # --- when it dies ---
 
 

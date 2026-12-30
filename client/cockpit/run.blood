@@ -7,6 +7,8 @@ pub extern service Child {
     fn run(packed: [u8]) -> i32 = "bssh_cockpit_run"
     fn plain_signals() = "bssh_cockpit_plain_signals"
     fn note_file(path: [u8]) = "bssh_cockpit_note_file"
+    fn title(shown: i32) = "bssh_cockpit_title"
+    fn title_after_kill() = "bssh_cockpit_title_after_kill"
 }
 
 /// Whether the list can be shown: a terminal on both sides that can do more than print lines.
@@ -56,9 +58,11 @@ priv fn choose_look(mut s: State) needs { std.sys.Env } {
 
 /// One picture of the list until the user leaves it. What it is left for is in `s.leave`.
 priv fn show(mut s: State) -> i32
-    needs { bssh.plan.Place, Shelf, Reach, crypto.Sys, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { bssh.plan.Place, Shelf, Reach, crypto.Sys, std.sys.Env, Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
 {
-    let config = tui.RunConfig { title: "bssh" }
+    // The window is called `bssh` while the list is there. Not on Windows: the console passes a title on to the terminal only when it
+    // paints next, and never the one it began with, so after the list a terminal would often go on saying `bssh`, whatever is set then.
+    let config = tui.RunConfig { title: if std.os.windows() { "" } else { "bssh" } }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     // Text and ground stay the terminal's own, which the user chose and can read: the library paints none of its own, and `look.blood`
     // has the colours on top.
@@ -67,12 +71,17 @@ priv fn show(mut s: State) -> i32
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(16)
     defer std.sync.Channel.release(inbox)
-    tui.run(
+    // The name from before comes back on every way out: here, and in `run.c` after a kill, which the library answers once it has the
+    // terminal, so from the first picture on.
+    Child.title(1)
+    let status = tui.run(
         mut rt, mut s, config, wake, inbox,
-        { mut s, mut v => draw(mut s, mut v, Shelf.now()) },
+        { mut s, mut v => { Child.title_after_kill(); draw(mut s, mut v, Shelf.now()) } },
         { mut s, move msg => on_msg(mut s, msg) },
         { mut s, ev, rx => on_event(mut s, ev, rx) },
     )
+    Child.title(0)
+    status
 }
 
 /// After an error the client's message must stay readable, so the list does not cover it before Enter is pressed. The terminal stays as it

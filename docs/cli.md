@@ -540,6 +540,10 @@ wins over ssh_config, which fills in the rest. The session is the one of `bssh h
 list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. Ctrl-C at a
 question of the client ends the client and not the list. If the list is killed, the terminal is put back; only `kill -9` cannot be caught.
 
+**The title of the window** is `bssh` while the list is shown. On every way out of it (a session, a command of `bssh vault`, the sessions
+of a host, quitting, a kill that can be caught) the title from before comes back: the terminal puts it aside and takes it out again, as in a
+session (section 15), and one that keeps no title has an empty one afterwards, not the list's.
+
 **Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line, in two
 blocks that stand apart. `In a session there`: `Ctrl+]` `d` leaves a session running, `Ctrl+]` `s` shows how to come back (section 15),
 Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session. `Here in the list`: Ctrl+G shows the sessions there. A session
@@ -584,7 +588,8 @@ or `TERM` say more. If the colour scheme is a light one and the list does not se
 runs in the same window, as a `bssh.exe` of its own that the list starts from where it was started itself, also as `.\bssh`. Ctrl-C at a
 question of that client ends the client, and the list comes back; Ctrl-Break and a closed window end both. After a client that was killed
 the list puts the console back as it was. If the list itself is killed, nothing can: the window keeps the list's screen, and a new tab is the
-way out. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
+way out. The list gives the window no title there: the console of Windows passes a title on to the terminal only when it paints
+next, and never the one that it began with, so after the list the tab would often still say `bssh`, whatever is set at the end. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
 can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
 
 **The keys of the list in a shell.** A key that is pressed a moment late, or by habit, lands in the shell of a session. None of the list's
