@@ -19,3 +19,29 @@ test "numbers go round, are never 0, and none is used twice at a time" {
         server.os.close_all([a, b])
     }
 }
+
+test "the helper never watches more than a poll takes" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        for startups in [1u32, 100, 4000] {
+            assert lives_for(1_000_000, startups) >= 1 && 3 + 2 * (lives_for(1_000_000, startups) + startups.to_u64() + PLACES) <= 8192
+        }
+        // Whatever the listener thinks.
+        let h = empty_helper()?
+        let .Some((mine, listener)) = server.os.pair() else { assert false; return }
+        h.listener = mine
+        let far = h.connect(1)
+        while h.links.len() < WATCHED - 1 { h.links.push(Link { id: 9, address: "", port: 1, source: "", client: -1, net: -1, signer: -1, until: 0 }) }
+        for (id, room) in [(20u32, true), (21, false)] {
+            let .Some((client, other)) = server.os.pair() else { assert false; return }
+            assert tell_with(listener, .Client { id, address: "10.0.0.1", port: 1 }, [other, other, other])
+            server.os.Os.close(other)
+            assert h.welcome() is .New && h.links.len() == WATCHED
+            assert (h.over.len() == 0) == room
+            // The one without room is closed.
+            let b: [u8; 1] = [0u8]
+            assert (server.os.Os.read(client, mut b) == server.os.GONE) == !room
+            server.os.Os.close(client)
+        }
+        server.os.close_all([mine, listener, far])
+    }
+}

@@ -40,10 +40,14 @@ struct Life {
     ending: bool = false
 }
 
-/// How many sessions leave room for `startups` connections without a login. A poll takes 8192.
+/// A poll takes 8192 descriptors: two for each connection and each session, and three more.
+priv const WATCHED: u64 = 4094
+/// How many sessions leave room for `startups` connections without a login, and for those from the reserve process.
 priv fn lives_for(files: u64, startups: u32) -> u64 {
-    std.num.clamp(files.saturating_sub((OTHERS + EACH * startups).to_u64()) / 2, 1, 4080 - startups.to_u64())
+    std.num.clamp(files.saturating_sub((OTHERS + EACH * startups).to_u64()) / 2, 1, WATCHED - PLACES - startups.to_u64())
 }
+/// Whether this process can watch one more connection.
+fn Helper.can_watch(h: Helper) -> bool { h.links.len() + h.lives.len() < WATCHED }
 
 fn hash_of(b: [u8]) -> [u8; 32] needs { crypto.Sys } {
     let sum: [u8; 32] = [0u8; 32]
@@ -111,7 +115,7 @@ fn Helper.welcome_back(mut h: Helper) needs { server.os.Os, crypto.Sys, std.sys.
         .Msg(.Step { parcel }) => {
             let from = server.os.place(fd[0], false)
             let .Some(p) = from else { return server.os.Os.close(fd[0]) }
-            if h.links.count({ l => l.late }) >= PLACES { return server.os.Os.close(fd[0]) }
+            if h.links.count({ l => l.late }) >= PLACES || !h.can_watch() { return server.os.Os.close(fd[0]) }
             let now = server.os.Os.ms()
             h.last_late = number_after(h.last_late, UPPER, 0xffff_ffff)
             h.links.push(Link { id: h.last_late, address: p.address.text(), port: p.port.to_u32(), source: server.rules.source_of(p.address), client: fd[0], net: -1, signer: -1, until: now + TURN, late: true })

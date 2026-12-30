@@ -188,10 +188,10 @@ fn Helper.welcome(mut h: Helper) -> News needs { server.os.Os, crypto.Sys, std.s
         .Msg(.Client { id, address, port }) => {
             if id == 0 { server.os.close_all(fds); return .Gone }
             let .Ok(ip) = try std.sys.IpAddr.parse(address) else { server.os.close_all(fds); return .Gone }
-            if fds[2] < 0 {
+            if fds[2] < 0 || !h.can_watch() {
                 // This process cannot hold one more, which ends that connection and no other.
                 server.os.close_all(fds)
-                log("no descriptors left for the connection of $address port $port")
+                log("no room for the connection of $address port $port")
                 h.over.push(Over { id, how: .LoggedIn })
                 return .New
             }
