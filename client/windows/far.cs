@@ -88,8 +88,9 @@ public static class Far {
         foreach (var f in files.EnumerateArray()) {
             var path = Path.GetFullPath(f.GetProperty("path").GetString()); var data = f.GetProperty("data").GetBytesFromBase64(); int mode = f.GetProperty("mode").GetInt32();
             kept.Add(path); Directory.CreateDirectory(Path.GetDirectoryName(path));
+            lock (homes) { // Several programs may bring the same file at once.
             if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(data)) continue;
-            File.WriteAllBytes(path, data);
+            File.WriteAllBytes(path, data); }
             if ((mode & 63) != 0) {
                 var i = new FileInfo(path); var a = i.GetAccessControl();
                 a.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), (mode & 18) != 0 ? FileSystemRights.Modify : FileSystemRights.Read, AccessControlType.Allow)); i.SetAccessControl(a);

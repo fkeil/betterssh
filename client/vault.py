@@ -8,7 +8,7 @@ import json, vault_servers as vs
 
 cases.clear()  # Those of register.py have their own run.
 WINDOWS = "FAR_PORT" in os.environ
-OWN = "AppData/Roaming/bssh" if WINDOWS else ".config/bssh"
+OWN = ".config/bssh"
 MASTER, CLIENT = "correct horse battery staple", "the client secret of a machine"
 API = "0123456789abcdefghijklmnopqrst"
 DB = "p\"a\\ss wörd"
@@ -17,11 +17,17 @@ HOST = "127.0.0.1"
 
 
 def infisical(cert="good", **more):
-    return vs.Infisical(dir / "certs" / cert, **more)
+    return known(vs.Infisical(dir / "certs" / cert, **more))
 
 
 def vaultwarden(cert="good", **more):
-    return vs.Vaultwarden(dir / "certs" / cert, **more)
+    return known(vs.Vaultwarden(dir / "certs" / cert, **more))
+
+
+def known(s):
+    """client/windows/far.py has to hear of the port."""
+    os.environ["FAR_PORTS"] = f"{os.environ.get('FAR_PORTS', '')} {s.port}"
+    return s
 
 
 def is_infisical(s):
@@ -63,6 +69,18 @@ def unlock(t, s, name, secret=None, password=None):
 
 def vault(home, *args, **o):
     return Terminal(home, "vault", *args, **o)
+
+
+def piped(home, value, *args):
+    """With this on stdin, and a terminal all the same."""
+    if not WINDOWS:
+        return vault(home, *args, shell=f"printf %s '{value}' | \"$@\"")
+    (home / "piped").write_text(value)
+    line = subprocess.list2cmdline([os.environ.get("FAR_EXE", "C:/b/out/bssh-x64.exe").replace("/", "\\"), "vault", *args])
+    t = vault(home, *args, env={"FAR_LINE": f'cmd /c "{line} < piped"'})
+    t.more(10)
+    (home / "piped").unlink()  # It is there by now, and here it would be a secret in a file.
+    return t
 
 
 def add(home, s, name="lab", ca="ca.pem", url=None):
@@ -164,7 +182,7 @@ def answers_that_make_no_sense():
     t.expect("File").expect(": ").send("ca.pem\r").expect("the whole path").expect(": ").send(f"{dir}/no-such-file\r").expect("is not there").expect(": ").send(f"{dir}/certs/ca.pem\r")
     t.expect("Client ID").expect(": ").send("a b\r").expect("characters in it").expect(": ").send(f"{s.client}\r")
     t.expect("Project ID").expect(": ").send("project-2\r").expect("Environment").expect(": ").send("\r").expect("Folder").expect(": ").send("ssh\r").expect("like /ssh").expect(": ").send("/ssh\r")
-    unlock(t, s, "lab").expect("That does not work.").expect("not a member of this project").expect("Change something and try again?").expect("[yes] ").send("\r")
+    unlock(t, s, "lab").expect("That does not work.").expect("not a member of this project").expect("Change something and try again?").expect("(yes/no)").send("\r")
     # What was typed is still there.
     t.expect("The number [1]: ").send("\r").expect("[lab]: ").send("\r").expect(f"[{s.url}]: ").send("\r").expect("ca.pem]: ").send("\r").expect(f"[{s.client}]: ").send("\r")
     t.expect("[project-2]: ").send(f"{s.project}\r").expect("[prod]: ").send("\r").expect("[/ssh]: ").send("\r")
@@ -279,7 +297,7 @@ def passwords_and_api_keys():
 
         # An API key from another program, without a question but for the login of the vault.
         def pipe(value, *args):
-            return Terminal(home, "vault", "save", "api", *args, shell=f"printf %s '{value}' | \"$@\"")
+            return piped(home, value, "save", "api", *args)
         t = pipe(API + "\n", "github", "--to", "lab", "--target", "https://api.github.com", "--account", "ci-bot", "--stdin")
         saved(unlock(t, s, "lab"), "lab", s)
         name, value, targets = kept(s)[1]
@@ -312,7 +330,7 @@ def what_goes_wrong_while_saving():
     home = register(new_home(key=None), lab=s)
 
     def put(value, *says, code=1, target="anna@web1"):
-        t = Terminal(home, "vault", "save", "password", "x", "--to", "lab", "--target", target, "--stdin", shell=f"printf %s '{value}' | \"$@\"")
+        t = piped(home, value, "save", "password", "x", "--to", "lab", "--target", target, "--stdin")
         text = unlock(t, s, "lab").end(code, seconds=20)
         clean(text)
         has(text, *says)
@@ -462,7 +480,7 @@ def the_vault_is_not_there():
     s = infisical()
     port, _ = native("flags=6")
     home = register(new_home([port], key=None), lab=s)
-    unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("The key works")
+    at_work(unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("The key works"))
     # Nobody answers, the key is gone, the vault is not registered any more, the file is broken.
     t = login(home, port).expect("client secret").expect(": ").send("wrong\r").expect("Invalid credentials").expect(": ").send("\r").expect("goes on without the key").expect("assword: ")
     at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r"))
@@ -627,7 +645,13 @@ def a_login_in_the_keychain():
             return Terminal(home, *args, env=env)
         entries = [f"{name}/client-secret"] + ([] if is_infisical(s) else [f"{name}/master-password"])
         t = add_in(there("vault", "add"), s, name)
-        t = unlock(t, s, name).expect("reading.").expect("Keep this login in the keychain of this computer?")
+        t = unlock(t, s, name).expect("reading.")
+        if WINDOWS:
+            wait_for(lambda: t.more(0.1) and re.search(rb"There is no keychain|Keep this login", t.out), "what the keychain says")
+            if b"There is no keychain" in t.out:
+                t.end(0)
+                return print("skip a login in the keychain: a login over the network, as this one with sshd, has no Credential Manager")
+        t.expect("Keep this login in the keychain of this computer?")
         if not is_infisical(s):
             t.expect("the master password for everything")
         t.expect("(yes/no) [yes] ").send("\r").expect("is registered").end(0)

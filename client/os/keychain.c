@@ -3,6 +3,12 @@
 #if !defined(_WIN32) && !defined(__APPLE__)
 #define _GNU_SOURCE
 #endif
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+#include <wincred.h>
+#undef FAILED
+#endif
 #include "os.h"
 #include <openssl/crypto.h>
 #include <stdlib.h>
@@ -142,10 +148,6 @@ int64_t bssh_os_keychain_finish(int32_t fd, uint8_t *out, size_t cap) {
 }
 
 #elif defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <wincred.h>
-
 static int64_t result;
 static uint8_t got[LONGEST];
 

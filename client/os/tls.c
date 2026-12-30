@@ -3,6 +3,19 @@
 
    The certificate always has to be right, there is no switch for that. Who counts as trusted: the certificates that the caller brings, and only
    those, or else what this computer trusts, on Windows as Windows itself sees it. */
+#ifdef _WIN32
+#define CERT_CHAIN_PARA_HAS_EXTRA_FIELDS
+#include <winsock2.h>
+#include <windows.h>
+#include <wincrypt.h>
+/* Windows has macros of these names. */
+#undef FAILED
+#undef X509_NAME
+#undef X509_EXTENSIONS
+#undef PKCS7_SIGNER_INFO
+#undef OCSP_REQUEST
+#undef OCSP_RESPONSE
+#endif
 #include "os.h"
 #include <limits.h>
 #include <stdio.h>
@@ -11,17 +24,6 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
-#ifdef _WIN32
-#include <winsock2.h>
-#include <windows.h>
-#include <wincrypt.h>
-/* wincrypt.h has macros of these names. */
-#undef X509_NAME
-#undef X509_EXTENSIONS
-#undef PKCS7_SIGNER_INFO
-#undef OCSP_REQUEST
-#undef OCSP_RESPONSE
-#endif
 
 struct bssh_tls {
     SSL_CTX *ctx;
