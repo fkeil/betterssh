@@ -96,6 +96,7 @@ test "options of a jump host" {
 test "text from a server" {
     assert harmless("a\x1b[31mb\x07\r\nc\td", 100) == "a\\033[31mb\\007\nc\td"
     assert harmless("grüße 日本", 100) == "grüße 日本"
+    assert signed("me@a", "1. Push\n\nyou@b's password: ") == "(me@a) 1. Push\n(me@a) \n(me@a) you@b's password: " && signed("me@a", "") == "(me@a) "
     // An override of the writing direction, C1's CSI, a cut and an overlong character, a lone CR.
     assert harmless(b"\xe2\x80\xae", 100) == "\\342\\200\\256"
     assert harmless(b"\xc2\x9b", 100) == "\\302\\233"

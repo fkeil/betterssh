@@ -19,6 +19,9 @@ pub fn harmless(raw: [u8], max: u64) -> str {
 }
 /// The same on one line.
 pub fn harmless_line(raw: [u8], max: u64) -> str { std.text.replace(std.text.replace(harmless(raw, max), "\n", " "), "\t", " ") }
+/// Every line says whose text it is, or the last one could look like another server's question. Such text may have several lines on purpose:
+/// a menu, for example.
+pub fn signed(who: str, text: str) -> str { "($who) ${std.text.replace(text, "\n", "\n($who) ")}" }
 
 priv fn push_octal(mut out: std.bytes.Bytes, c: u8) {
     out.push_byte('\\')

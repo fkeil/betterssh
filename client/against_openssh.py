@@ -865,6 +865,12 @@ def texts_with_control_characters():
     out = t.end(255)
     clean(out)
     has(out, "Received disconnect from", "Go away\\033[2J")
+    # Text of several lines cannot pass for another server's question.
+    home, port = new_home([nasty["menu"]]), nasty["menu"]
+    t = Terminal(home, "-oPreferredAuthentications=keyboard-interactive", "-p", port, "127.0.0.1", "x").expect("Two").expect("2. Call").expect("target's password: ")
+    lines = t.out.decode().replace("\r\n", "\n").split("\n")
+    equal(([x for x in lines if not x.startswith(f"({me}@127.0.0.1) ")], len(lines)), ([], 7), "lines without a name")
+    t.send("\x03").end(-signal.SIGINT)
     home = new_home([banner])
     out, err, got = run(home, "-p", banner, "127.0.0.1", "echo in")
     equal((out, got), ("in\n", 0))
@@ -1002,7 +1008,7 @@ try:
     password, long_password = dialog_server("password", "password=right answer"), dialog_server("long", f"password={LONG}")
     code = dialog_server("code", "password=right answer", "code=123456789012")
     second = dialog_server("second", "password=x", "code=123456789012", "second=yes")
-    nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "noshell", "nosession", "cut", "bye", "reuse", "quiet")}
+    nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "menu", "noshell", "nosession", "cut", "bye", "reuse", "quiet")}
 
     failed = 0
 

@@ -161,13 +161,11 @@ priv fn dialog(mut w: Way, mut login: bssh.plan.Login, who: str, offered: ssh2.M
         let e = w.reply()?
         let .Questions(d) = e else { return move e }
         login.was_asked()
-        if d.name.len() > 0 { info(d.name) }
-        if d.instruction.len() > 0 { info(std.text.trim_end(d.instruction)) }
+        for text in [std.text.trim_end(d.name), std.text.trim_end(d.instruction)] { if text.len() > 0 { info(bssh.plan.signed(who, text)) } }
         let answers: Vec<Vec<u8>> = []
         defer for n in 0..answers.len() { crypto.cleanse(mut answers[n]) }
         for p in d.prompts {
-            // The prompt is the server's, so it says whose it is.
-            let .Some(typed) = ask(mut w, "($who) ${p.text}", !p.echo)? else { fail denied(who, offered) }
+            let .Some(typed) = ask(mut w, bssh.plan.signed(who, p.text), !p.echo)? else { fail denied(who, offered) }
             answers.push(typed.bytes().to_vec())
             typed.close()
         }

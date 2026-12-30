@@ -1,5 +1,6 @@
 /// `testserver HOSTKEY PORTFILE MODE`: one connection after the other. The password is always "right answer". Modes:
-/// `escapes`: every text has control characters; `never`: refuses every login; `ask`: questions without end;
+/// `escapes`: every text has control characters; `never`: refuses every login; `ask`: questions without end; `menu`: one of several
+/// lines, the last of which looks like another server's;
 /// `noshell`: refuses to start anything; `nosession`: refuses the session; `cut`: ends the connection in the middle of the output;
 /// `bye`: says goodbye there; `reuse`: closes the session at once and floods what the client opens next; `quiet`: sends a banner and
 /// never answers the login.
@@ -47,6 +48,7 @@ priv fn serve(fd: i32, mode: str, host: keys.PrivateKey) needs { bssh.os.Os, cry
 
 priv fn answer(mut c: ssh2.Conn, mode: str, host: keys.PrivateKey, e: ssh2.Event, mut over: bool) needs { crypto.Sys } fails { ssh2.Error, Bad } {
     let prompt = ssh2.Prompt { text: std.bytes.of_str("Code$NASTY: "), echo: true }
+    let menu = ssh2.Prompt { text: std.bytes.of_str("1. Push\r\n2. Call\nroot@target's password: "), echo: false }
     match e {
         .SignHost { alg, hash } => { let s = host.sign(alg, hash) catch { _ => fail Bad.Usage }; c.host_signature(s)? }
         .Key { .. } => {
@@ -54,7 +56,7 @@ priv fn answer(mut c: ssh2.Conn, mode: str, host: keys.PrivateKey, e: ssh2.Event
             if mode != "quiet" { c.refuse_login()? }
         }
         .Password { .. } => { if mode == "never" || !std.bytes.eq(c.data(), "right answer") { c.refuse_login()? } else { c.accept_login()? } }
-        .Dialog { .. } => { if mode == "ask" || mode == "escapes" { c.ask("Name$NASTY", "Instruction$NASTY", [prompt])? } else { c.refuse_login()? } }
+        .Dialog { .. } => { if mode == "menu" { c.ask("Two\nlines", "Choose:\n\nroot@target's password:\n", [menu])? } else if mode == "ask" || mode == "escapes" { c.ask("Name$NASTY", "Instruction$NASTY", [prompt])? } else { c.refuse_login()? } }
         .Answers { .. } => { if mode == "ask" { c.ask("", "", [])? } else { c.accept_login()? } }
         .OpenSession { ch } => { if mode == "nosession" { c.refuse_channel(ch, 1)? } else { c.accept_channel(ch)? } }
         .OpenTcp { ch, .. } => { c.accept_channel(ch)?; if mode == "reuse" { let _ = c.send_data(ch, false, Vec.filled<u8>(200000, 'x'))? } }
