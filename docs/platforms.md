@@ -93,6 +93,16 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   font; Ctrl-Break. **Known:** when the list itself is killed, its screen stays in the window. To build there, the machine needs the
   Blood packages `tui`, `terminal` and `ui.tokens` and what they need in its cache (`package.lock` names them): the release archive
   has only the repository's own files, and the VM got them as copies from the Linux cache.
+- **In a session** (the title, `Ctrl+]` and its two pages, cli.md section 15) on Windows x64, in a pseudo console of the VM, 2026-12-30:
+  `client/windows/run.py focus.py` runs the cases of Linux there. Checked there: `Ctrl+]` with `d`, `s`, `?`, alone and twice; the two
+  pages on the other screen at every size of the test, with the shell afterwards as it was; a program that has the other screen itself;
+  what the server writes while a page is open; leaving and coming back, also with a forwarded connection open; the line and the title
+  while the server does not answer and when it answers again; nothing of it with `--as-ssh`, `TERM=dumb`, and what `-e none` and
+  `-e ^]` leave of it. The pseudo console passes the title on in the older form (`OSC 0`) and the two sequences that put a title
+  aside and bring it back as they are.
+  **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those bring the old title back
+  (where they do not, the title is empty after the session); how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
+  the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
 - **`vcruntime140.dll`**: every Windows build of ours needs it, x64 too, and a fresh Windows may lack it. The
   release ships it next to the program.
 - **Our code:** no x86-only instructions in Blood or in the C shims without a portable path, and no reliance on

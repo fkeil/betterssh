@@ -12,9 +12,11 @@ sys.path.insert(0, str(root / "client" / "cockpit"))
 from window import *
 
 MENU = "\x1d"
+# The account of the VM is another one than the server's, so the commands that lead back name it.
+BOX = f"-l {me} box" if WINDOWS else "box"
 TITLE = "box - bssh (Ctrl+] ? for keys)"
 # What a program on the server could not have written into the terminal: the other screen, a title, a title that is put aside.
-OWN = ("\x1b[?1049h", "\x1b]2;", "\x1b[22;2t", "\x1b[23;2t")
+OWN = ("\x1b[?1049h", "\x1b]2;", "\x1b]0;box", "\x1b[22;2t", "\x1b[23;2t")
 # Every window has room for the picture; where there is room for both frames, the one about the link stands beside the other.
 SIZES = ((36, 120), (20, 60), (24, 80), (12, 40), (8, 30), (50, 200), (14, 90))
 
@@ -23,6 +25,11 @@ def home_for(port, name="box", more="", **rest):
     if WINDOWS:
         more += f"  User {me}\n"
     return new_home([port], config=f"Host {name}\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n{more}", **rest)
+
+
+def titled(text, title):
+    """How often this title was set. The console of Windows passes it on in the older form."""
+    return len(re.findall(r"\x1b\][02];" + re.escape(title) + r"(?:\x07|\x1b\\)", text))
 
 
 def as_it_was(w):
@@ -52,6 +59,9 @@ def page(w, title, *texts):
                 return f"row {r} does not begin and end with a frame"
         if "Esc" not in text[ends[0] + 1] or any(x.strip() for x in text[ends[0] + 2 :]):
             return "the keys are not the last line"
+        # The keys are written last. Those of the other page mean that this one is on its way still.
+        if ("? Keys" if title == "Keys" else "s Session") in text[ends[0] + 1]:
+            return "the keys of the other page"
         return None
 
     try:
@@ -87,10 +97,10 @@ def nothing_of_it_as_ssh_in_a_pipe_or_for_a_script():
     page(w.key(MENU + "s"), "Session").key(ESC)
     shell(w).key("exit\r")
     text = w.end(0)
-    equal((w.screen.title, w.screen.titles, text.count("\x1b]2;"), text.count("\x1b[?1049h")), ("", [], 2, 1), "the title at the end, and what bssh wrote")
+    equal((w.screen.title, w.screen.titles, titled(text, TITLE) + titled(text, ""), text.count("\x1b[?1049h")), ("", [], 2, 1), "the title at the end, and what bssh wrote")
     # With `-e none` the session is the program's alone, but the title costs nothing.
     w, text = session("-e", "none")
-    equal((text.count("\x1b]2;box - bssh\x1b\\"), "\x1b[?1049h" in text), (1, False), "with -e none")
+    equal((titled(text, "box - bssh"), "\x1b[?1049h" in text), (1, False), "with -e none")
     # Whoever made Ctrl+] the escape key has it for that, after Enter.
     w = Window(home, "-e", "^]", "box").prompt()
     equal(w.screen.title, "box - bssh")
@@ -127,15 +137,15 @@ def the_two_pages():
     w.key("echo it is $((6 * 7))\r").see("it is 42").prompt()
     before = as_it_was(w)
     # What is known, and nothing else: the names, the protocol, what the server says about the account, how to leave and to come back.
-    page(w.key(MENU + "s"), "Session", "● bssh  box", "Connected", "Leave it running  Ctrl+] d, or Enter ~ d", "Come back         bssh attach box ", "See what runs     bssh sessions box",
+    page(w.key(MENU + "s"), "Session", "● bssh  box", "Connected", "Leave it running  Ctrl+] d, or Enter ~ d", f"Come back         bssh attach {BOX} ", f"See what runs     bssh sessions {BOX}",
          "Kept for          24 hours without bssh", f"Host              {me}@127.0.0.1 port {port}", "Second factor     not used on this server", "Sessions there    this one",
          "╭─ Link ─", "Protocol   bssh", "Here for ", "Shown ", "Typed ", "If the link drops", "shell kept for 24 hours", "d Leave it running", "? Keys", "Esc Back").shot("session")
-    name = re.search(r"bssh attach box ([0-9a-f]{6})\b", w.screen.text())[1]
+    name = re.search(rf"bssh attach {BOX} ([0-9a-f]{{6}})\b", w.screen.text())[1]
     equal([x for x in ("Latency", "Jitter", "Key ") if x in w.screen.text()], [], "what nobody has measured")
     # The time goes on while it is open.
     w.until(lambda: re.search(r"Here for +[1-9]\d* s", w.screen.text()), "the seconds")
     page(w.key("?"), "Keys", "Ctrl+] then", "  d               leave the session running", "  s               the session", "  Ctrl+]          Ctrl+] itself", "Enter then        as in ssh",
-         "  ~ .             end the connection", "  ~ d             leave the session running", "  ~ ~             ~ itself", f"bssh attach box {name}", "s Session").shot("keys")
+         "  ~ .             end the connection", "  ~ d             leave the session running", "  ~ ~             ~ itself", f"bssh attach {BOX} {name}", "s Session").shot("keys")
     # What the mouse says, an arrow and letters are not for the shell, and close nothing.
     w.key("\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<65;10;5M" + UP + "lx-l" + "\x1b[M !!")
     page(w.key("s"), "Session")
@@ -146,7 +156,7 @@ def the_two_pages():
     for rows, cols in SIZES[1:] + SIZES[:1]:
         w.resize(rows, cols)
         for key, title in (("?", "Keys"), ("s", "Session")):
-            page(w.key(key), title, "bssh attach box " if rows >= 12 else "bssh").until(lambda: all(len(x) <= cols for x in w.screen.text().split("\n")), "lines that fit")
+            page(w.key(key), title, f"bssh attach {BOX} " if rows >= 12 else "bssh").until(lambda: all(len(x) <= cols for x in w.screen.text().split("\n")), "lines that fit")
             equal("╭─ Link ─" in w.screen.text(), cols >= 90 and rows >= 14, f"the frame about the link at {cols}x{rows}")
             w.shot(title.lower())
     shell(w.key(ESC)).key("\r").prompt()
@@ -203,14 +213,14 @@ def leaving_and_coming_back():
     # One key, and what it did is said with the way back.
     w.key(MENU + "d")
     text = w.end(0)
-    name = re.search(r"Detached\. The session on 127\.0\.0\.1 goes on without bssh, for up to 24 hours\. To come back to it:\s+bssh attach box ([0-9a-f]+)\s", text)
+    name = re.search(r"Detached\. The session on 127\.0\.0\.1 goes on without bssh, for up to 24 hours\. To come back to it:\s+bssh attach " + BOX + r" ([0-9a-f]+)\s", text)
     equal((bool(name), w.screen.title, w.screen.titles), (True, "", []), repr(text[-300:]))
     # Back in it: its screen, and the page knows that there is this one.
     w = Window(home, "attach", "box").see("marker").prompt()
-    page(w.key(MENU + "s"), "Session", f"bssh attach box {name[1]}", "Second factor     not set up", "Sessions there    this one")
+    page(w.key(MENU + "s"), "Session", f"bssh attach {BOX} {name[1]}", "Second factor     not set up", "Sessions there    this one")
     # From the page, too.
     w.key("d")
-    has(w.end(0), f"bssh attach box {name[1]}")
+    has(w.end(0), f"bssh attach {BOX} {name[1]}")
     other = Window(home, "box").prompt()
     w = Window(home, "attach", "box", name[1]).see("marker").prompt()
     page(w.key(MENU + "s"), "Session", "Sessions there    this one and 1 more").key(ESC)
@@ -219,9 +229,10 @@ def leaving_and_coming_back():
     shell(w).key("exit\r").end(0)
     forwarded = free_port()
     w = Window(home, "-L", f"{forwarded}:127.0.0.1:{plain}", "box").prompt()
-    with socket.create_connection(("127.0.0.1", forwarded)) as c:
+    # The one connection, as soon as the port is there: in the VM that is a moment after the prompt, and far.py has tried it before.
+    with wait_for(lambda: connect(forwarded), "the forward") as c:
         equal(c.recv(4), b"SSH-")
-        w.key(MENU + "d").see("[Ctrl+] d leaves the session on 127.0.0.1 running without bssh, for up to 24 hours. The forwarded connection ends.", "press Ctrl+] d again.]")
+        w.key(MENU + "d").see("[Ctrl+] d leaves the session on 127.0.0.1 running without bssh, for up to 24 hours. The " + ("" if WINDOWS else "forwarded connection ends."), "press Ctrl+] d again.]")
         w.key(MENU + "d")
     has(w.end(0), "Detached. The session on 127.0.0.1 goes on")
     Window(home, "attach", "box").prompt().key("exit\r").end(0)
