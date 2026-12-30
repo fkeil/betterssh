@@ -4,7 +4,7 @@
 Runs sshd as this user on 127.0.0.1, with keys made for this run and a home directory of its own. Nothing outside a
 temporary directory is read or changed. Takes about 15 seconds; KEEP=DIR keeps the directory. Needs what test.sh needs, and
 git, rsync, scp and setsid."""
-import base64, concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, queue, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
+import base64, concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, pwd, queue, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
 import termios, threading, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -16,6 +16,7 @@ bssh, drive, hostile, look = (str(root / "out" / n) for n in ("bssh", "ssh2drive
 SFTP = next((p for p in ("/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server", "/usr/libexec/openssh/sftp-server") if os.path.exists(p)), "")
 SECRETS = ["right answer", "secret words", "another secret", "123456789012"]
 LONG = "a password that is long enough to be found again in memory"  # Not a secret: it is the same as in the servers' arguments.
+REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
 started, cases = [], []
 signal.signal(signal.SIGINT, signal.default_int_handler)  # A script's background job ignores ^C, and so would all it starts.
 
@@ -46,6 +47,16 @@ def has(text, *parts):
     for p in parts:
         if p not in text:
             raise Wrong(f"no {p!r} in\n{text}")
+
+
+def private():
+    """Size and time of what no test may touch."""
+    seen = {}
+    for name in (".bash_history", ".ssh", *(f".ssh/{n}" for n in ("known_hosts", "config", "authorized_keys"))):
+        with contextlib.suppress(OSError):
+            st = os.stat(os.path.join(REAL_HOME, name))
+            seen[name] = (st.st_size, st.st_mtime_ns)
+    return seen
 
 
 # --- servers ---
@@ -230,7 +241,7 @@ class Net:
 
 def home_env(home, **more):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "USER", "LOGNAME", "LANG")}
-    return {**env, "HOME": str(home), "TERM": "xterm-test", **more}
+    return {**env, "HOME": str(home), "BSSH_TEST_HOME": str(home), "HISTFILE": "/dev/null", "TERM": "xterm-test", **more}
 
 
 def new_home(known=None, key="ed25519", config=""):
@@ -433,6 +444,18 @@ def recorded_kinds_of_key():
 
 
 # --- login ---
+
+
+@case
+def whose_home_it_is():
+    # As ssh does it: the home of the account, whatever $HOME says. Root with another user's $HOME would trust that user's files. `-G` reads and writes nothing else.
+    elsewhere = new_home([], config="Port 77\n")
+    env = {k: v for k, v in home_env(elsewhere).items() if k != "BSSH_TEST_HOME"}
+    for program in (bssh, "ssh"):
+        text = subprocess.run([program, "-F", "none", "-G", "x"], capture_output=True, text=True, env=env, cwd=elsewhere, stdin=subprocess.DEVNULL).stdout
+        equal([l.split()[1:] for l in text.splitlines() if l.startswith("userknownhostsfile ")], [[f"{REAL_HOME}/.ssh/known_hosts", f"{REAL_HOME}/.ssh/known_hosts2"]], program)
+    has(run(elsewhere, "-v", "-G", "x")[1], f"BSSH_TEST_HOME is set, so the home directory is {elsewhere}")
+    has(run(elsewhere, "-G", "x")[0], "port 77")
 
 
 @case
@@ -1146,6 +1169,11 @@ try:
     (dir / "user-rsa-pem.pub").unlink()
     shutil.copy(dir / "user-long", dir / "user-long-locked")
     sh("ssh-keygen", "-q", "-p", "-N", LONG, "-f", dir / "user-long-locked")
+    # Nothing starts before the client is seen to stay away from the real home.
+    shown = [run(dir / "home", *o, "-G", "x")[0] for o in ([], ["-F", "none"])]
+    for text in shown:
+        has(text, f"\nuserknownhostsfile {dir}/home/.ssh/known_hosts {dir}/home/.ssh/known_hosts2\n")
+        equal(f"{REAL_HOME}/" in text.replace(str(dir), ""), False, "the real home")
     prints = {k: sh("ssh-keygen", "-lf", dir / f"host-{k}.pub").split()[1] for k in ("ed25519", "ecdsa")}
     (dir / "banner").write_bytes(b"Hello \x1b]0;title\x07\r\n")
     plain, other, third = sshd("plain"), sshd("other", host_keys=["other"]), sshd("third", host_keys=["third"])
@@ -1155,7 +1183,7 @@ try:
     second = dialog_server("second", "password=x", "code=123456789012", "second=yes")
     nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "menu", "noshell", "nosession", "mute", "exitcut", "cut", "bye", "reuse", "quiet")}
 
-    failed = 0
+    failed, before = 0, private()
 
     def attempt(f):
         begun = time.time()
@@ -1173,6 +1201,9 @@ try:
         f, wrong, _ = attempt(nothing_left)
         print("FAIL a secret is left: " + wrong if wrong else "ok   no secret is left in a file")
         failed += bool(wrong)
+    if private() != before:
+        print(f"FAIL the real home was touched: {before} is now {private()}")
+        failed += 1
     print(f"FAILED: {failed}" if failed else f"PASS with {subprocess.run(['ssh', '-V'], capture_output=True, text=True).stderr.strip()}")
     sys.exit(1 if failed else 0)
 finally:

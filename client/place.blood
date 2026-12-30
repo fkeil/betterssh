@@ -36,13 +36,23 @@ priv fn find_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
     [f for f in move found if (std.sys.Fs.exists(f) ?? false) && !(std.sys.Fs.exists("$f/.") ?? false)]
 }
 
-priv fn here() -> bssh.plan.Local needs { bssh.os.Os, std.sys.Env } {
-    let user = account(0) ?? std.sys.Env.var("USERNAME") ?? "unknown"
-    let home = match std.sys.Env.var("HOME") { .Some(h) if h.starts_with("/") => h, _ => account(1) ?? std.sys.Env.var("USERPROFILE") ?? "/" }
+/// The home is that of the account, as in OpenSSH. `$HOME` may be another user's, for example after `sudo`, and root would trust and change
+/// what is in it.
+priv fn here() -> bssh.plan.Local needs { bssh.os.Os, std.sys.Env } fails { bssh.plan.Wrong } {
+    let windows = std.os.windows()
+    let known = if windows { std.sys.Env.var("USERNAME") } else { account(0) }
+    let place = if windows { std.sys.Env.var("USERPROFILE") } else { account(1) }
+    let (.Some(user), .Some(home)) = (known, place) else { fail wrong("this system does not know the user ${bssh.os.Os.uid()}") }
+    if test_home() is .Some(h) { home = h }
     bssh.plan.Local {
         user, home, uid: "${bssh.os.Os.uid()}", computer: std.sys.Env.hostname() ?? "localhost",
         system: if std.os.windows() { "${std.sys.Env.var("ProgramData") ?? "C:/ProgramData"}/ssh" } else { "/etc/ssh" },
     }
+}
+/// Where bssh's own tests keep their files, away from those of whoever runs them.
+priv fn test_home() -> Option<str> needs { bssh.os.Os, std.sys.Env } {
+    let .Some(h) = std.sys.Env.var("BSSH_TEST_HOME") else { return .None }
+    if h.starts_with("/") && bssh.os.Os.uid() != 0 { .Some(h) } else { .None }
 }
 priv fn account(what: i32) -> Option<str> needs { bssh.os.Os } {
     let buf: [u8; 1024] = [0u8; 1024]

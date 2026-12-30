@@ -16,7 +16,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
 priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Dns } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
-    let me = here()
+    let me = here()?
     match move bssh.plan.read_arguments(name, args, me)? {
         .Version => { std.sys.Stdio.eprintln("bssh $NUMBER"); 0 }
         .Help => { std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.USAGE)); 0 }
@@ -40,6 +40,7 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
             let s = o.settle(c.host, me)?
             let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
             provide { Say.To(s.level, log, if bssh.os.Os.is_terminal(log) != 0 { "\r\n" } else { "\n" }) } {
+                if test_home() is .Some(h) { debug("BSSH_TEST_HOME is set, so the home directory is $h") }
                 for w in c.warnings { info(w) }
                 for w in s.warnings { info("bssh: $w") }
                 for r in s.remarks { debug(r) }

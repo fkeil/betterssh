@@ -148,7 +148,7 @@ def home(_):
     with open(base + "/home/.ssh/config", "w") as f: f.write("Host foo\nPort 77\nInclude more\n")
     with open(base + "/home/.ssh/more", "w") as f: f.write("User included\n")
     for n in ("config", "more"): os.chmod(f"{base}/home/.ssh/{n}", 0o600)
-    go = lambda: subprocess.run([BSSH, "-G", "foo"], env=env | {"HOME": base + "/home"}, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    go = lambda: subprocess.run([BSSH, "-G", "foo"], env=env | {"BSSH_TEST_HOME": base + "/home"}, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     r = go()
     if "port 77" not in r.stdout or "user included" not in r.stdout or f"userknownhostsfile {base}/home/.ssh/known_hosts" not in r.stdout: return r.stdout + r.stderr
     os.chmod(base + "/home/.ssh/config", 0o660)

@@ -17,6 +17,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 | | Source |
 | --- | --- |
 | Known servers | `~/.ssh/known_hosts` and the system file (protocol.md 4.9). A server `ssh` knows gives no question. |
+| Home directory | that of the account, as in `ssh`, whatever `$HOME` says. For bssh's own tests `BSSH_TEST_HOME` names another one; it is ignored for root |
 | Host aliases | `~/.ssh/config`, then `/etc/ssh/ssh_config` (section 4) |
 | Keys | the ssh-agent, then `IdentityFile` or the usual files in the order of `ssh` (`~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`) |
 | Port | 22, or what the config or `-p` says |
