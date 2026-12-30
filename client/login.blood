@@ -83,7 +83,7 @@ priv fn connect(mut w: Way, s: bssh.plan.Settings, algorithms: ssh2.Algorithms) 
         }
     }
     let engine = new_engine(s, algorithms)?
-    w.hops.push_linear(Hop { engine: move engine, name: place_name(s.host, s.port), inbox: new_queue(), ch, ended: false })
+    w.hops.push_linear(Hop { engine: move engine, name: place_name(s.host, s.port), inbox: new_queue(), ch, ended: false, over: .None })
     address
 }
 

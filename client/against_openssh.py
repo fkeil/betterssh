@@ -568,6 +568,12 @@ def streams():
     big = os.urandom(20_000_000)
     out, err, got = go("cat", input=big, text=False, timeout=30)
     equal((hashlib.sha256(out).digest(), err, got), (hashlib.sha256(big).digest(), "", 0), "20 MB there and back")
+    # A server that takes nothing for a while and sends all the time.
+    net = Net(int(plain))
+    held = new_home([net.port])
+    p = subprocess.Popen([bssh, "-p", str(net.port), "127.0.0.1", "cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=home_env(held), start_new_session=True)
+    threading.Timer(0.1, lambda: (net.stall("up"), time.sleep(0.7), net.flow())).start()
+    equal((p.communicate(big, timeout=15)[0] == big, p.returncode), (True, 0), "20 MB with a pause")
     # The command sees the end of its input and still answers.
     equal(go("sha256sum | cut -c1-64", input=big), (hashlib.sha256(big).hexdigest() + "\n", "", 0))
     equal(go("head -c 3000000 /dev/zero | tr '\\0' x >&2; echo done")[0:1], ("done\n",))
@@ -927,6 +933,40 @@ def jump_hosts():
 
 
 # --- other programs ---
+
+
+@case
+def jump_hosts_that_go_away():
+    # The way to the server ends together with a question from it, and nobody is left to take the answer.
+    first, second = Net(int(plain)), Net(int(sshd("asks", "ClientAliveInterval 1", host_keys=["other"])))
+    home = new_home([first.port])
+    with open(home / ".ssh/known_hosts", "a") as f:
+        f.write(line_for(second.port, "other"))
+    p = subprocess.Popen([bssh, "-J", f"127.0.0.1:{first.port}", "-p", str(second.port), "127.0.0.1", "echo go; cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), start_new_session=True, bufsize=0)
+    p.stdout.read(3)
+    first.stall("down")
+    time.sleep(1.6)
+    second.cut()
+    for _ in range(3):
+        time.sleep(0.1)
+        p.stdin.write(b"x")
+    time.sleep(0.2)
+    first.flow()
+    equal((p.wait(5), p.stderr.read().decode()), (255, f"Connection closed by [127.0.0.1]:{second.port}\n"))
+    # The jump host's last bytes and its end arrive together: the output and the exit status in them count.
+    net = Net(int(plain))
+    home = new_home([net.port])
+    with open(home / ".ssh/known_hosts", "a") as f:
+        f.write(line_for(other, "other"))
+    p = subprocess.Popen([bssh, "-J", f"127.0.0.1:{net.port}", "-p", str(other), "127.0.0.1", "echo go; sleep 0.5; echo out; echo err >&2; exit 7"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=home_env(home), start_new_session=True)
+    p.stdout.read(3)
+    net.stall("down")
+    time.sleep(1)
+    net.links[0]["ends"][1].shutdown(socket.SHUT_RD)
+    net.flow()
+    out, err = p.communicate(timeout=5)
+    equal((out, err.decode().splitlines()[:1], p.returncode), (b"out\n", ["err"], 7))
 
 
 @case
