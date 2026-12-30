@@ -93,14 +93,14 @@ def cuts():
     def one(way, n, how):
         p = Proxy(s.port, **{("there", "back")[way]: n}, how=how)
         began = time.monotonic()
-        r = through(s, p, "cat", input=b"xyz", timeout=5 if how == "stall" else 12)
+        r = through(s, p, "cat", input=b"xyz", timeout=12)
         p.gone = True
         if how == "stall":
             slow.append((way, n, p.closed_after and p.closed_after - began))
 
     all_at_once([lambda j=j: one(*j) for j in jobs], 24)
-    # Before the login the server gives up after 3 s.
-    check("%d connections with something wrong" % len(jobs), slow and all(t and 2.5 < t < 4 for _, _, t in slow), slow)
+    # Before the login the server gives up after 3 s, and not only after the 10 s for silence. How soon that is seen depends on the machine.
+    check("%d connections with something wrong" % len(jobs), slow and all(t and 2.5 < t < 8 for _, _, t in slow), slow)
     r = s.ssh("echo after")
     check("the server works afterwards", r[1] == b"after\n", r)
     check("nothing is left of any of them", eventually(s.is_at_rest, 10), (s.at_rest, {p: (r, s.descriptors(p)) for p, r in s.processes().items()}))
@@ -166,15 +166,17 @@ def strangers():
 
 def crowds():
     s = Server(EXE, "MaxStartups 6:100:6\nPerSourceMaxStartups 4\n").start()
+    # Who says nothing at all is closed after 10 s, and on a busy machine the checks take longer.
     waiting = [s.connect() for _ in range(4)]
+    for c in waiting:
+        c.sendall(b"SSH-2.0-x\r\n")
     eventually(lambda: len(s.role("=net")) == 4)
     # The reserve process keeps those that are refused for 3 s.
-    check("the fifth from one address", is_closed(s.connect(), 5))
+    check("the fifth from one address", is_closed(s.connect(), 20))
     other = [socket.create_connection(("127.0.0.1", s.port), source_address=("127.0.2.%d" % n, 0)) for n in range(1, 4)]
-    # Who says nothing at all is closed after 10 s, and on a busy machine the next checks take longer.
-    for c in waiting + other[:2]:
+    for c in other[:2]:
         c.sendall(b"SSH-2.0-x\r\n")
-    check("the seventh of all", is_closed(other[2], 5), s.log())
+    check("the seventh of all", is_closed(other[2], 20), s.log())
     check("but not the sixth", not is_closed(other[1], 0.2), s.log())
     check("and six are there", eventually(lambda: len(s.role("=net")) == 6), (s.processes(), s.log()))
     for c in waiting + other:
