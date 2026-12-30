@@ -1,0 +1,188 @@
+namespace vault.vaultwarden
+
+/// A server that says what the test wants, one answer after the other, and notes what it was asked.
+struct Script { answers: Vec<(u32, str)>, at: u64 = 0, asked: Vec<str> = [] }
+priv fn answer(mut s: Script, a: vault.base.Ask, token: [u8], body: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    s.asked.push("${a.method} ${a.path} ${std.text.from_utf8_lossy(token)} ${std.text.from_utf8_lossy(body)}")
+    if s.at == s.answers.len() { return .Err(vault.base.trouble(.Network, "one request too many")) }
+    s.at += 1
+    .Ok(vault.base.Reply.new(s.answers[s.at - 1].0, vault.base.Secret.of(s.answers[s.at - 1].1), .None))
+}
+priv const USER: str = "0b7c1f3e-0000-4000-8000-000000000001"
+priv const ITEM: str = "0b7c1f3e-0000-4000-8000-0000000000aa"
+priv fn home() -> vault.base.Profile fails { vault.base.Error } {
+    vault.base.Profile { name: "home", kind: .Vaultwarden, url: vault.base.Url.parse("https://v")?, shown: "https://v", client_id: "user.$USER", device_id: "dev", login: .Prompt }
+}
+priv fn user_key() -> Vec<u8> { [(200 - i).to_u8() for i in 0u64..64] }
+
+/// The answer to a login of an account with the password "master" and the address a@b.c. `inner`: the names of 1.38.0 begin with small letters.
+priv fn login_answer(small: bool) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let first = password_key("master", "a@b.c", Kdf { argon2: false, rounds: 5000, mib: 0, lanes: 0 })?
+    defer first.close()
+    let salt = if small { "\"masterPasswordUnlock\":{\"salt\":\"a@b.c\"}" } else { "\"MasterPasswordUnlock\":{\"Salt\":\"a@b.c\"}" }
+    let keys = if small { "{\"publicKeyEncryptionKeyPair\":{\"wrappedPrivateKey\":\"2.x\"},\"signatureKeyPair\":null,\"securityState\":null}" } else { "{\"publicKeyEncryptionKeyPair\":{\"wrappedPrivateKey\":\"2.x\"}}" }
+    "{\"access_token\":\"tok\",\"Key\":\"${seal_text(user_key(), first.bytes())?}\",\"PrivateKey\":\"2.x\",\"Kdf\":0,\"KdfIterations\":5000,\"KdfMemory\":null,\"KdfParallelism\":null,\"UserDecryptionOptions\":{$salt},\"AccountKeys\":$keys}"
+}
+priv enum Do { Look, Read(vault.base.What, str), Find(str), Save(vault.base.What), Trash }
+/// Logs in and does it: what came out, or why nothing did.
+priv fn run(mut s: Script, d: Do) -> str needs { crypto.Sys } { match try go(mut s, "master", d) { .Ok(t) => t, .Err(e) => "${e.why}: ${e.text}" } }
+priv fn go(mut s: Script, password: str, d: Do) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let v = Vault.open(home()?, "hunter 2", password, { a, t, b => answer(mut s, a, t, b) })?
+    let r = try act(mut s, v, d)
+    v.close()
+    r?
+}
+priv fn act(mut s: Script, v: Vault, d: Do) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    match d {
+        .Look => v.probe({ a, t, b => answer(mut s, a, t, b) })?,
+        .Read(what, id) => {
+            let f = v.read(vault.base.ResourceId.parse(id)?, what, { a, t, b => answer(mut s, a, t, b) })?
+            let text = "${std.text.from_utf8_lossy(f.secret.bytes())}|${f.public}|${std.text.join(f.targets, ",")}"
+            f.close()
+            text
+        }
+        .Find(name) => {
+            let seen = v.find(name, { a, t, b => answer(mut s, a, t, b) })?
+            std.text.join(["${x.id.text()} for ${std.text.join(x.targets, ",")}" for x in seen], ";")
+        }
+        .Save(what) => {
+            let n = vault.base.NewItem { what, secret: "geheim\n", public: "ssh-ed25519 AAAA", fingerprint: "SHA256:x", targets: [vault.base.Target.parse("anna@web1")?, vault.base.Target.parse("bob@web2")?] }
+            let id = v.create("a name", n, { a, t, b => answer(mut s, a, t, b) })?
+            id.text()
+        }
+        .Trash => { v.delete(vault.base.ResourceId.parse("vaultwarden://home/$ITEM")?, { a, t, b => answer(mut s, a, t, b) })?; "in the trash" }
+    }
+}
+priv fn sealed(t: str) -> str needs { crypto.Sys } fails { vault.base.Error } { "\"${seal_text(t, user_key())?}\"" }
+/// An SSH key as a client writes it, with an address of a login.
+priv fn key_item() -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let top = "{\"object\":\"cipherDetails\",\"id\":\"$ITEM\",\"type\":5,\"organizationId\":null,\"key\":null,\"deletedDate\":null,\"name\":${sealed("my key")?},\"notes\":null,"
+    let fields = "\"fields\":[{\"type\":0,\"name\":${sealed("bssh.target")?},\"value\":${sealed("ssh://a@b:22")?}},{\"type\":1,\"name\":${sealed("pin")?},\"value\":${sealed("1234")?}}],\"login\":null,"
+    "$top$fields\"sshKey\":{\"privateKey\":${sealed("PRIVATE\n")?},\"publicKey\":${sealed("ssh-ed25519 AAAA")?},\"keyFingerprint\":${sealed("SHA256:x")?}}}"
+}
+priv fn login_item() -> str needs { crypto.Sys } fails { vault.base.Error } {
+    "{\"id\":\"$ITEM\",\"type\":1,\"name\":${sealed("a login")?},\"fields\":null,\"login\":{\"username\":${sealed("anna")?},\"password\":${sealed("geheim")?},\"uris\":[{\"uri\":${sealed("ssh://anna@web1:22")?},\"match\":null}]}}"
+}
+priv const AT: str = "vaultwarden://home/0b7c1f3e-0000-4000-8000-0000000000aa"
+
+test "the master password opens the account" {
+    provide { crypto.Sys } {
+        for small in [false, true] {
+            let s = Script { answers: [(200, login_answer(small)?), (200, "{\"ciphers\":[]}")] }
+            assert run(mut s, .Look) == ""
+            assert s.asked[0].starts_with("POST /identity/connect/token  grant_type=client_credentials&scope=api&client_id=user.$USER&device_identifier=dev&device_type=2") && s.asked[0].ends_with("&device_name=bssh&client_secret=hunter%202")
+            assert s.asked[1] == "GET /api/sync?excludeDomains=true tok "
+        }
+        // A server that does not say the address of the account.
+        let s = Script { answers: [(200, std.text.replace(login_answer(false)?, "MasterPasswordUnlock", "Other")), (200, "{\"email\":\"A@b.c \"}"), (200, "{\"Ciphers\":[]}")] }
+        assert run(mut s, .Look) == "" && s.asked[1] == "GET /api/accounts/profile tok "
+        let wrong = Script { answers: [(200, login_answer(false)?)] }
+        match try go(mut wrong, "Master", .Look) { .Ok(_) => std.test.fail_msg("opened"), .Err(e) => { assert e.why == .UnlockFailed && !e.text.contains("Master") } }
+    }
+}
+
+test "an account with V2 is left alone" {
+    provide { crypto.Sys } {
+        let good = login_answer(true)?
+        let from = std.text.find(good, "\"Key\":\"2.")?
+        let seven = "${good[0..from]}\"Key\":\"7.${good[from + 9..good.len()]}"
+        for v2 in [seven, std.text.replace(good, "\"PrivateKey\":\"2.", "\"PrivateKey\":\"7."), std.text.replace(good, "\"wrappedPrivateKey\":\"2.", "\"wrappedPrivateKey\":\"7."),
+            std.text.replace(good, "\"securityState\":null", "\"securityState\":{\"securityVersion\":2}"), std.text.replace(good, "\"securityState\":null", "\"securityState\":{}")] {
+            let s = Script { answers: [(200, v2.clone())] }
+            assert v2 != good && run(mut s, .Look) == "Why.UnsupportedEncryption: $V2" && s.asked.len() == 1
+        }
+        let s = Script { answers: [(400, "{\"error\":\"invalid_client_version\",\"error_description\":\"x\"}")] }
+        assert run(mut s, .Look) == "Why.UnsupportedEncryption: $V2"
+        // One item of V2 in an account of V1.
+        let item = Script { answers: [(200, good), (200, "{\"id\":\"$ITEM\",\"type\":5,\"name\":null,\"data\":\"{}\"}")] }
+        assert run(mut item, .Read(.Key, AT)) == "Why.UnsupportedEncryption: $V2"
+    }
+}
+
+test "a login that does not work" {
+    provide { crypto.Sys } {
+        let good = login_answer(false)?
+        for (status, body, start) in [(400u32, "{\"message\":\"Incorrect client_secret\"}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\". It says: Incorrect client_secret"),
+            (400u32, "{\"errorModel\":{\"message\":\"no: hunter 2\"}}", "Why.AuthenticationFailed: Vaultwarden does not take the client_id and the client_secret of \"home\""), (404u32, "", "Why.NotFound"), (200u32, "{}", "Why.Protocol"), (200u32, "<html>", "Why.Protocol"),
+            (200u32, std.text.replace(good, "\"Kdf\":0", "\"Kdf\":2"), "Why.UnsupportedEncryption"), (200u32, std.text.replace(good, "5000", "100"), "Why.LimitExceeded"), (200u32, std.text.replace(good, "5000", "2000000000"), "Why.LimitExceeded"),
+            (200u32, std.text.replace(good, "\"Key\"", "\"NoKey\""), "Why.Protocol")] {
+            let s = Script { answers: [(status, body.clone())] }
+            let said = run(mut s, .Look)
+            assert said.starts_with(start) && !said.contains("hunter")
+        }
+    }
+}
+
+test "items are read" {
+    provide { crypto.Sys } {
+        let good = login_answer(false)?
+        for (item, what, want) in [(key_item()?, vault.base.What.Key, "PRIVATE\n|ssh-ed25519 AAAA|ssh://a@b:22"), (login_item()?, vault.base.What.Password, "geheim||ssh://anna@web1:22"), (login_item()?, vault.base.What.Key, "Why.WrongItemType: The item is no SSH key"),
+            (key_item()?, vault.base.What.Password, "Why.WrongItemType: The item is no password"), (std.text.replace(key_item()?, "\"deletedDate\":null", "\"deletedDate\":\"2026-01-01\""), vault.base.What.Key, "Why.NotFound: The item $ITEM is in the trash of \"home\"")] {
+            let s = Script { answers: [(200, good.clone()), (200, item.clone())] }
+            std.test.assert_eq("item", run(mut s, .Read(what, AT)), want)
+            assert s.asked[1] == "GET /api/ciphers/$ITEM tok "
+        }
+        let s = Script { answers: [(200, good.clone()), (200, key_item()?)] }
+        assert run(mut s, .Read(.ApiKey, "$AT?field=pin")) == "1234||ssh://a@b:22"
+        // An item with a key of its own.
+        let own: Vec<u8> = [i.to_u8() for i in 0u64..64]
+        let k = Script { answers: [(200, good.clone()), (200, "{\"id\":\"$ITEM\",\"type\":2,\"key\":\"${seal_text(own, user_key())?}\",\"notes\":\"${seal_text("note", own)?}\"}")] }
+        assert run(mut k, .Read(.Password, AT)) == "note||"
+        for (status, body, why) in [(400u32, "{\"message\":\"Cipher doesn't exist\"}", "Why.NotFound"), (404u32, "", "Why.NotFound"), (200u32, "{}", "Why.Protocol"), (200u32, std.text.replace(key_item()?, "aa\"", "ab\""), "Why.Protocol"),
+            (200u32, std.text.replace(key_item()?, "\"organizationId\":null", "\"organizationId\":\"x\""), "Why.UnsupportedFormat"), (401u32, "", "Why.AuthenticationFailed")] {
+            let s = Script { answers: [(200, good.clone()), (status, body.clone())] }
+            assert run(mut s, .Read(.Key, AT)).starts_with("$why: ")
+        }
+        let bad = Script { answers: [(200, good.clone())] }
+        assert run(mut bad, .Read(.Key, "vaultwarden://home/../x")).starts_with("Why.InvalidResourceId") && run(mut bad, .Read(.Key, "vaultwarden://home/abc")).len() > 0
+    }
+}
+
+test "items are found by their names" {
+    provide { crypto.Sys } {
+        let good = login_answer(true)?
+        let gone = std.text.replace(key_item()?, "\"deletedDate\":null", "\"deletedDate\":\"2026-01-01\"")
+        let list = "{\"profile\":{},\"ciphers\":[${login_item()?},$gone,{\"id\":\"x\",\"name\":\"7.x\"},{\"organizationId\":\"o\",\"name\":\"2.x\"},${key_item()?}]}"
+        let s = Script { answers: [(200, good.clone()), (200, list.clone())] }
+        assert run(mut s, .Find("my key")) == "$AT for ssh://a@b:22"
+        let n = Script { answers: [(200, good.clone()), (200, list.clone())] }
+        assert run(mut n, .Find("My key")) == ""
+        let p = Script { answers: [(200, good.clone()), (200, list.clone())] }
+        assert run(mut p, .Look) == "1 of 4 items cannot be read by this version of bssh"
+        let e = Script { answers: [(200, good.clone()), (200, "{}")] }
+        assert run(mut e, .Find("my key")).starts_with("Why.Protocol")
+    }
+}
+
+/// An encrypted field of what was sent.
+priv fn opened(json: [u8], name: str) -> str needs { crypto.Sys } { plain_field(json, name, user_key()) ?? "not readable" }
+test "items are saved" {
+    provide { crypto.Sys } {
+        let good = login_answer(true)?
+        for what in [vault.base.What.Key, vault.base.What.Password] {
+            let s = Script { answers: [(200, good.clone()), (200, "{\"id\":\"$ITEM\"}")] }
+            assert run(mut s, .Save(what)) == AT && s.asked[1].starts_with("POST /api/ciphers tok {\"type\":")
+            assert !s.asked[1].contains("geheim") && !s.asked[1].contains("web1") && !s.asked[1].contains("a name")
+            let body: [u8] = s.asked[1][22..s.asked[1].len()]
+            assert opened(body, "name") == "a name" && vault.base.text_of(body, "encryptedFor", 100) == .Some(USER)
+            if what == .Key {
+                let k = vault.base.field(body, "sshKey") ?? ""
+                assert vault.base.number_of(body, "type") == .Some(5) && opened(k, "privateKey") == "geheim\n" && opened(k, "publicKey") == "ssh-ed25519 AAAA" && opened(k, "keyFingerprint") == "SHA256:x"
+            } else {
+                let l = vault.base.field(body, "login") ?? ""
+                assert vault.base.number_of(body, "type") == .Some(1) && opened(l, "password") == "geheim\n" && opened(l, "username") == "anna"
+                let sums = ""
+                vault.base.for_each(vault.base.field(l, "uris") ?? "", { u => sums.push("${opened(u, "uriChecksum")} "); true })
+                // printf ssh://anna@web1:22 | openssl dgst -sha256 -binary | base64
+                assert sums == "VRvyDOaUBIIl0g7XfgWV2zYn/LU5+ztwziiGOw1HIo0= jjT8LMNxnxxzBYxRirb9LtGbt9VIs7UoPSS/IC9yyqQ= "
+            }
+            assert std.text.join(targets_in(body, user_key()), ",") == "ssh://anna@web1:22,ssh://bob@web2:22"
+        }
+        for (status, body, why) in [(400u32, "{\"message\":\"x\"}", "Why.Protocol"), (200u32, "{}", "Why.Protocol"), (500u32, "", "Why.ServerError")] {
+            let s = Script { answers: [(200, good.clone()), (status, body.clone())] }
+            assert run(mut s, .Save(.Key)).starts_with("$why: ")
+        }
+        let t = Script { answers: [(200, good), (200, "")] }
+        assert run(mut t, .Trash) == "in the trash" && t.asked[1] == "PUT /api/ciphers/$ITEM/delete tok "
+    }
+}

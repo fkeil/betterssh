@@ -1,0 +1,58 @@
+namespace vault.vaultwarden
+
+priv fn vectors() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [std.text.split(l, ";") for l in std.text.split(std.sys.Fs.read_text("vault/vaultwarden/testdata/vectors.txt")?, "\n") if l.len() > 0 && !l.starts_with("#")]
+}
+
+test "what Bitwarden's clients have encrypted" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let all = vectors()?
+        assert all.len() == 3
+        for v in all {
+            let f = std.text.split(v[3], " ")
+            let k = Kdf { argon2: f[0] == "argon2", rounds: std.num.parse_u64(f[1]) ?? 0, mib: std.num.parse_u64(f[2]) ?? 0, lanes: std.num.parse_u64(f[3]) ?? 0 }
+            let first = password_key(std.enc.hex_decode_vec(v[1])?, v[2], k)?
+            defer first.close()
+            let key = open_text(v[4], first.bytes(), "the key")?
+            defer key.close()
+            assert std.enc.hex_str(key.bytes()) == v[5]
+            let text = open_text(v[6], key.bytes(), "the text")?
+            defer text.close()
+            let sum: [u8; 32] = [0u8; 32]
+            crypto.digest(.Sha256, text.bytes(), mut sum)?
+            assert std.enc.hex_str(sum) == v[7]
+            // With the same start the same comes out again.
+            let iv = std.enc.base64_decode_vec(std.text.split(v[6][2..v[6].len()].clone(), "|")[0], .Standard)?
+            assert seal_with(text.bytes(), key.bytes(), iv)? == v[6]
+        }
+    }
+}
+
+priv fn problem(sealed: str, key: [u8]) -> str needs { crypto.Sys } { match move try open_text(sealed, key, "It") { .Ok(s) => { s.close(); "" }, .Err(e) => "${e.why}" } }
+test "what somebody has changed" {
+    provide { crypto.Sys } {
+        let key: Vec<u8> = [i.to_u8() for i in 0u64..64]
+        let good = seal_text("a text", key)?
+        assert problem(good, key) == "" && good != seal_text("a text", key)?
+        for i in 2..good.len() {
+            let b = std.bytes.of_str(good)
+            b[i] = if b[i] == 'A' { 'B' } else { 'A' }
+            assert problem(std.text.from_utf8_lossy(b), key) == "Why.IntegrityFailed"
+        }
+        let other = key.clone()
+        other[40] = 0
+        assert problem(good, other) == "Why.IntegrityFailed"
+        for bad in ["2.", "2.a|b", "2.AAECAwQFBgcICQoLDA0ODw==||", "2.x|y|z|w", good[0..good.len() - 4].clone()] { assert problem(bad, key) == "Why.IntegrityFailed" }
+        for other in ["7.abc", ""] { assert problem(other, key) == "Why.UnsupportedEncryption" }
+        for old in ["0.a|b", "1.a|b|c", "4.abc", "22.x"] { assert problem(old, key) == "Why.UnsupportedEncryption" }
+        assert problem(good, key.view_range(0, 32)) == "Why.UnsupportedEncryption"
+    }
+}
+
+priv fn is_allowed(k: Kdf) -> bool { (try check_kdf(k)) is .Ok(_) }
+test "settings that no client allows" {
+    for (argon2, rounds, mib, lanes, ok) in [(false, 600000u64, 0u64, 0u64, true), (false, 5000u64, 0u64, 0u64, true), (false, 4999u64, 0u64, 0u64, false), (false, 2000001u64, 0u64, 0u64, false), (true, 3u64, 64u64, 4u64, true),
+        (true, 1u64, 64u64, 4u64, false), (true, 11u64, 64u64, 4u64, false), (true, 3u64, 15u64, 4u64, false), (true, 3u64, 1025u64, 4u64, false), (true, 3u64, 64u64, 0u64, false), (true, 3u64, 64u64, 17u64, false)] {
+        assert is_allowed(Kdf { argon2, rounds, mib, lanes }) == ok
+    }
+}

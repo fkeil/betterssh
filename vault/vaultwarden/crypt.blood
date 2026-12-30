@@ -1,0 +1,80 @@
+/// Bitwarden's V1 encryption: a key from the master password opens the key of the account, and that one opens the items or their own keys.
+namespace vault.vaultwarden
+
+/// A key for texts: 32 bytes for AES-256-CBC and 32 for HMAC-SHA-256.
+priv const KEY: u64 = 64
+
+priv const V2: str = "This account now uses Bitwarden V2 encryption, which bssh cannot read yet. Use the Bitwarden desktop SSH agent, or update bssh."
+priv fn is_v2() -> vault.base.Error { vault.base.trouble(.UnsupportedEncryption, V2) }
+priv fn broken(what: str) -> vault.base.Error { vault.base.trouble(.IntegrityFailed, "$what is damaged, or somebody has changed it") }
+priv fn inner(e: crypto.Error) -> vault.base.Error { vault.base.trouble(.Io, "internal error ($e)") }
+
+/// How the master password becomes a key. The numbers come from the server.
+pub struct Kdf { pub argon2: bool, pub rounds: u64, pub mib: u64, pub lanes: u64 }
+/// Neither so weak that somebody could have made it so, nor so strong that the computer stands still. Bitwarden's clients draw the same lines.
+priv fn check_kdf(k: Kdf) fails { vault.base.Error } {
+    let ok = if k.argon2 { k.rounds >= 2 && k.rounds <= 10 && k.mib >= 16 && k.mib <= 1024 && k.lanes >= 1 && k.lanes <= 16 } else { k.rounds >= 5000 && k.rounds <= 2000000 }
+    if !ok { fail vault.base.trouble(.LimitExceeded, "The server wants the master password to be worked on with settings that no Bitwarden client allows, so bssh does not do it") }
+}
+/// The key of the master password, which opens the account's key.
+priv fn password_key(password: [u8], email: str, k: Kdf) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    check_kdf(k)?
+    let salt = std.text.ascii_lower_str(std.text.trim(email))
+    let master = vault.base.Secret.new(32)
+    defer master.close()
+    let hashed: [u8; 32] = [0u8; 32]
+    let r = if k.argon2 {
+        crypto.digest(.Sha256, salt, mut hashed) catch { e => fail inner(e) }
+        try crypto.argon2id(password, hashed, (k.mib * 1024).to_u32(), k.rounds.to_u32(), k.lanes.to_u32(), mut master.room())
+    } else { try crypto.pbkdf2(password, salt, k.rounds.to_u32(), mut master.room()) }
+    if r is .Err(e) { fail inner(e) }
+    master.filled(32)
+    let both = vault.base.Secret.new(KEY)
+    for part in ["enc", "mac"] {
+        let one: [u8; 32] = [0u8; 32]
+        let r = try crypto.hkdf_expand(master.bytes(), part, mut one)
+        let _ = both.push(one)
+        crypto.cleanse(mut one)
+        if r is .Err(e) { both.close(); fail inner(e) }
+    }
+    move both
+}
+
+/// Opens `2.iv|data|mac` with one of those keys. `what` is for messages. What is of another type is V2, or older than V1.
+priv fn open_text(sealed: str, key: [u8], what: str) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    if sealed.starts_with("7.") { fail is_v2() }
+    if !sealed.starts_with("2.") || key.len() != KEY { fail vault.base.trouble(.UnsupportedEncryption, "$what is encrypted in a way that bssh does not know") }
+    let parts = std.text.split(sealed[2..sealed.len()].clone(), "|")
+    if parts.len() != 3 { fail broken(what) }
+    let iv = std.enc.base64_decode_vec(parts[0], .Standard) catch { _ => fail broken(what) }
+    let data = std.enc.base64_decode_vec(parts[1], .Standard) catch { _ => fail broken(what) }
+    let mac = std.enc.base64_decode_vec(parts[2], .Standard) catch { _ => fail broken(what) }
+    if iv.len() != 16 || mac.len() != 32 || data.len() == 0 || data.len() % 16 != 0 { fail broken(what) }
+    let right: [u8; 32] = [0u8; 32]
+    mac_of(key, iv, data, mut right)?
+    if !crypto.ct_eq(right, mac) { fail broken(what) }
+    let out = vault.base.Secret.new(data.len() + 16)
+    match try crypto.cbc_open(key[0..32], iv, data, mut out.room()) {
+        .Ok(n) => { out.filled(n); move out }
+        .Err(_) => { out.close(); fail broken(what) }
+    }
+}
+priv fn mac_of(key: [u8], iv: [u8], data: [u8], mut out: [u8]) needs { crypto.Sys } fails { vault.base.Error } {
+    let m = crypto.Hmac.new(.Sha256, key[32..64]) catch { e => fail inner(e) }
+    let r = try m.sign(iv, data, mut out)
+    m.close()
+    if r is .Err(e) { fail inner(e) }
+}
+/// The other way round, with a new random start every time.
+priv fn seal_text(plain: [u8], key: [u8]) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let iv: [u8; 16] = [0u8; 16]
+    crypto.random(mut iv) catch { e => fail inner(e) }
+    seal_with(plain, key, iv)?
+}
+priv fn seal_with(plain: [u8], key: [u8], iv: [u8]) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let data = Vec.filled<u8>(plain.len() + 16, 0)
+    let n = crypto.cbc_seal(key[0..32], iv, plain, mut data) catch { e => fail inner(e) }
+    let mac: [u8; 32] = [0u8; 32]
+    mac_of(key, iv, data.view_range(0, n), mut mac)?
+    "2.${std.enc.base64_str(iv, .Standard)}|${std.enc.base64_str(data.view_range(0, n), .Standard)}|${std.enc.base64_str(mac, .Standard)}"
+}

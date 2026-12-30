@@ -1,0 +1,315 @@
+/// Vaultwarden's API, as Bitwarden's clients use it. How the server behaves was read from the public source of 1.37.5 and 1.38.0; the two write
+/// the names of some fields with different capitals.
+namespace vault.vaultwarden
+
+/// The oldest client that a server still lets in for a V2 account, so that bssh gets far enough to see that it is one.
+priv const VERSION: str = "2026.10.1"
+/// Every item of the account comes at once.
+priv const MOST_ITEMS: u64 = 33554432
+
+pub linear struct Vault {
+    priv p: vault.base.Profile
+    priv token: vault.base.Secret
+    /// The key of the account, which opens everything.
+    priv key: vault.base.Secret
+}
+priv fn headers() -> Vec<(str, str)> { [("Bitwarden-Client-Version", VERSION), ("Bitwarden-Client-Name", "cli")] }
+/// Bitwarden's number for a client on the command line.
+priv fn device_type() -> str { if std.os.windows() { "23" } else if std.os.macos() { "24" } else { "25" } }
+
+/// Logs in with the personal API key, and opens the account's key with the master password, which never leaves this computer in any form.
+pub fn Vault.open(p: vault.base.Profile, client_secret: [u8], password: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault needs { crypto.Sys } fails { vault.base.Error } {
+    let start = "grant_type=client_credentials&scope=api&client_id=${vault.base.percent_encode(p.client_id)}&device_identifier=${vault.base.percent_encode(p.device_id)}&device_type=${device_type()}&device_name=bssh&client_secret="
+    let form = vault.base.Secret.new(start.len() + 3 * client_secret.len())
+    let _ = form.push(start)
+    push_encoded(mut form, client_secret)
+    let got = net(.{ method: "POST", path: "/identity/connect/token", headers: headers(), form: true }, "", form.bytes())
+    form.close()
+    let r = got?
+    defer r.close()
+    let json = r.body.bytes()
+    if r.status is 400 | 401 | 403 {
+        if vault.base.text_of(json, "error", 100) is .Some(e) { if e == "invalid_client_version" { fail is_v2() } }
+        let said = login_words(json, client_secret)
+        fail vault.base.trouble(.AuthenticationFailed, "Vaultwarden does not take the client_id and the client_secret of \"${p.name}\"${if said.len() > 0 { ". It says: $said" } else { "" }}")
+    }
+    if r.status != 200 { fail vault.base.refused(r, "Logging in to \"${p.name}\"", client_secret, false) }
+    let .Some(token) = vault.base.secret_of(json, "access_token") else { fail vault.base.trouble(.Protocol, "${p.shown} does not look like Vaultwarden: there is no token in its answer") }
+    match move try open_account(p, json, token, password, net) {
+        .Ok(key) => Vault { p: p.clone(), token: move token, key: move key },
+        .Err(e) => { token.close(); fail e }
+    }
+}
+pub fn Vault.close(move v: Vault) needs { crypto.Sys } { let Vault { token, key, .. } = move v; token.close(); key.close() }
+
+/// The words of an error of a login, which are in another place than those of other errors.
+priv fn login_words(json: [u8], hidden: [u8]) -> str {
+    let w = vault.base.words_of(json, hidden)
+    if w.len() > 0 { return w }
+    if vault.base.field(json, "errorModel") is .Some(m) { return vault.base.words_of(m, hidden) }
+    ""
+}
+priv fn push_encoded(mut out: vault.base.Secret, b: [u8]) {
+    let hex: [u8] = "0123456789ABCDEF"
+    for c in b {
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '-' | '.' | '_' | '~' { let _ = out.push_byte(c); continue }
+        let _ = out.push([b"%"[0], hex[(c >> 4).to_u64()], hex[(c & 15).to_u64()]])
+    }
+}
+/// Checks what the server says about the account, and opens its key.
+priv fn open_account(p: vault.base.Profile, json: [u8], token: vault.base.Secret, password: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    // At every login, for another client can change the account at any time. One sign of V2 is enough.
+    let sealed = vault.base.text_of(json, "Key", 2000) ?? ""
+    let private = vault.base.text_of(json, "PrivateKey", 20000) ?? "2."
+    let (wrapped, version): (str, u64) = match vault.base.field(json, "AccountKeys") {
+        .Some(a) => (match vault.base.field(a, "publicKeyEncryptionKeyPair") { .Some(k) => vault.base.text_of(k, "wrappedPrivateKey", 20000) ?? "2.", .None => "2." },
+            match vault.base.field(a, "securityState") { .Some(s) => vault.base.number_of(s, "securityVersion") ?? 2, .None => 1 }),
+        .None => ("2.", 1),
+    }
+    if sealed.starts_with("7.") || private.starts_with("7.") || wrapped.starts_with("7.") || version >= 2 { fail is_v2() }
+    if sealed.len() == 0 { fail vault.base.trouble(.Protocol, "The answer of \"${p.name}\" has no key of the account in it") }
+    if !sealed.starts_with("2.") || !private.starts_with("2.") || !wrapped.starts_with("2.") { fail vault.base.trouble(.UnsupportedEncryption, "The account of \"${p.name}\" is encrypted in a way that bssh does not know") }
+    let kind = vault.base.number_of(json, "Kdf") ?? 99
+    if kind > 1 { fail vault.base.trouble(.UnsupportedEncryption, "The account of \"${p.name}\" makes its key from the master password in a way that bssh does not know") }
+    let k = Kdf { argon2: kind == 1, rounds: vault.base.number_of(json, "KdfIterations") ?? 0, mib: vault.base.number_of(json, "KdfMemory") ?? 0, lanes: vault.base.number_of(json, "KdfParallelism") ?? 0 }
+    let email = match salt_in(json) { .Some(s) => s, .None => email_of(p, token, net)? }
+    let first = password_key(password, email, k)?
+    let opened = try open_text(sealed, first.bytes(), "The key of the account")
+    first.close()
+    match move opened {
+        .Ok(key) => {
+            if key.len() == KEY { return move key }
+            key.close()
+            fail vault.base.trouble(.UnsupportedEncryption, "The key of the account \"${p.name}\" is of a kind that bssh does not know")
+        }
+        // Nobody can tell the two apart.
+        .Err(e) => fail if e.why == .IntegrityFailed { vault.base.trouble(.UnlockFailed, "The master password of \"${p.name}\" is not right") } else { e }
+    }
+}
+/// The mail address goes into the key. Servers since 2025 say it here.
+priv fn salt_in(json: [u8]) -> Option<str> {
+    let .Some(o) = vault.base.field(json, "UserDecryptionOptions") else { return .None }
+    let .Some(u) = vault.base.field(o, "MasterPasswordUnlock") else { return .None }
+    vault.base.text_of(u, "Salt", 300)
+}
+priv fn email_of(p: vault.base.Profile, token: vault.base.Secret, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let r = net(.{ method: "GET", path: "/api/accounts/profile", headers: headers() }, token.bytes(), "")?
+    defer r.close()
+    if r.status != 200 { fail vault.base.refused(r, "Reading the account of \"${p.name}\"", "", false) }
+    let .Some(m) = vault.base.text_of(r.body.bytes(), "email", 300) else { fail vault.base.trouble(.Protocol, "The answer of \"${p.name}\" does not say whose account it is") }
+    m
+}
+
+/// `vaultwarden://<profile>/<uuid>`
+priv fn uuid_of(id: vault.base.ResourceId) -> str fails { vault.base.Error } {
+    if id.path.len() != 1 || !is_uuid(id.path[0]) { fail vault.base.trouble(.InvalidResourceId, "\"${id.text()}\" has to look like vaultwarden://vault/0b7c1f3e-0000-4000-8000-000000000001") }
+    std.text.ascii_lower_str(id.path[0])
+}
+priv fn is_uuid(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 36 { return false }
+    for i in 0..36u64 { if (if i is 8 | 13 | 18 | 23 { b[i] != '-' } else { !((b[i] >= '0' && b[i] <= '9') || (std.text.ascii_lower(b[i]) >= 'a' && std.text.ascii_lower(b[i]) <= 'f')) }) { return false } }
+    true
+}
+priv fn Vault.id(v: Vault, uuid: str) -> vault.base.ResourceId { vault.base.ResourceId { kind: .Vaultwarden, profile: v.p.name.clone(), path: [uuid.clone()] } }
+
+/// The key of one item: its own, or that of the account.
+priv fn Vault.item_key(v: Vault, item: [u8]) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    // The server cannot be asked for one format: this is how V2 writes an item.
+    if vault.base.field(item, "data") is .Some(d) { if std.bytes.starts_with(d, "\"") { fail is_v2() } }
+    if vault.base.field(item, "organizationId") is .Some(_) { fail vault.base.trouble(.UnsupportedFormat, "This item belongs to an organization, and bssh reads only your own ones") }
+    let .Some(own) = vault.base.text_of(item, "key", 2000) else { return vault.base.Secret.of(v.key.bytes()) }
+    let k = open_text(own, v.key.bytes(), "The key of the item")?
+    if k.len() != KEY { k.close(); fail vault.base.trouble(.UnsupportedEncryption, "The item is encrypted in a way that bssh does not know") }
+    move k
+}
+/// A field that holds an encrypted text.
+priv fn open_field(json: [u8], name: str, key: [u8]) -> Option<vault.base.Secret> needs { crypto.Sys } fails { vault.base.Error } {
+    match vault.base.text_of(json, name, 4 * vault.base.MOST_SECRET) { .Some(s) => .Some(open_text(s, key, "The item")?), .None => .None }
+}
+/// The same for what is no secret.
+priv fn plain_field(json: [u8], name: str, key: [u8]) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let .Some(s) = open_field(json, name, key)? else { return "" }
+    let t = std.text.from_utf8_lossy(s.bytes())
+    s.close()
+    t
+}
+priv const MARK: str = "bssh.target"
+/// Which logins the item is for: an SSH key says it in fields of its own, everything else in its addresses.
+priv fn targets_in(item: [u8], key: [u8]) -> Vec<str> needs { crypto.Sys } {
+    let all: Vec<str> = []
+    if vault.base.field(item, "fields") is .Some(list) {
+        vault.base.for_each(list, { f =>
+            if (plain_field(f, "name", key) ?? "") == MARK { all.push(plain_field(f, "value", key) ?? "") }
+            all.len() < vault.base.MOST_TARGETS
+        })
+    }
+    if vault.base.field(item, "login") is .Some(l) {
+        if vault.base.field(l, "uris") is .Some(list) { vault.base.for_each(list, { u => all.push(plain_field(u, "uri", key) ?? ""); all.len() < vault.base.MOST_TARGETS }) }
+    }
+    [t for t in move all if t.len() > 0]
+}
+
+/// Reads one item. `what`: an item of another kind is an error and never a guess. The address can name a field of the user's own instead.
+pub fn Vault.read(v: Vault, id: vault.base.ResourceId, what: vault.base.What, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
+    let uuid = uuid_of(id)?
+    let r = net(.{ method: "GET", path: "/api/ciphers/$uuid", headers: headers(), sealed: true }, v.token.bytes(), "")?
+    defer r.close()
+    // It says 400 for an item that is not there.
+    if r.status == 404 || (r.status == 400 && vault.base.words_of(r.body.bytes(), "").contains("doesn't exist")) { fail vault.base.trouble(.NotFound, "There is no item $uuid in \"${v.p.name}\" any more") }
+    if r.status != 200 { fail vault.base.refused(r, "Reading an item of \"${v.p.name}\"", "", false) }
+    let item = r.body.bytes()
+    if std.text.ascii_lower_str(vault.base.text_of(item, "id", 100) ?? "") != uuid { fail vault.base.trouble(.Protocol, "The server of \"${v.p.name}\" has sent another item, or none") }
+    if vault.base.field(item, "deletedDate") is .Some(_) { fail vault.base.trouble(.NotFound, "The item $uuid is in the trash of \"${v.p.name}\"") }
+    let key = v.item_key(item)?
+    let found = try open_item(item, id, what, key.bytes())
+    key.close()
+    found?
+}
+priv fn open_item(item: [u8], id: vault.base.ResourceId, what: vault.base.What, key: [u8]) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
+    let public = ""
+    let got = if id.field is .Some(name) { own_field(item, name, key)? } else {
+        // The part of the item that has the secret, and its name there.
+        let (part, name) = match (vault.base.number_of(item, "type") ?? 0, what) { (5, .Key) => ("sshKey", "privateKey"), (1, .Password | .ApiKey) => ("login", "password"), (2, .Password | .ApiKey) => ("", "notes"), _ => ("", "") }
+        let inside = if part.len() > 0 { vault.base.field(item, part) ?? "" } else { item }
+        if name.len() == 0 { fail vault.base.trouble(.WrongItemType, "The item is no ${what.shown()}") }
+        if what == .Key { public = plain_field(inside, "publicKey", key)? }
+        open_field(inside, name, key)?
+    }
+    let .Some(s) = move got else { fail vault.base.trouble(.NotFound, "The item has nothing in the place where the ${what.shown()} should be") }
+    vault.base.Found.new(move s, public, targets_in(item, key))
+}
+/// The value of a field that the user has made.
+priv fn own_field(item: [u8], name: str, key: [u8]) -> Option<vault.base.Secret> needs { crypto.Sys } fails { vault.base.Error } {
+    let sealed: Vec<str> = []
+    if vault.base.field(item, "fields") is .Some(list) {
+        vault.base.for_each(list, { f => if (plain_field(f, "name", key) ?? "") == name { sealed.push(vault.base.text_of(f, "value", 4 * vault.base.MOST_SECRET) ?? "") }; true })
+    }
+    if sealed.len() > 1 { fail vault.base.trouble(.Ambiguous, "The item has more than one field of this name") }
+    if sealed.len() == 0 || sealed[0].len() == 0 { return .None }
+    .Some(open_text(sealed[0], key, "The item")?)
+}
+
+/// Everything in the account, still encrypted.
+priv fn Vault.items(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Reply needs { crypto.Sys } fails { vault.base.Error } {
+    let r = net(.{ method: "GET", path: "/api/sync?excludeDomains=true", headers: headers(), sealed: true, most: MOST_ITEMS, ms: 60000 }, v.token.bytes(), "")?
+    if r.status == 200 && vault.base.field(r.body.bytes(), "ciphers") is .Some(_) { return move r }
+    let e = if r.status == 200 { vault.base.trouble(.Protocol, "The answer is not that of Vaultwarden") } else { vault.base.refused(r, "Reading \"${v.p.name}\"", "", false) }
+    r.close()
+    fail e
+}
+/// The user's own items with exactly this name. Names are not unique there.
+pub fn Vault.find(v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vec<vault.base.Seen> needs { crypto.Sys } fails { vault.base.Error } {
+    let r = v.items(net)?
+    defer r.close()
+    let seen: Vec<vault.base.Seen> = []
+    if vault.base.field(r.body.bytes(), "ciphers") is .Some(list) {
+        vault.base.for_each(list, { c =>
+            if vault.base.field(c, "deletedDate") is .None { if v.if_named(c, name) is .Some(s) { seen.push(s) } }
+            true
+        })
+    }
+    seen
+}
+/// An item that cannot be read has no name that anybody could mean.
+priv fn Vault.if_named(v: Vault, item: [u8], name: str) -> Option<vault.base.Seen> needs { crypto.Sys } {
+    let .Ok(key) = move try v.item_key(item) else { return .None }
+    let is = (plain_field(item, "name", key.bytes()) ?? "") == name
+    let targets: Vec<str> = if is { targets_in(item, key.bytes()) } else { [] }
+    key.close()
+    let uuid = vault.base.text_of(item, "id", 100) ?? ""
+    if is && is_uuid(uuid) { .Some(vault.base.Seen { id: v.id(uuid), targets }) } else { .None }
+}
+/// Whether the items can be read. Returns what to tell the user.
+pub fn Vault.probe(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let r = v.items(net)?
+    defer r.close()
+    let (all, bad): (u64, u64) = (0, 0)
+    if vault.base.field(r.body.bytes(), "ciphers") is .Some(list) {
+        vault.base.for_each(list, { c =>
+            if vault.base.field(c, "organizationId") is .None {
+                all += 1
+                match move try v.item_key(c) { .Ok(key) => { if (try plain_field(c, "name", key.bytes())) is .Err(_) { bad += 1 }; key.close() }, .Err(_) => { bad += 1 } }
+            }
+            true
+        })
+    }
+    if bad > 0 { "$bad of $all items cannot be read by this version of bssh" } else { "" }
+}
+
+/// Saves something new. Names are not unique, so look for one before.
+pub fn Vault.create(v: Vault, name: str, n: vault.base.NewItem, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId needs { crypto.Sys } fails { vault.base.Error } {
+    n.check()?
+    vault.base.check_name(.Vaultwarden, name)?
+    let k = v.key.bytes()
+    let targets = [t.uri() for t in n.targets]
+    // Ciphertext is a third longer than a text, and a bit.
+    let w = vault.base.Writer.new(vault.base.json_room([n.secret.len(), n.public.len(), targets.map({ t => t.len() + 200 }).fold(0u64, { a, b => a + b })], 40 + 8 * targets.len()))
+    let r = try write_item(mut w, v, name, n, targets, k)
+    if r is .Err(e) { w.close(); fail e }
+    let body = w.finish()?
+    let got = net(.{ method: "POST", path: "/api/ciphers", headers: headers() }, v.token.bytes(), body.bytes())
+    body.close()
+    let r = got?
+    defer r.close()
+    // Everything that was sent was encrypted, so the server's words can be shown.
+    if r.status != 200 { fail vault.base.refused(r, "Saving \"${vault.base.harmless(name, 200)}\" in \"${v.p.name}\"", "", false) }
+    let uuid = vault.base.text_of(r.body.bytes(), "id", 100) ?? ""
+    if !is_uuid(uuid) { fail vault.base.trouble(.Protocol, "Saving in \"${v.p.name}\": the answer is not that of Vaultwarden") }
+    v.id(std.text.ascii_lower_str(uuid))
+}
+priv fn write_item(mut w: vault.base.Writer, v: Vault, name: str, n: vault.base.NewItem, targets: Vec<str>, k: [u8]) needs { crypto.Sys } fails { vault.base.Error } {
+    w.begin("", "{")
+    w.raw("type", if n.what == .Key { "5" } else { "1" })
+    w.text("name", seal_text(name, k)?)
+    for none in ["notes", "organizationId", "folderId", "key", "lastKnownRevisionDate"] { w.raw(none, "null") }
+    w.raw("favorite", "false")
+    w.raw("reprompt", "0")
+    // 1.37.5 wants to know for whom it is encrypted.
+    w.text("encryptedFor", v.p.client_id[5..v.p.client_id.len()])
+    if n.what == .Key {
+        w.begin("sshKey", "{")
+        w.text("privateKey", seal_text(n.secret, k)?)
+        w.text("publicKey", seal_text(n.public, k)?)
+        w.text("keyFingerprint", seal_text(n.fingerprint, k)?)
+        w.end("}")
+        // An SSH key has no address there.
+        w.begin("fields", "[")
+        for t in targets {
+            w.begin("", "{")
+            w.raw("type", "0")
+            w.text("name", seal_text(MARK, k)?)
+            w.text("value", seal_text(t, k)?)
+            w.raw("linkedId", "null")
+            w.end("}")
+        }
+        w.end("]")
+    } else {
+        let user = match n.targets[0] { .Login { user, .. } => user.clone(), .Service { account, .. } => account.clone() }
+        w.begin("login", "{")
+        if user.len() > 0 { w.text("username", seal_text(user, k)?) } else { w.raw("username", "null") }
+        w.text("password", seal_text(n.secret, k)?)
+        w.raw("totp", "null")
+        w.begin("uris", "[")
+        for t in targets {
+            let sum: [u8; 32] = [0u8; 32]
+            crypto.digest(.Sha256, t, mut sum) catch { e => fail inner(e) }
+            w.begin("", "{")
+            w.text("uri", seal_text(t, k)?)
+            // Clients do not show an address without the right one.
+            w.text("uriChecksum", seal_text(std.enc.base64_str(sum, .Standard), k)?)
+            w.raw("match", "null")
+            w.end("}")
+        }
+        w.end("]")
+        w.end("}")
+        w.raw("fields", "null")
+    }
+    w.end("}")
+}
+/// Into the trash, from where people can still get it back.
+pub fn Vault.delete(v: Vault, id: vault.base.ResourceId, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } {
+    let r = net(.{ method: "PUT", path: "/api/ciphers/${uuid_of(id)?}/delete", headers: headers() }, v.token.bytes(), "")?
+    defer r.close()
+    if r.status != 200 { fail vault.base.refused(r, "Deleting an item of \"${v.p.name}\"", "", false) }
+}
