@@ -176,6 +176,9 @@ test "key types to ask for, and lines to warn about" {
 priv fn contains(text: [u8], part: [u8]) -> bool { std.bytes.find(text, 0, text.len(), part) < text.len() }
 
 priv struct ShellFailed { said: str }
+// Not on Windows: Microsoft's ssh-keygen 10.4 never returns from any call when it has a hidden console,
+// and that is how Blood starts a program there.
+@target(os: "linux", os: "macos")
 test "files hashed by ssh-keygen" {
     provide { crypto.Sys, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bssh-hosts")?

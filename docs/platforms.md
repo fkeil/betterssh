@@ -3,9 +3,23 @@
 | Platform | Blood target | Client | Server | State |
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
-| Windows x64 | `windows-x64` | v1 | v1 | Feasibility test links, not run yet |
+| Windows x64 | `windows-x64` | v1 | v1 | All tests pass in the VM, except the four below |
 | Windows on Arm | `windows-arm64` | **v1, required** | not requested | Compiles to Arm objects, not linked or run yet |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
+
+## Windows x64
+
+Checked on 2026-12-30 in the Windows VM, with a static OpenSSL 3.5.10:
+
+- The program that uses every package runs: key exchange, key files and host files.
+- The feasibility relay runs: one thread owns the Windows console (ConPTY) and wakes the socket loop.
+- Tests: `crypto` 17, `spike` 19, `keys` 9 and `hostfiles` 8 passed. Four are skipped:
+  - three in `keys`, which are written for Linux and macOS. The permission check of a key file does not exist
+    for Windows yet, so **bssh refuses every key file there**. It is needed before the client works.
+  - one in `hostfiles`, because it starts `ssh-keygen`. Microsoft's version 10.4 hangs when started with a hidden
+    console, even for `ssh-keygen -?`. Microsoft's `ssh` and our program do not.
+
+To repeat it: `windows/openssl.ps1` once, then the parts of `windows/test.ps1`.
 
 ## Windows on Arm
 

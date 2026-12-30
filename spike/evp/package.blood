@@ -12,7 +12,7 @@ Package {
         windows: Link {
             c_sources: ["evp.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["libcrypto"]
+            libs: ["libcrypto", "advapi32", "crypt32", "user32", "ws2_32"]
         }
     }
 }

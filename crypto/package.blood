@@ -21,6 +21,7 @@ Package {
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
             libs: ["crypto"]
         }
-        windows: Link { libs: ["libcrypto"] }
+        // The system libraries are for a static libcrypto.
+        windows: Link { libs: ["libcrypto", "advapi32", "crypt32", "user32", "ws2_32"] }
     }
 }
