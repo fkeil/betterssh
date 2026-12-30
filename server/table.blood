@@ -81,12 +81,15 @@ fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8], now: u64) {
 }
 /// The session is over, or can no longer be believed. In that case it goes on on the connection it has, as without a helper.
 fn Helper.bury(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.lives[k].steady < 0 { return }
     h.end_waiting(k)
     if h.lives[k].visit is .Some(v) { server.os.Os.close(v.door) }
     h.lives[k].visit = .None
     if h.lives[k].pid > 0 { server.os.Os.kill(h.lives[k].pid, KILL) }
     server.os.close_all([h.lives[k].steady, h.lives[k].child])
     h.lives[k].steady = -1
+    h.lives[k].child = -1
+    h.lives[k].pid = 0
     h.lives[k].listed = false
     let id = h.lives[k].held.id
     // Its askers hear that there is no such session.

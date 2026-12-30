@@ -45,3 +45,29 @@ test "the helper never watches more than a poll takes" {
         server.os.close_all([mine, listener, far])
     }
 }
+
+test "a connection that went with its session is not touched again in the same round" {
+    provide { server.os.Os, crypto.Sys, std.sys.Stdio.Null } {
+        let h = empty_helper()?
+        let a = h.begin()
+        assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0]
+        let (one, two) = (h.connect(1), h.connect(2))
+        assert h.asks(0, one, ask_for(1)) && h.asks(1, two, ask_for(1))
+        // Without a net process of its own such a one ends with the session.
+        h.links[1].late = true
+        let old = h.links[1].net
+        h.bury(0)
+        assert h.links[1].id == 0 && h.links[0].id == 1
+        // The next descriptor has the number of the one that is closed.
+        let .Some((mine, its)) = server.os.pair() else { assert false; return }
+        assert mine == old || its == old
+        let (there, back) = if mine == old { (mine, its) } else { (its, mine) }
+        assert tell(back, .Left)
+        assert h.step(1, Woken { other: true, child: true }) && next_message(there).0 is .Left
+        h.drop(1)
+        h.bury(0)
+        // Still open, and the listener hears nothing.
+        assert tell(back, .Left) && h.over.len() == 0
+        server.os.close_all([a, one, two, there, back])
+    }
+}

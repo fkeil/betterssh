@@ -207,6 +207,8 @@ fn Helper.welcome(mut h: Helper) -> News needs { server.os.Os, crypto.Sys, std.s
 /// The connection has not logged in and never will. Closing its socket here is enough, whatever the net process does.
 fn Helper.drop(mut h: Helper, i: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let l = h.links[i]
+    // Gone already, with the session that it asked for.
+    if l.id == 0 { return }
     if l.late {
         if l.pid > 0 { server.os.Os.kill(l.pid, KILL) }
         return h.forget(i)
@@ -228,6 +230,13 @@ fn Helper.forget(mut h: Helper, i: u64) needs { server.os.Os, crypto.Sys, std.sy
 }
 fn Link.let_go(mut l: Link) needs { server.os.Os, crypto.Sys } {
     server.os.close_all([l.client, l.net, l.signer, l.steady, l.child])
+    // Until the end of this round the entry stays, and these numbers are somebody else's by then.
+    l.client = -1
+    l.net = -1
+    l.signer = -1
+    l.steady = -1
+    l.child = -1
+    l.pid = 0
     crypto.cleanse(mut l.password)
     l.id = 0
 }
@@ -238,6 +247,7 @@ struct Woken { other: bool, child: bool }
 
 /// Whatever is due on one connection. False if it has to go.
 fn Helper.step(mut h: Helper, i: u64, by: Woken) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.links[i].id == 0 { return true }
     let now = server.os.Os.ms()
     let none: [i32; 0] = []
     let late = now >= h.links[i].until
