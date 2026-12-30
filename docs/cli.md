@@ -560,8 +560,25 @@ the list puts the console back as it was. If the list itself is killed, nothing 
 way out. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
 can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
 
-**Not there yet.** A status line while a session is connected, a side panel, and `Ctrl+]` as the key for both. A view of the vaults: until then
-`bssh vault` does all of it (section 14).
+**The keys of the list in a shell.** A key that is pressed a moment late, or by habit, lands in the shell of a session. None of the list's
+keys stops a shell there, and a test presses each of them in bash and sees the next command run:
+
+| Key | In bash | In an editor or a pager (from their manuals, not tried) |
+| --- | --- | --- |
+| Ctrl+G | rings the bell | vim and less show the file's name, nano its help |
+| Ctrl+Q | nothing; it also lets output go on that Ctrl+S has stopped. Where the terminal does not stop at Ctrl+S (bssh.exe, `stty -ixon`): the next key is taken as it is | vim begins a block |
+| Ctrl+R | begins a search in the lines of before, which shows; Ctrl+G or Esc leaves it | vim does again what was undone |
+| Ctrl+T | swaps the last two signs of the line | |
+| Ctrl+W, Ctrl+U | take the last word, or the whole line, away that was typed and not sent | vim waits for a window key, or scrolls |
+| Ctrl+E, Ctrl+A | move to the end or the start of the line | vim scrolls a line; Ctrl+A adds one to the number under the cursor |
+| Ctrl+O | runs the line that is typed, like Enter | nano asks for a name to write to. On macOS and the BSDs a program that reads lines loses its output until Ctrl+O again; Linux has no such key |
+| Ctrl+L | clears the screen; the lines of before stay in the terminal | they paint again |
+| Up, Down, Enter | the line of before, and Enter runs it | |
+
+Enter is the one that no choice of key can make harmless: in the list it connects, in a shell it runs what is typed, or with Up the command
+of before. The window's title says where one is (section 15).
+
+**Not there yet.** A view of the vaults: until then `bssh vault` does all of it (section 14).
 
 ## 14. Vaults
 
@@ -676,8 +693,19 @@ script, also with `-tt`), with `TERM=dumb`, or in a session without a terminal. 
 write. With `-e none` the title and the lines stay, and every key goes to the server. With `-e ^]` the key is the escape key after Enter,
 as you said, and not bssh's.
 
+**Where `]` needs AltGr** (German, Portuguese, Spanish keyboards and others): `Ctrl+5` is the same key. The VT220 sent the code of
+`Ctrl+]` for it, and so do xterm and the terminals that follow it (kitty's documentation has the table). bssh.exe takes `Ctrl+5` from the
+console itself, so on Windows it does not depend on the window. `Ctrl+AltGr+9` on a German or Portuguese keyboard is `Ctrl+]` too, where
+the terminal makes one key of the three. The page with the keys names `Ctrl+5`. Checked: what bssh.exe does with the key as the console
+reports it. Not checked: real keyboards and real terminal windows.
+
+**If the output stands still after Ctrl+S**, Ctrl+Q lets it go on: the terminal on the server holds it, as with `ssh`. bssh does not say
+that this has happened, because it cannot know: whether that terminal stops at Ctrl+S is set there and changes with the program (an
+editor takes the key for itself), and an ordinary SSH server tells the client nothing about it. The page with the keys names Ctrl+Q for
+it. bssh.exe asks for a terminal that never stops (section 9).
+
 What a terminal sends for `Ctrl+]` when a program asked it for more than a byte is understood too (`CSI 93 ; 5 u` of kitty's keyboard
-protocol, also with Caps Lock or Num Lock, and `CSI 27 ; 5 ; 93 ~` of xterm). Between the marks of a paste (`CSI 200 ~` and `CSI 201 ~`)
+protocol, also with Caps Lock or Num Lock, and `CSI 27 ; 5 ; 93 ~` of xterm; with 53 in place of 93 for `Ctrl+5`). Between the marks of a paste (`CSI 200 ~` and `CSI 201 ~`)
 no byte is a key. A program that asks the terminal to send *every* key as a sequence gets `d`, `s` and `?` after `Ctrl+]` itself.
 
 **Not there yet.** A line that is always there (the drawing has one at the bottom) and a panel beside the shell both need a terminal of

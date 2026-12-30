@@ -99,7 +99,7 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   pages on the other screen at every size of the test, with the shell afterwards as it was; a program that has the other screen itself;
   what the server writes while a page is open; leaving and coming back, also with a forwarded connection open; the line and the title
   while the server does not answer and when it answers again; nothing of it with `--as-ssh`, `TERM=dumb`, and what `-e none` and
-  `-e ^]` leave of it. The pseudo console passes the title on in the older form (`OSC 0`) and the two sequences that put a title
+  `-e ^]` leave of it; Ctrl+5 for `Ctrl+]`, as the console reports that key (`own.py keys`). The pseudo console passes the title on in the older form (`OSC 0`) and the two sequences that put a title
   aside and bring it back as they are.
   **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those bring the old title back
   (where they do not, the title is empty after the session); how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
