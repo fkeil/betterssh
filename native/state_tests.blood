@@ -624,6 +624,29 @@ test "client, login: only the answer to what it asked" {
     }
 }
 
+test "client, login: at most 8 rounds of prompts in one attempt" {
+    provide { crypto.Sys } {
+        let d = Duo.at(.Login)?
+        defer d.close()
+        for attempt in 0..3u32 {
+            let ask = AuthRequest { user: "me", sig_alg: "alg", pubkey: "key", signature: .Some("sig") }
+            assert d.c.send_auth(0, if attempt == 1 { AuthMsg.Password { user: "me", password: "x" } } else { AuthMsg.Request { ask } })
+            for _ in 0..8u32 {
+                assert d.serve() == .Some(.Auth) && d.s.reply(0, .Prompt { text: "", n: 0, prompts: [Prompt.blank(); 4] })
+                d.down()
+                assert d.c.next(0) == .Some(.Auth) && d.c.send_auth(0, .Answer { n: 0, answers: [""; 4] })
+            }
+            assert d.serve() == .Some(.Auth)
+            // The next attempt starts from nothing.
+            let last = if attempt < 2 { AuthMsg.Failure { attempts_left: 1, methods: 0, reason: 0 } } else { AuthMsg.Prompt { text: "", n: 0, prompts: [Prompt.blank(); 4] } }
+            assert d.s.reply(0, last)
+            d.down()
+            if attempt < 2 { assert d.c.next(0) == .Some(.Auth) }
+            else { assert d.c.next(0) == .Some(.Hangup { id: 1 }) && d.c.next(0) == .Some(failed(.ProtocolError)) }
+        }
+    }
+}
+
 /// Logged in; from `Open` on a CH_OPEN has gone out, `opened` says whether the server has answered it.
 priv fn Duo.logged_in(at: At, opened: bool) -> Duo needs { crypto.Sys } fails { keys.Error, Fault } {
     let d = Duo.at(.Ready)?
@@ -1484,5 +1507,16 @@ test "client: a decline before the session was opened says nothing about the ses
         assert d.c.next(t) == .Some(.Hangup { id: 2 }) && d.c.next(t) is .None && d.c.no_race
         d.c.lost(1, t)
         assert d.c.next(t) == .Some(.Hangup { id: 1 }) && d.c.next(t) == .Some(.Ended { why: .SessionGone })
+    }
+}
+
+test "client: an attach is not refused with a reason that only an attach on the server's machine knows" {
+    provide { crypto.Sys } {
+        for reason in 1..6u8 {
+            let d = Duo.logged_in(.Select, false)?
+            defer d.close()
+            assert d.c.send_session(0, .Attach { handle: ID, force: false, window: 1, cols: 1, rows: 1, xpixel: 0, ypixel: 0 })
+            assert d.tell_client(.Session, [5, reason])? == .Some(if reason <= 3 { .Session } else { failed(.ProtocolError) })
+        }
     }
 }

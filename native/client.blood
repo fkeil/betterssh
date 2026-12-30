@@ -153,6 +153,8 @@ pub linear struct Client {
     priv host: Vec<u8>,
     priv asked: Asked,
     priv methods_asked: bool,
+    /// Prompts in the attempt under way.
+    priv rounds: u64,
     /// Frames may go out behind the login (section 5.2), and how many already did on this connection.
     priv early: bool,
     priv early_frames: u64,
@@ -187,7 +189,7 @@ pub fn Client.new(move config: ClientConfig, now: u64) -> Client {
         config: move config, main: Dial.new(1, now), race: Dial.none(), going: Dial.none(), ids: 1, creds: Credentials.none(),
         stream: Stream.new(.Client, replay), pulse: Pulse.new(.Client, now, IDLE_PING, MIN_FLOOR), calm: Calm.new(now),
         backoff: Backoff.new(seed), events: std.VecDeque.new<ClientEvent>(), seen: .None, seen_from: 0, greeting: (0, 0), answer: .None,
-        host: Vec.new<u8>(), asked: .Nothing, methods_asked: false, early: false, early_frames: 0, early_bytes: 0, attach: .None, detach: .None,
+        host: Vec.new<u8>(), asked: .Nothing, methods_asked: false, rounds: 0, early: false, early_frames: 0, early_bytes: 0, attach: .None, detach: .None,
         unopened: false, grant, resumable: false, no_race: false, carried_since: 0, lost_at: 0, retry_at: .None, tried_at: now, last_words: Vec.new<u8>(), paused: false, ended: false,
     }
     c.tell(.Connect { id: 1 })
@@ -568,7 +570,12 @@ priv fn Client.frame(mut c: Client, now: u64, f: Frame) -> Option<ClientEvent> n
             if !m.answers(c.asked) { fail .Protocol }
             match m {
                 .Success { grant } => c.logged_in(now, grant),
-                .Prompt { n, .. } => { c.not_yet(); c.asked = .Dialog { n } }
+                .Prompt { n, .. } => {
+                    c.rounds += 1
+                    if c.rounds > MAX_ROUNDS { fail .Protocol }
+                    c.not_yet()
+                    c.asked = .Dialog { n }
+                }
                 .Failure { .. } => { c.not_yet(); c.asked = .Nothing }
                 _ => c.asked = .Nothing,
             }
@@ -643,7 +650,8 @@ priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
         (.Select, .Opened { .. }) => { let good = c.unopened; c.unopened = false; c.session_began(); good }
         (.Open, .Opened { .. }) => { let good = c.unopened; c.unopened = false; good }
         (.Select, .AttachOk { .. }) => { c.session_began(); c.attach_answered() }
-        (.Select, .AttachFail { .. }) => { let good = c.attach == .Asked; c.attach = .None; c.resumable = false; good }
+        // The other reasons are for an attach on the server's own machine (section 8.8.8).
+        (.Select, .AttachFail { reason }) => { let good = c.attach == .Asked && reason <= 3; c.attach = .None; c.resumable = false; good }
         (.Open, .AttachOk { .. }) => !c.unopened && c.attach_answered(),
         (.Open, .AttachFail { .. }) => false,
         (.Select, _) | (.Open, _) => c.main.step is .Select || !c.unopened,
@@ -679,6 +687,7 @@ pub fn Client.send_auth(mut c: Client, now: u64, m: AuthMsg) -> bool needs { cry
             if m is .Methods { c.methods_asked = true }
             // Not behind an answer: auth.md section A3.4 allows it only behind a signature or a password.
             c.early = next == .Verdict && !(m is .Answer { .. })
+            if c.early { c.rounds = 0 }
             true
         }
         .Err(e) => { c.fail_with(now, e.code()); false }

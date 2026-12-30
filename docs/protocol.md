@@ -552,7 +552,7 @@ to a query: this key would be accepted for this user.
 | Field | Type | Notes |
 | --- | --- | --- |
 | max_channels | u16 | Concurrent channels allowed |
-| resume_timeout | u32 | Seconds a detached session is kept. 0: resume is off. |
+| resume_timeout | u32 | Seconds a detached session is kept. 0: resume is off. MUST NOT be more than 604800 (7 days, §8.6): for a client that is a malformed message (PROTOCOL_ERROR). |
 | replay_buffer | u32 | Server's replay buffer in bytes (informational) |
 | idle_timeout | u16 | Seconds without any frame after which the server gives up the connection (§7.3). MUST NOT be 0: a server does not send it, and for a client it is a malformed message (PROTOCOL_ERROR). |
 | flags | u8 | Bit 0: this login used a password. Bit 1: this connection may register a key (auth.md §A6). Bit 2: the server recommends registering a key now (`until-key` and the account has none). Bit 3: enrol only, the connection may do nothing but set up a second factor (auth.md §A7.3). Other bits zero. |
@@ -1427,7 +1427,7 @@ starts with a `u8` type.
 | `0x02` | SessionListReply | server | | `n u8` (at most 32), then n entries |
 | `0x03` | SessionAttach | client | SELECT only | see below |
 | `0x04` | SessionAttachOk | server | | see below |
-| `0x05` | SessionAttachFail | server | | `reason u8`: 1 NOT_FOUND, 2 IN_USE, 3 LIMIT; local attach only (§8.8.8): 4 LOCAL_NOT_ALLOWED, 5 LOOP |
+| `0x05` | SessionAttachFail | server | | `reason u8`: 1 NOT_FOUND, 2 IN_USE, 3 LIMIT; local attach only (§8.8.8), on a network connection a PROTOCOL_ERROR: 4 LOCAL_NOT_ALLOWED, 5 LOOP |
 | `0x06` | SessionDetach | client | OPEN | empty |
 | `0x07` | SessionOpened | server | | `handle 16 bytes` |
 | `0x08` | KeyRegister | client | SELECT, OPEN | auth.md §A6 |
@@ -1460,7 +1460,7 @@ SessionAttachOk:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| next_channel | u32 | Lowest channel id the client may use for new channels |
+| next_channel | u32 | Lowest channel id the client may use for new channels. MUST be higher than every id listed below; otherwise the message is malformed (PROTOCOL_ERROR). |
 | n | u8 | Number of pty channels, 1 to 8 |
 | per channel: channel | u32 | Channel id |
 | per channel: window | u32 | Bytes the server will accept from the client on this channel |

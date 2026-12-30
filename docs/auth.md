@@ -205,7 +205,8 @@ protocol.md §13 and the push towards a key.
 - `AuthPassword` counts as an attempt: at most 3 per connection, within the 6 of protocol.md §5.2.
 - The answer to `AuthPassword` is `AuthSuccess`, `AuthFailure` or `AuthPrompt`. After `AuthPrompt`
   the only valid client message is `AuthAnswer` (state S4D, protocol.md §12.1).
-- At most 8 `AuthPrompt` rounds per attempt.
+- At most 8 `AuthPrompt` rounds per attempt, those without questions included. The server refuses the attempt
+  instead of sending a ninth; for the client a ninth is a PROTOCOL_ERROR.
 - Pipelining is as for keys (protocol.md §5.2): the client MAY send Data or Session frames behind
   `AuthPassword`; they take effect only if the very next Auth message from the server is
   `AuthSuccess`. After `AuthFailure` or `AuthPrompt` the client treats them as never sent.

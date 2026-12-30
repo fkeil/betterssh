@@ -4,6 +4,10 @@ namespace native
 pub const PASSWORD_LEN: u64 = 640
 pub const ANSWER_LEN: u64 = 2112
 pub const MAX_PROMPTS: u64 = 4
+/// AuthPrompts in one attempt (auth.md section A3.4).
+pub const MAX_ROUNDS: u64 = 8
+/// A week (section 8.6).
+pub const MAX_RESUME_TIMEOUT: u32 = 604_800
 priv const MAX_USER: u64 = 64
 priv const MAX_ANSWER: u64 = 512
 priv const MAX_TEXT: u64 = 1024
@@ -90,7 +94,7 @@ pub fn AuthMsg.decode(b: [u8]) -> Option<AuthMsg> {
             let replay_buffer = u32_at(b, mut at)?
             let idle_timeout = u16_at(b, mut at)?
             // No time at all is not a limit but the end of the connection.
-            if idle_timeout == 0 { return .None }
+            if idle_timeout == 0 || resume_timeout > MAX_RESUME_TIMEOUT { return .None }
             let flags = span_at(b, mut at, 0, 15)?
             let failed_logins = u16_at(b, mut at)?
             whole(b, at, AuthMsg.Success { grant: AuthSuccess { max_channels, resume_timeout, replay_buffer, idle_timeout, flags, failed_logins } })
