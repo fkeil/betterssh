@@ -1,0 +1,51 @@
+/// Requests to a vault's server, without the network: whoever talks to a vault gets a function that sends an [[Ask]] and brings the [[Reply]].
+namespace vault.base
+
+pub struct Ask {
+    /// `GET`, `POST`, ...
+    pub method: str
+    /// Behind the address of the server, with the query.
+    pub path: str
+    /// Other headers. No secret belongs here: that for the server goes along beside the request.
+    pub headers: Vec<(str, str)> = []
+    /// What the body is, if there is one.
+    pub form: bool = false
+    /// An answer may be so long, and take so many milliseconds.
+    pub most: u64 = 1048576
+    pub ms: u64 = 30000
+}
+/// Its body may have secrets in it.
+pub linear struct Reply {
+    pub status: u32
+    pub body: Secret
+    /// The server wants to be left alone for so many seconds.
+    pub retry: Option<u64> = .None
+}
+pub fn Reply.close(move r: Reply) needs { crypto.Sys } { let Reply { body, .. } = move r; body.close() }
+
+/// How a request is sent: the [[Ask]], the token (or nothing), and the body (or nothing).
+///
+/// `(Ask, [u8], [u8]) -> Result<Reply, Error>` is the type of `net` everywhere.
+pub fn path_part(s: str) -> str { percent_encode(s) }
+
+/// Why the server said no, for whatever has no better explanation. `doing` is what was tried. `hidden`: secrets that were sent. If the server
+/// repeats one of them, or whenever something was sent to be saved (`quiet`), its words are not shown.
+pub fn refused(r: Reply, doing: str, hidden: [u8], quiet: bool) -> Error {
+    let said = if quiet { "" } else { words_of(r.body.bytes(), hidden) }
+    let end = if said.len() > 0 { ". It says: $said" } else { "" }
+    match r.status {
+        401 => trouble(.AuthenticationFailed, "$doing: the server does not accept the login any more$end"),
+        403 => trouble(.AccessDenied, "$doing: this login may not do that$end"),
+        404 => trouble(.NotFound, "$doing: there is nothing of this name$end"),
+        408 | 504 => trouble(.Timeout, "$doing: the server took too long"),
+        409 => trouble(.AlreadyExists, "$doing: there is something of this name already$end"),
+        429 => trouble(.RateLimited, "$doing: the server has had too many requests${match r.retry { .Some(s) => ". It wants $s seconds without any", .None => "" }}"),
+        s => if s >= 500 { trouble(.ServerError, "$doing: the server has a problem (HTTP $s)$end") } else { trouble(.Protocol, "$doing: the server does not want that (HTTP $s)$end") }
+    }
+}
+/// The message in an error of Infisical or Vaultwarden.
+pub fn words_of(json: [u8], hidden: [u8]) -> str {
+    let m = text_of(json, "message", 2000) ?? ""
+    if hidden.len() > 0 && m.len() > 0 && std.bytes.find(m, 0, m.len(), hidden) < m.len() { return "" }
+    std.text.trim(harmless(m, 200))
+}

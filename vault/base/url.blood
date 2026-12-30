@@ -1,0 +1,28 @@
+/// The address of a vault's server.
+namespace vault.base
+
+@derive(Eq, Show)
+pub struct Url {
+    /// A name, or an address without brackets.
+    pub host: str
+    pub port: u16
+    /// What comes before every path: empty, or `/something`.
+    pub prefix: str
+}
+
+/// Only `https://host[:port][/path]`: never plain http, for a token or a key would go over the line, and nothing that could have a secret in it.
+pub fn Url.parse(text: str) -> Url fails { Error } {
+    let bad = trouble(.ConfigInvalid, "\"${harmless(text, 120)}\" is no address of a server. It has to look like https://vault.example.lan, without a user name in it")
+    if text.starts_with("http://") { fail trouble(.ConfigInvalid, "bssh talks to vaults over https only, for everything in them would be readable on the way") }
+    if !text.starts_with("https://") || text.len() > 1000 || !std.bytes.of_str(text).all({ c => c > ' ' && c < 0x7f }) { fail bad }
+    let rest: view str = text[8..text.len()]
+    let end = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let place = rest[0..end].clone()
+    let path = rest[end..rest.len()].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if place.contains("@") || !std.bytes.of_str(path).all({ c => is_letter(c) || c is '/' | '-' | '_' | '.' | '~' }) || path.contains("//") || path.contains("..") { fail bad }
+    let t = Target.parse("x@${if place.contains(":") && !place.starts_with("[") && !(place.ends_with("]")) || place.contains("]:") { place.clone() } else { "$place:443" }}") catch { _ => fail bad }
+    match t { .Login { host, port, .. } => Url { host, port, prefix: path }, .Service { .. } => fail bad }
+}
+/// The name for the `Host` header and for messages.
+pub fn Url.place(u: Url) -> str { "${if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }}${if u.port == 443 { "" } else { ":${u.port}" }}" }

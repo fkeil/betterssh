@@ -1,0 +1,51 @@
+/// hosts.toml (docs/vaults.md section 9), as far as vaults need it: which key belongs to a login. The secret itself is never there, only where it
+/// is kept. The host list of bssh writes the same file, so everything else in it stays as it is.
+namespace vault.base
+
+pub const HOSTS_FILE: str = "hosts.toml"
+
+/// The entry for exactly this login. An entry without a user is none: it says nothing about whose key it is.
+priv fn entry_for(tables: Vec<Table>, user: str, host: str, port: u16) -> Option<u64> {
+    tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && t.text("user") == .Some(user.clone()) &&
+        std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == std.text.ascii_lower_str(host) &&
+        (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }) })
+}
+/// Where the key for this login is kept, if it is in a vault. A server is asked for nothing that is not there.
+pub fn key_for(file: [u8], user: str, host: str, port: u16) -> Option<ResourceId> fails { Error } {
+    let tables = read_toml(HOSTS_FILE, file)?
+    let .Some(i) = entry_for(tables, user, host, port) else { return .None }
+    let .Some(c) = tables[i].text("credential") else { return .None }
+    // Files, the agent, and `prompt` are not for here, and neither is a password.
+    if !is_resource_id(c) || (tables[i].text("auth") ?? "key") != "key" { return .None }
+    .Some(ResourceId.parse(c)?)
+}
+/// The file with that reference.
+pub fn with_key(file: [u8], user: str, host: str, port: u16, id: ResourceId) -> str fails { Error } {
+    let tables = read_toml(HOSTS_FILE, file)?
+    let text = std.text.from_utf8_lossy(file)
+    if tables.len() > 1 && tables[0].get("version") != .Some(.Number(1)) { fail flaw(HOSTS_FILE, 0, "this bssh knows only version = 1, which has to stand at the top") }
+    if entry_for(tables, user, host, port) is .Some(i) {
+        let name = tables[i].name.clone()
+        let next = with_entry(text, tables, name, "auth", .Some(quoted("key")))
+        return with_entry(next, read_toml(HOSTS_FILE, next)?, name, "credential", .Some(quoted(id.text())))
+    }
+    let name = host.clone()
+    // The list takes no quotes, blanks or backslashes in a name, and would refuse the whole file.
+    let who = std.text.from_utf8_lossy([if is_letter(c) || c is '-' | '_' | '.' { c } else { '_' } for c in std.bytes.of_str(user)])
+    if is_taken(tables, name) { name = "$who@$host" }
+    if is_taken(tables, name) { name = "$who@$host:$port" }
+    let n: u64 = 2
+    while is_taken(tables, name) { name = "$who@$host:$port#$n"; n += 1 }
+    if tables[0].get("version") is .None { text = "version = 1\n$text" }
+    with_table(text, ["host", name], [("address", quoted(host)), ("port", "$port"), ("user", quoted(user)), ("auth", quoted("key")), ("credential", quoted(id.text()))])
+}
+priv fn is_taken(tables: Vec<Table>, name: str) -> bool { tables.any({ t => t.name.len() == 2 && std.text.ascii_lower_str(t.name[1]) == std.text.ascii_lower_str(name) }) }
+/// Without the reference. The entry stays: the user may have written more into it.
+pub fn without_key(file: [u8], id: ResourceId) -> str fails { Error } {
+    let text = std.text.from_utf8_lossy(file)
+    let tables = read_toml(HOSTS_FILE, text)?
+    let .Some(i) = tables.find_index({ t => t.text("credential") == .Some(id.text()) }) else { return text }
+    let name = tables[i].name.clone()
+    let next = with_entry(text, tables, name, "credential", .None)
+    with_entry(next, read_toml(HOSTS_FILE, next)?, name, "auth", .None)
+}

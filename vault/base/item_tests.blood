@@ -1,0 +1,42 @@
+namespace vault.base
+
+test "names" {
+    provide { crypto.Sys } {
+        let t = Target.parse("deploy@web-1.example.lan")?
+        // printf 'ssh://deploy@web-1.example.lan:22' | sha256sum
+        assert item_name(.Infisical, .Key, "", t)? == "SSH_KEY_DEPLOY_WEB_1_EXAMPLE_LAN_22_678D3446"
+        assert item_name(.Infisical, .Password, "", t)? == "SSH_PW_DEPLOY_WEB_1_EXAMPLE_LAN_22_678D3446"
+        assert item_name(.Infisical, .Key, "all servers", t)? == "SSH_KEY_ALL_SERVERS_F8426A24"
+        assert item_name(.Infisical, .ApiKey, "", service("https://api.example.com/v1", "ci-bot")?)? == "API_API_EXAMPLE_COM_CI_BOT_38EDFAA6"
+        assert item_name(.Vaultwarden, .Key, "", t)? == "ssh key deploy@web-1.example.lan:22" && item_name(.Vaultwarden, .Password, "", t)? == "ssh deploy@web-1.example.lan:22"
+        assert item_name(.Vaultwarden, .ApiKey, "github", t)? == "api github"
+    }
+    check_name(.Infisical, "A_b-1.x")?
+    check_name(.Vaultwarden, "a b/c: \u{e9}")?
+    for bad in ["", "a b", "a/b", "a:b", "..", "a\nb"] { assert (try check_name(.Infisical, bad)) is .Err(_) }
+    assert (try check_name(.Vaultwarden, "a\u{1b}")) is .Err(_)
+    assert next_name(.Infisical, "A", 1) == "A" && next_name(.Infisical, "A", 2) == "A_2" && next_name(.Vaultwarden, "a", 3) == "a (3)"
+}
+
+test "what can be saved" {
+    let t: Vec<Target> = [Target.parse("a@b")?]
+    (NewItem { what: .Password, secret: "x", targets: t.clone() }).check()?
+    for (n, w) in [(NewItem { what: .Password, secret: "x", targets: [] }, Why.TargetMissing), (NewItem { what: .Password, secret: "", targets: t.clone() }, Why.ValueNotStorable), (NewItem { what: .Password, secret: b"\xff", targets: t.clone() }, Why.ValueNotStorable)] {
+        match try n.check() { .Ok(_) => std.test.fail_msg("saved"), .Err(e) => { assert e.why == w } }
+    }
+}
+
+priv fn answer(status: u32, body: str, hidden: str, quiet: bool) -> Error needs { crypto.Sys } {
+    let r = Reply { status, body: Secret.of(body) }
+    let e = refused(r, "Reading", hidden, quiet)
+    r.close()
+    e
+}
+test "why a server says no" {
+    provide { crypto.Sys } {
+        let e = answer(403, "{\"message\":\"no \\u001b[2Jway\"}", "", false)
+        assert e.why == .AccessDenied && e.text == "Reading: this login may not do that. It says: no ?[2Jway"
+        assert !answer(403, "{\"message\":\"bad value hunter2!\"}", "hunter2", false).text.contains("says") && !answer(400, "{\"message\":\"x\"}", "", true).text.contains("says")
+        for (s, w) in [(400u32, Why.Protocol), (401u32, Why.AuthenticationFailed), (404u32, Why.NotFound), (409u32, Why.AlreadyExists), (429u32, Why.RateLimited), (500u32, Why.ServerError), (302u32, Why.Protocol)] { assert answer(s, "<html>", "", false).why == w }
+    }
+}

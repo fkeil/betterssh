@@ -1,0 +1,175 @@
+/// The part of TOML that bssh's own files need: tables `[one.two]`, strings, whole numbers, `true` and `false`, and lists of strings on one line.
+/// Anything else is an error with its line. Changes are made line by line, so comments and the order stay as people wrote them.
+namespace vault.base
+
+@derive(Eq, Show)
+pub enum Value { Text(str), Number(u64), Bool(bool), List(Vec<str>) }
+pub struct Entry { pub key: str, pub value: Value, pub line: u64 }
+pub struct Table {
+    /// The parts of its name. None for what stands before the first table.
+    pub name: Vec<str>
+    pub line: u64
+    pub entries: Vec<Entry>
+}
+pub fn Table.get(t: Table, key: str) -> Option<Value> { match t.entries.find_index({ e => e.key == key }) { .Some(i) => .Some(t.entries[i].value.clone()), .None => .None } }
+pub fn Table.text(t: Table, key: str) -> Option<str> { match t.get(key) { .Some(.Text(s)) => .Some(s.clone()), _ => .None } }
+
+/// Files of bssh's own may be so long.
+pub const MAX_TOML: u64 = 1048576
+
+/// `file` is for messages.
+pub fn read_toml(file: str, text: [u8]) -> Vec<Table> fails { Error } {
+    let all: Vec<Table> = [Table { name: [], line: 0, entries: [] }]
+    let at: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let n: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        n += 1
+        let line = std.bytes.to_str(text[start..end]) catch { _ => fail flaw(file, n, "this is not UTF-8") }
+        let b: [u8] = line
+        let i: u64 = 0
+        skip_blanks(b, mut i)
+        if i == b.len() || b[i] == '#' { continue }
+        if b[i] == '[' {
+            let .Some(name) = table_name(b, i) else { fail flaw(file, n, "a table has to look like [vault.name] here") }
+            if all.any({ t => t.name == name }) { fail flaw(file, n, "this table is there twice") }
+            all.push(Table { name, line: n, entries: [] })
+            continue
+        }
+        let key = bare(b, mut i)
+        skip_blanks(b, mut i)
+        if key.len() == 0 || i == b.len() || b[i] != '=' { fail flaw(file, n, "expected: key = value") }
+        i += 1
+        skip_blanks(b, mut i)
+        let .Some(value) = read_value(b, mut i) else { fail flaw(file, n, "the value of \"$key\" is not a text in quotes, a number, true, false, or a list of texts on one line") }
+        if !ends(b, i) { fail flaw(file, n, "there is something after the value of \"$key\"") }
+        let last = all.len() - 1
+        if all[last].entries.any({ e => e.key == key }) { fail flaw(file, n, "\"$key\" is there twice") }
+        all[last].entries.push(Entry { key, value, line: n })
+    }
+    all
+}
+priv fn flaw(file: str, line: u64, why: str) -> Error { trouble(.ConfigInvalid, if line > 0 { "$file line $line: $why" } else { "$file: $why" }) }
+
+priv fn skip_blanks(b: [u8], mut i: u64) { while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') { i += 1 } }
+/// Only a comment may follow.
+priv fn ends(b: [u8], from: u64) -> bool { let i = from; skip_blanks(b, mut i); i == b.len() || b[i] == '#' }
+priv fn bare(b: [u8], mut i: u64) -> str {
+    let from = i
+    while i < b.len() && (is_letter(b[i]) || b[i] == '_' || b[i] == '-') { i += 1 }
+    std.text.from_utf8_lossy(b[from..i])
+}
+priv fn table_name(b: [u8], from: u64) -> Option<Vec<str>> {
+    let i = from + 1
+    let name: Vec<str> = []
+    while true {
+        skip_blanks(b, mut i)
+        if i == b.len() { return .None }
+        let part = if b[i] == '"' || b[i] == '\'' { read_quoted(b, mut i) ?? "" } else { bare(b, mut i) }
+        if part.len() == 0 { return .None }
+        name.push(part)
+        skip_blanks(b, mut i)
+        if i == b.len() { return .None }
+        i += 1
+        if b[i - 1] == ']' { break }
+        if b[i - 1] != '.' { return .None }
+    }
+    if ends(b, i) { .Some(name) } else { .None }
+}
+priv fn read_value(b: [u8], mut i: u64) -> Option<Value> {
+    if i == b.len() { return .None }
+    if b[i] == '"' || b[i] == '\'' { return match read_quoted(b, mut i) { .Some(s) => .Some(.Text(s.clone())), .None => .None } }
+    if b[i] == '[' {
+        i += 1
+        let all: Vec<str> = []
+        while true {
+            skip_blanks(b, mut i)
+            if i < b.len() && b[i] == ']' { i += 1; return .Some(.List(all)) }
+            if i == b.len() || !(b[i] == '"' || b[i] == '\'') { return .None }
+            let .Some(s) = read_quoted(b, mut i) else { return .None }
+            all.push(s)
+            skip_blanks(b, mut i)
+            if i < b.len() && b[i] == ',' { i += 1 } else if i == b.len() || b[i] != ']' { return .None }
+        }
+    }
+    let word = bare(b, mut i)
+    if word == "true" { return .Some(.Bool(true)) }
+    if word == "false" { return .Some(.Bool(false)) }
+    if word.len() == 0 || word.len() > 15 || !std.bytes.of_str(word).all({ c => c >= '0' && c <= '9' }) || (word.len() > 1 && word.starts_with("0")) { return .None }
+    .Some(.Number(std.bytes.of_str(word).fold(0u64, { a, c => a * 10 + (c - '0').to_u64() })))
+}
+/// A text in quotes of either kind, from `i`, which ends up behind it. In single quotes a backslash means itself.
+priv fn read_quoted(b: [u8], mut i: u64) -> Option<str> {
+    let quote = b[i]
+    i += 1
+    let out: Vec<u8> = []
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == quote { return .Some(std.text.from_utf8_lossy(out)) }
+        if c < ' ' || c == 0x7f { return .None }
+        if c == '\\' && quote == '"' {
+            if i == b.len() || !(b[i] == '\\' || b[i] == '"') { return .None }
+            c = b[i]
+            i += 1
+        }
+        out.push(c)
+    }
+    .None
+}
+
+/// How a text is written. These files have no way to write control characters, and callers refuse them before.
+pub fn quoted(s: str) -> str {
+    let out: Vec<u8> = ['"']
+    for c in std.bytes.of_str(s) {
+        if c == '"' || c == '\\' { out.push('\\') }
+        out.push(if c < ' ' || c == 0x7f { '?' } else { c })
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out)
+}
+priv fn is_bare_word(s: str) -> bool { s.len() > 0 && std.bytes.of_str(s).all({ c => is_letter(c) || c == '_' || c == '-' }) }
+priv fn table_line(name: Vec<str>) -> str { "[${std.text.join([if is_bare_word(p) { p.clone() } else { quoted(p) } for p in name], ".")}]" }
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let all = [l.clone() for l in std.text.split(text, "\n")]
+    if all.len() > 0 && all[all.len() - 1].len() == 0 { all.truncate(all.len() - 1) }
+    all
+}
+priv fn text_of_lines(l: Vec<str>) -> str { if l.len() == 0 { "" } else { "${std.text.join(l, "\n")}\n" } }
+/// The file with one more table at its end. `entries` are written as they are: see [[quoted]].
+pub fn with_table(text: str, name: Vec<str>, entries: Vec<(str, str)>) -> str {
+    let l = lines_of(text)
+    if l.len() > 0 { l.push("") }
+    l.push(table_line(name))
+    for e in entries { l.push("${e.0} = ${e.1}") }
+    text_of_lines(l)
+}
+/// Without that table and the empty lines in front of it. Comments behind its last value stay.
+pub fn without_table(text: str, tables: Vec<Table>, name: Vec<str>) -> str {
+    let .Some(i) = tables.find_index({ t => t.name == name }) else { return text.clone() }
+    if i == 0 { return text.clone() }
+    let l = lines_of(text)
+    let from = tables[i].line - 1
+    let to = if tables[i].entries.len() > 0 { tables[i].entries[tables[i].entries.len() - 1].line } else { tables[i].line }
+    while from > 0 && std.text.trim(l[from - 1]).len() == 0 { from -= 1 }
+    text_of_lines([l[k].clone() for k in 0..l.len() if k < from || k >= to])
+}
+/// With that value in the table, in the place of an older one. `.None` takes it out. The table is there: `name` empty is the top.
+pub fn with_entry(text: str, tables: Vec<Table>, name: Vec<str>, key: str, value: Option<str>) -> str {
+    let .Some(i) = tables.find_index({ t => t.name == name }) else { return text.clone() }
+    let t = tables[i].clone()
+    let l = lines_of(text)
+    let old = t.entries.find_index({ e => e.key == key })
+    let line: Option<str> = match value { .Some(v) => .Some("$key = $v"), .None => .None }
+    let place = match old { .Some(k) => t.entries[k].line, .None => if t.entries.len() > 0 { t.entries[t.entries.len() - 1].line } else { t.line } }
+    let out: Vec<str> = []
+    if place == 0 && line is .Some(x) { out.push(x.clone()) }
+    for k in 0..l.len() {
+        let here = k + 1 == place
+        if !(here && old is .Some(_)) { out.push(l[k].clone()) }
+        if here && line is .Some(x) { out.push(x.clone()) }
+    }
+    text_of_lines(out)
+}

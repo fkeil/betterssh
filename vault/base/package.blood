@@ -1,0 +1,8 @@
+/// What all vaults have in common (docs/vaults.md sections 7, 8, 13 and 14): the addresses of items, for which login a secret is, errors, memory
+/// for secrets, `vaults.toml` and `hosts.toml`, and what a request to a server looks like. Nothing here reads a file or uses the network.
+Package {
+    name: "vault.base"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "crypto", allow_ffi: true }]
+}

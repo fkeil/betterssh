@@ -1,0 +1,55 @@
+namespace crypto
+
+// From Python's hashlib, `openssl kdf` and the reference implementation of Argon2, and Python's cryptography.
+
+test "keys from a password" {
+    provide { Sys } {
+        let out = zeros(32)
+        pbkdf2("correct horse", "user@example.com", 5000, mut out)?
+        assert hex(out) == "5b3d29e95eb8e6f4508030265d0a6d9c8633f0030cc3436ece013e2a42a67406"
+        assert error_of(try pbkdf2("p", "s", 0, mut out)) == .Some(.Backend)
+        argon2id("password", "somesalt", 65536, 2, 1, mut out)?
+        assert hex(out) == "09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7"
+        argon2id("password", "somesalt", 1024, 3, 4, mut out)?
+        assert hex(out) == "e3c3ff0547f31c037b332f7539fe30f6be8aabc4cf765d10eb34847a8f3fa43c"
+        // Without OpenSSL's, Blood's own takes its place.
+        std.crypto.argon2id_into("password", "somesalt", 1024, 3, 4, mut out)?
+        assert hex(out) == "e3c3ff0547f31c037b332f7539fe30f6be8aabc4cf765d10eb34847a8f3fa43c"
+        assert error_of(try argon2id("password", "short", 1024, 3, 4, mut out)) == .Some(.Backend)
+    }
+}
+
+test "aes-256-cbc" {
+    provide { Sys } {
+        let key: Vec<u8> = [i.to_u8() for i in 0u64..32]
+        let iv: Vec<u8> = [(100 + i).to_u8() for i in 0u64..16]
+        for (plain, sealed) in [("", "f795f6e8802fd151a021a41150d4ab69"), ("exactly sixteen!", "862417b9214a0af989acd26ae120c064adf9d6d33576830e0c84d178157398bf"),
+            ("a key, and then some", "3311abcf1fc8048d4c3ad2d84371071c24444c8def02a69fdc9371ac59b91b6d")] {
+            let out = zeros(64)
+            let n = cbc_seal(key, iv, plain, mut out)?
+            assert hex(out.view_range(0, n)) == sealed
+            let back = zeros(64)
+            let m = cbc_open(key, iv, hx(sealed)?, mut back)?
+            assert std.bytes.eq(back.view_range(0, m), plain)
+        }
+        let out = zeros(64)
+        for bad in ["", "f795f6e8802fd151a021a41150d4ab", "f795f6e8802fd151a021a41150d4ab68"] { assert (try cbc_open(key, iv, hx(bad)?, mut out)) is .Err(_) }
+        assert (try cbc_seal(key.view_range(0, 16), iv, "x", mut out)) is .Err(_)
+        let small = zeros(20)
+        assert (try cbc_seal(key, iv, "five!", mut small)) is .Err(_)
+    }
+}
+
+test "locked memory" {
+    provide { Sys } {
+        let b = zeros(2 * page() + 5)
+        let .Some(at) = lock(mut b) else { std.test.fail_msg("nothing was locked"); return }
+        assert at < page()
+        b[at] = 7
+        cleanse(mut b)
+        unlock(mut b)
+        assert b[at] == 0
+        let small = zeros(10)
+        assert lock(mut small) == .None
+    }
+}

@@ -1,0 +1,96 @@
+namespace vault.base
+
+priv const TWO: str = "version = 1
+favourite = \"home\"
+
+[vault.home]
+type      = \"vaultwarden\"
+url       = \"https://vw.example.lan\"
+client_id = \"user.0b7c1f3e-0000-4000-8000-000000000001\"
+device_id = \"0b7c1f3e-0000-4000-8000-000000000002\"
+login     = \"keychain\"
+
+# the lab
+[vault.lab]
+type       = \"infisical\"
+url        = \"https://infisical.example.lan:8443/\"
+ca_file    = \"/etc/bssh/lab-ca.pem\"
+client_id  = \"c-1\"
+project_id = \"p-1\"
+env        = \"prod\"
+path       = \"/ssh\"
+login      = \"prompt\"
+"
+priv fn why(text: str) -> str { match try Vaults.read(text) { .Ok(_) => "", .Err(e) => e.text } }
+
+test "vaults.toml" {
+    let v = Vaults.read(TWO)?
+    assert v.all.len() == 2 && v.favourite == .Some("home") && v.find("lab") == .Some(1) && v.find("x") == .None
+    assert v.all[1].url.port == 8443 && v.all[1].ca_file == .Some("/etc/bssh/lab-ca.pem") && v.all[1].login == .Prompt && !v.all[1].told && v.all[0].login == .Keychain
+    let told = Vaults.read(v.with_told("lab"))?
+    assert told.all[1].told && std.text.replace(told.text, "server_can_read_ack = true\n", "") == TWO
+    let more = Profile { name: "x_1", kind: .Infisical, url: Url.parse("https://a")?, shown: "https://a", client_id: "c", project: "p", env: "dev", path: "/", login: .Keychain, told: true }
+    assert Vaults.read(v.with(more))?.all[2] == more
+    let first = Vaults.read("")?
+    assert first.with(more).starts_with("version = 1\n\n[vault.x_1]\ntype = \"infisical\"\n") && Vaults.read(first.with(more))?.all[0] == more
+    let left = Vaults.read(v.without("home")?)?
+    assert left.all.len() == 1 && left.favourite == .None && left.text.contains("# the lab")
+    assert Vaults.read(v.with_favourite(.Some("lab")))?.favourite == .Some("lab") && Vaults.read(v.with_favourite(.None))?.favourite == .None
+}
+
+test "what does not belong into vaults.toml" {
+    let secret = why("$TWO\nclient_secret = \"hunter2\"")
+    assert secret.contains("client_secret") && !secret.contains("hunter2")
+    for (old, new) in [("version = 1", "version = 2"), ("version = 1\n", ""), ("\"home\"", "\"away\""), ("[vault.home]", "[vault.\"a b\"]"), ("[vault.home]", "[host.home]"), ("[vault.home]", "[vault]"), ("https://vw", "http://vw"),
+        ("https://vw", "https://me:pw@vw"), ("\"user.0b", "\"0b"), ("\"c-1\"", "\"c 1\""), ("\"p-1\"", "\"a/b\""), ("\"p-1\"", "7"), ("env        = \"prod\"\n", ""), ("\"/ssh\"", "\"ssh\""), ("\"/ssh\"", "\"/a/../b\""), ("\"prompt\"", "\"file\""), ("\"infisical\"\n", "\"kdbx\"\n")] {
+        assert TWO.contains(old) && why(std.text.replace(TWO, old, new)).len() > 0
+    }
+}
+
+priv const LIST: str = "version = 1
+
+[host.web1]
+address = \"Web1.example.lan\"
+user = \"deploy\"
+group = \"x\" # mine
+credential = \"vaultwarden://home/abc\"
+auth = \"key\"
+
+[host.db]
+user = \"root\"
+port = 2222
+auth = \"password\"
+credential = \"vaultwarden://home/def\"
+
+[host.\"10.0.0.5\"]
+credential = \"vaultwarden://home/ghi\"
+"
+priv fn found(file: str, user: str, host: str, port: u16) -> str { match try key_for(file, user, host, port) { .Ok(.Some(r)) => r.text(), .Ok(.None) => "none", .Err(e) => "${e.why}" } }
+
+test "which key belongs to a login" {
+    assert found(LIST, "deploy", "web1.example.lan", 22) == "vaultwarden://home/abc"
+    for (user, host, port) in [("deploy", "web1", 22u16), ("root", "web1.example.lan", 22u16), ("deploy", "web1.example.lan", 2222u16), ("root", "db", 2222u16), ("root", "10.0.0.5", 22u16)] { assert found(LIST, user, host, port) == "none" }
+    assert found("", "a", "b", 22) == "none" && found("x", "a", "b", 22) == "Why.ConfigInvalid"
+    for (c, r) in [("prompt", "none"), ("file:///home/u/key", "none"), ("agent:SHA256:abc", "none"), ("vaultwarden://", "Why.InvalidResourceId")] { assert found(std.text.replace(LIST, "vaultwarden://home/abc", c), "deploy", "web1.example.lan", 22) == r }
+}
+
+test "a new key in hosts.toml" {
+    let id = ResourceId.parse("infisical://lab/p/prod/ssh/K")?
+    let new = with_key("", "anna", "web1", 2222, id)?
+    assert new == "version = 1\n\n[host.web1]\naddress = \"web1\"\nport = 2222\nuser = \"anna\"\nauth = \"key\"\ncredential = \"infisical://lab/p/prod/ssh/K\"\n"
+    assert found(new, "anna", "WEB1", 2222) == id.text()
+    // In the place of an older one.
+    let changed = with_key(LIST, "deploy", "web1.example.lan", 22, id)?
+    assert changed == std.text.replace(LIST, "vaultwarden://home/abc", id.text())
+    // Names are taken, but by other logins.
+    let other = with_key(LIST, "root", "web1", 22, id)?
+    assert other.contains("[host.\"root@web1\"]") && found(other, "root", "web1", 22) == id.text() && found(other, "deploy", "web1.example.lan", 22) == "vaultwarden://home/abc"
+    let third = with_key(with_key(other, "root", "WEB1", 23, id)?, "root", "web1", 24, id)?
+    assert third.contains("[host.\"root@WEB1:23\"]") && found(third, "root", "web1", 24) == id.text()
+    let foreign = with_key(LIST, "LAN\\Jo \"x\"", "db", 22, id)?
+    assert foreign.contains("[host.\"LAN_Jo__x_@db\"]") && found(foreign, "LAN\\Jo \"x\"", "db", 22) == id.text()
+    // And away again.
+    assert without_key(changed, id)? == std.text.replace(std.text.replace(LIST, "credential = \"vaultwarden://home/abc\"\n", ""), "auth = \"key\"\n", "")
+    assert without_key(LIST, id)? == LIST
+    assert (try with_key("a = ", "a", "b", 22, id)) is .Err(_) && (try with_key("[host.a]\n", "a", "b", 22, id)) is .Err(_)
+}

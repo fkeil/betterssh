@@ -1,0 +1,57 @@
+namespace vault.base
+
+priv const SAMPLE: str = "# my vaults
+version = 1 # one
+
+[vault.home]
+type = \"vaultwarden\"
+url = 'https://vw.example.lan' # \"quoted\"
+list = [\"a\", 'b\\c',]
+
+# the lab
+[ vault . \"la b\" ]
+on = true
+"
+
+priv fn error_in(text: str) -> str { match try read_toml("f", text) { .Ok(_) => "", .Err(e) => e.text } }
+
+test "tables and values" {
+    let t = read_toml("f", SAMPLE)?
+    assert t.len() == 3 && t[0].name.len() == 0 && t[1].name == ["vault", "home"] && t[2].name == ["vault", "la b"]
+    assert t[0].get("version") == .Some(.Number(1)) && t[1].text("url") == .Some("https://vw.example.lan") && t[1].get("list") == .Some(.List(["a", "b\\c"])) && t[2].get("on") == .Some(.Bool(true))
+    assert t[1].text("none") == .None && t[0].text("version") == .None
+    assert read_toml("f", "\u{feff}a = \"x \\\" \\\\ y\"\r\n")?[0].text("a") == .Some("x \" \\ y")
+}
+
+test "what is not understood is an error with its line" {
+    for bad in ["a", "a =", "a = x", "a = \"x", "a = \"x\" y", "a = 1.5", "a = 01", "a = -1", "a = \"\\n\"", "a = [1]", "a = [\"x\"", "a = [\"x\" \"y\"]", "= 1", "a b = 1", "a.b = 1", "\"a\" = 1",
+        "a = \"\"\"x\"\"\"", "a = {}", "[", "[]", "[a", "[a.]", "[a] b", "[[a]]", "a = 1\na = 2", "a = \"\u{1b}\""] {
+        assert error_in("[ok]\n$bad").starts_with("f line ")
+    }
+    assert error_in("[a]\n[a]") == "f line 2: this table is there twice"
+    assert (try read_toml("f", [0xffu8])) is .Err(_)
+}
+
+test "changes leave everything else as it is" {
+    let t = read_toml("f", SAMPLE)?
+    let more = with_table(SAMPLE, ["host", "a b"], [("x", quoted("q\"\\")), ("n", "3")])
+    assert more == "$SAMPLE\n[host.\"a b\"]\nx = \"q\\\"\\\\\"\nn = 3\n" && read_toml("f", more)?[3].text("x") == .Some("q\"\\")
+    assert with_table("", ["a"], [("b", "1")]) == "[a]\nb = 1\n"
+    assert without_table(more, read_toml("f", more)?, ["host", "a b"]) == SAMPLE
+    assert without_table(SAMPLE, t, ["vault", "home"]) == "# my vaults\nversion = 1 # one\n\n# the lab\n[ vault . \"la b\" ]\non = true\n"
+    assert without_table(SAMPLE, t, ["vault", "x"]) == SAMPLE
+    assert with_entry(SAMPLE, t, ["vault", "home"], "url", .Some("\"u\"")) == std.text.replace(SAMPLE, "url = 'https://vw.example.lan' # \"quoted\"", "url = \"u\"")
+    assert with_entry(SAMPLE, t, ["vault", "home"], "new", .Some("5")) == std.text.replace(SAMPLE, "'b\\c',]\n", "'b\\c',]\nnew = 5\n")
+    assert with_entry(SAMPLE, t, ["vault", "la b"], "on", .None) == std.text.replace(SAMPLE, "on = true\n", "")
+    assert with_entry(SAMPLE, t, [], "favourite", .Some("\"x\"")) == std.text.replace(SAMPLE, "# one\n", "# one\nfavourite = \"x\"\n")
+    assert with_entry("[a]\n", read_toml("f", "[a]\n")?, [], "v", .Some("1")) == "v = 1\n[a]\n"
+}
+
+test "addresses of servers" {
+    for (text, host, port, prefix) in [("https://vw.example.lan", "vw.example.lan", 443u16, ""), ("https://VW.example.lan:8443/", "vw.example.lan", 8443u16, ""), ("https://a/b/c/", "a", 443u16, "/b/c"),
+        ("https://[::1]:99/x", "::1", 99u16, "/x"), ("https://[::1]", "::1", 443u16, ""), ("https://10.0.0.1:1", "10.0.0.1", 1u16, "")] {
+        assert Url.parse(text)? == Url { host: host.clone(), port, prefix: prefix.clone() }
+    }
+    for bad in ["", "http://a", "HTTPS://a", "https://", "https:///x", "https://u@a", "https://u:p@a", "https://a?x", "https://a/?x=1", "https://a#b", "https://a b", "https://a:0", "https://a:x", "https://a/..", "https://a//b", "https://a\u{1b}"] { assert (try Url.parse(bad)) is .Err(_) }
+    assert Url.parse("https://[::1]:99")?.place() == "[::1]:99" && Url.parse("https://a")?.place() == "a"
+}

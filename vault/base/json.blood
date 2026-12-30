@@ -1,0 +1,137 @@
+/// JSON with secrets in it: texts are read straight into memory for secrets, and written from there, without a copy in between.
+namespace vault.base
+
+/// The value of a JSON string between its quotes, as in a [[std.json.Cursor]]. False if it is not right or there is no room for it.
+pub fn unescape(raw: [u8], mut out: Secret) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        // Most of it has no backslash.
+        let stop = std.bytes.find_byte(raw, i, raw.len(), '\\')
+        if !out.push(raw[i..stop]) { return false }
+        i = stop
+        if i == raw.len() { break }
+        if i + 1 >= raw.len() { return false }
+        let c = raw[i + 1]
+        i += 2
+        let plain: u8 = match c { '"' | '\\' | '/' => c, 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'f' => 12, _ => 0 }
+        if plain != 0 { if !out.push_byte(plain) { return false }; continue }
+        if c != 'u' { return false }
+        let .Some(code) = four_digits(raw, i) else { return false }
+        i += 4
+        if code >= 0xd800 && code < 0xdc00 {
+            if i + 6 > raw.len() || raw[i] != '\\' || raw[i + 1] != 'u' { return false }
+            let .Some(low) = four_digits(raw, i + 2) else { return false }
+            if low < 0xdc00 || low > 0xdfff { return false }
+            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+            i += 6
+        }
+        if code >= 0xdc00 && code <= 0xdfff { return false }
+        if !push_letter(mut out, code) { return false }
+    }
+    true
+}
+priv fn four_digits(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len() { return .None }
+    let n: u32 = 0
+    for i in 0..4u64 { let .Some(d) = hex_digit(b[at + i]) else { return .None }; n = n << 4 | d.to_u32() }
+    .Some(n)
+}
+priv fn push_letter(mut out: Secret, c: u32) -> bool {
+    if c < 0x80 { return out.push_byte(c.to_u8()) }
+    if c < 0x800 { return out.push_byte((0xc0 | c >> 6).to_u8()) && out.push_byte((0x80 | (c & 63)).to_u8()) }
+    if c < 0x10000 { return out.push_byte((0xe0 | c >> 12).to_u8()) && out.push_byte((0x80 | (c >> 6 & 63)).to_u8()) && out.push_byte((0x80 | (c & 63)).to_u8()) }
+    out.push_byte((0xf0 | c >> 18).to_u8()) && out.push_byte((0x80 | (c >> 12 & 63)).to_u8()) && out.push_byte((0x80 | (c >> 6 & 63)).to_u8()) && out.push_byte((0x80 | (c & 63)).to_u8())
+}
+
+/// Writes an object. The room is found out before, for it never grows: see [[json_room]].
+pub linear struct Writer { priv out: Secret, priv comma: bool, priv full: bool }
+/// Enough for these values and `fields` names and brackets of ordinary length.
+pub fn json_room(values: [u64], fields: u64) -> u64 { values.to_vec().fold(64 + 64 * fields, { a, b => a + 6 * b }) }
+pub fn Writer.new(room: u64) -> Writer needs { crypto.Sys } { Writer { out: Secret.new(room), comma: false, full: false } }
+priv fn Writer.put(mut w: Writer, b: [u8]) { if !w.out.push(b) { w.full = true } }
+priv fn Writer.quoted(mut w: Writer, b: [u8]) {
+    w.put("\"")
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= ' ' && c != '"' && c != '\\' { continue }
+        w.put(b[start..i])
+        start = i + 1
+        match c {
+            '"' => w.put("\\\""), '\\' => w.put("\\\\"), '\n' => w.put("\\n"), '\r' => w.put("\\r"), '\t' => w.put("\\t"),
+            _ => { w.put("\\u00"); w.put([std.bytes.of_str(HEX)[(c >> 4).to_u64()], std.bytes.of_str(HEX)[(c & 15).to_u64()]]) }
+        }
+    }
+    w.put(b[start..b.len()])
+    w.put("\"")
+}
+/// The name of what comes next. Nothing if it is an element of a list: `""`.
+priv fn Writer.name(mut w: Writer, name: str) {
+    if w.comma { w.put(",") }
+    w.comma = true
+    if name.len() > 0 { w.quoted(name); w.put(":") }
+}
+/// `open` is `{` or `[`.
+pub fn Writer.begin(mut w: Writer, name: str, open: str) { w.name(name); w.put(open); w.comma = false }
+pub fn Writer.end(mut w: Writer, close: str) { w.put(close); w.comma = true }
+/// A text, which must be UTF-8.
+pub fn Writer.text(mut w: Writer, name: str, value: [u8]) { w.name(name); w.quoted(value) }
+/// A number, `true`, `false`, `null`, or JSON that is written already.
+pub fn Writer.raw(mut w: Writer, name: str, value: [u8]) { w.name(name); w.put(value) }
+pub fn Writer.finish(move w: Writer) -> Secret needs { crypto.Sys } fails { Error } {
+    let Writer { out, full, .. } = move w
+    if full { out.close(); fail trouble(.LimitExceeded, "This is too long to be saved.") }
+    move out
+}
+pub fn Writer.close(move w: Writer) needs { crypto.Sys } { let Writer { out, .. } = move w; out.close() }
+
+// Reading. JSON stays the text that came, and a value is a part of it. A server can send anything, so every question can have no answer.
+
+/// A field, whatever the case of its name is: Vaultwarden's differs from version to version. `null` is no field.
+pub fn field(json: [u8], name: str) -> Option<[u8]> from { json } {
+    let all = std.json.Cursor.new(json).raw() ?? ""
+    let walk = std.json.Cursor.new(all)
+    while true {
+        let f = walk.next_field() ?? .None
+        let .Some(f) = f else { return .None }
+        if !same_name(f.key_raw, name) { continue }
+        let size = match try f.value.raw() { .Ok(v) => v.len(), .Err(_) => 0 }
+        let end = walk.offset()
+        if size == 0 || size > end { return .None }
+        return if std.bytes.eq(all[end - size..end], "null") { .None } else { .Some(all[end - size..end]) }
+    }
+    .None
+}
+priv fn same_name(raw: [u8], name: str) -> bool {
+    let n: [u8] = name
+    if raw.len() != n.len() { return false }
+    for i in 0..n.len() { if std.text.ascii_lower(raw[i]) != std.text.ascii_lower(n[i]) { return false } }
+    true
+}
+/// The elements of a list, one after the other: `each` gets every one, and returns false when it has seen enough.
+pub fn for_each(json: [u8], each: [u8] -> bool) {
+    let walk = std.json.Cursor.new(json)
+    while true {
+        let e = walk.next_elem() ?? .None
+        let .Some(e) = e else { return }
+        let .Ok(raw) = try e.raw() else { return }
+        if !each(raw) { return }
+    }
+}
+/// A text that is no secret, and that is not longer than `most` bytes.
+pub fn text_of(json: [u8], name: str, most: u64) -> Option<str> {
+    let .Some(f) = field(json, name) else { return .None }
+    if f.len() > most + 2 { return .None }
+    match try std.json.Cursor.new(f).as_str() { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+pub fn number_of(json: [u8], name: str) -> Option<u64> { match field(json, name) { .Some(f) => match try std.json.Cursor.new(f).as_u64() { .Ok(n) => .Some(n), .Err(_) => .None }, .None => .None } }
+pub fn is_true(json: [u8], name: str) -> bool { match field(json, name) { .Some(f) => std.bytes.eq(f, "true"), .None => false } }
+/// A text that is a secret.
+pub fn secret_of(json: [u8], name: str) -> Option<Secret> needs { crypto.Sys } {
+    let .Some(f) = field(json, name) else { return .None }
+    let .Ok(raw) = try std.json.Cursor.new(f).as_str_raw() else { return .None }
+    let s = Secret.new(raw.len())
+    if unescape(raw, mut s) { return .Some(move s) }
+    s.close()
+    .None
+}
