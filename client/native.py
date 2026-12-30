@@ -221,6 +221,15 @@ def the_offer_is_gone_after_the_question():
 
 
 @case
+def nothing_to_offer():
+    """Lists that leave nothing for bssh's own protocol: the user reads what is missing, and the server gets no broken hello."""
+    for option, what in ("Ciphers=aes256-ctr", "cipher"), ("KexAlgorithms=ecdh-sha2-nistp256", "key exchange method"), ("HostKeyAlgorithms=rsa-sha2-256", "host key type"):
+        net = Net(good)
+        p = begin(home_for(net.port), "-o", option, "-p", net.port, "127.0.0.1", "echo hi")
+        equal(finish(p), (b"", f"Unable to negotiate with [127.0.0.1]:{net.port}: no matching {what} found for bssh's own protocol\n", 255), option)
+
+
+@case
 def unknown_and_changed_hosts():
     port, count = relay(lambda n: good)
     home = home_for()
