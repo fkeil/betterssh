@@ -5,7 +5,11 @@ fetched on that day. Blood facts come from a read-only clone of `blood-src` (v0.
 executed against a real or local vault. Anything not confirmed is marked **unconfirmed**.
 
 Sections 0 to 6 cover reading; 7 registration, saving, import and scanning; 8 saved targets; 9 the host
-list; 10 password login and switching to a key.
+list; 10 password login and switching to a key; 11 multi-factor authentication.
+
+**Later decisions:** the user picks the destination vault for each saved credential (an optional favourite,
+no fixed default); choosing Infisical shows once that the server can read it; the bssh server accepts a
+password for first contact and then offers to register a key; MFA is optional.
 
 ## 0. Common ground
 
@@ -541,13 +545,16 @@ Commands:
 
 ```
 bssh vault add | list | test <name> | remove <name>
-bssh vault save key <file> | password <label> | api <label>
+bssh vault save key <file> | password <label> | api <label> | totp <label>
 bssh vault keygen <label>
 bssh vault scan [<dir>]
 bssh vault test-key <host>           # after installing a public key by hand (10.4)
 ```
 
-`save` and `keygen` take `--to <profile>` and `--target <uri>` (repeatable); without them bssh asks. Every
+`save` and `keygen` take `--to <profile>` and `--target <uri>` (repeatable); without them bssh asks. **The
+user chooses the destination for every saved credential.** A favourite can be marked
+(`favourite = "<name>"`, set with `bssh vault favourite <name>`, removable): it is listed with ★ and Enter
+picks it. Without one, Enter picks nothing. Non-interactive runs require `--to`. Every
 save needs at least one target (section 8). No command takes a secret as an argument. KeePass profiles are
 never offered as a destination.
 
@@ -559,7 +566,7 @@ never offered as a destination.
 
 ```toml
 version = 1
-default_save = "lab"               # must be writable, so never kdbx
+# favourite = "home"               # optional; preselected, never automatic; not kdbx
 # main_vault = "home"              # optional, 7.3
 
 [vault.personal]
@@ -583,6 +590,7 @@ project_id = "<id>"
 env        = "prod"
 path       = "/ssh"
 login      = "keychain"
+# server_can_read_ack = true       # set after the one-time notice below
 
 [vault.work]
 type   = "keeper"
@@ -592,6 +600,15 @@ login  = "keychain"
 
 Never in this file: passwords, client secrets, one-time tokens, KSM configuration, access tokens, keys.
 The parser rejects unknown keys, so a pasted secret is not silently kept. URLs with user-info are rejected.
+The first time an Infisical profile is chosen as a destination, show once:
+
+```
+Infisical stores this so that the server can read it: host and user names, and the secrets themselves.
+Its operator, project members and backups have access. Continue? [y/N]
+```
+
+The answer is remembered per profile (`server_can_read_ack`).
+
 The file is security relevant (a changed `url` would send credentials elsewhere), so apply the same
 ownership and permission checks as for key files.
 
@@ -808,6 +825,8 @@ trait VaultWriter: VaultProvider {         // write
 NewItem = SshKey { private, public, fingerprint, passphrase?, targets }
         | Password { password, targets }
         | ApiKey { value, targets }
+        | Totp { otpauth_uri, targets }
+        | RecoveryCodes { codes, targets }
 targets = non-empty list of Target { user or account, host or service, port? }
 ```
 
@@ -877,6 +896,7 @@ Key: ed25519 SHA256:abc...  (unencrypted)
 Used for which logins? user@host[:port], empty line to finish:
 > deploy@web1
 >
+Save to: [1] lab  [2] home ★  [3] work (Enter = ★): 1
 Name in vault [SSH_KEY_DEPLOY_WEB1_22_1A2B3C4D]:
 Save for deploy@web1:22 in "lab"? [Y/n]
 Saving... reading back... identical.
@@ -933,10 +953,9 @@ Unencrypted private keys in ~/.ssh:
  2) deploy_key   ed25519   SHA256:...  mode 0600
 2 more keys are encrypted and were skipped.
 Import which? (numbers, "all", Enter for none):
-Save to which vault? [personal]:
 ```
 
-Each selected key then follows the import screen, one confirmation per key.
+Each selected key then follows the import screen, including the choice of vault, one confirmation per key.
 
 ---
 
@@ -1062,10 +1081,12 @@ aliases    = ["web"]
 # passphrase = "<resource_id>"   # optional, for an encrypted key
 # password_fallback = "<resource_id>"   # kept password after switching to a key (10.6)
 # suggest_key = false            # "don't ask again for this host"
+# totp = "<resource_id>"         # one-time code seed (11.2)
+# totp_fill = "ask"              # ask (default) | auto
 ```
 
-`credential` is a `resource_id` (section 12), a `file://` path, `agent:SHA256:...`, or `"prompt"` (type the
-password each time). Passwords need `protocol` `auto` or `ssh2` and a non-bssh server.
+`credential` is a `resource_id` (section 13), a `file://` path, `agent:SHA256:...`, or `"prompt"` (type the
+password each time).
 
 **Relation to `~/.ssh/config`: read, never rewritten.**
 
@@ -1082,8 +1103,10 @@ about vault keys: bssh can print a suggested ssh_config block, but does not writ
 
 ## 10. Password login and switching to a key
 
-Protocol rules are in [protocol.md](protocol.md) section 13, "Password login, client side only": SSH-2
-only, opt-in, host key verified first, `keyboard-interactive` answered only for a single hidden prompt.
+Protocol rules are in [protocol.md](protocol.md): native password login to bssh servers (§5.9, with limits
+in §5.11), and "Password login, bssh client" in section 13 for SSH-2 servers. In both cases it is opt-in,
+after the host key was verified, and the password is offered for **first contact**, followed by the offer to
+register a key.
 
 ### 10.1 Which password is sent where
 
@@ -1106,15 +1129,16 @@ target that is not on its list. After success, offer to add the target.
 
 ### 10.2 Saving after success
 
-Offer to save only after the server accepted the password. Show user, host, port and destination vault.
-KeePass is never offered. If no writable vault is registered, record the host with
+Offer to save only after the server accepted the password. Show user, host and port and let the user choose
+the vault (7). KeePass is never offered. If no writable vault is registered, record the host with
 `credential = "prompt"`.
 
 ### 10.3 Switching to a key
 
 After a successful password login, recommend a key: `[S]witch now / [n]ot now / [d]on't ask again for this
 host`. `d` sets `suggest_key = false`. Never offered in non-interactive runs. Nothing runs on the server
-before the user chooses `S`.
+before the user chooses `S`. A bssh server says in `AuthSuccess` whether this connection may register a key
+and whether it recommends doing so (protocol.md §5.1).
 
 **Which key.** Default: **a new Ed25519 key for this host**, generated into a writable vault (7.4), or a
 local file with a passphrase if there is none. Or use an existing vault key, local file or agent key.
@@ -1131,7 +1155,12 @@ server and nowhere else.
 
 ### 10.4 Installing the public key
 
-Over the authenticated connection. Only the public key is sent, on standard input. First probe the system
+**Branch 1, bssh server:** send the native `KeyRegister` message (protocol.md §5.12) over the authenticated
+connection. No shell probe, no file editing; the server writes the line, tagged `bssh-new:` until the key is
+first used. Rollback uses `KeyRemove`. If the server refuses registration, show its reason and stay on
+password. Then continue at 10.5.
+
+**Branch 2, any other SSH-2 server:** only the public key is sent, on standard input. First probe the system
 with a harmless command (`uname -s`, then a PowerShell query). If neither answers as expected, **do not
 guess**: print the public key and manual instructions.
 
@@ -1187,7 +1216,11 @@ The password connection stays open until step 3 passes.
 | Partial success (password still required) | `AuthenticationMethods publickey,password` or MFA | Host stays on password; explain |
 | Vault read fails | vault locked or unreachable | Host stays on password |
 
-**Rollback.** On failure, offer to remove the line just added: only the line with that exact
+**bssh servers and password policy.** Under the server's `until-key` policy, the first successful key login
+ends password login for the account (protocol.md §5.8). Say this **before** testing the key, and confirm; the
+new key must already be saved and read back.
+
+**Rollback.** On failure (bssh server: `KeyRemove`), offer to remove the line just added: only the line with that exact
 `bssh:<random>` comment, writing through the existing file (not renaming over it) after a fresh backup, then
 compare. If removal fails, show the backup path. The new vault item is kept unless the user chooses to
 delete it. If the connection drops mid-way, the next run finds the key already present and continues.
@@ -1201,7 +1234,9 @@ deletes the password item (or just this target if the item lists several), after
 [`DELETE /api/v4/secrets/<NAME>`](https://infisical.com/docs/api-reference/endpoints/secrets/delete), Keeper
 `delete_secret`. KeePass: the user removes it.
 
-**bssh never changes the server's login settings.** It shows this and runs nothing:
+On a bssh server with `until-key`, the stored password stops working once a key is in use: say so and
+suggest removing it. **bssh never changes the server's login settings.** For other servers it shows this and
+runs nothing:
 
 ```
 Password login is still enabled on the server. To disable it:
@@ -1227,7 +1262,8 @@ Host key verified (SHA256:...).
 No key for deploy@web1:22. Log in with a password? [Y/n]
 deploy@web1:22 password (hidden):
 Logged in.
-Save this password for deploy@web1:22 in "lab"? [Y/n]
+Save this password for deploy@web1:22? [y/N]: y
+Save to: [1] lab  [2] home ★  (Enter = ★):
 Saving... reading back... identical.
 ```
 
@@ -1247,8 +1283,8 @@ Also use the saved password for deploy@10.0.0.5:22? [y/N]
 A key is safer than a password here.
 [S]witch to a key now, [n]ot now, [d]on't ask again for this host: s
 Key: [N]ew key for this host, [E]xisting key:
-Save new key in [lab]:
-Create ed25519 key, save it in "lab", add its public part to deploy@web1:22? [Y/n]
+Save new key to: [1] lab  [2] home ★  (Enter = ★):
+Create ed25519 key, save it in "home", add its public part to deploy@web1:22? [Y/n]
 Saving key... reading back... identical.
 Installing public key... added to ~/.ssh/authorized_keys (backup made).
 Testing key login on a new connection... OK
@@ -1257,13 +1293,28 @@ Keep the stored password as a fallback? [K]eep / [r]emove:
 <server settings text from 10.6>
 ```
 
+**bssh server**
+
+```
+$ bssh deploy@web2
+No key for deploy@web2:22. Log in with a password? [Y/n]
+deploy@web2:22 password (hidden):
+Logged in. This server recommends registering a key.
+[S]witch to a key now, [n]ot now, [d]on't ask again for this host: s
+Save the new key to: [1] lab  [2] home ★  (Enter = ★):
+Saving key... reading back... identical.
+After the first key login this server will stop accepting your password. Continue? [y/N]: y
+Registering key with the server... done.
+Testing key login on a new connection... OK
+```
+
 **Failure**
 
 ```
 Testing key login on a new connection... the server refused the key.
 web1 still uses your password. Nothing on this computer changed for this host.
 Remove the public key that bssh just added to the server? [Y/n]
-The new key is still saved in "lab". Delete it? [y/N]
+The new key is still saved in "home". Delete it? [y/N]
 ```
 
 **Server that cannot be installed to**
@@ -1276,7 +1327,216 @@ When done, run: bssh vault test-key web1
 
 ---
 
-## 11. Comparison
+## 11. Multi-factor authentication (client side)
+
+Optional. The server side (which factors it demands, enrolment, recovery) belongs to
+[protocol.md](protocol.md); its password dialog (§5.10, `AuthPrompt` / `AuthAnswer`, and
+`keyboard-interactive` on SSH-2) is where one-time codes are asked. Server MFA was still being written when
+this section was, so 11.7 lists what the client needs from it.
+
+### 11.1 Where a TOTP seed can live
+
+A TOTP seed is a shared secret; the code is
+[RFC 6238](https://www.rfc-editor.org/rfc/rfc6238) over it. **bssh computes the code itself** in every
+case, from the seed it reads (`std.crypto.hmac_sha1`/`sha256`/`sha512`, base32 in `std/enc/base32.blood`),
+and wipes the seed. It never asks a vault for a code.
+
+| Vault | Field | Formats it holds | Write in v1 | What reading it exposes |
+| --- | --- | --- | --- | --- |
+| Vaultwarden | `login.totp` of a Login item (encrypted); SSH key items have no such field | bare base32, `otpauth://`, `steam://` ([totp.rs](https://github.com/bitwarden/sdk-internal/blob/main/crates/bitwarden-vault/src/totp.rs)) | yes | the seed, and that item's password; the API login can read the whole vault |
+| Keeper | field type `oneTimeCode` ([field types](https://docs.keeper.io/en/keeperpam/secrets-manager/about/field-record-types)) | `otpauth://`; the SDK computes SHA-1/256/512 with 6 to 8 digits, no Steam ([utils.py](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/python/core/keeper_secrets_manager_core/utils.py)) | yes, needs Can Edit | the seed and every field of the record; all records shared to the application |
+| Infisical | no TOTP secret type: a string secret holding the `otpauth://` URI | whatever was stored | yes | the seed, to the identity **and the server** |
+| KeePass | `TimeOtp-Secret` (`-Hex`, `-Base32`, `-Base64`), `TimeOtp-Algorithm`, `-Length`, `-Period` ([KeePass](https://keepass.info/help/base/placeholders.html)); or KeePassXC `otp`, older `TOTP Seed` + `TOTP Settings` ([Totp.h](https://github.com/keepassxreboot/keepassxc/blob/develop/src/totp/Totp.h)) | plain, hex, base32, base64; `otpauth://` (KeePassXC also reads KeeOtp and Steam variants) | no (read-only) | the whole database once unlocked |
+
+Infisical also has [TOTP dynamic secrets](https://infisical.com/docs/documentation/platform/dynamic-secrets/totp),
+where the server computes the code and the seed stays there. Self-hosted dynamic secrets need a
+[paid licence](https://infisical.com/docs/documentation/platform/dynamic-secrets/overview), so v1 does not
+use them. Whether Keeper's vault UI shows a `oneTimeCode` field added by KSM is **unconfirmed**.
+
+**Accepted for login:** TOTP with SHA-1, SHA-256 or SHA-512, 6 to 8 digits, period 15 to 120 s; defaults
+SHA-1, 6, 30. A bare base32 string means the defaults; ignore spaces and missing padding
+([key URI format](https://github.com/google/google-authenticator/wiki/Key-Uri-Format)). Steam codes
+(5 letters, Steam's own alphabet) and counter-based HOTP (which needs writing a counter back) are rejected
+with `UnsupportedFormat`. Show the seconds left; near the end of a period wait for the next one, and never
+submit the same code twice. A wrong system clock is the usual cause of a rejected code: say so.
+
+A saved seed is a credential like any other: it has targets (8), and in vaults it is stored as a Vaultwarden
+Login item with `login.totp`, a Keeper `login` record with `oneTimeCode`, or an Infisical secret
+`SSH_TOTP_<USER>_<HOST>_<PORT>_<h8>`. `bssh vault save totp` takes a URI or base32 seed from a hidden
+prompt, which also covers seeds issued by other SSH servers.
+
+### 11.2 Filling the code
+
+hosts.toml: `totp = "<resource_id>"` and `totp_fill = "ask"` (default) or `"auto"`.
+
+bssh offers the vault code only when **all** hold:
+
+1. the seed item's target list and the hosts.toml entry both equal the user, host and port connected to;
+2. the host key matched `known_hosts`;
+3. the first factor (key or password) was already accepted on this connection;
+4. the prompt is recognisably a one-time code: on bssh servers, marked as such by the protocol (11.7); on
+   SSH-2, exactly one `keyboard-interactive` prompt whose text matches a fixed list
+   (`Verification code:` as sent by
+   [pam_google_authenticator](https://github.com/google/google-authenticator-libpam), `One-time password`,
+   `OTP`, `TOTP`, `Authentication code`), not asking for a new password;
+5. no code was already sent on this connection.
+
+Otherwise the user types. Typing a code from any authenticator app is **always** possible, including when
+filling is on.
+
+**What a malicious server can gain.** The prompt text is its choice, so it can make anything look like a code
+request. The seed is chosen by the saved target, never by the prompt, so the most it gets is a code for
+**its own** account: a code that is useless elsewhere unless the same seed was registered at another
+service (never reuse seeds). It cannot obtain the seed, and a password is never sent to a code prompt or a
+code to a password prompt by the vault path. The real risk is a relay: a machine that passes the host key
+check (stolen host key, or trusted on first use by mistake) can forward the code to the real server within
+its 30 to 90 seconds. Condition 2 and the default `ask` limit this; TOTP is not phishing-proof. FIDO
+signatures are bound to the session and do not have this problem.
+
+### 11.3 Both factors in one place
+
+If the key or password and the TOTP seed are in the same vault, **whoever opens that vault has both
+factors**: it is then close to single-factor security. The same is true of two vaults behind one main vault,
+or two vaults whose logins both sit in this computer's OS keychain (anyone in your user session has both).
+
+It still helps when only one thing leaks: a copied key file, a password reused or phished elsewhere, or a
+password guessed against the server. It does not help when the vault or your session is compromised.
+
+Recommend: seed in an authenticator app, a phone or a different vault whose login is typed each time, or use
+a FIDO key instead. bssh warns when the seed and the first factor resolve to the same vault (or main vault)
+and asks before saving; the user may accept.
+
+### 11.4 Enrolment on a bssh server
+
+The server creates the seed and recovery codes. The client:
+
+1. Draws a QR code of the `otpauth://` URI on the terminal's alternate screen (Unicode half blocks, with a
+   quiet zone) and prints the base32 secret below. No QR encoder was found in Blood: add
+   [qrcodegen](https://github.com/nayuki/QR-Code-generator) (MIT, C) to the shim. Refuse when output is not a
+   terminal. Warn that scrollback, screen sharing, terminal logging and tmux can capture it.
+2. Offers to save the seed in a chosen vault (11.1), with the warning of 11.3.
+3. Asks for a code, from the authenticator or computed from the saved seed (read back), and sends it.
+   **Enrolment counts only when the server accepts it.** On abort the server keeps no factor, and bssh offers
+   to delete the item it just saved.
+4. Shows the recovery codes once and offers to save them, suggesting a **different** vault from the seed (or
+   paper). They are stored as a secure note / `encryptedNotes` / secret `SSH_RECOVERY_..._<h8>`, with targets,
+   and read back. They are never filled automatically.
+
+### 11.5 FIDO security keys (sk-*)
+
+`sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`
+([PROTOCOL.u2f](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.u2f)). The "private key"
+file holds the application (`ssh:`), flags and a **key handle**; the secret stays in the device.
+protocol.md 5.6 currently lists sk keys as **not in v1**, so server and client support must be added there
+first.
+
+| Route | Linux | macOS | Windows | v1 |
+| --- | --- | --- | --- | --- |
+| Existing key through ssh-agent | OpenSSH agent built with libfido2 | needs an OpenSSH with FIDO support (Apple's bundled one: **unconfirmed**) | OpenSSH agent sk support **unconfirmed** | **yes**: bssh only forwards the request and accepts the sk signature format |
+| [libfido2](https://github.com/Yubico/libfido2) linked directly (BSD-2) | udev rule for HID access | Homebrew or bundled | uses `webauthn.dll` ([winhello.c](https://github.com/Yubico/libfido2/blob/main/src/winhello.c)) | after v1 |
+| Windows WebAuthn API directly | | | [webauthn.h](https://github.com/microsoft/webauthn/blob/master/webauthn.h) | after v1 |
+
+- **Creating a key in v1:** tell the user to run `ssh-keygen -t ed25519-sk` (or `ecdsa-sk`), then add it to
+  the agent. bssh registers the public part like any key (10.4). On Windows prefer `ecdsa-sk`: Ed25519
+  through the platform API is **unconfirmed**. `-O verify-required` adds a PIN. Do not use `ssh-keygen -K`
+  blindly: it writes handle files to disk.
+- **In a vault:** only the key handle file and public key. The handle alone cannot sign, so it is not the
+  secret, but treat it as one: with the device it is the key. Infisical and Keeper hold it as text;
+  whether Bitwarden clients accept an sk key in an SSH key item is **unconfirmed** (use a secure note).
+- A lost or broken device cannot be copied from a vault: register a second security key or keep another
+  factor.
+
+### 11.6 Passkeys
+
+| Where the passkey is | Who can use it, per the vendor |
+| --- | --- |
+| Bitwarden / Vaultwarden | browser extension, mobile and desktop apps; on Windows the desktop app can register as a system passkey provider ([help](https://bitwarden.com/help/storing-passkeys/)) |
+| Keeper | browser extension, Android 14+, iOS 17+ ([guide](https://docs.keeper.io/en/user-guides/passkeys)) |
+| KeePassXC | only with its browser extension ([user guide](https://keepassxc.org/docs/KeePassXC_UserGuide)) |
+
+**No source documents using any of them from a terminal program. Treat passkeys as not supported in v1.**
+
+- A website passkey is bound to that website's domain (rpId) and cannot be used for SSH at all.
+- On Windows, an `ssh:` credential created through the system WebAuthn API might be handled by a
+  third-party provider or a phone. That is **unconfirmed** and worth a later experiment.
+- Bitwarden's SDK shows passkey data inside login items (`fido2_credentials`). Extracting it to sign with
+  would make bssh an authenticator of its own, outside what the vendor supports: not recommended.
+
+### 11.7 Needed from protocol.md
+
+A prompt **kind** field (password, one-time code, recovery code, new password, other) so that filling never
+depends on text; enrolment messages (seed URI out, confirmation code in, recovery codes out, cancel);
+removing or replacing a factor after re-authentication; sk public key and signature formats; a stated clock
+window and rejection of reused codes.
+
+### 11.8 Screens
+
+**Enrolment**
+
+```
+$ bssh mfa enrol web1
+[QR code]
+Secret (if you cannot scan): JBSW Y3DP EHPK 3PXP
+Save this secret in a vault too? [y/N]: y
+Save to: [1] lab  [2] home  [3] work ★ (Enter = ★): 2
+Note: "home" also holds the key for web1. Whoever opens it has both factors. Save anyway? [y/N]
+Code from your authenticator:
+Server accepted it. Two-factor login is on.
+
+Recovery codes (shown only now, each works once):
+  xxxx-xxxx   xxxx-xxxx   ...
+Save them? Best somewhere other than the secret. [1] lab  [2] home  [3] work  [n]o:
+Press Enter to clear the screen.
+```
+
+**Login with a code**
+
+```
+$ bssh web1
+Key accepted. The server asks for a one-time code.
+[Enter] use the code from "work" (18 s left), or type a code:
+```
+
+With `totp_fill = "auto"`: `Sending the one-time code from "work".` A prompt that is not recognised:
+
+```
+The server asks: "Enter your token" (text from the server)
+Answer (hidden):
+```
+
+**Login with a security key**
+
+```
+$ bssh web1
+Using security key from the agent: sk-ssh-ed25519 SHA256:...
+Touch your security key.                 (or: PIN for security key (hidden):)
+Logged in.
+```
+
+On failure: `No touch received.` / `The security key is not plugged in.` / `[r]etry, [o]ther method,
+[C]ancel:`.
+
+**Lost second factor**
+
+```
+$ bssh web1
+The server asks for a one-time code.
+Type a code, or "recovery" to use a recovery code: recovery
+Recovery code (hidden):
+Logged in. That code is now used up.
+Set up a new authenticator now? [Y/n]
+```
+
+If there is no factor and no recovery code, bssh cannot bypass it:
+
+```
+Without your second factor or a recovery code you cannot log in to this account.
+Ask the server's administrator to reset it (see protocol.md), or use console access.
+```
+
+---
+
+## 12. Comparison
 
 | Provider | v1 read route | v1 write route | Vendor supported? | User setup | Missing in Blood | Local test | Effort | Main risk |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1296,7 +1556,17 @@ Where each saved field lives:
 | Infisical | `secretMetadata` (fallback: comment) | yes | **no** | API |
 | KeePass | `URL`, `KP2A_URL*`, `UserName` | yes | local file | by the user |
 
-## 12. resource_id URI scheme
+Second factors:
+
+| Provider | TOTP seed | Save seed / recovery codes | sk key handle | Passkey usable by bssh |
+| --- | --- | --- | --- | --- |
+| Vaultwarden | `login.totp` | yes | secure note | no |
+| Keeper | `oneTimeCode` | yes | text field | no |
+| Infisical | string secret (server can read) | yes | string secret | n/a |
+| KeePass | `TimeOtp-*`, `otp` | no | attachment, read only | no |
+| Authenticator app | yes, typed by hand | n/a | n/a | n/a |
+
+## 13. resource_id URI scheme
 
 ```
 <scheme>://<profile>/<locator>[?<selector>]
@@ -1328,7 +1598,7 @@ Rules:
 - Prefer IDs over names; an ambiguous name is an error.
 - A plain path without a scheme means a local file (mind Windows drive letters).
 
-## 13. VaultError
+## 14. VaultError
 
 No variant carries secret bytes, response bodies or tokens. Write-related variants are listed in 7.8.
 
@@ -1370,16 +1640,21 @@ Target, host list and key switching errors:
 | `HostKeyRequired` | stored password, but `known_hosts` has no key for the host |
 | `HostEntryInvalid` | hosts.toml entry is inconsistent, or ssh_config uses an unsupported option |
 
+Second factor errors (`MfaError`): `CodeRejected` (also check the clock), `CodeSeedInvalid`,
+`PromptNotRecognised` (the user types), `EnrolmentFailed`, `RecoveryCodeRejected`, `SecurityKeyMissing`,
+`UserPresenceTimeout`, `PinRequired`, `PinRejected`, `SecurityKeyUnsupported`. No automatic retry, and no
+silent fall back to a weaker method.
+
 These belong to the switching flow rather than the vault (`SwitchError`): `InstallUnsupported`,
 `InstallFailed`, `KeyRestricted` (same key already present with options), `KeyLoginRefused`,
-`MoreAuthRequired`, `RollbackFailed`. None of them changes the host entry. A password expiry request from
+`MoreAuthRequired`, `RollbackFailed`, `RegistrationRefused` (bssh server). None of them changes the host entry. A password expiry request from
 the server ends the attempt (protocol.md section 13).
 
 Wrong password and tampering are often indistinguishable (same MAC failure): report `UnlockFailed` at the
 first unwrap and `IntegrityFailed` afterwards. A write that times out has an unknown outcome: look the item
 up before retrying, so it is not created twice.
 
-## 14. Implementation order
+## 15. Implementation order
 
 The user emails Keeper about a client identifier now (2.3).
 
@@ -1398,5 +1673,13 @@ The user emails Keeper about a client identifier now (2.3).
 13. Main vault.
 14. Vaultwarden V2 (move up if the account is upgraded sooner).
 
-v1 is steps 1 to 13. Test the installer against OpenSSH on Linux with and without SELinux, on Windows
-Server with an ordinary and an administrator account, and against a server without a POSIX shell.
+v1 is steps 1 to 13.
+
+MFA fits in as follows, without moving the above: with step 5, typing a code or recovery code at a server
+prompt; with step 4, sk keys through the agent (needs protocol.md support first); with step 8, TOTP seed
+read, filling, `save totp`; after the server side of MFA is specified, enrolment with QR and recovery codes
+(end of v1). libfido2, the Windows WebAuthn API and any passkey work come after v1.
+
+Test the installer against OpenSSH on Linux with and without SELinux, on Windows Server with an ordinary and
+an administrator account, and against a server without a POSIX shell. Test codes against the RFC 6238
+vectors and `pam_google_authenticator`, and sk login with a hardware key on each OS.
