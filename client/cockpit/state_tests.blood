@@ -220,8 +220,11 @@ test "a session that was left is remembered until it cannot be there, or the ser
         assert [l.session.clone() for l in read_left("/own/left", NOW + 61)] == ["9c41d7"]
         forget_left("/own/left", "WEB1", "9c41d7")
         assert read_left("/own/left", NOW).len() == 1
-        // Ctrl+S leaves the list to ask, with the same way to the host as Enter.
+        // Ctrl+G leaves the list to ask, with the same way to the host as Enter. So does Ctrl+S, which it was before.
         assert key(mut s, 's', terminal.MOD_CTRL) == .Quit
+        assert s.leave is .Sessions { .. }
+        s.leave = .Stay
+        assert key(mut s, 'g', terminal.MOD_CTRL) == .Quit
         match move std.mem.replace(mut s.leave, .Stay) { .Sessions { arguments, name } => { assert arguments == ["sessions", "-oHostName=web1.example.lan", "-p2222", "-l", "deploy", "--", "web1"] && name == "web1" }, _ => { assert false } }
         // The answer: the free one is chosen, Enter goes in.
         s.show_sessions("web1", [Waiting { name: "9c41d7", started: "12 min ago", last: "in use now", size: "120x40", used: true }, Waiting { name: "03be5a", started: "3 h ago", last: "48 min ago", size: "80x24", used: false }])

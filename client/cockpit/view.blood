@@ -153,7 +153,7 @@ priv fn keys(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
         .List => {
             hint(mut v, k, "Enter", "Connect", .Connect)
             if w >= 52 { hint(mut v, k, "${c}O", "user@host", .Type) }
-            if w >= 60 { hint(mut v, k, "${c}S", "Sessions", .Sessions) }
+            if w >= 60 { hint(mut v, k, "${c}G", "Sessions", .Sessions) }
             if w >= 78 { hint(mut v, k, "${c}A", "Add", .Add); hint(mut v, k, "${c}E", "Edit", .Edit) }
             if w >= 88 { hint(mut v, k, "${c}R", "Remove", .Remove) }
             hint(mut v, k, "?", "Help", .Help)
@@ -292,28 +292,35 @@ priv fn pair_at(mut v: tui.View<Msg>, k: Look, wide: u16, label: str, value: str
     }
 }
 
-/// The keys that leave a session so that it goes on, and that come back: shown with every server that keeps sessions, because Ctrl+D ends
-/// one. `key` is the sign after Enter, empty where the user switched it off. One key to a line; in a narrow pane the keys stand closer.
+/// The keys that leave a session so that it goes on, and the one that comes back: shown with every server that keeps sessions, because
+/// Ctrl+D ends one. Two blocks, apart: what is pressed in a session goes to the shell there, and the key of this list would go there too
+/// if somebody pressed it a moment late. `key` is the sign after Enter, empty where the user switched it off. One key to a line; in a
+/// narrow pane the keys stand closer.
 priv fn reminder(mut v: tui.View<Msg>, k: Look, key: str, wide: bool, note: bool) {
     let gap = if wide { "  " } else { " " }
     let column: u16 = if wide { 14 } else { 10 }
-    v.text("Sessions on this server", foreground: k.dim, dim: k.faint)
+    v.text("In a session there", foreground: k.strong, bold: true)
     if key.len() > 0 {
         pressed(mut v, k, "Enter$gap$key${gap}d", column, "leave it running", .Help)
         pressed(mut v, k, "Enter$gap$key$gap.", column, "end a frozen connection", .Help)
     }
     pressed(mut v, k, "Ctrl+D", column, "log out, ends the session", .Help)
-    pressed(mut v, k, "Ctrl+S", column, "your sessions here", .Sessions)
     // A key that waits for a letter to put its sign on shows nothing by itself.
     if note && (key == "~" || key == "^" || key == "`") { v.text("If $key does not appear: Space after it.", foreground: k.dim, dim: k.faint, width: .Fill) }
+    if note { v.spacer(.Fill, .fixed(1)) }
+    v.text("Here in the list", foreground: k.strong, bold: true)
+    pressed(mut v, k, SESSIONS_KEY, column, "your sessions there", .Sessions)
 }
+/// The key for the sessions of the chosen server. In a shell, where it lands when it is pressed too late, it rings the bell and nothing
+/// else. Ctrl+S, which it was, stops the output of a terminal until Ctrl+Q; the list still takes it, and names it nowhere.
+priv const SESSIONS_KEY: str = "Ctrl+G"
 
 /// A session that was left on the chosen host, as far as the list remembers: no fact, the server knows better.
 priv fn left_block(mut v: tui.View<Msg>, k: Look, l: Left, now: u64) {
     v.text("Session left", foreground: k.amber, bold: true, width: .Fill)
     v.text_untrusted("${l.session}, ${ago(l.at, now)}", width: .Fill)
     v.text("kept for up to ${long(l.keeps)}", foreground: k.dim, dim: k.faint, width: .Fill, wrap: true)
-    pressed(mut v, k, "Ctrl+S", 8, "go back in", .Sessions)
+    pressed(mut v, k, SESSIONS_KEY, 8, "go back in", .Sessions)
 }
 
 priv fn detail(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, h: u16, with_network: bool) {
@@ -421,7 +428,7 @@ priv fn summary(s: State, mut v: tui.View<Msg>, k: Look, w: u16, high: u16, now:
         if s.left_here() is .Some(l) {
             v.row(width: .Fill, gap: 1) { mut v =>
                 v.text_untrusted("Session ${l.session} left ${ago(l.at, now)}", foreground: k.amber, bold: true)
-                v.text("^S", bold: true, foreground: k.strong)
+                v.text("^G", bold: true, foreground: k.strong)
                 v.text("go back in", foreground: k.dim, dim: k.faint)
             }
             v.on_click(.Sessions)
@@ -430,12 +437,12 @@ priv fn summary(s: State, mut v: tui.View<Msg>, k: Look, w: u16, high: u16, now:
 }
 
 /// The help: a key and what it does. Without a key the text is a sentence of its own; without text the line is free.
-priv const KEYS: [(str, str); 22] = [
+priv const KEYS: [(str, str); 24] = [
     ("letters", "search by name, address, user, group or tag"),
     ("Up Down PgUp PgDn", "choose a host; the wheel scrolls"),
     ("Enter", "connect, like `bssh host`; so does a double click"),
     ("Ctrl+O", "connect to a typed user@host"),
-    ("Ctrl+S", "the sessions that the chosen server keeps for you"),
+    ("Ctrl+G", "the sessions that the chosen server keeps for you"),
     ("Ctrl+A", "add a host to bssh's hosts.toml"),
     ("Ctrl+E", "change the chosen host there"),
     ("Ctrl+R", "remove it from there"),
@@ -446,13 +453,15 @@ priv const KEYS: [(str, str); 22] = [
     ("Shift+drag", "select text with the terminal, to copy it"),
     ("", "~/.ssh/config and known_hosts are read, never changed."),
     ("", ""),
-    ("", "In a session on a bssh server:"),
+    ("", "In a session on a bssh server, not here:"),
     ("Enter ~ d", "leave it running. bssh says what will happen; the same again does it."),
     ("", "If ~ does not appear: press Space after it, then d."),
-    ("Ctrl+S here", "come back to it. From a shell: bssh attach HOST"),
     ("Ctrl+D", "log out: the session ends, nothing is kept"),
     ("Enter ~ .", "end a frozen connection"),
     ("Enter ~ ?", "all keys of this kind"),
+    ("", ""),
+    ("", "Back here in the list:"),
+    ("Ctrl+G", "come back to a session that was left. From a shell: bssh attach HOST"),
 ]
 
 /// `text` in lines of at most `width` columns, broken at blanks. The help is plain ASCII, so a byte is a column.
