@@ -14,6 +14,7 @@ API = "0123456789abcdefghijklmnopqrst"
 DB = "p\"a\\ss wörd"
 SECRETS += [MASTER, CLIENT, API, DB, "a token that nobody may see"]
 HOST = "127.0.0.1"
+KEEP = "Save it? (yes/no/never) [no] "
 
 
 def infisical(cert="good", **more):
@@ -185,7 +186,7 @@ def a_vault_is_added():
 @case
 def answers_that_make_no_sense():
     s, home = infisical(), new_home(key=None)
-    t = vault(home, "add").expect("The number: ").send("3\r").expect("Please type 1 or 2: ").send("1\r")
+    t = vault(home, "add").expect("The number: ").send("4\r").expect("Please type a number from 1 to 3: ").send("1\r")
     t.expect("A short name").send("a b\r").expect("At most 32 letters").send("lab\r")
     t.expect("Address").expect(": ").send("http://127.0.0.1\r").expect("https only").expect("The address: ").send("https://anna:pw@127.0.0.1\r").expect("The address: ").send(f"{s.url}\r")
     t.expect("File").expect(": ").send("ca.pem\r").expect("the whole path").expect(": ").send(f"{dir}/no-such-file\r").expect("is not there").expect(": ").send(f"{dir}/certs/ca.pem\r")
@@ -295,9 +296,19 @@ def a_new_account_of_vaultwarden():
 # --- saving ---
 
 
+def stays(t):
+    """If bssh offers to delete the file of a key: no."""
+    while b"\nDelete " not in t.out[t.at:] and (t.more(0.1) or t.p.poll() is None):
+        pass
+    if b"\nDelete " in t.out[t.at:]:
+        t.expect("\nDelete ").expect("? (yes/no): ").send("\r").expect("stays as it is")
+    return t
+
+
 def saved(t, name, s, code=0):
-    """The end of a saving, and the place it says on stdout."""
-    text = t.expect(f'Saved in the vault "{name}", and it came back from there as it was.').end(code)
+    """The end of a saving, and the place it says on stdout. A file that the key came from stays."""
+    t.expect(f'Saved in the vault "{name}", and it came back from there as it was.')
+    text = stays(t).end(code)
     clean(text)
     equal([x for x in SECRETS if x in text], [])
     return re.search(r"(infisical|vaultwarden)://\S+", text)[0]
@@ -316,7 +327,7 @@ def passwords_and_api_keys():
         (name, value, targets), = kept(s)
         equal((value, targets), (DB, ["ssh://admin@db1:22", "ssh://admin@[::1]:2222"]))
         equal(bool(re.fullmatch(r"SSH_PW_DB_ADMIN_[0-9A-F]{8}" if is_infisical(s) else "db-admin", name)), True, name)
-        equal(settings(home, "hosts.toml"), None)
+        equal([len(re.findall(rf"(?m)^{x}$", settings(home, "hosts.toml"))) for x in ('auth = "password"', f'credential = "{id}"', "secret_host_keys.*")], [2, 2, 0])
 
         # An API key from another program, without a question but for the login of the vault.
         def pipe(value, *args):
@@ -415,7 +426,7 @@ def keys_go_into_a_vault():
         # One with a passphrase: only Infisical takes it as it is.
         t = vault(home, "save", "key", dir / "user-ed25519-locked", "--target", "deploy@web1", "--name", "locked").expect("Enter passphrase for key").expect(": ").send("wrong\r").expect("Bad passphrase").expect(": ").send("secret words\r")
         unlock(t, s, "lab").expect("came back from there as it was").expect("deploy@web1:22 has a key in the vault").expect("(yes/no): ").send("yes\r")
-        id = re.search(r"\n((infisical|vaultwarden)://\S+)", t.end(0))[1]
+        id = re.search(r"\n((infisical|vaultwarden)://\S+)", stays(t).end(0))[1]
         value, want = kept(s)[1][1], (dir / "user-ed25519-locked").read_text()
         if is_infisical(s):
             equal(value, want)
@@ -506,17 +517,17 @@ def the_vault_is_not_there():
     at_work(unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("The key works"))
     # Nobody answers, the key is gone, the vault is not registered any more, the file is broken.
     t = login(home, port).expect("client secret").expect(": ").send("wrong\r").expect("Invalid credentials").expect(": ").send("\r").expect("goes on without the key").expect("assword: ")
-    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r"))
+    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r").expect(KEEP).send("\r"))
     secrets = dict(s.secrets)
     s.secrets.clear()
     t = unlock(login(home, port), s, "lab").expect("goes on without the key").expect("There is no").expect("assword: ")
-    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r"))
+    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r").expect(KEEP).send("\r"))
     s.secrets.update({k: {**v, "value": "no key"} for k, v in secrets.items()})
     unlock(login(home, port), s, "lab").expect("bssh cannot read the key").expect("assword: ").send("\x04").end()
     s.secrets.update(secrets)
     s.close()
     t = unlock(login(home, port), s, "lab").expect("goes on without the key").expect(f"127.0.0.1:{s.port}").expect("assword: ")
-    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r"))
+    at_work(t.send(f"{PASSWORD}\r").expect(ASKS).send("no\r").expect(KEEP).send("\r"))
     file = home / OWN / "vaults.toml"
     text = file.read_text()
     file.write_text(text + "\npassword = 1\n")
@@ -548,7 +559,7 @@ def the_vault_does_not_take_the_new_key():
     home = register(new_home([port], key=None), lab=s)
     s.trick("POST /api/v4/secrets", lambda server, t, *r: (s.answer(*r), [v.update(value=v["value"][:-40] + "\n") for v in s.secrets.values()], t.sendall(vs.answer(200 if s.secrets else 404, {"secret": {}, "message": "Folder with path '/ssh' not found"}))))
     t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("It was taken out of the vault again.").expect("gives back something else").expect("Where should it be kept?").expect(": ").send("\x04")
-    at_work(t.expect("The login with your password goes on."))
+    at_work(t.expect("The login with your password goes on.").expect(KEEP).send("\r"))
     equal((kept(s), settings(home, "hosts.toml"), log.exists()), ([], None, False))
 
 
@@ -560,7 +571,7 @@ def the_server_does_not_take_the_key():
         port, _ = native("flags=6", "register=3")
         home = register(new_home([port], key=None), lab=s)
         t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("does not let this login add a key").expect("The new key is not needed.").expect("It was taken out of the vault again.").expect("goes on")
-        at_work(t)
+        at_work(t.expect(KEEP).send("\r"))
         equal(kept(s), [])
         equal(settings(home, "hosts.toml"), None)
         # The key that the login had before.
@@ -568,7 +579,7 @@ def the_server_does_not_take_the_key():
         put(home, "hosts.toml", old)
         t = login(home, port).expect('There is no vault with the name "gone"')
         t = unlock(with_password(t).expect(ASKS).send("yes\r").expect("Which one?").expect("[new]: ").send("\r").expect("[lab]: ").send("\r"), s, "lab").expect("It was taken out of the vault again.")
-        at_work(t)
+        at_work(t.expect(KEEP).send("\r"))
         equal((kept(s), settings(home, "hosts.toml")), ([], old))
     # Whatever else was there comes back as well, letter by letter.
     s, entry = infisical(), f'[host.web]\r\naddress = "{HOST}"\r\nport = {port}\r\nuser = "{me}"\r\n'
@@ -579,7 +590,7 @@ def the_server_does_not_take_the_key():
         home = register(new_home([port], key=None), lab=s)
         put(home, "hosts.toml", old)
         t = unlock(offer(home, port).expect("[lab]: ").send("\r"), s, "lab").expect("It was taken out of the vault again.")
-        at_work(t)
+        at_work(t.expect(KEEP).send("\r"))
         equal((kept(s), (home / OWN / "hosts.toml").read_bytes()), ([], old.encode()))
     # The connection ends in the middle: the vault is asked all the same.
     port, _ = native("flags=6", "register=cut")
@@ -708,7 +719,7 @@ def a_key_from_a_vault_and_a_second_factor():
         conf = next(f for f in dir.glob("real*.conf") if f"Port {port}\n" in f.read_text())
         home = register(new_home([port], key=None), lab=s)
         t = vault(home, "save", "key", dir / "user-ed25519", "--target", f"{me}@{HOST}:{port}", "--name", "mine").expect("The key: ssh-ed25519")
-        unlock(t, s, "lab").expect("came back from there as it was").end(0)
+        saved(unlock(t, s, "lab"), "lab", s)
         ticket = re.search(r"\n    ([A-Z2-7-]{19})\n", sh(real, "-f", conf, "mfa", "ticket", me))[1]
 
         def code():
