@@ -1,0 +1,87 @@
+/// The algorithm lists of ssh_config against bssh's own (docs/cli.md section 4, "Algorithm lists").
+namespace bssh.plan
+
+/// What bssh has for a list, most wanted first.
+priv fn own_names(key: str) -> Vec<str> {
+    let a = ssh2.Algorithms.standard()
+    match key {
+        "ciphers" => [x.name() for x in a.ciphers],
+        "macs" => [x.name() for x in a.macs],
+        "kexalgorithms" => [x.name() for x in a.kex],
+        "hostkeyalgorithms" => [x.name() for x in a.host_keys],
+        _ => [x.name() for x in a.user_keys]
+    }
+}
+/// What OpenSSH 10.2 has and bssh lacks. These names are no mistake; they are only left out.
+priv fn foreign_names(key: str) -> Vec<str> {
+    match key {
+        "ciphers" => ["3des-cbc", "aes128-cbc", "aes192-cbc", "aes256-cbc"],
+        "macs" => [
+            "hmac-sha1", "hmac-sha1-96", "hmac-md5", "hmac-md5-96", "umac-64@openssh.com", "umac-128@openssh.com", "hmac-sha1-etm@openssh.com",
+            "hmac-sha1-96-etm@openssh.com", "hmac-md5-etm@openssh.com", "hmac-md5-96-etm@openssh.com", "umac-64-etm@openssh.com", "umac-128-etm@openssh.com",
+        ],
+        "kexalgorithms" => [
+            "diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1", "diffie-hellman-group18-sha512", "diffie-hellman-group-exchange-sha1",
+            "diffie-hellman-group-exchange-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com",
+        ],
+        _ => [
+            "ssh-rsa", "ssh-dss", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com",
+            "ssh-ed25519-cert-v01@openssh.com", "sk-ssh-ed25519-cert-v01@openssh.com", "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            "ecdsa-sha2-nistp384-cert-v01@openssh.com", "ecdsa-sha2-nistp521-cert-v01@openssh.com", "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            "ssh-rsa-cert-v01@openssh.com", "rsa-sha2-256-cert-v01@openssh.com", "rsa-sha2-512-cert-v01@openssh.com",
+        ]
+    }
+}
+priv fn list_name(key: str) -> str {
+    match key { "ciphers" => "cipher", "macs" => "MAC", "kexalgorithms" => "key exchange algorithm", _ => "key algorithm" }
+}
+/// The sign in front (`+`, `-`, `^`, or 0) and the names after it.
+priv fn split_list(list: str) -> (u8, Vec<str>) {
+    let sign = list.byte(0)
+    let signed = sign == '+' || sign == '-' || sign == '^'
+    let names = if signed { list[1..list.len()].clone() } else { list.clone() }
+    (if signed { sign } else { 0 }, std.text.split(names, ","))
+}
+/// Refuses names nobody knows. Lists of key algorithms, and those that take away, may have patterns.
+priv fn check_names(key: str, list: str) fails { Wrong } {
+    let (sign, names) = split_list(list)
+    let patterns = sign == '-' || key == "hostkeyalgorithms" || key == "pubkeyacceptedalgorithms"
+    for n in names {
+        if own_names(key).contains(n) || foreign_names(key).contains(n) || (patterns && (n.contains("*") || n.contains("?"))) || sign == '-' { continue }
+        fail wrong("Bad ${list_name(key)} '$n' in \"$list\"")
+    }
+}
+
+/// The list after the user's changes, and the names that were left out because bssh lacks them.
+priv fn chosen_names(o: Options, key: str, mut left_out: Vec<str>) -> Vec<str> fails { Wrong } {
+    let own = own_names(key)
+    let .Some(e) = o.entry(key) else { return own }
+    let (sign, names) = split_list(e.args[0])
+    if sign == '-' { return some(e, key, [x.clone() for x in own if !names.any({ n => fits_pattern(x, n) })])? }
+    let wanted: Vec<str> = []
+    for n in names {
+        let any = false
+        for x in own { if fits_pattern(x, n) { any = true; if !wanted.contains(x) { wanted.push(x.clone()) } } }
+        if !any { left_out.push(n.clone()) }
+    }
+    if sign != 0 {
+        // bssh has nothing beyond its own list, so `+` changes nothing, and `^` puts names first.
+        if sign == '+' { return own }
+        for x in own { if !wanted.contains(x) { wanted.push(x.clone()) } }
+    }
+    some(e, key, wanted)?
+}
+priv fn some(e: Entry, key: str, names: Vec<str>) -> Vec<str> fails { Wrong } {
+    if names.len() == 0 { fail wrong("${e.at}: bssh has no ${list_name(key)} out of \"${e.args[0]}\"") }
+    names.clone()
+}
+
+priv fn algorithms(o: Options, mut left_out: Vec<str>) -> ssh2.Algorithms fails { Wrong } {
+    let a = ssh2.Algorithms { kex: [], host_keys: [], ciphers: [], macs: [], user_keys: [] }
+    for n in chosen_names(o, "kexalgorithms", mut left_out)? { if ssh2.Kex.from_name(n) is .Some(x) { a.kex.push(x) } }
+    for n in chosen_names(o, "hostkeyalgorithms", mut left_out)? { if keys.SigAlg.from_name(n) is .Some(x) { a.host_keys.push(x) } }
+    for n in chosen_names(o, "ciphers", mut left_out)? { if ssh2.Cipher.from_name(n) is .Some(x) { a.ciphers.push(x) } }
+    for n in chosen_names(o, "macs", mut left_out)? { if ssh2.Mac.from_name(n) is .Some(x) { a.macs.push(x) } }
+    for n in chosen_names(o, "pubkeyacceptedalgorithms", mut left_out)? { if keys.UserAlg.from_name(n) is .Some(x) { a.user_keys.push(x) } }
+    a
+}

@@ -18,7 +18,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 | --- | --- |
 | Known servers | `~/.ssh/known_hosts` and the system file (protocol.md 4.9). A server `ssh` knows gives no question. |
 | Host aliases | `~/.ssh/config`, then `/etc/ssh/ssh_config` (section 4) |
-| Keys | the ssh-agent, then `IdentityFile` or the usual files (`~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`) |
+| Keys | the ssh-agent, then `IdentityFile` or the usual files in the order of `ssh` (`~/.ssh/id_rsa`, `id_ecdsa`, `id_ed25519`) |
 | Port | 22, or what the config or `-p` says |
 
 - The server decides the rest: a bssh server gets the bssh protocol with resume, any other server ordinary SSH
@@ -70,7 +70,7 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 
 | Option that applies to the host | bssh |
 | --- | --- |
-| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` `NumberOfPasswordPrompts` `ConnectionAttempts` `ExitOnForwardFailure` `SessionType` `StdinNull` `RekeyLimit` `RefuseConnection` `RequiredRSASize` | Honoured. `RequiredRSASize` below 2048 counts as 2048. |
+| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` `NumberOfPasswordPrompts` `ConnectionAttempts` `ExitOnForwardFailure` `SessionType` `StdinNull` `RekeyLimit` `RefuseConnection` `RequiredRSASize` `ServerAliveInterval` `ServerAliveCountMax` | Honoured. The two `ServerAlive` options have no effect on the native protocol, which has probes of its own (protocol.md 7.3). `RequiredRSASize` below 2048 counts as 2048. |
 | `RevokedHostKeys` | Honoured for a file with public keys, for both protocols. A binary revocation list (KRL), or a file that cannot be read: stop. |
 | `Match` with `all`, `host`, `originalhost`, `user`, `localuser` | Evaluated |
 | `Match` with anything else | Stop, name the line: bssh cannot know whether it applies |
@@ -80,7 +80,7 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 | Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Honoured, see below |
 | `CanonicalizeHostname` other than `no`, `KnownHostsCommand` other than `none`, `BindInterface`, `ForkAfterAuthentication yes` | Stop: they decide which host is meant, which key is right or which way the connection goes |
 | Options for something bssh lacks: `ForwardAgent` `ForwardX11` `ForwardX11Trusted` `RemoteForward` `DynamicForward` `Tunnel` `LocalCommand` with `PermitLocalCommand yes` `CertificateFile` `PKCS11Provider` `SecurityKeyProvider` `CheckHostIP yes` `ObscureKeystrokeTiming` other than `no` | The connection is made without it, with one line on stderr |
-| `GSSAPI*` `Control*` `ServerAlive*` `TCPKeepAlive` `Compression` `IPQoS` `AddKeysToAgent` `UpdateHostKeys` `VisualHostKey` `VerifyHostKeyDNS` `FingerprintHash` `NoHostAuthenticationForLocalhost` `Hostbased*` `EnableSSHKeysign` `KbdInteractiveDevices` `CASignatureAlgorithms` `SyslogFacility` `LogVerbose` `WarnWeakCrypto` `VersionAddendum` `ChannelTimeout` `EnableEscapeCommandline` `ProxyUseFdpass` `StreamLocalBind*` `TunnelDevice` `GatewayPorts` `PermitRemoteOpen` `XAuthLocation` `ForwardX11Timeout` `Tag`, the other `Canonical*` options, and everything OpenSSH itself ignores as deprecated or unsupported | No effect on where or how safely the connection goes: ignored, one line with `-v` |
+| `GSSAPI*` `Control*` `TCPKeepAlive` `Compression` `IPQoS` `AddKeysToAgent` `UpdateHostKeys` `VisualHostKey` `VerifyHostKeyDNS` `FingerprintHash` `NoHostAuthenticationForLocalhost` `Hostbased*` `EnableSSHKeysign` `KbdInteractiveDevices` `CASignatureAlgorithms` `SyslogFacility` `LogVerbose` `WarnWeakCrypto` `VersionAddendum` `ChannelTimeout` `EnableEscapeCommandline` `ProxyUseFdpass` `StreamLocalBind*` `TunnelDevice` `GatewayPorts` `PermitRemoteOpen` `XAuthLocation` `ForwardX11Timeout` `Tag`, the other `Canonical*` options, and everything OpenSSH itself ignores as deprecated or unsupported | No effect on where or how safely the connection goes: ignored, one line with `-v` |
 | An option OpenSSH knows that is in no row of this table | Stop and name it. A new OpenSSH option is never taken for harmless. |
 | An option OpenSSH does not know | Error with file and line, unless `IgnoreUnknown` covers it |
 

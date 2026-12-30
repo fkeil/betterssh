@@ -1,0 +1,52 @@
+/// The keys after `~` at the start of a line, while a terminal is connected.
+namespace bssh.plan
+
+@derive(Copy, Eq, Show)
+pub enum Press { Disconnect, Suspend, Help, Missing(u8) }
+
+@derive(Copy)
+pub struct Escapes {
+    priv key: Option<u8>
+    priv at_start: bool = true
+    /// The escape key was pressed and nothing after it yet.
+    priv waits: bool = false
+}
+/// `.None`: every key goes to the server.
+pub fn Escapes.new(key: Option<u8>) -> Escapes { Escapes { key } }
+
+/// Reads what was typed from `at` on, puts what is for the server into `out`, and stops after a key that is for bssh.
+pub fn Escapes.read(mut e: Escapes, typed: [u8], mut at: u64, mut out: std.bytes.Bytes) -> Option<Press> {
+    let .Some(key) = e.key else { out.push_bytes(typed[at..typed.len()]); at = typed.len(); return .None }
+    while at < typed.len() {
+        let c = typed[at]
+        at += 1
+        if e.waits {
+            // The next escape may follow at once.
+            e.waits = false
+            match c {
+                '.' => { return .Some(.Disconnect) }
+                0x1a => { return .Some(.Suspend) }
+                '?' => { return .Some(.Help) }
+                'B' | 'C' | 'R' | 'V' | 'v' | '#' | '&' => { return .Some(.Missing(c)) }
+                _ => { if c != key { out.push_byte(key) } }
+            }
+        } else if e.at_start && c == key { e.waits = true; continue }
+        out.push_byte(c)
+        e.at_start = c == '\r' || c == '\n'
+    }
+    .None
+}
+
+pub fn escape_help(key: u8) -> str {
+    let k = shown_key(key)
+    """
+    Supported escape sequences:
+     $k.   - terminate connection
+     $k^Z  - suspend bssh
+     $k?   - this message
+     $k$k   - send the escape character by typing it twice
+    (Note that escapes are only recognized immediately after newline.)
+    """
+}
+pub fn escape_missing(key: u8, c: u8) -> str { "${shown_key(key)}${shown_key(c)} is not available in bssh" }
+priv fn shown_key(c: u8) -> str { if c < ' ' { "^${std.text.from_utf8_lossy([c + 64])}" } else if c < 0x7f { std.text.from_utf8_lossy([c]) } else { "\\$c" } }

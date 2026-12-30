@@ -1,0 +1,113 @@
+/// The command line and the configuration. What they mean for a real `ssh` is compared in `client/compare_config.py`.
+namespace bssh.plan
+
+priv layer Files(all: Map<str, str>): Place {
+    fn read(path: str, _checked: bool) -> Text { match all.get_view(path) { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
+    fn find(pattern: str) -> Vec<str> { [k.clone() for k in all.keys_view() if fits_pattern(k, pattern)] }
+    fn env(name: str) -> Option<str> { match name { "SSH_AUTH_SOCK" => .Some("/run/agent"), "OTHER" => .Some("/run/other"), _ => .None } }
+    fn exists(path: str) -> bool { all.contains(path) }
+}
+priv fn me() -> Local { Local { user: "me", home: "/home/me", uid: "1000", computer: "here.example", system: "/etc/ssh" } }
+priv fn call(name: str, words: str) -> Call needs { Place } fails { Wrong } { read_arguments(name, [std.bytes.of_str(w) for w in split_words(words) ?? []], me())? }
+priv fn connect(words: str) -> Command needs { Place } fails { Wrong } {
+    match move call("bssh", words)? { .Connect(c) => c, _ => fail wrong("no connection") }
+}
+/// The settings for a command line with this text in the user's file.
+priv fn settled(words: str, config: str) -> Settings fails { Wrong } {
+    let all = Map.new<str, str>()
+    all.insert("/home/me/.ssh/config", config.clone())
+    provide { Files(all) } {
+        let c = connect(words)?
+        c.options.read_files(c.file, c.host, me())?
+        c.options.settle(c.host, me())?
+    }
+}
+priv fn failure(words: str, config: str) -> str { match move (try settled(words, config)) { .Ok(_) => "", .Err(e) => e.text } }
+
+test "every option of OpenSSH has one row" {
+    let names = std.text.lines(provide { std.sys.SystemFs } { std.sys.Fs.read_text("client/plan/testdata/openssh-options.txt")? })
+    assert names.len() > 130
+    for n in names { if row(n) is .None { assert n == "" } }
+    assert row("newoption") is .None
+}
+
+test "words of bssh count only in front" {
+    provide { Files(Map.new<str, str>()) } {
+        assert call("bssh", "vault")? is .Own(_)
+        for words in ["-- vault", "me@vault", "-p 22 vault"] { assert connect(words)?.host == "vault" }
+        assert call("/usr/bin/ssh", "vault")? is .Connect(_)
+        assert call("bssh", "--as-ssh vault")? is .Connect(_)
+        assert call("bssh", "")? is .HostList
+        assert call("ssh", "")? is .Usage(_)
+        assert call("bssh", "help")? is .Help
+        assert call("ssh", "help")? is .Connect(_)
+    }
+}
+
+test "the command keeps its bytes" {
+    provide { Files(Map.new<str, str>()) } {
+        let args: Vec<Vec<u8>> = [std.bytes.of_str("-p"), std.bytes.of_str("5"), std.bytes.of_str("host"), std.bytes.of_str("echo"), [0xffu8, 0x20u8], std.bytes.of_str("-p")]
+        let .Connect(c) = read_arguments("bssh", args, me())? else { fail wrong("no connection") }
+        let .Some(command) = c.command else { fail wrong("no command") }
+        assert std.bytes.eq(command, b"echo \xff  -p")
+    }
+}
+
+test "where the agent is" {
+    assert settled("h", "")?.agent == .Some("/run/agent")
+    assert settled("h", "IdentityAgent none")?.agent is .None
+    assert settled("h", "IdentityAgent $$OTHER")?.agent == .Some("/run/other")
+    assert settled("h", "IdentityAgent $$MISSING")?.agent is .None
+    assert settled("h", "IdentityAgent ~/%r.sock")?.agent == .Some("/home/me/me.sock")
+}
+
+test "login methods in the order of the user" {
+    assert settled("h", "")?.methods == [Method.Key, .Dialog, .Password]
+    assert settled("h", "PreferredAuthentications password,gssapi-with-mic,publickey")?.methods == [Method.Password, .Key]
+    assert settled("h", "BatchMode yes")?.methods == [Method.Key]
+    assert settled("h", "KbdInteractiveAuthentication no\nPubkeyAuthentication no")?.methods == [Method.Password]
+}
+
+test "a small RSA limit counts as 2048" {
+    assert settled("h", "RequiredRSASize 1024")?.min_rsa == 2048
+    assert settled("h", "RequiredRSASize 3072")?.min_rsa == 3072
+}
+
+test "conditions bssh cannot judge" {
+    assert failure("h", "Port 1\nMatch exec x\nPort 2").contains("config line 2: bssh cannot tell")
+    assert failure("h", "Match host other exec x\nPort 2") == ""
+    assert failure("h", "Host other\nInclude /none\nMatch host other final\n") == ""
+}
+
+test "options of a jump host" {
+    provide { Files(Map.new<str, str>()) } {
+        let c = connect("-v -p 5 -l u -i /none -J a,b@c:7 h")?
+        let s = c.options.settle("h", me())?
+        assert s.jumps.len() == 2 && s.port == 5
+        let near = jump_options(s.jumps, c.options)
+        let j = near.settle(s.jumps[1].host, me())?
+        assert j.host == "c" && j.port == 7 && j.user == "b" && j.level == .Debug
+        assert j.jumps.len() == 1 && j.jumps[0].host == "a"
+        let far = jump_options(j.jumps, near).settle("a", me())?
+        assert far.port == 22 && far.user == "me" && far.jumps.len() == 0
+    }
+}
+
+test "text from a server" {
+    assert harmless("a\x1b[31mb\x07\r\nc\td", 100) == "a\\033[31mb\\007\nc\td"
+    assert harmless("grüße 日本", 100) == "grüße 日本"
+    // An override of the writing direction, C1's CSI, a cut and an overlong character, a lone CR.
+    assert harmless(b"\xe2\x80\xae", 100) == "\\342\\200\\256"
+    assert harmless(b"\xc2\x9b", 100) == "\\302\\233"
+    assert harmless(b"\xe2\x80", 100) == "\\342\\200"
+    assert harmless(b"\xc0\xaf", 100) == "\\300\\257"
+    assert harmless("a\rb", 100) == "a\\015b"
+    assert harmless("abcdef", 3) == "abc"
+    assert harmless_line("a\nb\tc", 100) == "a b c"
+}
+
+test "times and sizes" {
+    assert seconds("90") == .Some(90) && seconds("1h30m") == .Some(5400) && seconds("1d1") == .Some(86401)
+    assert seconds("") is .None && seconds("h") is .None && seconds("-1") is .None && seconds("99999999999") is .None
+    assert size_of("16K") == .Some(16384) && size_of("4G") == .Some(4294967296) && size_of("K") is .None && size_of("99999999999999T") is .None
+}

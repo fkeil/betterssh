@@ -1,0 +1,85 @@
+/// The known_hosts files, and the question about a server that is in none of them.
+namespace bssh
+
+struct Known {
+    all: hostfiles.KnownHosts
+    /// In the order they were read.
+    files: Vec<str>
+    /// The host's name there.
+    host: str
+    port: u16
+}
+
+priv fn read_known(s: bssh.plan.Settings) -> Known needs { bssh.plan.Place, Say } fails { bssh.plan.Wrong } {
+    let k = Known { all: hostfiles.KnownHosts.new(), files: [], host: match s.alias { .Some(a) => a.clone(), .None => s.host.clone() }, port: if s.alias is .Some(_) { 22 } else { s.port } }
+    let files = s.user_known.clone()
+    files.append_cloned(s.system_known)
+    for f in files {
+        match move bssh.plan.Place.read(f, false) {
+            .Bytes(text) => {
+                let bad = k.all.add(text) catch { e => fail wrong("$f: $e") }
+                k.files.push(f.clone())
+                for n in bad { info("$f:$n: bssh cannot read this line") }
+            }
+            .Missing => {}
+            // It may have been meant to revoke a key.
+            _ => fail wrong("Can't read $f")
+        }
+    }
+    k
+}
+fn Known.kinds(k: Known) -> Vec<crypto.KeyKind> needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    k.all.kinds(k.host, k.port) catch { e => fail wrong("internal error ($e)") }
+}
+
+/// What the files and the settings say about the key. `address`: where bssh is connected to, if it knows.
+fn Known.judge(k: Known, s: bssh.plan.Settings, key: keys.PublicKey, address: Option<str>) -> bssh.plan.Trust
+    needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, Say } fails { bssh.plan.Wrong }
+{
+    let name = hostfiles.known_name(k.host, k.port)
+    if bssh.plan.bits(key.blob()) < s.min_rsa && key.kind() == .Rsa {
+        return .Stop("The RSA host key of $name has only ${bssh.plan.bits(key.blob())} bits.\nHost key verification failed.")
+    }
+    if s.revoked is .Some(f) {
+        let .Bytes(text) = bssh.plan.Place.read(f, false) else { fail wrong("Can't read $f, so bssh cannot tell which host keys are revoked") }
+        if bssh.plan.is_revoked(f, text, key)? { return .Stop("The ${bssh.plan.type_of(key)} host key of $name is revoked by $f.\nHost key verification failed.") }
+    }
+    try {
+        let against: Option<(str, str)> = .None
+        if k.all.contradiction(k.host, k.port, key)? is .Some(spot) { against = .Some(("${k.files[spot.file]}:${spot.line}", k.files[spot.file].clone())) }
+        let shown = bssh.plan.Shown {
+            name: name.clone(), address: address.clone(), key: key.clone(), fingerprint: key.fingerprint()?, status: k.all.check(k.host, k.port, key)?,
+            authority: k.all.has_authority(k.host, k.port)?, against,
+            others: ["${k.files[o.0.file]}:${o.0.line}: ${bssh.plan.harmless_line(o.1 ?? "[hashed name]", 200)}" for o in k.all.names_of(key)],
+        }
+        debug("host key of $name: ${bssh.plan.type_of(key)} ${shown.fingerprint}, ${shown.status}")
+        bssh.plan.trust(shown, s.strict, can_ask(s))
+    } catch {
+        hostfiles.KnownError.TooLarge | hostfiles.KnownError.Backend | keys.Error.Backend => fail wrong("internal error (known_hosts)"),
+        _ => fail wrong("internal error (host key)")
+    }
+}
+
+/// Whether a person accepts the key.
+priv fn ask_about(mut w: Way, question: str, key: keys.PublicKey) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+    let print = key.fingerprint() catch { e => fail wrong("internal error ($e)") }
+    let prompt = "$question${bssh.plan.REALLY}"
+    while true {
+        let .Some(s) = ask(mut w, prompt, false)? else { return false }
+        let answer = bssh.plan.read_answer(s.text(), print)
+        s.close()
+        if answer is .Some(yes) { return yes }
+        prompt = bssh.plan.REALLY_AGAIN.clone()
+    }
+    false
+}
+
+/// Records the key in the user's file. That it cannot be recorded is no reason to stop.
+fn Known.record(k: Known, s: bssh.plan.Settings, key: keys.PublicKey, home: str) needs { bssh.os.Os, crypto.Sys, std.sys.Fs, Say } {
+    let name = hostfiles.known_name(k.host, k.port)
+    let .Some(file) = s.user_known.get_cloned(0) else { return }
+    let .Some(line) = hostfiles.known_line(k.host, k.port, key, s.hash_names) ?? .None else { info("$name cannot be recorded in $file"); return }
+    if file.starts_with("$home/.ssh/") { std.sys.Fs.create_dir_mode("$home/.ssh", 448) catch { e => debug("$home/.ssh: ${e.kind.message()}") } }
+    if bssh.os.Os.append(file, line) != 0 { info("Failed to add the host to the list of known hosts ($file)."); return }
+    info("Warning: Permanently added '$name' (${bssh.plan.type_of(key)}) to the list of known hosts.")
+}

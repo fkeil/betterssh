@@ -124,7 +124,7 @@ pub fn run(listener: std.os.Fd, opts: Options) -> str
     fails { std.sys.IoError, std.os.Errno }
 {
     let spawn = pty.SpawnOptions.new(pty.WinSize.new(24, 80))
-    spawn.env = .Overlay { set: [("TERM", "xterm-256color"), ("PS1", "$$ ")], unset: ["PROMPT_COMMAND"] }
+    spawn.env = .Overlay { set: [("TERM", "xterm-256color"), ("PS1", "$$ "), ("HISTFILE", "/dev/null")], unset: ["PROMPT_COMMAND"] }
     let sh = pty.Pty.spawn(opts.program, opts.args, spawn)?
     let why = try { event_loop(listener, mut sh, opts)? } catch { e => "failed: $e" }
     let _ = sh.kill_and_close()

@@ -1,0 +1,148 @@
+/// Hosts, ports and forwardings as people write them.
+namespace bssh.plan
+
+/// `[user@]host[:port]`, one step on the way to a server.
+@derive(Eq, Show)
+pub struct Stop { pub user: Option<str>, pub host: str, pub port: Option<u16> }
+
+/// OpenSSH's rules for names it is given: they once ended up in commands for a shell.
+priv fn is_host_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b[0] == '-' || b.len() > 1024 { return false }
+    for c in b { if c <= ' ' || c == 0x7f || has("'`\"$\\;&<>|(){}", c) { return false } }
+    true
+}
+priv fn is_user_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b[0] == '-' || b[b.len() - 1] == '\\' { return false }
+    for i in 0..b.len() {
+        if b[i] < ' ' || b[i] == 0x7f || has("'`\";&<>|(){}", b[i]) { return false }
+        if b[i] == ' ' && i + 1 < b.len() && b[i + 1] == '-' { return false }
+    }
+    true
+}
+priv fn has(s: [u8], c: u8) -> bool { std.bytes.find_byte(s, 0, s.len(), c) < s.len() }
+
+/// `host`, `host:port`, `[host]` or `[host]:port`.
+priv fn host_port(s: str) -> Option<(str, Option<u16>)> {
+    let b: [u8] = s
+    let end = if b.len() > 0 && b[0] == '[' { std.bytes.find_byte(b, 0, b.len(), ']') + 1 } else { std.bytes.find_byte(b, 0, b.len(), ':') }
+    if end > b.len() { return .None }
+    let host = if b[0..end].len() > 0 && b[0] == '[' { s[1..end - 1] } else { s[0..end] }
+    if host.len() == 0 { return .None }
+    if end == b.len() { return .Some((host.clone(), .None)) }
+    if b[end] != ':' { return .None }
+    if end + 1 == b.len() { return .Some((host.clone(), .None)) }
+    let .Some(port) = port_of(s[end + 1..b.len()]) else { return .None }
+    .Some((host.clone(), .Some(port)))
+}
+/// The position of the last `c`, or the length.
+priv fn last(s: [u8], c: u8) -> u64 {
+    let found = s.len()
+    for i in 0..s.len() { if s[i] == c { found = i } }
+    found
+}
+
+/// `[user@]host[:port]` or `ssh://[user@]host[:port][/]`.
+priv fn parse_stop(s: str) -> Option<Stop> {
+    let uri = s.starts_with("ssh://")
+    let rest = if uri { s[6..s.len()] } else { s[0..s.len()] }
+    if uri && rest.ends_with("/") { rest = rest[0..rest.len() - 1] }
+    let at = last(rest, '@')
+    let user: Option<str> = .None
+    if at < rest.len() {
+        let name = rest[0..at]
+        // Parameters like a fingerprint may follow the name.
+        if uri { name = name[0..std.bytes.find_byte(name, 0, name.len(), ';')] }
+        let plain = if uri { let .Some(p) = percent_decode(name) else { return .None }; p } else { name.clone() }
+        if !is_user_name(plain) { return .None }
+        user = .Some(plain)
+        rest = rest[at + 1..rest.len()]
+    }
+    let address = rest.clone()
+    let .Some(place) = host_port(address) else { return .None }
+    let (host, port) = move place
+    if !is_host_name(host) || has(host, '/') { return .None }
+    .Some(Stop { user, host, port })
+}
+priv fn percent_decode(s: [u8]) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '%' { out.push(s[i]); i += 1; continue }
+        if i + 2 >= s.len() { return .None }
+        let (a, b) = (hex(s[i + 1]), hex(s[i + 2]))
+        if a > 15 || b > 15 || a + b == 0 { return .None }
+        out.push(a * 16 + b)
+        i += 3
+    }
+    match try std.text.from_utf8(out) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+priv fn hex(c: u8) -> u8 {
+    let l = std.text.ascii_lower(c)
+    if l >= '0' && l <= '9' { l - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { 255 }
+}
+
+/// The argument of `-J`: the way to the server, first step first. Empty for `none`.
+pub fn parse_jumps(s: str) -> Option<Vec<Stop>> {
+    let b: [u8] = s
+    let text = std.text.trim(s[0..std.bytes.find_byte(b, 0, b.len(), '#')])
+    if same(text, "none") { return .Some([]) }
+    let stops: Vec<Stop> = []
+    for word in std.text.split(text, ",") {
+        let .Some(stop) = parse_stop(word) else { return .None }
+        stops.push(stop)
+    }
+    .Some(stops)
+}
+
+/// `-L`: where bssh listens, and where the server connects to.
+@derive(Eq, Show)
+pub struct Forward {
+    /// `.None`: the loopback addresses. `*` and the empty name: all of them.
+    pub from: Option<str>
+    pub from_port: u16
+    pub host: str
+    pub port: u16
+}
+
+/// One field and whether it is the path of a socket.
+priv fn field(s: str, mut at: u64) -> Option<(str, bool)> {
+    let b: [u8] = s
+    if at < b.len() && b[at] == '[' {
+        let end = std.bytes.find_byte(b, at, b.len(), ']')
+        if end == b.len() || (end + 1 < b.len() && b[end + 1] != ':') { return .None }
+        let text = s[at + 1..end].clone()
+        at = end + 2
+        let path = has(text, '/')
+        return .Some((text, path))
+    }
+    let out: Vec<u8> = []
+    while at < b.len() && b[at] != ':' {
+        if b[at] == '\\' { at += 1; if at == b.len() { return .None } }
+        out.push(b[at])
+        at += 1
+    }
+    at += 1
+    .Some((std.text.from_utf8_lossy(out), has(out, '/')))
+}
+
+/// `[address:]port:host:port`.
+pub fn parse_forward(s: str) -> Forward fails { Wrong } {
+    let bad = "Bad local forwarding specification '$s'"
+    let text = std.text.trim(s)
+    let fields: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() || (fields.len() > 0 && at == text.len()) {
+        let .Some((word, path)) = field(text, mut at) else { fail wrong(bad) }
+        if path { fail wrong("Forwarding to or from a socket file is not supported by bssh: '$s'") }
+        fields.push(word)
+        if fields.len() > 4 { fail wrong(bad) }
+    }
+    if fields.len() < 3 { fail wrong(bad) }
+    let skip = fields.len() - 3
+    let (from_port, port) = (port_of(fields[skip]), port_of(fields[skip + 2]))
+    let (.Some(a), .Some(b)) = (from_port, port) else { fail wrong(bad) }
+    if fields[skip + 1].len() == 0 || fields[skip + 1].len() > 255 { fail wrong(bad) }
+    Forward { from: if skip == 1 { .Some(fields[0].clone()) } else { .None }, from_port: a, host: fields[skip + 1].clone(), port: b }
+}

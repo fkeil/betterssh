@@ -1,0 +1,80 @@
+/// The first connection, to the first server on the way.
+namespace bssh
+
+/// The socket, and the address it is connected to.
+priv fn dial(s: bssh.plan.Settings) -> (i32, str) needs { bssh.os.Os, std.sys.Net, std.sys.Dns, std.sys.Clock, Say } fails { bssh.plan.Wrong } {
+    let places = addresses(s.host, s.port, s.family)?
+    let from: Vec<std.sys.SocketAddr> = match s.bind { .Some(b) => addresses(b, 0, s.family)?, .None => [] }
+    let last = ""
+    for attempt in 0..s.attempts {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.seconds(1)) }
+        for to in places {
+            let source: Option<std.sys.SocketAddr> = .None
+            if s.bind is .Some(_) {
+                let .Some(f) = from.find({ f => f.family() == to.family() }) else { continue }
+                source = .Some(f)
+            }
+            debug("connecting to ${s.host} [${to.ip()}] port ${s.port}")
+            match try dial_one(to, source, s.connect_timeout) {
+                .Ok(fd) => {
+                    let raw = std.os.into_raw(move fd)
+                    bssh.os.Os.keep_alive(raw)
+                    return (raw, place_name("${to.ip()}", s.port))
+                }
+                .Err(e) => {
+                    last = e.kind.message()
+                    if places.len() > 1 { debug("connect to address ${to.ip()} port ${s.port}: $last") }
+                }
+            }
+        }
+    }
+    fail wrong("bssh: connect to host ${s.host} port ${s.port}: ${if last.len() > 0 { last } else { "no address of the family of BindAddress" }}")
+}
+priv fn place_name(host: str, port: u16) -> str { if port == 22 { host.clone() } else { "[$host]:$port" } }
+
+priv fn dial_one(to: std.sys.SocketAddr, from: Option<std.sys.SocketAddr>, timeout: Option<u64>) -> std.os.Fd
+    needs { bssh.os.Os, std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.socket(to.family(), .Stream)?
+    match try connect_it(fd, to, from, timeout) {
+        .Ok(_) => move fd,
+        .Err(e) => { bssh.os.Os.close(std.os.into_raw(move fd)); fail e }
+    }
+}
+priv fn connect_it(fd: std.os.Fd, to: std.sys.SocketAddr, from: Option<std.sys.SocketAddr>, timeout: Option<u64>) needs { bssh.os.Os, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    if from is .Some(f) { std.sys.Net.bind(fd, f)? }
+    std.sys.Net.set_nonblocking(fd, true)?
+    try { std.sys.Net.connect_fd(fd, to)? } catch {
+        std.sys.IoError { kind, path } => if kind != .WouldBlock && kind != (.Other { code: std.os.EINPROGRESS }) { fail std.sys.IoError { kind, path } }
+    }
+    let end: Option<u64> = match timeout { .Some(t) => .Some(now() + t), .None => .None }
+    while true {
+        let events: Vec<i32> = [bssh.os.WRITE]
+        let time = now()
+        bssh.os.Os.poll([fd.borrow().raw_fd()], mut events, match end { .Some(e) => (std.num.min(e - std.num.min(e, time), 1000000) + 1).to_i32(), .None => -1 })
+        if events[0] != 0 { break }
+        if end is .Some(e) { if now() >= e { fail std.sys.IoError { kind: .TimedOut, path: "" } } }
+    }
+    std.sys.Net.connect_finish(fd)?
+}
+
+/// The addresses of a name that this server or this computer has, in the resolver's order.
+priv fn addresses(host: str, port: u16, family: bssh.plan.Family) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { bssh.plan.Wrong } {
+    let names = std.sys.Dns.resolve(host) catch { e => fail wrong("bssh: Could not resolve hostname $host: ${why_not(e)}") }
+    let all = std.sys.SocketAddr.from_dns(names, port) catch { std.Malformed { .. } => fail wrong("bssh: Could not resolve hostname $host: strange address") }
+    let fit = [a for a in all if family == .Any || (a.family() == .V4) == (family == .V4)]
+    if fit.len() == 0 { fail wrong("bssh: Could not resolve hostname $host: it has no address of the family you asked for") }
+    fit
+}
+priv fn why_not(e: std.sys.DnsError) -> str {
+    match e {
+        .InvalidHost { .. } => "not a valid name",
+        .NotFound { .. } => "Name or service not known",
+        .TemporaryFailure { .. } => "Temporary failure in name resolution",
+        .ServerFailure { .. } => "the name server failed",
+        .OutOfMemory { .. } => "out of memory",
+        .Platform { code, .. } => "error $code",
+    }
+}

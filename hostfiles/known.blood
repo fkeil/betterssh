@@ -19,7 +19,12 @@ pub const MAX_KNOWN_HOSTS: u64 = 16777216
 
 priv enum Hosts { Patterns(Vec<u8>), Hashed { salt: Vec<u8>, hash: Vec<u8> } }
 
+/// Where a line stands: the number of the file, in the order of [[KnownHosts.add]] and from 0, and of the line, from 1.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub file: u64, pub line: u64 }
+
 priv struct HostLine {
+    at: Spot
     revoked: bool
     hosts: Hosts
     /// `.None` for a key OpenSSH accepts and bssh does not: RSA of another size, or a security key. It still means
@@ -28,9 +33,14 @@ priv struct HostLine {
 }
 
 /// The entries of all `known_hosts` files that apply.
-pub struct KnownHosts { priv lines: Vec<HostLine> }
+pub struct KnownHosts {
+    priv lines: Vec<HostLine>
+    /// The hosts of the `@cert-authority` lines.
+    priv authorities: Vec<Hosts>
+    priv files: u64
+}
 
-pub fn KnownHosts.new() -> KnownHosts { KnownHosts { lines: Vec.new<HostLine>() } }
+pub fn KnownHosts.new() -> KnownHosts { KnownHosts { lines: Vec.new<HostLine>(), authorities: Vec.new<Hosts>(), files: 0 } }
 
 /// Adds the entries of one file and returns the numbers of the lines that cannot be read, to warn about: one
 /// of them may have been meant to revoke a key.
@@ -41,23 +51,26 @@ pub fn KnownHosts.add(mut k: KnownHosts, text: [u8]) -> Vec<u64> fails { KnownEr
     let number: u64 = 0
     while next_line(text, mut at) is .Some(line) {
         number += 1
-        // No certificates in version 1, so an authority vouches for nothing.
-        if says_nothing(line) || is_authority(line) { continue }
-        match host_line(line) {
+        if says_nothing(line) { continue }
+        // No certificates in version 1, so an authority vouches for nothing. Its key does not matter.
+        let past: u64 = 0
+        if std.bytes.eq(field(line, mut past), "@cert-authority") {
+            match parse_hosts(field(line, mut past)) {
+                .Some(h) => k.authorities.push(h),
+                .None => bad.push(number),
+            }
+            continue
+        }
+        match host_line(line, Spot { file: k.files, line: number }) {
             .Some(l) => k.lines.push(l),
             .None => bad.push(number),
         }
     }
+    k.files += 1
     bad
 }
 
-priv const AUTHORITY: str = "@cert-authority"
-priv fn is_authority(line: [u8]) -> bool {
-    let at: u64 = 0
-    std.bytes.eq(field(line, mut at), AUTHORITY)
-}
-
-priv fn host_line(line: [u8]) -> Option<HostLine> {
+priv fn host_line(line: [u8], spot: Spot) -> Option<HostLine> {
     let at: u64 = 0
     let revoked = line[0] == '@'
     if revoked && !std.bytes.eq(field(line, mut at), "@revoked") { return .None }
@@ -70,7 +83,7 @@ priv fn host_line(line: [u8]) -> Option<HostLine> {
             .None
         }
     }
-    .Some(HostLine { revoked, hosts, key })
+    .Some(HostLine { at: spot, revoked, hosts, key })
 }
 
 /// `|1|salt|hash`, both base64 of 20 bytes, or a pattern list.
@@ -90,8 +103,8 @@ priv fn decode20(s: [u8]) -> Option<Vec<u8>> {
     }
 }
 
-priv fn HostLine.covers(l: HostLine, name: [u8]) -> bool needs { crypto.Sys } fails { KnownError } {
-    match l.hosts {
+priv fn Hosts.cover(h: Hosts, name: [u8]) -> bool needs { crypto.Sys } fails { KnownError } {
+    match h {
         .Patterns(list) => match_list(name, list) == .Yes,
         .Hashed { salt, hash } => {
             let sum: [u8; 20] = [0u8; 20]
@@ -123,7 +136,7 @@ priv fn KnownHosts.lookup(k: KnownHosts, name: [u8], key: keys.PublicKey) -> Hos
         let same = match l.key { .Some(other) => other == key, .None => false }
         // Nothing left to learn from the line, which saves hashing.
         if (l.revoked && !same) || (status == .Known && !l.revoked) { continue }
-        if !l.covers(name)? { continue }
+        if !l.hosts.cover(name)? { continue }
         if l.revoked { return .Revoked }
         status = if same { .Known } else { .Changed }
     }
@@ -141,7 +154,45 @@ priv fn KnownHosts.kinds_of(k: KnownHosts, name: [u8]) -> Vec<crypto.KeyKind> ne
     let found: Vec<crypto.KeyKind> = Vec.new<crypto.KeyKind>()
     for l in k.lines {
         let .Some(key) = l.key else { continue }
-        if !l.revoked && !found.contains(key.kind()) && l.covers(name)? { found.push(key.kind()) }
+        if !l.revoked && !found.contains(key.kind()) && l.hosts.cover(name)? { found.push(key.kind()) }
     }
     found
+}
+
+/// Whether a `@cert-authority` line is about the host: its owner expects certificates there, which version 1 cannot check.
+pub fn KnownHosts.has_authority(k: KnownHosts, host: str, port: u16) -> bool needs { crypto.Sys } fails { KnownError } {
+    for a in k.authorities { if a.cover(known_name(host, port))? || a.cover(known_name(host, 22))? { return true } }
+    false
+}
+/// The first line that says something else about the host than `key`, for the message about a changed key.
+pub fn KnownHosts.contradiction(k: KnownHosts, host: str, port: u16, key: keys.PublicKey) -> Option<Spot> needs { crypto.Sys } fails { KnownError } {
+    for l in k.lines {
+        let same = match l.key { .Some(other) => other == key, .None => false }
+        if !l.revoked && !same && l.hosts.cover(known_name(host, port))? { return .Some(l.at) }
+    }
+    .None
+}
+/// Where else the key is recorded, and under which names; a hashed name is `.None`.
+pub fn KnownHosts.names_of(k: KnownHosts, key: keys.PublicKey) -> Vec<(Spot, Option<str>)> {
+    let out: Vec<(Spot, Option<str>)> = []
+    for l in k.lines {
+        let same = match l.key { .Some(other) => other == key, .None => false }
+        if l.revoked || !same { continue }
+        out.push((l.at, match l.hosts { .Patterns(p) => .Some(std.text.from_utf8_lossy(p)), .Hashed { .. } => .None }))
+    }
+    out
+}
+
+/// The line that records `key` for the host, without a line end. `hashed` hides the name as `HashKnownHosts` does. `.None` for a
+/// name that would mean something else in the file, such as `*`.
+pub fn known_line(host: str, port: u16, key: keys.PublicKey, hashed: bool) -> Option<str> needs { crypto.Sys } fails { KnownError } {
+    let name = known_name(host, port)
+    let bytes: [u8] = name
+    for c in bytes { if c <= ' ' || c == 0x7f || has("*?!,|#@", c) { return .None } }
+    if !hashed { return .Some("$name ${key.to_text()}") }
+    let salt: [u8; 20] = [0u8; 20]
+    let sum: [u8; 20] = [0u8; 20]
+    crypto.random(mut salt) catch { _ => fail KnownError.Backend }
+    crypto.known_hosts_hash(salt, name, mut sum) catch { _ => fail KnownError.Backend }
+    .Some("|1|${std.enc.base64_str(salt, .Standard)}|${std.enc.base64_str(sum, .Standard)} ${key.to_text()}")
 }

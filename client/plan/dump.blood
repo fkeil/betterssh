@@ -1,0 +1,60 @@
+/// `bssh -G`: the settings bssh honours, line by line as `ssh -G` prints them.
+namespace bssh.plan
+
+priv fn yes(b: bool) -> str { if b { "yes" } else { "no" } }
+/// Hosts that are an address stand in brackets.
+priv fn jump_text(s: Stop) -> str {
+    let user = match s.user { .Some(u) => "$u@", .None => "" }
+    let port = match s.port { .Some(p) => ":$p", .None => "" }
+    let host = if (try std.sys.IpAddr.parse(s.host)).is_ok() { "[${s.host}]" } else { s.host.clone() }
+    "$user$host$port"
+}
+priv fn forward_text(f: Forward) -> str {
+    let from = match f.from { .Some(a) => "[$a]:", .None => "" }
+    "$from${f.from_port} [${f.host}]:${f.port}"
+}
+
+pub fn Settings.dump(s: Settings, o: Options) -> str {
+    let out: Vec<(str, str)> = [("host", s.typed.clone()), ("user", s.user.clone()), ("hostname", s.host.clone()), ("port", "${s.port}")]
+    out.push(("addressfamily", word_of(o, "addressfamily") ?? "any"))
+    out.push(("batchmode", yes(is_on(o, "batchmode", false))))
+    out.push(("clearallforwardings", yes(is_on(o, "clearallforwardings", false))))
+    out.push(("exitonforwardfailure", yes(is_on(o, "exitonforwardfailure", false))))
+    out.push(("hashknownhosts", yes(is_on(o, "hashknownhosts", false))))
+    out.push(("identitiesonly", yes(is_on(o, "identitiesonly", false))))
+    out.push(("kbdinteractiveauthentication", yes(is_on(o, "kbdinteractiveauthentication", true))))
+    out.push(("passwordauthentication", yes(is_on(o, "passwordauthentication", true))))
+    out.push(("pubkeyauthentication", word_of(o, "pubkeyauthentication") ?? "true"))
+    out.push(("requesttty", word_of(o, "requesttty") ?? "auto"))
+    out.push(("sessiontype", word_of(o, "sessiontype") ?? "default"))
+    out.push(("stdinnull", yes(is_on(o, "stdinnull", false))))
+    out.push(("stricthostkeychecking", word_of(o, "stricthostkeychecking") ?? "ask"))
+    out.push(("connectionattempts", word_of(o, "connectionattempts") ?? "1"))
+    out.push(("numberofpasswordprompts", "${s.prompts}"))
+    out.push(("requiredrsasize", "${s.min_rsa}"))
+    if s.bind is .Some(b) { out.push(("bindaddress", b.clone())) }
+    out.push(("ciphers", std.text.join([x.name() for x in s.algorithms.ciphers], ",")))
+    out.push(("hostkeyalgorithms", std.text.join([x.name() for x in s.algorithms.host_keys], ",")))
+    if s.alias is .Some(a) { out.push(("hostkeyalias", a.clone())) }
+    if word_of(o, "identityagent") is .Some(a) { out.push(("identityagent", a)) }
+    out.push(("kexalgorithms", std.text.join([x.name() for x in s.algorithms.kex], ",")))
+    out.push(("loglevel", word_of(o, "loglevel") ?? "INFO"))
+    out.push(("macs", std.text.join([x.name() for x in s.algorithms.macs], ",")))
+    if word_of(o, "preferredauthentications") is .Some(p) { out.push(("preferredauthentications", p)) }
+    out.push(("pubkeyacceptedalgorithms", std.text.join([x.name() for x in s.algorithms.user_keys], ",")))
+    if s.remote_command.is_some() { let c = word_of(o, "remotecommand") ?? ""; out.push(("remotecommand", c)) }
+    if word_of(o, "revokedhostkeys") is .Some(f) { out.push(("revokedhostkeys", f)) }
+    let files = words_of(o, "identityfile")
+    for f in if files.len() > 0 { files } else { [f.clone() for f in USUAL_FILES] } { out.push(("identityfile", f.clone())) }
+    out.push(("globalknownhostsfile", none_if_empty(s.system_known)))
+    out.push(("userknownhostsfile", none_if_empty(s.user_known)))
+    for f in s.forwards { out.push(("localforward", forward_text(f))) }
+    for e in s.send_env { out.push(("sendenv", e.clone())) }
+    for e in s.set_env { out.push(("setenv", e.clone())) }
+    out.push(("connecttimeout", word_of(o, "connecttimeout") ?? "none"))
+    out.push(("escapechar", match s.escape { .Some(c) => if c > ' ' && c < 0x7f { std.text.from_utf8_lossy([c]) } else { "\\^${std.text.from_utf8_lossy([c + 64])}" }, .None => "none" }))
+    out.push(("rekeylimit", "${s.rekey_bytes} ${s.rekey_ms / 1000}"))
+    if s.jumps.len() > 0 { out.push(("proxyjump", std.text.join([jump_text(j) for j in s.jumps], ","))) }
+    std.text.join(["${l.0} ${l.1}\n" for l in out], "")
+}
+priv fn none_if_empty(files: Vec<str>) -> str { if files.len() == 0 { "none" } else { std.text.join(files, " ") } }

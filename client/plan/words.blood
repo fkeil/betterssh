@@ -1,0 +1,142 @@
+/// Cutting configuration lines into words and reading numbers, as OpenSSH does it.
+namespace bssh.plan
+
+/// A message for the user. Nothing goes on after it.
+@derive(Eq, Show)
+pub struct Wrong { pub text: str }
+
+priv fn wrong(text: str) -> Wrong { Wrong { text: text.clone() } }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+priv fn skip_spaces(s: [u8], mut at: u64) { while at < s.len() && is_space(s[at]) { at += 1 } }
+
+/// The keyword at the start of a line and where its arguments begin. One `=` may stand between them, and the keyword may
+/// have double quotes. `.None` for an empty line, a comment, or a quote without an end.
+priv fn split_keyword(line: str) -> Option<(str, u64)> {
+    let s: [u8] = line
+    let at: u64 = 0
+    skip_spaces(s, mut at)
+    if at == s.len() || s[at] == '#' { return .None }
+    let word: Vec<u8> = []
+    let quoted = false
+    while at < s.len() && !is_space(s[at]) && s[at] != '=' {
+        if s[at] == '"' {
+            let end = std.bytes.find_byte(s, at + 1, s.len(), '"')
+            if end == s.len() { return .None }
+            word.push_bytes(s[at + 1..end])
+            at = end + 1
+            quoted = true
+            break
+        }
+        word.push(s[at])
+        at += 1
+    }
+    skip_spaces(s, mut at)
+    if at < s.len() && s[at] == '=' && !quoted { at += 1; skip_spaces(s, mut at) }
+    .Some((std.text.ascii_lower_str(std.text.from_utf8_lossy(word)), at))
+}
+
+/// The words of `s`: quotes of both kinds, a backslash in front of a quote, a backslash or a space, and `#` at the start of
+/// a word for a comment. `.None` if a quote has no end.
+priv fn split_words(s: [u8]) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == ' ' || s[i] == '\t' { i += 1; continue }
+        if s[i] == '#' { break }
+        let word: Vec<u8> = []
+        let quote: u8 = 0
+        while i < s.len() && (quote != 0 || (s[i] != ' ' && s[i] != '\t')) {
+            let c = s[i]
+            let next: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+            if c == '\\' && (next == '\'' || next == '"' || next == '\\' || (quote == 0 && next == ' ')) { word.push(next); i += 1 }
+                else if quote == 0 && (c == '"' || c == '\'') { quote = c }
+                else if quote != 0 && c == quote { quote = 0 }
+                else { word.push(c) }
+            i += 1
+        }
+        if quote != 0 { return .None }
+        words.push(std.text.from_utf8_lossy(word))
+    }
+    .Some(words)
+}
+
+priv fn same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// Digits only, at most `max`.
+priv fn whole(s: str, max: u64) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > max { .None } else { .Some(n) }
+}
+/// A port from 1 to 65535.
+pub fn port_of(s: str) -> Option<u16> {
+    let .Some(n) = whole(s, 65535) else { return .None }
+    if n == 0 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Seconds, or numbers with the units `s m h d w`: `90`, `1h30m`.
+priv fn seconds(s: str) -> Option<u64> {
+    let total: u64 = 0
+    let start: u64 = 0
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    for i in 0..b.len() {
+        let unit: u64 = match std.text.ascii_lower(b[i]) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, 'w' => 604800, _ => 0 }
+        if unit == 0 && i + 1 < b.len() { continue }
+        let end = if unit == 0 { i + 1 } else { i }
+        let .Some(n) = whole(s[start..end], 2147483647) else { return .None }
+        total += n * std.num.max(unit, 1)
+        if total > 2147483647 { return .None }
+        start = i + 1
+    }
+    .Some(total)
+}
+
+/// Bytes with an optional unit `K M G T`.
+priv fn size_of(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    let shift: u64 = match std.text.ascii_lower(b[b.len() - 1]) { 'k' => 10, 'm' => 20, 'g' => 30, 't' => 40, _ => 0 }
+    let .Some(n) = whole(s[0..b.len() - (if shift > 0 { 1 } else { 0 })], 1048576000000) else { return .None }
+    if n > (1u64 << 62) >> shift { return .None }
+    .Some(n << shift)
+}
+
+/// OpenSSH's `match_pattern`: `*` is any run of characters and `?` any one.
+pub fn fits_pattern(text: [u8], pattern: [u8]) -> bool {
+    let t: u64 = 0
+    let p: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' { star = .Some(p); retry = t; p += 1 }
+            else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) { t += 1; p += 1 }
+            else {
+                // Only the last star is ever tried again, so a long pattern costs at most the product of the lengths.
+                let .Some(s) = star else { return false }
+                retry += 1
+                t = retry
+                p = s + 1
+            }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+/// A comma-separated list of patterns. One match with `!` in front rules everything out.
+pub fn fits_list(text: str, list: str) -> bool {
+    let found = false
+    for word in std.text.split(list, ",") {
+        let negated = word.starts_with("!")
+        if fits_pattern(text, if negated { word[1..word.len()] } else { word }) {
+            if negated { return false }
+            found = true
+        }
+    }
+    found
+}

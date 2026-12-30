@@ -1,0 +1,62 @@
+/// The calls in `os.c`. A result below zero is one of the constants.
+namespace bssh.os
+
+pub const AGAIN: i64 = -1
+pub const FAILED: i64 = -2
+pub const MISSING: i64 = -3
+pub const INSECURE: i64 = -4
+
+/// What [[Os.poll]] waits for and reports.
+pub const READ: i32 = 1
+pub const WRITE: i32 = 2
+
+pub extern service Os {
+    /// First of all: descriptors 0 to 2 exist, a closed pipe is an error and no signal, and a deadly signal puts the
+    /// terminal back before it ends the program.
+    fn start() = "bssh_os_start"
+    /// From now on deadly signals wake [[Os.poll]] instead, and so does a new window size.
+    fn catch_signals() = "bssh_os_catch"
+    /// Whether a deadly signal came: 1, or 0.
+    fn ended() -> i32 = "bssh_os_ended"
+    /// Whether the window has another size since the last call.
+    fn resized() -> i32 = "bssh_os_resized"
+
+    fn uid() -> u32 = "bssh_os_uid"
+    /// The user's name (`what` 0) or home directory (1), from the system's list of users.
+    fn account(what: i32, mut out: [u8]) -> i64 = "bssh_os_account"
+    /// Reads a file up to the length of `out`. `checked`: only if nobody but this user and root can write to it.
+    fn read_file(path: [u8], checked: i32, mut out: [u8]) -> i64 = "bssh_os_read_file"
+    /// Adds a line to the end of a text file, and a line end before it if one is missing.
+    fn append(path: [u8], line: [u8]) -> i64 = "bssh_os_append"
+
+    fn is_terminal(fd: i32) -> i32 = "bssh_os_is_terminal"
+    /// The terminal the user sits at, whatever stdin and stdout are.
+    fn open_terminal() -> i32 = "bssh_os_open_terminal"
+    /// A descriptor for output to `fd` that never makes this program wait.
+    fn output(fd: i32) -> i32 = "bssh_os_output"
+    /// Columns, rows, width and height.
+    fn size(fd: i32, mut out: [u32]) -> i32 = "bssh_os_size"
+    /// The terminal's settings in the encoding of RFC 4254 section 8.
+    fn modes(fd: i32, mut out: [u8]) -> i64 = "bssh_os_modes"
+    /// Every key goes to the program as it is.
+    fn raw(fd: i32) -> i32 = "bssh_os_raw"
+    /// What is typed stays invisible.
+    fn quiet(fd: i32) -> i32 = "bssh_os_quiet"
+    /// Undoes [[Os.raw]] and [[Os.quiet]].
+    fn restore() = "bssh_os_restore"
+    /// Stops the program as Ctrl-Z does, and comes back once it goes on.
+    fn suspend() = "bssh_os_suspend"
+
+    /// Bytes read, 0 at the end, [[AGAIN]] or [[FAILED]].
+    fn read(fd: i32, mut out: [u8]) -> i64 = "bssh_os_read"
+    /// Bytes written, [[AGAIN]], or [[FAILED]] when nobody reads any more. Never waits.
+    fn write(fd: i32, b: [u8]) -> i64 = "bssh_os_write"
+    /// The other end of a socket is told that no more comes.
+    fn shut(fd: i32) = "bssh_os_shut"
+    fn close(fd: i32) = "bssh_os_close"
+    /// Waits until a descriptor is ready, a signal came, or the time is over; `ms` below 0 waits for ever. `events` is replaced by
+    /// what is ready. A descriptor whose events are 0 is left out.
+    fn poll(fds: [i32], mut events: [i32], ms: i32) = "bssh_os_poll"
+    /// The system asks now and then whether the other computer is still there.
+    fn keep_alive(fd: i32) = "bssh_os_keep_alive"
+}

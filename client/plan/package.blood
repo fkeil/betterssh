@@ -1,0 +1,10 @@
+/// Everything the client decides, without I/O: what a command line and ssh_config mean, whether a host key is the right
+/// one, which login comes next, what an escape key does, and which text is safe to print. What it has to know about this
+/// computer it asks through the service [[Place]].
+Package {
+    name: "bssh.plan"
+    caps: [.Clock]
+    test_caps: [.Fs, .Env, .Process]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", caps: [.Clock], allow_ffi: true },
+        Dep { name: "ssh2", allow_ffi: true }]
+}

@@ -1,0 +1,116 @@
+/// Every option that OpenSSH's configuration reader knows, and what bssh does with it (docs/cli.md section 4).
+namespace bssh.plan
+
+/// How the value is written, for options that bssh reads.
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    /// yes, true, no, false
+    Flag,
+    /// One word out of [[choices]].
+    Choice,
+    Number,
+    Time,
+    /// Exactly one word.
+    One,
+    /// At least one word.
+    Many,
+    /// The rest of the line as it stands.
+    Rest,
+    /// A list of algorithms.
+    Names,
+    /// Has rules of its own.
+    Special,
+    /// Not read.
+    Free,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Use {
+    Honoured,
+    /// The connection is not made: it would go somewhere else or be less safe than the user asked for.
+    Stop,
+    /// The connection is made without it, and the user is told.
+    Lacking,
+    /// No effect on where or how safely the connection goes.
+    Ignored,
+    /// OpenSSH knows it and docs/cli.md does not.
+    Unlisted,
+}
+
+priv struct Row { key: str, kind: Kind, use: Use }
+
+priv fn honoured(key: str, kind: Kind) -> Option<Row> { .Some(Row { key: key.clone(), kind, use: .Honoured }) }
+
+/// `.None` for a word that OpenSSH does not know either. `name` is in lower case; the answer has the option's present name.
+priv fn row(name: str) -> Option<Row> {
+    match name {
+        "batchmode" | "identitiesonly" | "clearallforwardings" | "hashknownhosts" | "passwordauthentication" | "exitonforwardfailure" | "stdinnull"
+            => honoured(name, .Flag),
+        "kbdinteractiveauthentication" | "challengeresponseauthentication" | "skeyauthentication" | "tisauthentication"
+            => honoured("kbdinteractiveauthentication", .Flag),
+        "pubkeyauthentication" | "dsaauthentication" => honoured("pubkeyauthentication", .Choice),
+        "addressfamily" | "stricthostkeychecking" | "requesttty" | "sessiontype" | "loglevel" => honoured(name, .Choice),
+        "numberofpasswordprompts" | "connectionattempts" | "requiredrsasize" => honoured(name, .Number),
+        "connecttimeout" => honoured(name, .Time),
+        "hostname" | "user" | "identityagent" | "hostkeyalias" | "bindaddress" | "preferredauthentications" | "revokedhostkeys" => honoured(name, .One),
+        "identityfile" | "identityfile2" => honoured("identityfile", .One),
+        "userknownhostsfile" | "globalknownhostsfile" => honoured(name, .Many),
+        "port" | "localforward" | "sendenv" | "setenv" | "escapechar" | "rekeylimit" | "refuseconnection" | "ignoreunknown" | "include" | "host" | "match"
+            | "proxyjump" | "proxycommand"
+            => honoured(name, .Special),
+        "remotecommand" => honoured(name, .Rest),
+        "ciphers" | "macs" | "kexalgorithms" | "hostkeyalgorithms" => honoured(name, .Names),
+        "pubkeyacceptedalgorithms" | "pubkeyacceptedkeytypes" => honoured("pubkeyacceptedalgorithms", .Names),
+
+        "canonicalizehostname" | "knownhostscommand" | "bindinterface" | "forkafterauthentication" => .Some(Row { key: name.clone(), kind: .Free, use: .Stop }),
+
+        "forwardagent" | "forwardx11" | "forwardx11trusted" | "remoteforward" | "dynamicforward" | "tunnel" | "localcommand" | "certificatefile"
+            | "securitykeyprovider" | "checkhostip" | "obscurekeystroketiming"
+            => .Some(Row { key: name.clone(), kind: .Free, use: .Lacking }),
+        "pkcs11provider" | "smartcarddevice" => .Some(Row { key: "pkcs11provider", kind: .Free, use: .Lacking }),
+
+        "permitlocalcommand" => .Some(Row { key: name.clone(), kind: .Flag, use: .Ignored }),
+        "gssapiauthentication" | "gssapiclientidentity" | "gssapidelegatecredentials" | "gssapikexalgorithms" | "gssapikeyexchange"
+            | "gssapirenewalforcesrekey" | "gssapiserveridentity" | "gssapitrustdns"
+            | "controlmaster" | "controlpath" | "controlpersist" | "serveralivecountmax" | "serveraliveinterval" | "tcpkeepalive" | "keepalive"
+            | "compression" | "ipqos" | "addkeystoagent" | "updatehostkeys" | "visualhostkey" | "verifyhostkeydns" | "fingerprinthash"
+            | "nohostauthenticationforlocalhost" | "hostbasedauthentication" | "hostbasedacceptedalgorithms" | "hostbasedkeytypes" | "enablesshkeysign"
+            | "kbdinteractivedevices" | "casignaturealgorithms" | "syslogfacility" | "logverbose" | "warnweakcrypto" | "versionaddendum"
+            | "channeltimeout" | "enableescapecommandline" | "proxyusefdpass" | "streamlocalbindmask" | "streamlocalbindunlink" | "tunneldevice"
+            | "gatewayports" | "permitremoteopen" | "xauthlocation" | "forwardx11timeout" | "tag"
+            | "canonicaldomains" | "canonicalizefallbacklocal" | "canonicalizemaxdots" | "canonicalizepermittedcnames"
+            // Deprecated or unsupported in OpenSSH itself.
+            | "afstokenpassing" | "cipher" | "compressionlevel" | "fallbacktorsh" | "globalknownhostsfile2" | "kerberosauthentication"
+            | "kerberostgtpassing" | "protocol" | "rhostsauthentication" | "rhostsrsaauthentication" | "rsaauthentication" | "useblacklistedkeys"
+            | "useprivilegedport" | "userknownhostsfile2" | "useroaming" | "usersh"
+            => .Some(Row { key: name.clone(), kind: .Free, use: .Ignored }),
+
+        // Debian's additions.
+        "protocolkeepalives" | "setuptimeout" => .Some(Row { key: name.clone(), kind: .Free, use: .Unlisted }),
+        _ => .None
+    }
+}
+
+/// The words an option of the kind [[Kind.Choice]] takes. Words with the same meaning are next to each other, the one that
+/// `-G` prints first.
+priv fn choices(key: str) -> Vec<(str, str)> {
+    match key {
+        "pubkeyauthentication" => [("true", "true"), ("yes", "true"), ("false", "false"), ("no", "false"), ("unbound", "unbound"), ("host-bound", "host-bound")],
+        "addressfamily" => [("any", "any"), ("inet", "inet"), ("inet6", "inet6")],
+        "stricthostkeychecking" => [("true", "true"), ("yes", "true"), ("false", "false"), ("no", "false"), ("off", "false"), ("ask", "ask"), ("accept-new", "accept-new")],
+        "requesttty" => [("true", "true"), ("yes", "true"), ("false", "false"), ("no", "false"), ("force", "force"), ("auto", "auto")],
+        "sessiontype" => [("none", "none"), ("subsystem", "subsystem"), ("default", "default")],
+        "loglevel" => [("SILENT", "SILENT"), ("QUIET", "SILENT"), ("FATAL", "FATAL"), ("ERROR", "ERROR"), ("INFO", "INFO"), ("VERBOSE", "VERBOSE"), ("DEBUG", "DEBUG"), ("DEBUG1", "DEBUG"), ("DEBUG2", "DEBUG2"), ("DEBUG3", "DEBUG3")],
+        _ => []
+    }
+}
+/// The printed form of a choice.
+priv fn choice(key: str, word: str) -> Option<str> {
+    for (name, meaning) in choices(key) { if same(name, word) { return .Some(meaning.clone()) } }
+    .None
+}
+priv fn flag(word: str) -> Option<bool> {
+    if same(word, "yes") || same(word, "true") { return .Some(true) }
+    if same(word, "no") || same(word, "false") { return .Some(false) }
+    .None
+}

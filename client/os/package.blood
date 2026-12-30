@@ -1,0 +1,13 @@
+/// What the client needs from the operating system beyond Blood's std: the terminal, waiting for several descriptors at
+/// once, signals, and files that only the right people may have written.
+///
+/// Linux and macOS have it. On Windows every call answers "not there", so the client compiles and links but cannot open a
+/// session yet: there the console needs a thread of its own that wakes the loop (see `spike/bssh/relay.blood`).
+Package {
+    name: "bssh.os"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bssh_os_*"]
+        common: Link { c_sources: ["os.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+    }
+}

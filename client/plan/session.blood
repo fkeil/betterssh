@@ -1,0 +1,42 @@
+/// What runs on the server and whether it gets a terminal.
+namespace bssh.plan
+
+pub enum Program { Shell, Command(Vec<u8>), Subsystem(str) }
+
+/// `command` is the one of the command line. `.None`: no session at all (`-N`).
+pub fn program(s: Settings, command: Option<Vec<u8>>) -> Option<Program> fails { Wrong } {
+    if s.session == .Nothing { return .None }
+    let typed: Option<Vec<u8>> = match command { .Some(c) if c.len() > 0 => .Some(c.clone()), _ => .None }
+    let set: Option<Vec<u8>> = match s.remote_command { .Some(c) if c.len() > 0 => .Some(std.bytes.of_str(c)), _ => .None }
+    if typed is .Some(_) && set is .Some(_) { fail wrong("Cannot execute command-line and remote command.") }
+    match if typed is .Some(_) { typed } else { set } {
+        .None => if s.session == .Subsystem { fail wrong("You must specify a subsystem to invoke.") } else { .Some(.Shell) },
+        .Some(c) => {
+            if s.session != .Subsystem { return .Some(.Command(c)) }
+            .Some(.Subsystem(std.text.from_utf8(c) catch { _ => fail wrong("the name of the subsystem is not valid UTF-8") }))
+        }
+    }
+}
+
+/// Whether to ask for a terminal, and whether somebody expects one and does not get it.
+pub fn wants_terminal(s: Settings, p: Program, stdin_is_terminal: bool) -> (bool, bool) {
+    let wanted = match s.terminal { .Force => { return (true, false) }, .Yes => true, .No => false, .Auto => p is .Shell }
+    let can = stdin_is_terminal && !s.no_input
+    (wanted && can, wanted && !can)
+}
+
+/// The variables to send: those of this computer that `SendEnv` names, then those of `SetEnv`.
+pub fn variables(s: Settings, here: Vec<(str, Vec<u8>)>) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    for v in here { if s.send_env.any({ p => fits_pattern(v.0, p) }) { out.push((v.0.clone(), v.1.clone())) } }
+    for word in s.set_env {
+        let cut = std.bytes.find_byte(word, 0, word.len(), '=')
+        if cut < word.len() { out.push((word[0..cut].clone(), std.bytes.of_str(word[cut + 1..word.len()].clone()))) }
+    }
+    out
+}
+/// `TERM` for the server's side of the terminal.
+pub fn terminal_name(s: Settings, own: Option<str>) -> str {
+    for word in s.set_env { if word.starts_with("TERM=") { return word[5..word.len()].clone() } }
+    match own { .Some(t) => t.clone(), .None => "" }
+}

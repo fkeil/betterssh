@@ -1,0 +1,8 @@
+/// A server that misbehaves on purpose, for client/against_openssh.py. It speaks SSH-2 with the engine and runs nothing.
+Package {
+    name: "bssh.testserver"
+    entry: "bssh.testserver.main"
+    caps: [.Fs, .Net, .Env, .Stdio, .Clock]
+    ffi: Ffi {}
+    deps: [Dep { name: "bssh.os", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "ssh2", allow_ffi: true }]
+}

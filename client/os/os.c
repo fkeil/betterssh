@@ -1,0 +1,373 @@
+/* The operating system for the client: see os.blood. Nothing here knows about SSH, except for the table of terminal modes. */
+#define _GNU_SOURCE
+#include <stddef.h>
+#include <stdint.h>
+
+#define AGAIN (-1)
+#define FAILED (-2)
+#define MISSING (-3)
+#define INSECURE (-4)
+
+#ifdef _WIN32
+void bssh_os_start(void) {}
+void bssh_os_catch(void) {}
+int32_t bssh_os_ended(void) { return 0; }
+int32_t bssh_os_resized(void) { return 0; }
+uint32_t bssh_os_uid(void) { return 0; }
+int64_t bssh_os_account(int32_t what, uint8_t *out, size_t n) { (void)what; (void)out; (void)n; return FAILED; }
+int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8_t *out, size_t n) {
+    (void)path; (void)pn; (void)checked; (void)out; (void)n; return FAILED;
+}
+int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) { (void)path; (void)pn; (void)line; (void)n; return FAILED; }
+int32_t bssh_os_is_terminal(int32_t fd) { (void)fd; return 0; }
+int32_t bssh_os_open_terminal(void) { return -1; }
+int32_t bssh_os_output(int32_t fd) { return fd; }
+int32_t bssh_os_size(int32_t fd, uint32_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
+int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
+int32_t bssh_os_raw(int32_t fd) { (void)fd; return FAILED; }
+int32_t bssh_os_quiet(int32_t fd) { (void)fd; return FAILED; }
+void bssh_os_restore(void) {}
+void bssh_os_suspend(void) {}
+int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) { (void)fd; (void)out; (void)n; return FAILED; }
+int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) { (void)fd; (void)b; (void)n; return FAILED; }
+void bssh_os_shut(int32_t fd) { (void)fd; }
+void bssh_os_close(int32_t fd) { (void)fd; }
+void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) { (void)fds; (void)n; (void)events; (void)ne; (void)ms; }
+void bssh_os_keep_alive(int32_t fd) { (void)fd; }
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <unistd.h>
+
+/* The one terminal whose settings are changed at a time. Signal handlers read this, so `changed` is set last and cleared first. */
+static struct termios before, during;
+static int terminal = -1;
+static volatile sig_atomic_t changed;
+
+static volatile sig_atomic_t catching, resized, ended;
+static int wake[2] = {-1, -1};
+
+void bssh_os_restore(void) {
+    if (!changed) return;
+    changed = 0;
+    tcsetattr(terminal, TCSADRAIN, &before);
+}
+/* Puts the default action back and lets it happen, inside the handler. */
+static void let_happen(int sig) {
+    sigset_t one;
+    signal(sig, SIG_DFL);
+    raise(sig);
+    sigemptyset(&one);
+    sigaddset(&one, sig);
+    sigprocmask(SIG_UNBLOCK, &one, NULL);
+}
+static void on_deadly(int sig) {
+    int was = errno;
+    if (catching) {
+        ended = 1;
+        if (write(wake[1], "", 1) < 0) {}
+        errno = was;
+        return;
+    }
+    bssh_os_restore();
+    let_happen(sig);
+}
+static void on_resize(int sig) {
+    int was = errno;
+    (void)sig;
+    resized = 1;
+    if (write(wake[1], "", 1) < 0) {}
+    errno = was;
+}
+/* Ctrl-Z at a password prompt: the shell must not inherit a silent terminal. */
+static void on_stop(int sig);
+static void listen_for(int sig, void (*handler)(int)) {
+    struct sigaction a, old;
+    if (sigaction(sig, NULL, &old) == 0 && old.sa_handler == SIG_IGN) return; /* nohup */
+    memset(&a, 0, sizeof a);
+    a.sa_handler = handler;
+    sigfillset(&a.sa_mask);
+    sigaction(sig, &a, NULL);
+}
+static void on_stop(int sig) {
+    int was = errno, again = changed;
+    bssh_os_restore();
+    let_happen(sig);
+    listen_for(sig, on_stop);
+    if (again && tcsetattr(terminal, TCSADRAIN, &during) == 0) changed = 1;
+    errno = was;
+}
+
+void bssh_os_start(void) {
+    int fd;
+    /* A socket that got number 1 would receive what is printed. */
+    do fd = open("/dev/null", O_RDWR); while (fd >= 0 && fd < 3);
+    if (fd >= 3) close(fd);
+    signal(SIGPIPE, SIG_IGN);
+    if (pipe(wake) == 0) {
+        for (int i = 0; i < 2; i++) {
+            fcntl(wake[i], F_SETFD, FD_CLOEXEC);
+            fcntl(wake[i], F_SETFL, O_NONBLOCK);
+        }
+    }
+    listen_for(SIGINT, on_deadly);
+    listen_for(SIGTERM, on_deadly);
+    listen_for(SIGHUP, on_deadly);
+    listen_for(SIGQUIT, on_deadly);
+    listen_for(SIGTSTP, on_stop);
+}
+void bssh_os_catch(void) {
+    catching = 1;
+    listen_for(SIGWINCH, on_resize);
+}
+int32_t bssh_os_ended(void) { return ended; }
+int32_t bssh_os_resized(void) {
+    int32_t was = resized;
+    resized = 0;
+    return was;
+}
+
+uint32_t bssh_os_uid(void) { return (uint32_t)getuid(); }
+int64_t bssh_os_account(int32_t what, uint8_t *out, size_t n) {
+    struct passwd *p = getpwuid(getuid());
+    if (!p) return MISSING;
+    const char *s = what == 0 ? p->pw_name : p->pw_dir;
+    size_t len = strlen(s);
+    if (len > n) return FAILED;
+    memcpy(out, s, len);
+    return (int64_t)len;
+}
+
+static int c_path(char *to, const uint8_t *path, size_t n) {
+    if (n == 0 || n >= PATH_MAX || memchr(path, 0, n)) return 0;
+    memcpy(to, path, n);
+    to[n] = 0;
+    return 1;
+}
+int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8_t *out, size_t n) {
+    char p[PATH_MAX];
+    struct stat st;
+    size_t at = 0;
+    if (!c_path(p, path, pn)) return MISSING;
+    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? MISSING : FAILED;
+    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) { close(fd); return FAILED; }
+    if (checked && ((st.st_uid != 0 && st.st_uid != getuid()) || (st.st_mode & 022) != 0)) { close(fd); return INSECURE; }
+    for (;;) {
+        ssize_t r = at < n ? read(fd, out + at, n - at) : 0;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) { close(fd); return FAILED; }
+        if (r == 0) break;
+        at += (size_t)r;
+    }
+    close(fd);
+    return (int64_t)at;
+}
+int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) {
+    char p[PATH_MAX], last = '\n';
+    if (!c_path(p, path, pn) || n == 0) return FAILED;
+    int fd = open(p, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOCTTY, 0644);
+    if (fd < 0) return FAILED;
+    /* Other copies of bssh wait here. ssh does not, but one write at the end never tears a line. */
+    while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+    off_t end = lseek(fd, 0, SEEK_END);
+    if (end > 0 && pread(fd, &last, 1, end - 1) != 1) last = '\n';
+    uint8_t *whole = malloc(n + 2);
+    size_t at = 0;
+    if (!whole) { close(fd); return FAILED; }
+    if (last != '\n') whole[at++] = '\n';
+    memcpy(whole + at, line, n);
+    at += n;
+    whole[at++] = '\n';
+    ssize_t r = write(fd, whole, at);
+    free(whole);
+    return close(fd) == 0 && r == (ssize_t)at ? 0 : FAILED;
+}
+
+int32_t bssh_os_is_terminal(int32_t fd) { return isatty(fd) == 1; }
+int32_t bssh_os_open_terminal(void) { return open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY); }
+int32_t bssh_os_output(int32_t fd) {
+    /* A second opening of the terminal has flags of its own; O_NONBLOCK on `fd` would reach every program that shares it. */
+    char name[PATH_MAX];
+    struct stat a, b;
+    if (isatty(fd) != 1 || ttyname_r(fd, name, sizeof name) != 0) return fd;
+    int own = open(name, O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (own < 0) return fd;
+    if (fstat(fd, &a) == 0 && fstat(own, &b) == 0 && a.st_rdev == b.st_rdev && isatty(own) == 1) return own;
+    close(own);
+    return fd;
+}
+int32_t bssh_os_size(int32_t fd, uint32_t *out, size_t n) {
+    struct winsize w;
+    if (n != 4 || ioctl(fd, TIOCGWINSZ, &w) != 0) return FAILED;
+    out[0] = w.ws_col; out[1] = w.ws_row; out[2] = w.ws_xpixel; out[3] = w.ws_ypixel;
+    return 0;
+}
+
+static int change(int fd, int how, const struct termios *was, const struct termios *to) {
+    terminal = fd;
+    before = *was;
+    during = *to;
+    /* First, so that a signal in between puts back what is still there. */
+    changed = 1;
+    if (tcsetattr(fd, how, to) == 0) return 0;
+    changed = 0;
+    return FAILED;
+}
+int32_t bssh_os_raw(int32_t fd) {
+    struct termios was, to;
+    if (changed || tcgetattr(fd, &was) != 0) return FAILED;
+    to = was;
+    to.c_iflag |= IGNPAR;
+    to.c_iflag &= ~(tcflag_t)(ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXANY | IXOFF);
+#ifdef IUCLC
+    to.c_iflag &= ~(tcflag_t)IUCLC;
+#endif
+    to.c_lflag &= ~(tcflag_t)(ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHONL | IEXTEN);
+    to.c_oflag &= ~(tcflag_t)OPOST;
+    to.c_cc[VMIN] = 1;
+    to.c_cc[VTIME] = 0;
+    return change(fd, TCSADRAIN, &was, &to);
+}
+int32_t bssh_os_quiet(int32_t fd) {
+    struct termios was, to;
+    if (changed || tcgetattr(fd, &was) != 0) return FAILED;
+    to = was;
+    to.c_lflag &= ~(tcflag_t)(ECHO | ECHOE | ECHOK | ECHONL);
+    return change(fd, TCSAFLUSH, &was, &to);
+}
+void bssh_os_suspend(void) {
+    int again = changed;
+    bssh_os_restore();
+    signal(SIGTSTP, SIG_DFL);
+    kill(getpid(), SIGTSTP);
+    if (again && tcsetattr(terminal, TCSADRAIN, &during) == 0) changed = 1;
+    resized = 1;
+}
+
+/* RFC 4254 section 8: a number, then four bytes; 0 ends the list. */
+#ifdef _POSIX_VDISABLE
+#define OFF_CHAR _POSIX_VDISABLE
+#else
+#define OFF_CHAR 0
+#endif
+static uint32_t speed_of(speed_t s) {
+    static const struct { speed_t code; uint32_t baud; } all[] = {
+        {B50, 50}, {B110, 110}, {B300, 300}, {B1200, 1200}, {B2400, 2400}, {B4800, 4800}, {B9600, 9600}, {B19200, 19200}, {B38400, 38400},
+        {B57600, 57600}, {B115200, 115200}, {B230400, 230400},
+#ifdef B460800
+        {B460800, 460800}, {B921600, 921600},
+#endif
+    };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (all[i].code == s) return all[i].baud;
+    return 38400;
+}
+int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) {
+    struct termios t;
+    size_t at = 0;
+    if (tcgetattr(fd, &t) != 0 || n < 512) return FAILED;
+#define PUT(op, value) do { uint32_t v = (uint32_t)(value); out[at++] = (op); out[at++] = (uint8_t)(v >> 24); out[at++] = (uint8_t)(v >> 16); \
+        out[at++] = (uint8_t)(v >> 8); out[at++] = (uint8_t)v; } while (0)
+#define KEY(op, name) PUT(op, t.c_cc[name] == OFF_CHAR ? 255 : t.c_cc[name])
+#define FLAG(op, field, name) PUT(op, (t.field & (name)) != 0)
+    PUT(128, speed_of(cfgetispeed(&t)));
+    PUT(129, speed_of(cfgetospeed(&t)));
+    KEY(1, VINTR); KEY(2, VQUIT); KEY(3, VERASE); KEY(4, VKILL); KEY(5, VEOF); KEY(6, VEOL); KEY(7, VEOL2);
+    KEY(8, VSTART); KEY(9, VSTOP); KEY(10, VSUSP);
+#ifdef VDSUSP
+    KEY(11, VDSUSP);
+#endif
+#ifdef VREPRINT
+    KEY(12, VREPRINT);
+#endif
+#ifdef VWERASE
+    KEY(13, VWERASE);
+#endif
+    KEY(14, VLNEXT);
+#ifdef VSTATUS
+    KEY(17, VSTATUS);
+#endif
+    KEY(18, VDISCARD);
+    FLAG(30, c_iflag, IGNPAR); FLAG(31, c_iflag, PARMRK); FLAG(32, c_iflag, INPCK); FLAG(33, c_iflag, ISTRIP); FLAG(34, c_iflag, INLCR);
+    FLAG(35, c_iflag, IGNCR); FLAG(36, c_iflag, ICRNL);
+#ifdef IUCLC
+    FLAG(37, c_iflag, IUCLC);
+#endif
+    FLAG(38, c_iflag, IXON); FLAG(39, c_iflag, IXANY); FLAG(40, c_iflag, IXOFF); FLAG(41, c_iflag, IMAXBEL);
+#ifdef IUTF8
+    FLAG(42, c_iflag, IUTF8);
+#endif
+    FLAG(50, c_lflag, ISIG); FLAG(51, c_lflag, ICANON);
+#ifdef XCASE
+    FLAG(52, c_lflag, XCASE);
+#endif
+    FLAG(53, c_lflag, ECHO); FLAG(54, c_lflag, ECHOE); FLAG(55, c_lflag, ECHOK); FLAG(56, c_lflag, ECHONL); FLAG(57, c_lflag, NOFLSH);
+    FLAG(58, c_lflag, TOSTOP); FLAG(59, c_lflag, IEXTEN); FLAG(60, c_lflag, ECHOCTL); FLAG(61, c_lflag, ECHOKE); FLAG(62, c_lflag, PENDIN);
+    FLAG(70, c_oflag, OPOST);
+#ifdef OLCUC
+    FLAG(71, c_oflag, OLCUC);
+#endif
+    FLAG(72, c_oflag, ONLCR); FLAG(73, c_oflag, OCRNL); FLAG(74, c_oflag, ONOCR); FLAG(75, c_oflag, ONLRET);
+    PUT(90, (t.c_cflag & CSIZE) == CS7); PUT(91, (t.c_cflag & CSIZE) == CS8);
+    FLAG(92, c_cflag, PARENB); FLAG(93, c_cflag, PARODD);
+    out[at++] = 0;
+    return (int64_t)at;
+}
+
+int64_t bssh_os_read(int32_t fd, uint8_t *out, size_t n) {
+    ssize_t r = read(fd, out, n);
+    /* EIO: the other end of a pseudo-terminal is gone. */
+    return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : errno == EIO ? 0 : FAILED;
+}
+int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) {
+#ifdef MSG_NOSIGNAL
+    ssize_t r = send(fd, b, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+#else
+    ssize_t r = send(fd, b, n, MSG_DONTWAIT);
+#endif
+    if (r < 0 && errno == ENOTSOCK) {
+        /* A pipe that is ready takes 512 bytes at least, and on Linux 4096, without making anybody wait. */
+        struct pollfd p = {.fd = fd, .events = POLLOUT};
+        if (poll(&p, 1, 0) == 0) return AGAIN;
+        r = write(fd, b, n < PIPE_BUF ? n : PIPE_BUF);
+    }
+    return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : FAILED;
+}
+void bssh_os_shut(int32_t fd) { shutdown(fd, SHUT_WR); }
+void bssh_os_close(int32_t fd) { if (fd >= 0) close(fd); }
+
+void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) {
+    struct pollfd p[256];
+    char bin[64];
+    if (n > 255 || ne != n) abort();
+    for (size_t i = 0; i < n; i++) {
+        p[i].fd = events[i] ? fds[i] : -1;
+        p[i].events = (short)((events[i] & 1 ? POLLIN : 0) | (events[i] & 2 ? POLLOUT : 0));
+        p[i].revents = 0;
+    }
+    p[n] = (struct pollfd){.fd = wake[0], .events = POLLIN};
+    int got = poll(p, (nfds_t)n + 1, ms);
+    while (read(wake[0], bin, sizeof bin) > 0) {}
+    for (size_t i = 0; i < n; i++) {
+        short r = got > 0 ? p[i].revents : 0;
+        /* An error or a hangup shows at the next read or write, so whoever waits is told. */
+        int32_t ready = (r & ~POLLOUT ? 1 : 0) | (r & ~POLLIN ? 2 : 0);
+        events[i] = ready & events[i];
+    }
+}
+void bssh_os_keep_alive(int32_t fd) {
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+}
+#endif
