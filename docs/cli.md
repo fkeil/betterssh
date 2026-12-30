@@ -29,7 +29,8 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
   connects again after the answer and insists on the same key.
 - bssh keeps in `~/.cache/bssh/native_hosts` (or under `$XDG_CACHE_HOME`) which servers have proven to speak its protocol,
   in the format of `known_hosts`. With them it does not wait for the server's first line. Deleting the file costs a moment and
-  nothing else. If such a server suddenly speaks ordinary SSH only, bssh says so in one line and goes on (protocol.md 3.3).
+  nothing else. bssh uses it only if it is a plain file, no link, that belongs to the user and that nobody else can write to, in
+  such a directory; `~/.cache` itself may be a link. If such a server suddenly speaks ordinary SSH only, bssh says so in one line and goes on (protocol.md 3.3).
 - If the bssh protocol fails with a server that offers it, bssh reports the error. It does not fall back to ordinary SSH.
 - Vaults, hosts.toml and offers to save a login are additions. Without them everything above works. An offer comes
   only in an interactive session and can be turned off for good.

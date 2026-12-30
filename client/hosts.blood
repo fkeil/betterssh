@@ -80,6 +80,6 @@ fn Known.record(k: Known, s: bssh.plan.Settings, key: keys.PublicKey, home: str)
     let .Some(file) = s.user_known.get_cloned(0) else { return }
     let .Some(line) = hostfiles.known_line(k.host, k.port, key, s.hash_names) ?? .None else { info("$name cannot be recorded in $file"); return }
     if file.starts_with("$home/.ssh/") { std.sys.Fs.create_dir_mode("$home/.ssh", 448) catch { e => debug("$home/.ssh: ${e.kind.message()}") } }
-    if bssh.os.Os.append(file, line) != 0 { info("Failed to add the host to the list of known hosts ($file)."); return }
+    if bssh.os.Os.append(file, line, 0) != 0 { info("Failed to add the host to the list of known hosts ($file)."); return }
     info("Warning: Permanently added '$name' (${bssh.plan.type_of(key)}) to the list of known hosts.")
 }

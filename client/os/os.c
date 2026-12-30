@@ -21,7 +21,7 @@ int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8
     (void)path; (void)pn; (void)checked; (void)out; (void)n; return FAILED;
 }
 int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) { (void)path; (void)pn; (void)out; (void)n; return FAILED; }
-int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) { (void)path; (void)pn; (void)line; (void)n; return FAILED; }
+int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n, int32_t own) { (void)path; (void)pn; (void)line; (void)n; (void)own; return FAILED; }
 int32_t bssh_os_is_terminal(int32_t fd) { (void)fd; return 0; }
 int32_t bssh_os_open_terminal(void) { return -1; }
 int32_t bssh_os_output(int32_t fd) { return fd; }
@@ -193,12 +193,22 @@ static int c_path(char *to, const uint8_t *path, size_t n) {
     to[n] = 0;
     return 1;
 }
+/* A plain file of this user's that nobody else may write to, and no link to one. Never waits, whatever there is instead. */
+static int open_own(const char *p, int flags) {
+    struct stat st;
+    int fd = open(p, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY, 0600);
+    if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? MISSING : INSECURE;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 022) == 0) return fd;
+    close(fd);
+    return INSECURE;
+}
 int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8_t *out, size_t n) {
     char p[PATH_MAX];
     struct stat st;
     size_t at = 0;
     if (!c_path(p, path, pn)) return MISSING;
-    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    int fd = checked == 2 ? open_own(p, O_RDONLY) : open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    if (checked == 2 && fd < 0) return fd;
     if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? MISSING : FAILED;
     if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) { close(fd); return FAILED; }
     if (checked && ((st.st_uid != 0 && st.st_uid != getuid()) || (st.st_mode & 022) != 0)) { close(fd); return INSECURE; }
@@ -223,10 +233,11 @@ int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size
     memcpy(out, real, len);
     return (int64_t)len;
 }
-int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) {
+int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n, int32_t own) {
     char p[PATH_MAX], last = '\n';
     if (!c_path(p, path, pn) || n == 0) return FAILED;
-    int fd = open(p, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOCTTY, 0644);
+    int flags = O_RDWR | O_APPEND | O_CREAT;
+    int fd = own ? open_own(p, flags) : open(p, flags | O_CLOEXEC | O_NOCTTY, 0644);
     if (fd < 0) return FAILED;
     /* Other copies of bssh wait here. ssh does not, but one write at the end never tears a line. */
     while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}

@@ -105,6 +105,63 @@ def which_protocol_a_host_speaks():
 
 
 @case
+def the_list_of_native_hosts():
+    """It is only for speed, so whatever is wrong with it, the login works, and nothing but bssh's own file is changed."""
+
+    def there():
+        home = home_for(good)
+        (home / ".cache/bssh").mkdir(parents=True, mode=0o700)
+        return home, home / ".cache/bssh/native_hosts"
+
+    def ask(home, notes=""):
+        out, err, code = run(home, "-v", "-p", good, "127.0.0.1", "echo in", timeout=5)
+        equal((out, code), ("in\n", 0), err)
+        equal("is not used" in err, bool(notes), err)
+
+    mine = line_for(good)
+    # Not a plain file: a pipe, a link, a link to nothing, something others may write to.
+    home, file = there()
+    os.mkfifo(file, 0o600)
+    ask(home, "pipe")
+    home, file = there()
+    (home / "target").write_text("mine\n")
+    file.symlink_to(home / "target")
+    ask(home, "link")
+    equal((home / "target").read_text(), "mine\n")
+    home, file = there()
+    file.symlink_to(home / "target")
+    ask(home, "link to nothing")
+    equal((home / "target").exists(), False)
+    home, file = there()
+    file.write_text("")
+    file.chmod(0o666)
+    ask(home, "open file")
+    equal(file.read_text(), "")
+    home, file = there()
+    file.parent.chmod(0o777)
+    ask(home, "open directory")
+    equal(file.exists(), False)
+    # Somebody keeps the whole cache elsewhere.
+    home = home_for(good)
+    (home / "elsewhere").mkdir()
+    (home / ".cache").symlink_to(home / "elsewhere")
+    ask(home)
+    ask(home)
+    equal((home / "elsewhere/bssh/native_hosts").read_text(), mine)
+    # Too long: the later half of what is read stays, and it grows again from there.
+    home, file = there()
+    other = "".join(f"host{i} {mine.split(' ', 1)[1]}" for i in range(15000))
+    file.write_text(other)
+    file.chmod(0o600)
+    equal(len(other) > 1048576, True)
+    ask(home)
+    text = file.read_text()
+    equal((text.endswith(mine), text[:-len(mine)] in other, 400_000 < len(text) < 600_000, stat.S_IMODE(file.stat().st_mode)), (True, True, True, 0o600))
+    ask(home)
+    equal(file.read_text() == text, True, "the second time")
+
+
+@case
 def no_way_back_to_ordinary_ssh():
     """Once a server has offered the native protocol, nothing but that will do in this run."""
 

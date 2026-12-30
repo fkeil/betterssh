@@ -245,7 +245,7 @@ fn told(move a: native.Admitted, grant: native.AuthSuccess, now: u64, file: str)
     defer s.close()
     // Behind the header.
     let content = s.bytes()[6..]
-    let _ = bssh.os.Os.append(std.bytes.of_str(file), std.bytes.of_str(std.enc.hex_str(content)))
+    let _ = bssh.os.Os.append(std.bytes.of_str(file), std.bytes.of_str(std.enc.hex_str(content)), 0)
     native.session.open_login(content, grant, now)
 }
 /// Protocol.md section 5.3, written down here a second time on purpose.
