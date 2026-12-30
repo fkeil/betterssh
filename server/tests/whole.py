@@ -702,7 +702,10 @@ def native_protocol():
     check("native: a process for a client from the reserve", eventually(lambda: s.role("=late")), (s.processes(), d.said))
     for role in ("=reserve", "=late"):
         pid = s.role(role)[0]
-        x = {l.split(":")[0]: l.split(":")[1].split() for l in open("/proc/%d/status" % pid).read().splitlines()}
+        status = lambda: {l.split(":")[0]: l.split(":")[1].split() for l in open("/proc/%d/status" % pid).read().splitlines()}
+        # It may be on its way there: the filter comes last, and only then it reads what the client has sent (`late_main`).
+        eventually(lambda: status()["Seccomp"] == ["2"], 5)
+        x = status()
         check("%s is nobody, confined, and locked in memory" % role, set(x["Uid"]) == {"900"} and x["Groups"] == [] and x["NoNewPrivs"] == ["1"] and x["Seccomp"] == ["2"] and int(x["CapEff"][0], 16) == 0 and int(x["VmLck"][0]) > 1000, x)
         check("no way from %s into the log" % role, os.readlink("/proc/%d/fd/2" % pid) == "/dev/null")
     way.cut()
