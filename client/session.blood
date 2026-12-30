@@ -23,6 +23,8 @@ struct Session {
     running: bool
     /// Close stdout once everything is out.
     ends: bool
+    /// The channel is closed from here, and the server has not answered that yet. Nothing may be said in it any more.
+    closing: bool
     closed: bool
     /// 255 until the server says something else.
     code: u8
@@ -49,7 +51,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     let x = Session {
         host: s.host.clone(), ch: 0, program: program.clone(), terminal, escape, escapes: bssh.plan.Escapes.new(escape), typed: new_queue(),
         reading: false, ended: false, out: new_queue(), err: new_queue(), out_fd: bssh.os.Os.output(1), err_fd: bssh.os.Os.output(2), running: false, ends: false,
-        closed: false, code: 255,
+        closing: false, closed: false, code: 255,
     }
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
@@ -95,7 +97,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         f.watch(w, mut fds, mut events)
         w.wait(fds, mut events, if more { .Some(0) } else { f.patience() })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
-        if x.terminal && x.running && bssh.os.Os.resized() != 0 { if window() is .Some(size) { w.hops[i].engine.resize(x.ch, size)? } }
+        if x.terminal && x.talks() && bssh.os.Os.resized() != 0 { if window() is .Some(size) { w.hops[i].engine.resize(x.ch, size)? } }
         if events[0] != 0 { if !x.read_in(mut w)? { return } }
         f.react(mut w, events, 3)?
     }
@@ -135,6 +137,8 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
         other => f.handle(mut w, other)?,
     }
 }
+/// Whether something can be said in the session.
+fn Session.talks(x: Session) -> bool { x.running && !x.closing && !x.closed }
 /// The session is over. Forwarded connections may still be open, and Ctrl-C ends them.
 fn Session.shut(mut x: Session) needs { bssh.os.Os } {
     x.closed = true
@@ -176,7 +180,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys 
     if x.out.write_to(x.out_fd) is .None {
         // Nobody reads what the command writes, so there is no use for the command: `bssh host yes | head`.
         x.out = new_queue()
-        if x.out_fd >= 0 && !x.closed { w.hops[i].engine.close_channel(x.ch)? }
+        if x.out_fd >= 0 && !x.closed { x.closing = true; w.hops[i].engine.close_channel(x.ch)? }
         x.out_fd = -1
         return
     }
@@ -221,8 +225,8 @@ priv fn say_here(x: Session, text: str) needs { bssh.os.Os } {
 }
 /// What was typed goes on, and after it the end.
 fn Session.pass_on(mut x: Session, mut w: Way) needs { crypto.Sys } fails { bssh.plan.Wrong } {
-    if x.closed { x.typed = new_queue(); return }
-    if !x.running { return }
+    if x.closing || x.closed { x.typed = new_queue() }
+    if !x.talks() { return }
     let i = w.last()
     if x.typed.len() > 0 { let n = w.hops[i].engine.send(x.ch, x.typed.bytes())?; x.typed.drop(n) }
     if x.ended && x.typed.len() == 0 { x.ended = false; w.hops[i].engine.send_eof(x.ch)? }

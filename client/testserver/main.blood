@@ -2,7 +2,7 @@
 /// `escapes`: every text has control characters; `never`: refuses every login; `ask`: questions without end; `menu`: one of several
 /// lines, the last of which looks like another server's;
 /// `noshell`: refuses to start anything; `nosession`: refuses the session; `cut`: ends the connection in the middle of the output;
-/// `bye`: says goodbye there; `mute`: gives a session and then does nothing more, for ever; `reuse`: closes the session at once and floods what the client opens next; `quiet`: sends a banner and
+/// `bye`: says goodbye there; `exitcut`: ends it after the exit status; `mute`: gives a session and then does nothing more, for ever; `reuse`: closes the session at once and floods what the client opens next; `quiet`: sends a banner and
 /// never answers the login.
 namespace bssh.testserver
 
@@ -68,6 +68,7 @@ priv fn answer(mut c: ssh2.Conn, mode: str, host: keys.PrivateKey, e: ssh2.Event
             if mode == "noshell" { return }
             let _ = c.send_data(ch, false, "first\n")?
             if mode == "cut" { over = true }
+            if mode == "exitcut" { c.send_exit(ch, 0)?; over = true }
             if mode == "bye" || mode == "escapes" { c.disconnect(11, "Go away$NASTY"); over = true }
             if mode == "reuse" { let _ = c.send_data(ch, false, "last\n")?; c.send_exit(ch, 5)?; c.close_channel(ch)? }
         }

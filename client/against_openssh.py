@@ -609,6 +609,23 @@ def slow_or_closed_output():
     p.stdout.read(10)
     p.stdout.close()
     equal((p.wait(10), p.stderr.read()), (255, b""))
+    # A forwarded connection stays, whatever else comes from stdin.
+    echo, _ = raw_server(lambda c, n: copy_back(c))
+    port = free_port()
+    p = subprocess.Popen([bssh, "-L", f"{port}:127.0.0.1:{echo}", *argv[1:], "echo in; sleep 0.5; echo more; exec sleep 1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home))
+    p.stdout.read(3)
+    with socket.create_connection(("127.0.0.1", port)) as s:
+        s.sendall(b"x")
+        equal(s.recv(1), b"x")
+        p.stdout.close()
+        time.sleep(0.6)
+        with contextlib.suppress(BrokenPipeError):
+            p.stdin.write(b"typed")
+            p.stdin.close()
+        time.sleep(0.2)
+        s.sendall(b"y")
+        equal(s.recv(1), b"y")
+    equal((p.wait(10), p.stderr.read()), (255, b""))
     p = subprocess.run(["sh", "-c", '"$@" 2>&-', "sh", *argv, "echo err >&2; echo in; exit 4"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=home_env(home), timeout=10)
     equal((p.stdout, p.returncode), (b"in\n", 4))
 
@@ -690,6 +707,11 @@ def escape_keys():
         equal(s.recv(1), b"x")
         t.send("\r")
         wait_for(lambda: not is_raw(t), "the terminal as it was")
+        # The session's window is nobody's any more.
+        t.resize(40, 120)
+        time.sleep(0.2)
+        s.sendall(b"y")
+        equal(s.recv(1), b"y")
         t.send("\x03").end(255, 3)
     # Suspended, the terminal is the shell's again.
     t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "echo go; exec cat", shell='set -m; "$@"; echo stopped; fg; echo "=$?"').expect("go").send("\r~\x1a").expect("stopped")
@@ -1056,7 +1078,7 @@ try:
     password, long_password = dialog_server("password", "password=right answer"), dialog_server("long", f"password={LONG}")
     code = dialog_server("code", "password=right answer", "code=123456789012")
     second = dialog_server("second", "password=x", "code=123456789012", "second=yes")
-    nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "menu", "noshell", "nosession", "mute", "cut", "bye", "reuse", "quiet")}
+    nasty = {m: with_port_file(m, [hostile, dir / "host-ed25519", "PORT", m]) for m in ("escapes", "never", "ask", "menu", "noshell", "nosession", "mute", "exitcut", "cut", "bye", "reuse", "quiet")}
 
     failed = 0
 
