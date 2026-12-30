@@ -104,8 +104,8 @@ priv enum Sense {
 priv fn take(mut all: Vec<Channel>, mut last: u32, id: u32, m: native.ChannelMsg) -> Sense {
     let opens: Option<(u32, bool)> = match m { .OpenSession { window, .. } => .Some((window, true)), .OpenTcp { window, .. } => .Some((window, false)), _ => .None }
     if opens is .Some(o) {
-        // Numbers only go up, so none is used twice.
-        if id <= last { return .Foul }
+        // Numbers only go up, so none is used twice, and there is always a next one to tell somebody who attaches.
+        if id <= last || id == 0xffff_ffff { return .Foul }
         last = id
         all.push(Channel { id, credit: o.0, program: o.1 })
         return .New

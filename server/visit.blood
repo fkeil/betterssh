@@ -184,7 +184,7 @@ fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel
         let t = x.tasks[i]
         if native.push_pty(mut raw, native.PtyEntry { channel: ch.id, window: t.window(), term: if t.term.len() <= 255 { t.term } else { "" }, history: t.ring.held().to_u32() }) { n += 1 }
     }
-    let old = c.s.attach(move a, server.os.Os.ms(), .AttachOk { next_channel: c.last.saturating_add(1), ptys: native.List { n, raw } })
+    let old = c.s.attach(move a, server.os.Os.ms(), .AttachOk { next_channel: c.last + 1, ptys: native.List { n, raw } })
     let .Some(link) = move old else { return false }
     h.leave(link.output())
     link.close()

@@ -734,7 +734,8 @@ Fixed overhead per frame: 6 header + 13 + 16 tag = 35 bytes.
 
 Only the client opens channels in v1 (there is no remote forwarding, agent forwarding or X11). The
 client picks the id. Ids start at 1, increase, and are never reused within a session. Both sides use
-the same id.
+the same id. The highest id is `0xFFFFFFFE`, so that there is always a `next_channel` (§8.8.4) above it;
+a CH_OPEN with `0xFFFFFFFF` is a protocol error.
 
 ### 6.2 Channel messages
 

@@ -630,6 +630,7 @@ def rules():
         attach()
         full()
         breaking("a channel twice", "open 1 exec 0 6c73")
+        breaking("the highest number, above which there is none", "open 4294967295 exec 0 6c73")
         breaking("data on no channel", "data 9 00")
         breaking("a second end", "eof 1", "eof 1")
         breaking("data after the end", "eof 1", "data 1 00")
