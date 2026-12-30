@@ -305,10 +305,11 @@ def a_shell_that_names_the_window():
     w.key("echo o''ne\r").see("one").key("echo tw''o\r").see("two").prompt()
     title(w, "me@box: ~" + WORDS, "after two more prompts")
     wrote = w.out[before:].decode(errors="replace")
-    equal((titled(wrote, "me@box: ~"), titled(wrote, "me@box: ~" + WORDS)), (2, 2), "one title of bssh's for each of the shell's")
     if not WINDOWS:
-        # The console of Windows writes titles in its own words. Elsewhere the shell's bytes are there as they were, and bssh's title comes
-        # after all that the shell wrote at once: here the rest of its prompt.
+        # The console of Windows passes on the title that is there when it paints, in its own words, and none that is the same as
+        # before. Elsewhere the shell's bytes are there as they were, and bssh's title comes after all that the shell wrote at once:
+        # here the rest of its prompt.
+        equal((titled(wrote, "me@box: ~"), titled(wrote, "me@box: ~" + WORDS)), (2, 2), "one title of bssh's for each of the shell's")
         has(wrote, "\x1b]0;me@box: ~\x07$ \x1b]2;me@box: ~" + WORDS + "\x1b\\")
     # A page of bssh's changes nothing in it, and at the end the title of before the session is back.
     page(w.key(MENU + "s"), "Session")

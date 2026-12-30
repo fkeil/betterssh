@@ -475,7 +475,6 @@ def back_to_vaults(w, *said):
 def the_vaults_and_what_bssh_vault_does_from_there():
     """cli.md section 13: Tab shows the vaults as vaults.toml and hosts.toml describe them, and asks no server for it. A test, a new
     vault, the favourite and a removal are `bssh vault ...` on the user's own screen, and the page says afterwards what the files say."""
-    vaults.vs.certificates(dir / "certs")
     lab, more = vaults.infisical(), vaults.vaultwarden()
     home = home_with(book=f'version = 1\n[host.web]\naddress = "127.0.0.1"\nport = {closed}\nuser = "anna"\nauth = "key"\ncredential = "infisical://lab/{lab.project}/prod/ssh/KEY_2"\n')
     vaults.register(home, lab=lab)
@@ -503,10 +502,13 @@ def the_vaults_and_what_bssh_vault_does_from_there():
     # The favourite says nothing that the page does not say, so nobody has to press Enter for it. The same key takes it back.
     in_vaults(w.key("f").see("bssh: bssh vault favourite home")).see("The vault home is offered first for a new key from now on.", "Favourite  yes: offered first for a new key", "Vaultwarden  favourite")
     has(text_of(toml), 'favourite = "home"')
-    # With 16 colours and with none the chosen vault is inverted, and its whole row is.
+    # With 16 colours and with none the chosen vault is inverted, and its whole row is. In a home of their own: what a program changes
+    # in the VM comes back when it has ended, and the list above goes on.
+    other = home_with(book="version = 1\n")
+    vaults.register(other, lab=lab, work=more, favourite="work")
     for env, name in (({"COLORTERM": "", "TERM": "xterm", **OTHER}, "vaults-16"), ({"NO_COLOR": "1"}, "vaults-no-colour")):
-        v = in_vaults(Window(home, env=env).in_list().key(TAB)).see("Vaultwarden  favourite")
-        equal(turned(v, f"{'►' if WINDOWS and 'TERM' in env else '▸'} home"), True, name)
+        v = in_vaults(Window(other, env=env).in_list().key(TAB)).see("Vaultwarden  favourite")
+        equal(turned(v, f"{'►' if WINDOWS and 'TERM' in env else '▸'} work"), True, name)
         v.shot(name).quit()
     w.resize(20, 60).see("╭─ home ─", "Login typed each time, the favourite", "Tested not since the list was started").whole().shot("vaults")
     w.resize(36, 120).see("Favourite  yes").whole()
@@ -814,6 +816,8 @@ def setup():
     global good, plain, closed
     good, plain = with_port_file("native", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized"]), sshd("plain")
     closed = free_port()  # Bound, but nobody listens.
+    # Before any case: in the VM a file keeps the rights that it had when a program was first started there.
+    vaults.vs.certificates(dir / "certs")
     if pictures:
         os.makedirs(pictures, exist_ok=True)
 
