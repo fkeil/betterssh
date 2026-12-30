@@ -107,7 +107,6 @@ class Roles:
         self.signer_process.kill()
         self.signer_process.wait()
         check("the helper ends with the listener", self.helper_process.wait(5) == 0)
-        self.x.remove()
 
     def descriptors(self):
         return [Server.descriptors(p.pid) for p in (self.signer_process, self.helper_process)]
@@ -489,7 +488,6 @@ def late(exe):
     r.signer.close()
     l.signer.close()
     check("the signer ends when nobody can ask any more", r.signer_process.wait(5) == 0)
-    r.x.remove()
 
 
 def no_room(exe):
@@ -554,8 +552,6 @@ def main():
     r.helper.close()
     check("both end with the last who needs them", r.helper_process.wait(5) == 0 and r.signer_process.wait(5) == 0)
     all_at_once([lambda f=f: f(sys.argv[1]) for f in (late, no_room, deaf)])
-    if not failures:
-        r.x.remove()
     finish("a net process that lies")
 
 

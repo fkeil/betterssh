@@ -105,7 +105,6 @@ def cuts():
 def end(s):
     s.stop()
     check("no process is left", eventually(lambda: not s.processes()), s.processes())
-    s.remove()
 
 
 def is_closed(c, seconds):
@@ -324,7 +323,6 @@ def kills():
         p.stdin.close()
         check("it ends as always, without " + role, p.wait(5) == 0)
         check("no process is left, without " + role, eventually(lambda: not any(map(alive, everybody))), {p: r for p, r in everybody.items() if alive(p)})
-        s.remove()
 
 
 def memory():

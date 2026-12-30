@@ -355,8 +355,6 @@ def main():
     check("no process is left", eventually(lambda: not s.processes()), s.processes())
     if failures:
         print(s.log())
-    else:
-        s.remove()
     finish("everyday use as %s with %s" % ("root" if os.getuid() == 0 else "a user", os.path.basename(client)))
 
 

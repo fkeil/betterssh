@@ -1,7 +1,8 @@
 """A bssh-server of its own for tests: throwaway keys, 127.0.0.1, a high port, and a copy of the program under a path that
 nothing else has, so that its processes can be found afterwards. Without root the account is that of whoever runs the test, so
-the server gets an empty home for it (HomeDirectory), and nothing starts before that has been seen to work."""
-import concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+the server gets an empty home for it (HomeDirectory), and nothing starts before that has been seen to work. Everything it
+writes is in one directory, which goes at the end, also after a failure and at a SIGTERM; with KEEP=1 it stays."""
+import atexit, concurrent.futures, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 OPTIONS = ["-F", "none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
 ME = pwd.getpwuid(os.getuid()).pw_name
@@ -24,6 +25,7 @@ def private():
 
 
 before = private()
+signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended"))
 
 checks, failures, lock = 0, [], threading.Lock()
 
@@ -65,6 +67,7 @@ class Server:
     def __init__(self, exe, settings="", base=None, client="ssh"):
         self.client = client
         self.dir = tempfile.mkdtemp(prefix="bssh-test.", dir=base)
+        atexit.register(self.clear)
         # Below the home, because key files elsewhere in /tmp are refused: everybody may write there.
         self.authorized = self.dir + "/authorized"
         if os.getuid() == 0:
@@ -183,8 +186,14 @@ class Server:
         self.process.send_signal(signal.SIGTERM)
         self.process.wait()
 
-    def remove(self):
-        shutil.rmtree(self.dir)
+    def clear(self):
+        """At the end of the test, whatever became of it."""
+        if hasattr(self, "process") and self.process.poll() is None:
+            self.stop()
+        if os.environ.get("KEEP"):
+            print("kept:", self.dir)
+        else:
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def all_at_once(functions, workers=8):
