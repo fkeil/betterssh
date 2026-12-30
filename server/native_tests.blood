@@ -6,7 +6,7 @@ namespace server
 struct Mate { id: u32 = 0, fd: i32, back: u64 = 0, logged_in: bool = false }
 
 /// What the client has to do now, except for events of the login, which it gets back.
-priv fn Mate.turn(mut m: Mate, mut c: native.Client) needs { server.os.Os, crypto.Sys } {
+fn Mate.turn(mut m: Mate, mut c: native.Client) needs { server.os.Os, crypto.Sys } {
     let now = server.os.Os.ms()
     c.tick(now)
     loop {
@@ -56,6 +56,15 @@ priv fn admit(mut m: Mate, mut c: native.Client, wire: i32) -> Option<native.Adm
     }
 }
 
+/// Of this account, with everything allowed.
+priv fn a_session(wire: i32) -> Session needs { server.os.Os } fails { server.rules.Mistake, std.NotFound } {
+    let me = server.os.account_of(server.os.Os.uid()) ?? { fail std.NotFound {} }
+    let place = server.os.place(wire, true) ?? { fail std.NotFound {} }
+    let grant = hostfiles.Grant { command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
+    let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
+    Session { s: server.rules.Settings.parse("")?, u, signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
+}
+
 test "a native session's data allocates nothing: to a program and back" {
     provide { server.os.Os, crypto.Sys } {
         server.os.Os.begin()
@@ -66,12 +75,8 @@ test "a native session's data allocates nothing: to a program and back" {
         let .Some(a) = admit(mut m, mut c, far.fd)? else { assert false; return }
         let s = Channels.new(native.session.ServerSession.new(move a, native.MIN_REPLAY, server.os.Os.ms()))
         defer s.close()
-        let .Some(me) = server.os.account_of(server.os.Os.uid()) else { assert false; return }
-        let .Some(place) = server.os.place(far.fd, true) else { assert false; return }
+        let x = a_session(far.fd)?
         let .Some((helper, its)) = server.os.pair() else { assert false; return }
-        let grant = hostfiles.Grant { command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
-        let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
-        let x = Session { s: server.rules.Settings.parse("")?, u, signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
         let h = Stay { helper: its, wire: far.fd, resume_ms: 1000, listed: true }
         assert c.send(1, .OpenSession { window: 1 << 30, mode: 2, command: "exec cat", pty: .None, env: native.List.empty() })
         let data = Vec.filled<u8>(32768, 'x')
@@ -106,14 +111,14 @@ priv fn empty_helper() -> Helper needs { server.os.Os } fails { server.rules.Mis
 /// Of a login with a password.
 priv fn a_pass() -> Pass { Pass { key: [], alg: "", line: [0u8; 32], restricted: false, stamp: [], granted: b"granted", address: "10.0.0.1", port: 1 } }
 /// A session after a login with a password. Its end of the channel.
-priv fn Helper.begin(mut h: Helper) -> i32 needs { server.os.Os } {
+fn Helper.begin(mut h: Helper) -> i32 needs { server.os.Os } {
     let .Some((mine, its)) = server.os.pair() else { return -1 }
     h.last += 1
     h.lives.push(Life { held: server.rules.Held { id: h.last, user: "ann", key: [], restricted: false, alone: .None }, steady: mine, line: [0u8; 32], pass: a_pass() })
     its
 }
 /// A connection. The net process's end of its channel.
-priv fn Helper.connect(mut h: Helper, id: u32) -> i32 needs { server.os.Os } {
+fn Helper.connect(mut h: Helper, id: u32) -> i32 needs { server.os.Os } {
     let .Some((mine, its)) = server.os.pair() else { return -1 }
     // Something that can be handed on.
     let .Some((client, other)) = server.os.pair() else { return -1 }
@@ -122,7 +127,7 @@ priv fn Helper.connect(mut h: Helper, id: u32) -> i32 needs { server.os.Os } {
     its
 }
 /// What the session `k` says, and whether the helper goes on with it.
-priv fn Helper.say(mut h: Helper, k: u64, its: i32, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+fn Helper.say(mut h: Helper, k: u64, its: i32, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     assert tell(its, m)
     h.live(k, Woken { other: true, child: false })
 }
@@ -149,7 +154,7 @@ priv fn ask_for(id: u8) -> server.rules.Msg needs { crypto.Sys } {
     let .Some(ask) = native.ResumeAsk.new("SSH-2.0-x", hello, 1, .X25519, share, .ChaCha20Poly1305) else { return .Left }
     step(ask.pack())
 }
-priv fn Helper.asks(mut h: Helper, i: u64, net: i32, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+fn Helper.asks(mut h: Helper, i: u64, net: i32, m: server.rules.Msg) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     assert tell(net, m)
     h.step(i, Woken { other: true, child: false })
 }
