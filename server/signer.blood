@@ -77,7 +77,9 @@ priv fn answer(mut asker: Asker, helper: i32, hosts: Vec<keys.PrivateKey>) -> bo
             ssh2.session_id(inputs, hosts[i].public().blob(), cookie)
         }
         .FirstNative { banner, client, server, .. } => {
-            let id = native.signer_session_id(banner, client, server, asker.random, native.hostkey_id(a) ?? 0, hosts[i].public().blob())
+            // A key without a number there has nothing to sign: in the answer to a resume the number is 0, and that is signed by nobody.
+            let .Some(number) = native.hostkey_id(a) else { return false }
+            let id = native.signer_session_id(banner, client, server, asker.random, number, hosts[i].public().blob())
             if id is .Some(x) { .Some(x.to_vec()) } else { .None }
         }
         .Sign { hash, .. } => if server.rules.may_sign(hash) { .Some(hash.clone()) } else { .None },
