@@ -5,6 +5,7 @@ namespace bssh.cockpit
 /// The files of `ssh`, which nothing here writes.
 priv layer Files(all: Map<str, str>): bssh.plan.Place {
     fn read(path: str, _checked: bool) -> bssh.plan.Text { match all.get_view(path) { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
+    fn own(dir: str, name: str) -> bssh.plan.Text { match all.get_view("$dir/$name") { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
     fn find(_pattern: str) -> Vec<str> { [] }
     fn env(_name: str) -> Option<str> { .None }
     fn exists(path: str) -> bool { all.contains(path) }

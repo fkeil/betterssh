@@ -1,0 +1,31 @@
+/// Making a key out of a password. That is slow on purpose, and who has made the vault says how slow: up to some 15 seconds with 1 GiB of memory
+/// for Vaultwarden. So it is asked for as if it were a request ([[Ask.work]]), and whoever does it can look after other things meanwhile.
+namespace vault.base
+
+@derive(Copy, Eq, Show)
+pub enum Slowly { Pbkdf2 { rounds: u32 }, Argon2id { kib: u32, rounds: u32, lanes: u32 } }
+
+/// All that the work needs, so that another thread can do it.
+pub linear struct Stretch { priv password: Secret, priv salt: Vec<u8>, priv how: Slowly }
+/// Limit the numbers in `how` first.
+pub fn Stretch.new(password: [u8], salt: [u8], how: Slowly) -> Stretch needs { crypto.Sys } { Stretch { password: Secret.of(password), salt: salt.to_vec(), how } }
+pub fn Stretch.close(move s: Stretch) needs { crypto.Sys } { let Stretch { password, .. } = move s; password.close() }
+/// The key, 32 bytes, as the body of a reply.
+pub fn Stretch.reply(move s: Stretch) -> Result<Reply, Error> needs { crypto.Sys } { match move s.run() { .Ok(key) => .Ok(Reply.new(200, move key, .None)), .Err(e) => .Err(e) } }
+priv fn Stretch.run(move s: Stretch) -> Result<Secret, Error> needs { crypto.Sys } {
+    let out = Secret.new(32)
+    let r = try s.derive(mut out)
+    s.close()
+    match r { .Ok(_) => .Ok(move out), .Err(e) => { out.close(); .Err(e) } }
+}
+priv fn Stretch.derive(s: Stretch, mut out: Secret) needs { crypto.Sys } fails { Error } {
+    let r = match s.how {
+        .Pbkdf2 { rounds } => try crypto.pbkdf2(s.password.bytes(), s.salt, rounds, mut out.room()),
+        .Argon2id { kib, rounds, lanes } => {
+            if !crypto.has_memory(kib.to_u64() * 1024) { fail trouble(.LimitExceeded, "Opening this vault takes ${kib / 1024} MiB of memory, and this computer does not give bssh that much") }
+            try crypto.argon2id(s.password.bytes(), s.salt, kib, rounds, lanes, mut out.room())
+        }
+    }
+    if r is .Err(e) { fail trouble(.Io, "internal error ($e)") }
+    out.filled(32)
+}

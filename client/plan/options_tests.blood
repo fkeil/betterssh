@@ -3,6 +3,7 @@ namespace bssh.plan
 
 priv layer Files(all: Map<str, str>): Place {
     fn read(path: str, _checked: bool) -> Text { match all.get_view(path) { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
+    fn own(dir: str, name: str) -> Text { match all.get_view("$dir/$name") { .Some(t) => .Bytes(std.bytes.of_str(t)), .None => .Missing } }
     fn find(pattern: str) -> Vec<str> { [k.clone() for k in all.keys_view() if fits_pattern(k, pattern)] }
     fn env(name: str) -> Option<str> { match name { "SSH_AUTH_SOCK" => .Some("/run/agent"), "OTHER" => .Some("/run/other"), _ => .None } }
     fn exists(path: str) -> bool { all.contains(path) }

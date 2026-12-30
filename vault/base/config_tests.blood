@@ -89,8 +89,36 @@ test "a new key in hosts.toml" {
     assert third.contains("[host.\"root@WEB1:23\"]") && found(third, "root", "web1", 24) == id.text()
     let foreign = with_key(LIST, "LAN\\Jo \"x\"", "db", 22, id)?
     assert foreign.contains("[host.\"LAN_Jo__x_@db\"]") && found(foreign, "LAN\\Jo \"x\"", "db", 22) == id.text()
-    // And away again.
-    assert without_key(changed, id)? == std.text.replace(std.text.replace(LIST, "credential = \"vaultwarden://home/abc\"\n", ""), "auth = \"key\"\n", "")
-    assert without_key(LIST, id)? == LIST
+    // And away again: what was there before comes back, letter by letter.
+    assert without_key(changed, LIST, "deploy", "web1.example.lan", 22)? == LIST
+    assert without_key(LIST, LIST, "nobody", "web1", 22)? == LIST
+    let mine = "version = 1\n[host.web]\naddress = \"web1\"\nuser = \"anna\"\nauth  =   \"prompt\"   # I type it\ncredential = \"file:///home/anna/key\"\ntags = [\"x\"]\n"
+    let new = with_key(mine, "anna", "web1", 22, id)?
+    assert found(new, "anna", "web1", 22) == id.text()
+    let edited = std.text.replace(new, "[\"x\"]", "[\"y\"]")
+    assert without_key(edited, mine, "anna", "web1", 22)? == std.text.replace(std.text.replace(mine, "auth  =   ", "auth = "), "[\"x\"]", "[\"y\"]")
+    // An entry that was not there before stays without a key.
+    assert without_key(with_key(mine, "ben", "web1", 22, id)?, mine, "ben", "web1", 22)? == "$mine\n[host.web1]\naddress = \"web1\"\nport = 22\nuser = \"ben\"\n"
     assert (try with_key("a = ", "a", "b", 22, id)) is .Err(_) && (try with_key("[host.a]\n", "a", "b", 22, id)) is .Err(_)
+}
+
+test "a file from Notepad, with a byte order mark" {
+    let id = ResourceId.parse("infisical://lab/p/prod/ssh/K")?
+    for text in ["\u{feff}", "\u{feff}# my hosts\r\n", "\u{feff}version = 1\r\n", "\u{feff}\r\n\r\n"] {
+        let new = with_key(text, "anna", "web1", 22, id)?
+        check_file(HOSTS_FILE, new)?
+        assert new.starts_with("\u{feff}version = 1") && found(new, "anna", "web1", 22) == id.text()
+        assert text.len() < 4 || new.contains(std.text.trim(text[3..text.len()].clone()))
+        assert found(without_key(new, text, "anna", "web1", 22)?, "anna", "web1", 22) == "none"
+    }
+    let p = Profile { name: "lab", kind: .Vaultwarden, url: Url.parse("https://v")?, shown: "https://v", client_id: "user.a", device_id: "d", login: .Prompt }
+    for text in ["\u{feff}", "\u{feff}# mine\r\n", "\u{feff}version = 1\n"] {
+        let new = Vaults.read(text)?.with(p)
+        check_file(VAULTS_FILE, new)?
+        let liked = Vaults.read(new)?.with_favourite(.Some("lab"))
+        assert Vaults.read(liked)?.favourite == .Some("lab") && liked.starts_with("\u{feff}")
+        assert Vaults.read(Vaults.read(liked)?.without("lab")?)?.all.len() == 0
+    }
+    // Something in front of the mark is what bssh must not write.
+    assert (try check_file(HOSTS_FILE, "version = 1\n\u{feff}# x\n")) is .Err(_) && (try check_file(HOSTS_FILE, "[host.a]\n")) is .Err(_) && (try check_file(VAULTS_FILE, "x = 1\n")) is .Err(_)
 }

@@ -36,16 +36,28 @@ pub fn with_key(file: [u8], user: str, host: str, port: u16, id: ResourceId) -> 
     if is_taken(tables, name) { name = "$who@$host:$port" }
     let n: u64 = 2
     while is_taken(tables, name) { name = "$who@$host:$port#$n"; n += 1 }
-    if tables[0].get("version") is .None { text = "version = 1\n$text" }
+    if tables[0].get("version") is .None { text = with_first_line(text, "version = 1") }
     with_table(text, ["host", name], [("address", quoted(host)), ("port", "$port"), ("user", quoted(user)), ("auth", quoted("key")), ("credential", quoted(id.text()))])
 }
 priv fn is_taken(tables: Vec<Table>, name: str) -> bool { tables.any({ t => t.name.len() == 2 && std.text.ascii_lower_str(t.name[1]) == std.text.ascii_lower_str(name) }) }
-/// Without the reference. The entry stays: the user may have written more into it.
-pub fn without_key(file: [u8], id: ResourceId) -> str fails { Error } {
+/// Undoes [[with_key]] in a file that somebody else has changed since then: what says how to log in gets the values back that it has in `before`,
+/// or goes if it was not there. The rest stays as it is now.
+pub fn without_key(file: [u8], before: [u8], user: str, host: str, port: u16) -> str fails { Error } {
     let text = std.text.from_utf8_lossy(file)
     let tables = read_toml(HOSTS_FILE, text)?
-    let .Some(i) = tables.find_index({ t => t.text("credential") == .Some(id.text()) }) else { return text }
+    let .Some(i) = entry_for(tables, user, host, port) else { return text }
     let name = tables[i].name.clone()
-    let next = with_entry(text, tables, name, "credential", .None)
-    with_entry(next, read_toml(HOSTS_FILE, next)?, name, "auth", .None)
+    let old = read_toml(HOSTS_FILE, before)?
+    let was = entry_for(old, user, host, port)
+    for key in ["auth", "credential"] {
+        let value: Option<str> = match was { .Some(k) => written_value(std.text.from_utf8_lossy(before), old, old[k].name, key), .None => .None }
+        text = with_entry(text, read_toml(HOSTS_FILE, text)?, name, key, value)
+    }
+    text
+}
+
+/// Whether bssh itself can read what it is about to write. Nothing is worth a file that keeps people from their hosts.
+pub fn check_file(name: str, text: str) fails { Error } {
+    let r = try { if name == VAULTS_FILE { let _ = Vaults.read(text)? } else { let t = read_toml(name, text)?; if t.len() > 1 && t[0].get("version") != .Some(.Number(1)) { fail flaw(name, 0, "version = 1 is missing at the top") } } }
+    if r is .Err(e) { fail trouble(.ConfigInvalid, "bssh does not write $name, because it could not read it again afterwards. The file is as it was (${e.text})") }
 }

@@ -28,7 +28,7 @@ pub fn Place.parse(text: str) -> Place fails { Error } {
         // Only this computer's.
         let .Some(path) = percent_decode(text[7..text.len()]) else { fail bad }
         if !path.starts_with("/") { fail bad }
-        let drive = path.len() > 2 && path[2..3] == ":"
+        let drive = path.len() > 2 && std.bytes.of_str(path)[2] == ':'
         return .File(if drive { path[1..path.len()].clone() } else { path })
     }
     if !is_resource_id(text) { return .File(text.clone()) }

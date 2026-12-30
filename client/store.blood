@@ -6,8 +6,8 @@ linear struct Kept {
     vault: Opened
     id: vault.base.ResourceId
     login: vault.base.Target
-    /// The key in a vault that the login had until then.
-    before: Option<vault.base.ResourceId>
+    /// What has happened to hosts.toml for it.
+    change: Change
 }
 fn Kept.close(move k: Kept) needs { crypto.Sys } { let Kept { vault, .. } = move k; vault.close() }
 
@@ -18,7 +18,7 @@ priv fn vaults_of(s: bssh.plan.Settings) -> vault.base.Vaults needs { bssh.os.Os
 
 /// Makes a key for an account and keeps it where the user wants it. `.None`: there is none, and the user knows why.
 priv fn make_key(mut w: Way, s: bssh.plan.Settings, home: str, v: vault.base.Vaults, mut kept: Vec<Kept>) -> Option<(str, keys.PrivateKey)>
-    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Fs, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     if v.all.len() == 0 { return make_key_file(mut w, s, home)? }
     for _ in 0..3u32 {
@@ -36,7 +36,7 @@ priv fn make_key(mut w: Way, s: bssh.plan.Settings, home: str, v: vault.base.Vau
 
 /// The key is made in memory and never touches the disk. It counts as kept when the vault has given it back and the next login can find it.
 priv fn key_into_vault(mut w: Way, s: bssh.plan.Settings, p: vault.base.Profile, mut kept: Vec<Kept>) -> Option<(str, keys.PrivateKey)>
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let login = vault.base.login(s.user, s.host, s.port)?
     // Better now than when the key is there already.
@@ -46,14 +46,14 @@ priv fn key_into_vault(mut w: Way, s: bssh.plan.Settings, p: vault.base.Profile,
     let file = vault.base.Secret.new(keys.NEW_KEY_FILE)
     let (id, key) = new_key_in(mut w, mut o, mut file, "${s.user}@${s.host}", login) catch { e => { file.close(); o.close(); fail e } }
     file.close()
-    let before = refer(s.own, login, .Some(id.clone())) catch { e => { key.close(); take_out(mut w, mut o, id); o.close(); fail e } }
+    let change = refer(s.own, login, id) catch { e => { key.close(); take_out(mut w, mut o, id); o.close(); fail e } }
     info("The new key is in the vault \"${p.name}\", and came back from there as it was.")
-    kept.push_linear(Kept { vault: move o, id: id.clone(), login, before })
+    kept.push_linear(Kept { vault: move o, id: id.clone(), login, change })
     .Some((id.text(), move key))
 }
 /// A new Ed25519 key, saved under a name that is free. Its file is in `file`, which the caller wipes.
 priv fn new_key_in(mut w: Way, mut o: Opened, mut file: vault.base.Secret, comment: str, login: vault.base.Target) -> (vault.base.ResourceId, keys.PrivateKey)
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let key = fresh_key(comment, mut file)?
     let id = save_free(mut w, mut o, file.bytes(), key.public(), [login.clone()]) catch { e => { key.close(); fail e } }
@@ -66,7 +66,7 @@ priv fn fresh_key(comment: str, mut file: vault.base.Secret) -> keys.PrivateKey 
 }
 /// Saves a new key without asking for a name. What does not come back as it was is taken out again: nobody has used it yet.
 priv fn save_free(mut w: Way, mut o: Opened, file: [u8], public: keys.PublicKey, targets: Vec<vault.base.Target>) -> vault.base.ResourceId
-    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { vault.base.Error, bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong }
 {
     let print = public.fingerprint() catch { _ => fail vault.base.trouble(.Io, "internal error (fingerprint)") }
     let item = vault.base.NewItem { what: .Key, secret: file, public: public.to_text(), fingerprint: print, targets: targets.clone() }
@@ -81,15 +81,15 @@ priv fn save_free(mut w: Way, mut o: Opened, file: [u8], public: keys.PublicKey,
     fail vault.base.trouble(.AlreadyExists, "There are ${bssh.plan.MOST_KEYS} keys for ${targets[0].shown()} in it already")
 }
 /// Only for what was put there a moment ago.
-priv fn take_out(mut w: Way, mut o: Opened, id: vault.base.ResourceId) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
+priv fn take_out(mut w: Way, mut o: Opened, id: vault.base.ResourceId) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } {
     let why = ""
     o.delete(mut w, id) catch { vault.base.Error { text, .. } => { why = text }, bssh.plan.Wrong { text, .. } => { why = text } }
     info(if why.len() == 0 { "It was taken out of the vault again." } else { "It is still in the vault, as ${id.text()}, and of no use there. $why" })
 }
 /// The same for a key that no server knows. The connection to the server may be over, and this has nothing to do with it.
-fn Kept.take_back(mut k: Kept, dir: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say } {
+fn Kept.take_back(mut k: Kept, dir: str) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, std.sys.Fs, Say, std.sys.Threads } {
     info("The new key is not needed.")
-    match try refer(dir, k.login, k.before) { .Ok(_) => {}, .Err(e) => info(e.text) }
+    match try refer_back(dir, k.login, k.id, k.change) { .Ok(_) => {}, .Err(e) => info(e.text) }
     let w = new_way()
     take_out(mut w, mut k.vault, k.id)
     w.close()

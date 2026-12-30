@@ -103,12 +103,13 @@ priv fn settled(arguments: Vec<str>, name: str, me: bssh.plan.Local, natives: st
 
 /// A file in the user's home directory as `~/...`, which is shorter and is how the others are shown.
 pub fn from_home(path: str, home: str) -> str {
-    if home.len() > 0 && path.len() > home.len() + 1 && path.starts_with(home) && (path[home.len()..home.len() + 1] == "/" || path[home.len()..home.len() + 1] == "\\") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+    let p: [u8] = path
+    if home.len() > 0 && path.len() > home.len() + 1 && path.starts_with(home) && (p[home.len()] == '/' || p[home.len()] == '\\') { "~${path[home.len()..path.len()]}" } else { path.clone() }
 }
 
 priv fn fill(s: bssh.plan.Settings, natives: str, home: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let d = Detail { user: s.user.clone(), address: s.host.clone(), port: s.port, jumps: [stop_text(j) for j in s.jumps], warnings: s.warnings.clone() }
-    for i in s.identities { if (try vault.base.ResourceId.parse(i.path)) is .Ok(id) { d.keys.push("in the vault ${id.profile}") } }
+    for i in s.identities { if i.in_vault { if (try vault.base.ResourceId.parse(i.path)) is .Ok(id) { d.keys.push("in the vault ${id.profile}") } } }
     for i in s.identities {
         let shown = from_home(i.shown, home)
         if bssh.plan.Place.exists(i.path) && !d.keys.contains(shown) { d.keys.push(shown) }

@@ -14,13 +14,16 @@ pub fn unlock(mut b: [u8]) needs { Sys } { Sys.unlock(mut b) }
 
 /// PBKDF2 with HMAC-SHA-256. The time grows with `rounds`, so limit it first.
 pub fn pbkdf2(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) needs { Sys } fails { Error } { check(Sys.pbkdf2(pass, salt, rounds, mut out))? }
-/// Argon2id 1.3 with `kib` KiB of memory. Limit all three numbers first.
-pub fn argon2id(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) needs { Sys } fails { Error } {
-    let r = Sys.argon2id(pass, salt, kib, rounds, lanes, mut out)
-    // An OpenSSL before 3.2 does not have it.
-    if r == -3 { std.crypto.argon2id_into(pass, salt, kib, rounds, lanes, mut out) catch { _ => fail Error.Backend }; return }
-    check(r)?
+/// Argon2id 1.3 with `kib` KiB of memory. Limit all three numbers first, and see [[has_memory]].
+///
+/// This is Blood's own. That of OpenSSL takes its memory from the locked heap that [[harden]] makes, which has 1 MiB, so it fails with every
+/// usual setting; and before 3.2 there is none.
+pub fn argon2id(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) fails { Error } {
+    std.crypto.argon2id_into(pass, salt, kib, rounds, lanes, mut out) catch { _ => fail Error.Backend }
 }
+
+/// Whether the system would give so much memory at once. Without it Blood ends the program.
+pub fn has_memory(n: u64) -> bool needs { Sys } { Sys.has_memory(n) != 0 }
 
 /// Both return how many bytes they wrote to `out`, which has room for 16 more than `b`.
 pub fn cbc_seal(key: [u8], iv: [u8], b: [u8], mut out: [u8]) -> u64 needs { Sys } fails { Error } { length(Sys.cbc_seal(key, iv, b, mut out))? }

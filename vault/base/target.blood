@@ -57,7 +57,7 @@ pub fn Target.parse(text: str) -> Target fails { Error } {
     let host = place.clone()
     let colon: Option<u64> = if place.starts_with("[") {
         let end = std.bytes.find_byte(place, 0, place.len(), ']')
-        if end + 1 < place.len() && place[end + 1..end + 2] != ":" { fail bad_target("\"${harmless(place, 80)}\" is no host") }
+        if end + 1 < place.len() && std.bytes.of_str(place)[end + 1] != ':' { fail bad_target("\"${harmless(place, 80)}\" is no host") }
         if end + 1 < place.len() { .Some(end + 1) } else { .None }
     } else if [c for c in std.bytes.of_str(place) if c == ':'].len() == 1 { .Some(std.text.rfind(place, ":") ?? 0) } else { .None }
     if colon is .Some(c) {

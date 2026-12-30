@@ -124,7 +124,7 @@ pub fn Vaults.with(v: Vaults, p: Profile) -> str {
     if p.kind == .Infisical { e.push(("project_id", quoted(p.project))); e.push(("env", quoted(p.env))); e.push(("path", quoted(p.path))) } else { e.push(("device_id", quoted(p.device_id))) }
     e.push(("login", quoted(p.login.word())))
     if p.told { e.push(("server_can_read_ack", "true")) }
-    let text = if v.tables.len() < 2 && (v.tables.len() == 0 || v.tables[0].get("version") is .None) { "version = 1\n${v.text}" } else { v.text.clone() }
+    let text = if v.tables.len() < 2 && (v.tables.len() == 0 || v.tables[0].get("version") is .None) { with_first_line(v.text, "version = 1") } else { v.text.clone() }
     with_table(text, ["vault", p.name.clone()], e)
 }
 pub fn Vaults.without(v: Vaults, name: str) -> str fails { Error } {

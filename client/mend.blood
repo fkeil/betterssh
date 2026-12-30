@@ -53,7 +53,7 @@ priv fn Way.is_cut(w: Way) -> bool {
 }
 /// Logs in to the servers from number `from` on again, up to the one that still has its session. False: the user gave up.
 fn Way.mend(mut w: Way, mut me: Person, from: u64, trip: Trip) -> bool
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let good = from
     while w.hops[good].over is .Some(_) { good += 1 }
@@ -89,7 +89,7 @@ fn Way.end_mending(mut w: Way, mut me: Person) needs { bssh.os.Os } {
 /// The last server has a session that it does not let this client back into without a new login. Logs in and goes into it. `silent`: when it stopped
 /// hearing what is typed. `.None`: the user gave up.
 fn Way.return_to(mut w: Way, mut me: Person, silent: u64, trip: Trip) -> Option<bssh.plan.Program>
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     let i = w.last()
     let host = w.hops[i].name.clone()
@@ -105,7 +105,7 @@ fn Way.return_to(mut w: Way, mut me: Person, silent: u64, trip: Trip) -> Option<
     match move got { .Ok(p) => .Some(move p), .Err(e) => fail wrong("${e.text}$why") }
 }
 fn Way.log_in_and_attach(mut w: Way, i: u64, until: u64, name: str, trip: Trip, mut more: str) -> bssh.plan.Program
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     more = "\nThe session on ${w.hops[i].name} was not touched. To come back to it: ${w.mending.person.back}"
     w.log_in_again(i + 1, until, trip)?
@@ -119,7 +119,7 @@ priv fn nobody() -> Person {
 }
 /// Until there are `good` servers in a row that answer.
 priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     if now() >= w.mending.mended + PROVEN { w.mending.wait = FIRST_WAIT; w.mending.at = 0 }
     while true {
@@ -144,7 +144,7 @@ priv fn Way.log_in_again(mut w: Way, good: u64, until: u64, trip: Trip)
     }
 }
 priv fn Way.log_in_to(mut w: Way, s: bssh.plan.Settings, home: str)
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
 {
     meet(mut w, s, home, .None)?
     let _ = log_in(mut w, s, home)?
