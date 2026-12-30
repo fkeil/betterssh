@@ -9,6 +9,9 @@ priv extern service Win {
     fn no_dumps() -> i32 = "bssh_check_no_dumps"
     fn port(fd: i32) -> i32 = "bssh_check_port"
     fn modes() -> i64 = "bssh_check_modes"
+    fn set_modes(modes: i64) = "bssh_check_set_modes"
+    fn screen(mut out: [u8]) -> i64 = "bssh_check_screen"
+    fn set(name: [u8], value: [u8]) -> i32 = "bssh_check_set"
     fn type_keys(text: [u8]) -> i32 = "bssh_check_type"
     fn start(line: [u8], input: [u8], output: [u8]) -> i32 = "bssh_check_start"
     fn ended(ms: u32, stop: i32) -> i64 = "bssh_check_ended"
@@ -288,6 +291,46 @@ priv fn files(program: str, dir: str) -> str needs { bssh.os.Os, Win, crypto.Sys
     "5 MB in ${bssh.os.Os.now() - begun} ms"
 }
 
+/// What bssh may have left switched on in the window when it had to be stopped: the other screen, the mouse, a hidden cursor.
+priv const PUT_BACK: str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?25h\x1b[0m"
+
+/// `bssh` without a host: the list of hosts opens in this window, Ctrl+Q closes it, and the window is as before. It reads the directory
+/// of this check and not the user's files, so it has no host and shows no name of theirs.
+priv fn list(program: str, dir: str) -> str needs { bssh.os.Os, Win } fails { Bad } {
+    let before = Win.modes()
+    want(Win.set("BSSH_TEST_HOME", std.text.replace(dir, "\\", "/")) != 0, "no variable can be set")?
+    let started = Win.start("\"$program\"", "", "")
+    let _ = Win.set("BSSH_TEST_HOME", "")
+    want(started != 0, "bssh.exe does not start")?
+    let begun = bssh.os.Os.now()
+    let buf = Vec.filled<u8>(65536, 0)
+    let none: Vec<i32> = []
+    let (shown, took): (bool, u64) = (false, 0)
+    while !shown && bssh.os.Os.now() < begun + 8000 {
+        bssh.os.Os.poll([], mut none, 100)
+        let n = Win.screen(mut buf)
+        if n > 0 {
+            let text = std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+            shown = text.contains("bssh") && text.contains("No hosts yet.")
+        }
+        took = bssh.os.Os.now() - begun
+    }
+    // What the terminal still answers to the questions of the list belongs to the list.
+    bssh.os.Os.poll([], mut none, 500)
+    let typed = shown && Win.type_keys("\x11") != 0
+    let code = Win.ended(5000, 1)
+    if code != 0 {
+        // It was stopped, or ended by itself: the window is put back from here, so that the result can be read.
+        let _ = bssh.os.Os.write(2, PUT_BACK)
+        Win.set_modes(before)
+    }
+    want(shown, if code == -2 { "it did not appear within 8 s" } else { "it ended with $code before it appeared" })?
+    want(typed, "no keys can be pressed")?
+    want(code == 0, if code == -2 { "Ctrl+Q did not close it" } else { "it ended with $code" })?
+    want(Win.modes() == before, "the console has other settings than before")?
+    "shown after $took ms, closed with Ctrl+Q"
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let (.Some(program), .Some(file)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { return 2 }
     provide { bssh.os.Os, crypto.Sys, keys.Files, Win } {
@@ -307,6 +350,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         r.result("the console", try console())
         r.result("bssh.exe in this window", try session(program))
         r.result("bssh.exe with files", try files(program, dir))
+        r.result("the list of hosts", try list(program, dir))
         std.sys.Fs.remove_tree(dir) catch { e => std.sys.Stdio.eprintln("The directory $dir is left, and you can delete it: ${e.kind.message()}") }
         r.line(if r.failed == 0 { "ALL GOOD" } else { "${r.failed} FAILED" })
         bssh.os.Os.finish()

@@ -44,6 +44,40 @@ int64_t bssh_check_modes(void) {
     CloseHandle(o);
     return good ? (int64_t)in << 32 | out : -1;
 }
+void bssh_check_set_modes(int64_t modes) {
+    HANDLE i = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL), o = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+    SetConsoleMode(i, (DWORD)(modes >> 32));
+    SetConsoleMode(o, (DWORD)modes);
+    CloseHandle(i);
+    CloseHandle(o);
+}
+/* What the window shows now: its lines as UTF-8, each ended by a line feed. The number of bytes, or -1. */
+int64_t bssh_check_screen(uint8_t *out, size_t n) {
+    static WCHAR line[1024];
+    CONSOLE_SCREEN_BUFFER_INFO about;
+    HANDLE o = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+    int64_t at = -1;
+    if (GetConsoleScreenBufferInfo(o, &about)) {
+        at = 0;
+        for (SHORT y = about.srWindow.Top; y <= about.srWindow.Bottom; y++) {
+            COORD from = {about.srWindow.Left, y};
+            DWORD width = (DWORD)(about.srWindow.Right - about.srWindow.Left + 1), got = 0;
+            if (!ReadConsoleOutputCharacterW(o, line, width > 1024 ? 1024 : width, from, &got) || (size_t)at + 3 * got + 1 > n) break;
+            at += WideCharToMultiByte(CP_UTF8, 0, line, (int)got, (char *)out + at, (int)(n - (size_t)at - 1), NULL, NULL);
+            out[at++] = '\n';
+        }
+    }
+    CloseHandle(o);
+    return at;
+}
+/* A variable for the programs that are started from here; an empty value takes it away. */
+int32_t bssh_check_set(const uint8_t *name, size_t nn, const uint8_t *value, size_t vn) {
+    static WCHAR a[256], b[2048];
+    memset(a, 0, sizeof a); memset(b, 0, sizeof b);
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)name, (int)nn, a, 255) <= 0) return 0;
+    if (vn > 0 && MultiByteToWideChar(CP_UTF8, 0, (const char *)value, (int)vn, b, 2047) <= 0) return 0;
+    return SetEnvironmentVariableW(a, vn > 0 ? b : NULL) != 0;
+}
 /* Presses keys: characters, and the arrow up for U+2191. */
 int32_t bssh_check_type(const uint8_t *text, size_t n) {
     WCHAR w[256];
