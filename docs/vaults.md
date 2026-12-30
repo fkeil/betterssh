@@ -1083,7 +1083,12 @@ aliases    = ["web"]
 # suggest_key = false            # "don't ask again for this host"
 # totp = "<resource_id>"         # one-time code seed (11.2)
 # totp_fill = "ask"              # ask (default) | auto
+# secret_host_keys = ["SHA256:..."]   # server keys that may get the saved password or code (10.1)
 ```
+
+`secret_host_keys` is written when a password or code seed is saved after a login, with the key that server showed.
+Without it a saved secret would follow the host **name**: whoever cleans up `known_hosts` after a "changed key"
+warning would hand the password to the new key's owner without noticing.
 
 `credential` is a `resource_id` (section 13), a `file://` path, `agent:SHA256:...`, or `"prompt"` (type the
 password each time).
@@ -1109,8 +1114,9 @@ register a key.
 ### 10.1 Which password is sent where
 
 A stored password is sent only if **all** hold: the resolved user, host and port equal a target in the vault
-item; they equal the hosts.toml entry that references it; and `known_hosts` already has a matching key for
-that host (stricter than the protocol, which also allows first-use acceptance for typed passwords).
+item; they equal the hosts.toml entry that references it; `known_hosts` already has a matching key for
+that host (stricter than the protocol, which also allows first-use acceptance for typed passwords); and the
+server's key is one of the `secret_host_keys` in that entry.
 Otherwise `TargetMismatch`: nothing is sent and the user is told which values differ.
 
 | Situation | Behaviour |
@@ -1120,6 +1126,7 @@ Otherwise `TargetMismatch`: nothing is sent and the user is told which values di
 | Same host key on another address | A hint only (cloned machines share keys): never adds a target automatically |
 | DNS now points elsewhere | Target unchanged; the host key check stops a wrong machine |
 | Host key changed | Connection stops (protocol.md 4.9); nothing is sent |
+| Host key replaced in `known_hosts` since the password was saved, or a new computer without `secret_host_keys` | Stored password not sent unasked. Show the old and new fingerprint and ask: "Send the saved password to this server? [y/N]". After a successful login the new key is added |
 | Stored password rejected | No automatic retry. Prompt; after success offer to update the item |
 
 Keys are different: a signature is bound to the session and reveals no secret, so a key may be offered to a
@@ -1382,7 +1389,8 @@ hosts.toml: `totp = "<resource_id>"` and `totp_fill = "ask"` (default) or `"auto
 bssh offers the vault code only when **all** hold:
 
 1. the seed item's target list and the hosts.toml entry both equal the user, host and port connected to;
-2. the host key matched `known_hosts`;
+2. the host key matched `known_hosts` and is one of the entry's `secret_host_keys` (10.1; if not, ask first,
+   also with `totp_fill = "auto"`);
 3. the first factor was already sent on this connection. After a key, the server must have accepted it.
    After a password, a bssh server asks for the code whatever the password was and never says which part was
    wrong (auth.md A9.1), so acceptance cannot be required; nor may the client claim it on screen;
