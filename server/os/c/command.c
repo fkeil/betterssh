@@ -74,15 +74,15 @@ int32_t bssh_os_start(const uint8_t *command, size_t cn, const uint8_t *env, siz
     if (nf != 3 || !text(dir, sizeof dir, home, hn) || !text(name, sizeof name, tty, tn)) return GONE;
     char **argv = split(command, cn), **envp = split(env, en);
     pid_t pid = -1;
-    int failed = tn == 0 && (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC));
+    /* Opened before the fork: as long as nobody has this side open, reading at the other says that all is over. */
+    int s = tn > 0 ? open(name, O_RDWR | O_NOCTTY | O_CLOEXEC) : -1;
+    int failed = tn > 0 ? s < 0 : pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC);
     if (argv && envp && argv[0] && argv[1] && !failed) pid = fork();
     if (pid == 0) {
         bssh_plain_signals();
         setsid();
         prctl(PR_SET_PDEATHSIG, SIGHUP);
         if (tn > 0) {
-            int s = open(name, O_RDWR);
-            if (s < 0) _exit(1);
             ioctl(s, TIOCSCTTY, 0);
             in[0] = out[1] = err[1] = s;
         }
@@ -99,6 +99,7 @@ int32_t bssh_os_start(const uint8_t *command, size_t cn, const uint8_t *env, siz
     }
     free(argv);
     free(envp);
+    if (s >= 0) close(s);
     if (in[0] >= 0) close(in[0]);
     if (out[1] >= 0) close(out[1]);
     if (err[1] >= 0) close(err[1]);

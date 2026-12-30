@@ -29,12 +29,12 @@ priv fn session_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Clock } 
     crypto.cleanse(mut p)
     let .Ok(c) = move opened else { return 1 }
     let x = Session { s: s.settings, u, signer: FIRST + 3, wire: new_wire(FIRST + 1), tasks: [], greeted: false, scratch: Vec.filled<u8>(65536, 0), fds: [], ready: [] }
-    x.run(mut c) catch { _ => server.os.Os.shut(FIRST + 3, 1) }
+    let broken = (try x.run(mut c)) is .Err(_)
     // What is left tells the client why.
     let _ = x.wire.push(mut c)
     c.close()
     for t in x.tasks { t.stop() }
-    0
+    if broken { 1 } else { 0 }
 }
 priv fn who(s: Shared, m: server.rules.Msg) -> Option<User> needs { server.os.Os, std.sys.Clock } {
     let .Start { user, line, blob, texts, environment } = m else { return .None }
