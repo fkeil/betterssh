@@ -1435,3 +1435,54 @@ test "client: a resume that meets another host key sends nothing there" {
         assert d.c.output(id).len() == 0 && d.c.resumable && d.c.creds.len() > 0
     }
 }
+
+/// The next connection of the client, for the session of the last one. The server at the other end declines.
+priv fn Duo.declines(mut d: Duo, now: u64) needs { crypto.Sys } fails { keys.Error, Fault } {
+    let id = d.c.ids
+    let old = std.mem.replace(mut d.s, ServerConn.new(d.config, now))
+    old.close()
+    d.c.connected(id, now)
+    let hello = d.c.output(id).to_vec()
+    d.c.wrote(id, hello.len())
+    let l = Link.new(.Client)
+    defer l.close()
+    l.put(now, .Handshake, 0, hello.view_of()[HEADER_LEN..])?
+    assert hand_over(mut d.s, d.config, mut l) == .Some(.Resume)
+    d.s.resume_declined(now, d.config)
+    assert d.s.next(now, d.config) == .Some(.Sign { alg: 1 })
+    d.s.signed(now, d.host.sign(.Ed25519, d.s.session_id())?)
+    feed(mut d.c, id, d.s.output())
+}
+
+test "client: a decline before the session was opened says nothing about the session" {
+    provide { crypto.Sys } {
+        // The connection ends before the server has said SessionOpened, and after it.
+        for opened in [false, true] {
+            let d = Duo.logged_in(.Open, false)?
+            defer d.close()
+            let words = opened_bytes()
+            d.s.link.put(0, .Session, 0, words)?
+            let said = d.s.output().to_vec()
+            // The CH_OPEN is on its way, the server says nothing: a race, for a session that it does not have yet.
+            let t = d.c.deadline() ?? 0
+            d.c.tick(t)
+            assert d.c.next(t) == .Some(.Connect { id: 2 })
+            d.declines(t)?
+            assert d.c.next(t) == .Some(.Hangup { id: 2 }) && d.c.next(t) is .None && d.c.no_race
+            if opened { feed(mut d.c, 1, said); assert d.c.next(t) == .Some(.Session) && !d.c.no_race }
+            d.c.lost(1, t)
+            assert d.c.next(t) == .Some(.Reconnecting { stolen: false }) && d.c.creds.len() == 1
+        }
+        // A session that was open is gone: the server had it and has it no more.
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        assert d.c.send(1, .Data { stderr: false, bytes: "x" }) && d.c.next(0) is .None
+        let t = d.c.deadline() ?? 0
+        d.c.tick(t)
+        assert d.c.next(t) == .Some(.Connect { id: 2 })
+        d.declines(t)?
+        assert d.c.next(t) == .Some(.Hangup { id: 2 }) && d.c.next(t) is .None && d.c.no_race
+        d.c.lost(1, t)
+        assert d.c.next(t) == .Some(.Hangup { id: 1 }) && d.c.next(t) == .Some(.Ended { why: .SessionGone })
+    }
+}

@@ -313,6 +313,7 @@ priv fn Client.main_lost(mut c: Client, now: u64, stolen: bool) needs { crypto.S
         c.end(now, .Lost { maybe_started })
         return
     }
+    // In Select the server may have declined only because the CH_OPEN or the attach had not arrived yet: ask once more.
     if c.no_race && was is .Open { c.end(now, .SessionGone); return }
     if was is .Open | .Select {
         if now.saturating_sub(c.carried_since) >= PROVEN { c.backoff.reset() }
@@ -639,9 +640,9 @@ priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
     match (c.main.step, m) {
         (.EnrolOnly, .MfaCodes { status, .. }) => { if status == 0 { c.main.step = .Select }; true }
         (.EnrolOnly, _) => m.is_mfa(),
-        (.Select, .Opened { .. }) => { let good = c.unopened; c.unopened = false; c.main.step = .Open; good }
+        (.Select, .Opened { .. }) => { let good = c.unopened; c.unopened = false; c.session_began(); good }
         (.Open, .Opened { .. }) => { let good = c.unopened; c.unopened = false; good }
-        (.Select, .AttachOk { .. }) => { c.main.step = .Open; c.attach_answered() }
+        (.Select, .AttachOk { .. }) => { c.session_began(); c.attach_answered() }
         (.Select, .AttachFail { .. }) => { let good = c.attach == .Asked; c.attach = .None; c.resumable = false; good }
         (.Open, .AttachOk { .. }) => !c.unopened && c.attach_answered(),
         (.Open, .AttachFail { .. }) => false,
@@ -649,6 +650,9 @@ priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
         _ => false,
     }
 }
+
+/// From now on the server has a session for the pair of this connection. A race that was declined before asked too early.
+priv fn Client.session_began(mut c: Client) { c.main.step = .Open; c.no_race = false }
 
 priv fn Client.attach_answered(mut c: Client) -> bool {
     let good = c.attach == .Asked

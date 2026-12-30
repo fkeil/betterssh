@@ -1024,6 +1024,11 @@ no `SessionDetach` went out. Otherwise a silent peer is given the 45 s of §7.3.
    while the old connection is open: the session is still attached there and goes on for as long as
    frames verify on it. Only when the old connection ends by the rules of §7.3 does the client tell
    the user that the session can no longer be resumed (§8.4).
+   **In SELECT** (a CH_OPEN or `SessionAttach` was sent and not answered) a decline is not final: the server may
+   have declined only because that frame is still on its way, and the session begins afterwards. So the client
+   starts no further race while it waits, but if the old connection ends it resumes once more, as in §8.8.1, and
+   the answer to that counts. When `SessionOpened` or `SessionAttachOk` arrives on the old connection, the earlier
+   decline has no meaning any more, and races are allowed again.
 
 **Against flapping.** After every race, whatever its outcome, `F` doubles (1.5 s, 3 s, ... up to
 30 s). It halves again after each 60 s without a race. A link that is merely slow raises `RTO`
@@ -2104,7 +2109,7 @@ server closes the TCP connection without a frame (§9).
 | | connection lost before the answer to a login that a CH_OPEN was sent behind (§5.2) → ended. The command may have run: the client says so and repeats it only after asking. A session it may have left behind gives way as in §8.6. | ended |
 | C4 WAIT_RESUME | `ResumeState`, `ServerFinished` valid → (in a race: close the old connection first, §7.4) send `ResumeState`, `ClientFinished`, retransmit; the server's first frame is `SessionOpened` (§8.8.1) | C6 |
 | C5 SELECT | sent CH_OPEN, `SessionOpened` received | C6 |
-| | connection lost after a CH_OPEN or `SessionAttach` was sent | C7 (resume, §8.8.1) |
+| | connection lost after a CH_OPEN or `SessionAttach` was sent, also if a racing connection was declined meanwhile (§7.4 step 5) | C7 (resume, §8.8.1) |
 | | connection lost, nothing of the two sent | C0, full login |
 | | `SessionListReply` | C5 |
 | | sent `SessionAttach` (only on user request), `SessionAttachOk` received | C6 |
@@ -2113,7 +2118,7 @@ server closes the TCP connection without a frame (§9).
 | | stall by §7.3, and a race is allowed (§7.4) → open a racing connection (C0 to C4 on it) while staying in C6 | C6 |
 | | racing connection: a frame verified on the old connection before `ClientFinished` → abandon the racing connection | C6 |
 | | racing connection: resume declined → close it, start no further race, stay on the old connection (§7.4 step 5) | C6 |
-| | old connection ends after such a decline | ended (the session cannot be resumed; attach on user request only) |
+| | old connection ends after such a decline in this state | ended (the session cannot be resumed; attach on user request only) |
 | | connection lost, BAD_MAC, 45 s silence, KEEPALIVE_TIMEOUT, SUPERSEDED without own race | C7 |
 | | sent `SessionDetach` → DETACHED, or the connection is lost | ended (session lives on), no reconnect |
 | | TAKEN_OVER | ended (session lives on), no reconnect |
