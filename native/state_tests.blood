@@ -1520,3 +1520,27 @@ test "client: an attach is not refused with a reason that only an attach on the 
         }
     }
 }
+
+test "client: a stream that ends inside a frame of the handshake is a header failure as well" {
+    provide { crypto.Sys } {
+        for steps in 0..3u64 {
+            for cut in [0u64, 1, 10] {
+                let d = Duo.in_flight(steps)?
+                defer d.close()
+                feed(mut d.c, 1, [1u8, ENC, 0, 0, 0, 100, 1, 2, 3, 4][0..cut])
+                assert d.c.next(0) is .None
+                d.c.lost(1, 0)
+                assert d.client_said() == (if cut > 0 { .Some(.BadMac) } else { .None })
+                assert d.c.next(0) == .Some(.Hangup { id: 1 }) && d.c.next(0) == .Some(LOST)
+            }
+        }
+        // Without keys nothing is said.
+        let d = Duo.at(.ServerHello)?
+        defer d.close()
+        d.c.wrote(1, d.c.output(1).len())
+        feed(mut d.c, 1, [1, 0, 0])
+        assert d.c.next(0) is .None
+        d.c.lost(1, 0)
+        assert d.c.output(1).len() == 0 && d.c.next(0) == .Some(.Hangup { id: 1 }) && d.c.next(0) == .Some(LOST)
+    }
+}

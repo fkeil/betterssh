@@ -268,9 +268,13 @@ pub fn Client.lost(mut c: Client, id: u32, now: u64) needs { crypto.Sys } {
     if c.ended || id == 0 { return }
     if id == c.race.id { c.drop_race(now, true); return }
     if id != c.main.id { return }
-    if c.main.link.is_mid_frame() && c.main.step is .Login | .EnrolOnly | .Select | .Open {
-        // The stream ended inside a frame: a header failure (section 4.1).
-        c.say_close(now, .BadMac)
+    if c.main.link.is_mid_frame() {
+        match c.main.step {
+            // No keys yet. In HostAnswer the unread bytes are whole frames.
+            .Off | .Connecting | .Greeting | .ServerHello | .HostAnswer | .Verified => (),
+            // The stream ended inside a frame: a header failure (section 4.1).
+            _ => c.say_close(now, .BadMac),
+        }
     }
     c.main_lost(now, false)
 }

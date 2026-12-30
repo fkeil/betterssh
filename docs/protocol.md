@@ -1836,6 +1836,10 @@ connection and nothing else. The peer has proved nothing yet, a Close there woul
 under handshake keys, and the client treats the closed connection as it would the frame: it retries
 with backoff. Before `ServerHello` a Close is sent in clear; after `ClientFinished`, under `s_app`.
 
+The client may send a Close in that window, under `c_hs`, and does so after a header failure or a failed check,
+with two exceptions: not to a host with another key than the session's (§8.4), and not on a racing connection
+(§7.4), which it just closes. It changes nothing for the server.
+
 | Code | Name | Sent by | Session ends? | Client afterwards |
 | --- | --- | --- | --- | --- |
 | `0x0000` | NORMAL (the user ended the session) | both | yes | ends |
