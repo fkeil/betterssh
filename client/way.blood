@@ -44,6 +44,8 @@ linear struct Way {
     network: i32
     /// The user knows that somebody else answers in place of the server.
     warned: bool
+    /// What the user can do if the session is out of reach. Empty, or a line of its own.
+    hint: str
     mending: Mending
 }
 
@@ -52,7 +54,7 @@ priv const LAST_WORDS: u64 = 2000
 /// How long one address of several may take before the next one gets its chance.
 priv const ONE_SPOT: u64 = 4000
 
-priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), spots: [], lookup: -1, network: -1, warned: false, mending: Mending { person: nobody() } } }
+priv fn new_way() -> Way { Way { hops: Vec.new_linear<Hop>(), spots: [], lookup: -1, network: -1, warned: false, hint: "", mending: Mending { person: nobody() } } }
 fn Way.last(w: Way) -> u64 { w.hops.len_linear() - 1 }
 fn Way.line(w: Way, i: u64, id: u32) -> Option<u64> { w.hops[i].lines.find_index({ l => l.id == id }) }
 
@@ -95,7 +97,9 @@ fn Way.turn(mut w: Way, i: u64) -> Option<Event> needs { bssh.os.Os, crypto.Sys,
             }
             .Resumed => { w.warned = false; info_verbose("The connection to $name is back.") }
             .SessionLost { maybe_started: true } => fail wrong(nobody_knows(name)),
-            .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not have the session any more."),
+            // Nothing has begun yet.
+            .SessionLost { untouched: true, .. } => { return .Some(.SessionLost { maybe_started: false, untouched: true }) }
+            .SessionLost { .. } => fail passing("The connection to $name was lost, and the server does not let this client back into the session: it has ended, or another client has it.${w.hint}"),
             other => if i == w.last() { return .Some(move other) } else { w.relay(i, other) },
         }
     }

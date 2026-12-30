@@ -30,13 +30,12 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
         }
         .HostList => { std.sys.Stdio.eprintln("The host list is not there yet.\n${std.text.trim_end(bssh.plan.USAGE)}"); 255 }
         .Own(word) => {
-            let o = bssh.plan.Options.new()
-            o.read_files(.None, word, me)?
-            if o.names_host { std.sys.Stdio.eprintln("bssh: \"$word\" is a command of bssh here. For the host of that name: bssh -- $word") }
+            tell_namesake(word, me)?
             std.sys.Stdio.eprintln("bssh: the command \"$word\" is not there yet")
             255
         }
         .Connect(c) => {
+            match c.task { .Run => {}, .Sessions => tell_namesake("sessions", me)?, .Attach(_) => tell_namesake("attach", me)? }
             let o = c.options.clone()
             o.read_files(c.file, c.host, me)?
             if c.through is .Some(_) { o.imply_through() }
@@ -51,6 +50,13 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
             }
         }
     }
+}
+
+/// A host can have the name of a command (docs/cli.md section 2).
+priv fn tell_namesake(word: str, me: bssh.plan.Local) needs { bssh.plan.Place, std.sys.Stdio } fails { bssh.plan.Wrong } {
+    let o = bssh.plan.Options.new()
+    o.read_files(.None, word, me)?
+    if o.names_host { std.sys.Stdio.eprintln("bssh: \"$word\" is a command of bssh here. For the host of that name: bssh -- $word") }
 }
 
 /// At most so many servers on the way (docs/cli.md section 6).
@@ -77,8 +83,13 @@ priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh
 priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say } fails { bssh.plan.Wrong }
 {
-    let program = bssh.plan.program(s, c.command, c.through)?
-    let terminal = false
+    let program: Option<bssh.plan.Program> = .None
+    let terminal = c.task is .Attach(_)
+    if terminal {
+        if bssh.os.Os.is_terminal(0) == 0 { fail wrong("bssh attach needs a terminal, and stdin is none.") }
+        s.no_input = false
+    }
+    if c.task is .Run { program = bssh.plan.program(s, c.command, c.through)? }
     if program is .Some(p) {
         let (gets, misses) = bssh.plan.wants_terminal(s, p, bssh.os.Os.is_terminal(0) != 0)
         terminal = gets
@@ -87,8 +98,13 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
     let route = route_to(c, s.clone(), me)?
     let w = new_way()
     defer w.close()
-    let trip = Trip { route, home: me.home.clone() }
-    reach(mut w, trip.route, trip.home)?
+    let trip = Trip { route, home: me.home.clone(), way: c.way.clone() }
+    reach(mut w, trip.route, trip.home, !(c.task is .Run))?
+    match c.task {
+        .Run => {}
+        .Sessions => { show_sessions(mut w, s.host)?; return 0 }
+        .Attach(name) => { program = .Some(attach(mut w, s, name, bssh.plan.again("attach", c.way))?) }
+    }
     run_session(mut w, s, program, terminal, trip)?
 }
 /// The file of `-E`, which messages are added to.

@@ -363,19 +363,21 @@ def every_byte_once_through_many_cuts():
         net = Net(server())
         p = begin(home_for(net.port), "-p", net.port, "127.0.0.1", f"echo up >&2; python3 -c '{slow}'; echo end >&2; exit 5", input=sent)
         equal(p.stderr.read(3), b"up\n")
-        cuts = 0
-        for wait in (0.3, 0.5, 0.2, 0.4):
-            time.sleep(wait + 0.037 * n)
-            wait_for(lambda: net.links or p.poll() is not None, "a new connection", 20)
-            if p.poll() is None:
-                net.cut()
-                cuts += 1
-        out, err, code = finish(p)
-        return cuts, (digest(out), err, code)
+        out = b""
+        # Each time in the middle: something has come since the last cut, and there is more in both directions.
+        for part in (1_100_000, 2_900_000, 1_300_000, 2_100_000):
+            part += 137_000 * n
+            while part > 0:
+                assert (got := p.stdout.read(min(part, 65536))), f"it ended after {len(out)} bytes: {finish(p)[1:]}"
+                out += got
+                part -= len(got)
+            net.cut()
+        rest, err, code = finish(p)
+        return digest(out + rest), err, code
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        for cuts, got in pool.map(one, range(4)):
-            equal((got, cuts), ((digest(sent.read_bytes()), "end\n", 5), 4))
+        for got in pool.map(one, range(4)):
+            equal(got, (digest(sent.read_bytes()), "end\n", 5))
 
 
 @case
@@ -513,7 +515,7 @@ def giving_up_and_idle_waiting():
     net.cut()
     out, err, code = finish(p)
     equal((out, code), (b"", 255), err)
-    has(err, "the server does not have the session any more")
+    has(err, "does not let this client back into the session: it has ended")
     # It did not even say that the command runs.
     net = Net(server("bad=silent"))
     p = begin(home_for(net.port), "-v", "-p", net.port, "127.0.0.1", "echo up")
@@ -844,12 +846,12 @@ def detach():
     done = home / "done"
     t = Terminal(home, "-L", f"{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1").expect("$ ")
     t.send("~?").expect("~d   - detach").send("\r")
-    with socket.create_connection(("127.0.0.1", own)) as s:
+    with wait_for(lambda: connect(own), "the listener") as s:
         s.settimeout(10)
         has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
-        t.send(f"sleep 1.5; stty size > {done}\r~d").expect("for up to 60 minutes. The forwarded connection ends. This version").expect("press ~d again")
+        t.send(f"sleep 1.5; stty size > {done}\r~d").expect("for up to 60 minutes").expect("The forwarded connection ends").expect("press ~d again")
         equal(t.p.poll(), None)
-        t.send("~d").expect("Detached. The session on 127.0.0.1 goes on").end(0)
+        t.send("~d").expect("Detached. The session on 127.0.0.1 goes on").expect(f"bssh attach -p {net.port} ").end(0)
         equal(s.recv(100), b"")
     equal(done.exists(), False)
     wait_for(lambda: done.exists() and done.read_text() == "30 100\n", "the program")
@@ -1150,7 +1152,7 @@ def no_secret_stays_in_memory():
 def speed():
     """Against ordinary SSH with the same client. Not a measurement, but it would show a mistake."""
 
-    size = 200000000
+    size = 80000000
     (dir / "bulk").write_bytes(bytes(size))
 
     def down(port):
@@ -1163,27 +1165,31 @@ def speed():
         equal(finish(begin(home, "-p", port, "127.0.0.1", "wc -c", input=dir / "bulk"))[0].strip(), b"%d" % size)
         return time.time() - begun
 
+    def key(port):
+        t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty raw -echo; echo go; exec cat").expect("go")
+        took = []
+        for _ in range(100):
+            begun = time.time()
+            t.send("x").expect("x")
+            took.append(time.time() - begun)
+        t.send("\r~.").end(255)
+        return sorted(took)[50]
+
     # Its own server, because the other cases keep the common one busy.
     alone = server()
     home = home_for(alone, plain)
-    # In turns, so that the rest of the machine disturbs both alike.
-    both = [[(way(plain), way(alone)) for _ in range(3)] for way in (down, up)]
-    best = [[min(t[i] for t in runs) for i in (0, 1)] for runs in both]
-    took = {}
-    for name, port in (("ordinary", plain), ("native", alone)):
-        t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty raw -echo; echo go; exec cat").expect("go")
-        all_ = []
-        for i in range(200):
-            begun = time.time()
-            t.send("x").expect("x")
-            all_.append(time.time() - begun)
-        t.send("\r~.").end(255)
-        took[name] = sorted(all_)[100] * 1000
-    for way, (ordinary, own) in zip(("down", "up"), best):
-        print(f"     200 MB {way}: ordinary {200 / ordinary:.0f} MB/s, native {200 / own:.0f} MB/s")
-    print(f"     a key and back: {took['ordinary']:.2f} and {took['native']:.2f} ms")
-    # At least 70 %, and some room for the noise of a busy machine.
-    equal([own * 0.7 < ordinary + 0.3 for ordinary, own in best] + [took["native"] < 3 * took["ordinary"] + 1], [True] * 3, f"{both} {took}")
+    # Ordinary SSH and native in turns, and the best of each counts. On a busy computer the best comes late, so what is not good after
+    # three times is measured again. A real mistake is there every time. At least 70 % of the speed is asked, and some room is left.
+    ways = {"80 MB down": (down, 1 / 0.7, 0.15), "80 MB up": (up, 1 / 0.7, 0.15), "a key and back": (key, 3, 0.001)}
+    begun, runs = time.time(), {name: [] for name in ways}
+    best = lambda name: [min(t[i] for t in runs[name]) for i in (0, 1)]
+    fine = lambda name: len(runs[name]) > 2 and best(name)[1] < best(name)[0] * ways[name][1] + ways[name][2]
+    while (left := [name for name in ways if not fine(name)]) and (time.time() - begun < 40 or any(len(runs[name]) < 3 for name in left)):
+        for name in left:
+            runs[name].append((ways[name][0](plain), ways[name][0](alone)))
+    for name in ways:
+        print(f"     {name}: ordinary {best(name)[0] * 1000:.1f} ms, native {best(name)[1] * 1000:.1f} ms, measured {len(runs[name])} times")
+    equal(left, [], f"native is too slow: {runs}")
 
 
 def setup():

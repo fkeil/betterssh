@@ -323,8 +323,8 @@ fn Srv.on_session(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
 /// Protocol.md section 8.8.2: only terminals go on.
 fn Srv.on_detach(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
     for t in v.lives[k].tasks { if !t.terminal { if t.pid > 0 { ssh2drive.os.Os.kill(t.pid, 1) }; for fd in t.fds { bssh.os.Os.close(fd) } } }
-    v.lives[k].tasks.retain { t => t.terminal }
-    if v.lives[k].tasks.len() == 0 { v.lives[k].s.end(now, .Normal); return }
+    if v.setup.bad != "end" { v.lives[k].tasks.retain { t => t.terminal } }
+    if v.lives[k].tasks.len() == 0 || v.setup.bad == "end" { v.lives[k].s.end(now, .Normal); return }
     let id = v.lives[k].id
     if v.lives[k].s.detach(now) is .Some(old) { for p in 0..v.peers.len_linear() { if v.peers[p].ticket == .Some((id, old)) && v.peers[p].holder == .Conn { v.leave(p, "") } } }
 }

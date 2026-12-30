@@ -2,8 +2,8 @@
 /// session goes on through it (docs/cli.md section 6).
 namespace bssh
 
-/// The servers on the way with their settings, the target last, and the user's home directory.
-struct Trip { route: Vec<bssh.plan.Settings>, home: str }
+/// The servers on the way with their settings, the target last, the user's home directory, and how the user wrote the way on the command line.
+struct Trip { route: Vec<bssh.plan.Settings>, home: str, way: Vec<str> }
 
 /// What goes on while a jump host is logged in to again, and what is remembered from one time to the next.
 struct Mending {

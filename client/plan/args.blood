@@ -27,27 +27,47 @@ pub struct Command {
     pub log: Option<str>
     /// `-W`: where stdin and stdout go from the server, instead of a program there.
     pub through: Option<(str, u16)>
+    pub task: Task
+    /// The words that lead to the server: the options for that, and the server as it was typed.
+    pub way: Vec<str>
     /// Lines to show before anything else.
     pub warnings: Vec<str>
 }
 
-priv const OWN_WORDS: [str; 6] = ["attach", "sessions", "vault", "mfa", "scp", "sftp"]
+/// What to do on the server.
+@derive(Eq)
+pub enum Task {
+    Run
+    /// List the sessions that go on there.
+    Sessions
+    /// Go back to one of them, by its name or without one.
+    Attach(str)
+}
+
+priv const OWN_WORDS: [str; 4] = ["vault", "mfa", "scp", "sftp"]
 /// Letters that take a value, as OpenSSH's `getopt` has them.
 priv const WITH_VALUE: str = "bceilmopBDEFIJLOPQRSWw"
 /// Letters for things that bssh cannot do. Those without a row in docs/cli.md are here, too.
 priv const REFUSED: str = "AXYRDwfgMSOIKcmBPQy1"
+/// Letters about what runs on the server, for which it is too late in a session that is there already.
+priv const FOR_RUNNING: str = "GNnstTW"
+/// Letters that decide which server it is and how to get there.
+priv const FOR_THE_WAY: str = "46FJbilop"
 
 pub const USAGE: str = """
     usage: bssh [-46aCGkNnqsTtVvx] [-b bind_address] [-E log_file] [-e escape_char]
                 [-F configfile] [-i identity_file] [-J destination] [-L address]
                 [-l login_name] [-o option] [-p port] [-W host:port]
                 destination [command [argument ...]]
+           bssh sessions [option ...] destination
+           bssh attach [option ...] destination [session]
     """
 
 /// `name` is how the program was called, `args` what follows it.
 pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs { Place } fails { Wrong } {
     let i: u64 = 0
     let as_ssh = is_called_ssh(name)
+    let task: Task = .Run
     if args.len() > 0 && std.bytes.eq(args[0], "--as-ssh") { as_ssh = true; i = 1 }
     if i == args.len() { return if as_ssh { .Usage("") } else { .HostList } }
     if !as_ssh {
@@ -55,9 +75,11 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
         if first == "help" || first == "--help" { return .Help }
         if first == "version" || first == "--version" { return .Version }
         for w in OWN_WORDS { if first == w { return .Own(w.clone()) } }
+        if first == "sessions" { task = .Sessions; i = 1 }
+        if first == "attach" { task = .Attach(""); i = 1 }
     }
 
-    let c = Command { options: Options.new(), file: .None, host: "", command: .None, print: false, log: .None, through: .None, warnings: [] }
+    let c = Command { options: Options.new(), file: .None, host: "", command: .None, print: false, log: .None, through: .None, task: .Run, way: [], warnings: [] }
     let ended = false
     while i < args.len() {
         let arg = args[i].clone()
@@ -69,8 +91,11 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
                 let letter = arg[at]
                 at += 1
                 if letter == 'V' { return .Version }
-                if has(REFUSED, letter) { fail wrong("bssh does not support -${std.text.from_utf8_lossy([letter])}") }
+                let option = "-${std.text.from_utf8_lossy([letter])}"
+                if has(REFUSED, letter) { fail wrong("bssh does not support $option") }
+                if task != .Run && has(FOR_RUNNING, letter) || task == .Sessions && has("Le", letter) { fail wrong("$option means nothing here: nothing new is started on the server") }
                 if !has(WITH_VALUE, letter) {
+                    if has(FOR_THE_WAY, letter) { c.way.push(option.clone()) }
                     if !letter_alone(mut c, letter)? { return .Usage("unknown option -- ${harmless_line([letter], 1)}") }
                     continue
                 }
@@ -81,6 +106,7 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
                 }
                 let text = std.text.from_utf8(value) catch { _ => fail wrong("the value of -${std.text.from_utf8_lossy([letter])} is not valid UTF-8") }
                 letter_with(mut c, letter, text, local)?
+                if has(FOR_THE_WAY, letter) { c.way.push(option.clone()); c.way.push(text) }
                 break
             }
             continue
@@ -88,12 +114,23 @@ pub fn read_arguments(name: str, args: Vec<Vec<u8>>, local: Local) -> Call needs
         if c.host.len() == 0 {
             // After `--` in front of the host everything else is the command.
             if !read_host(mut c, std.text.from_utf8_lossy(arg))? { return .Usage("") }
+            c.way.push(std.text.from_utf8_lossy(arg))
             i += 1
             if !ended { continue }
         }
         break
     }
     if c.host.len() == 0 { return .Usage("") }
+    if task != .Run {
+        let words = [std.text.from_utf8_lossy(w) for w in args.view_of()[i..args.len()]]
+        if words.len() > (if task == .Sessions { 0u64 } else { 1u64 }) { return .Usage("") }
+        if words.len() == 1 {
+            if !is_session_name(words[0]) { fail wrong("\"${harmless_line(words[0], 64)}\" is not the name of a session. To see them: ${again("sessions", c.way)}") }
+            task = .Attach(words[0].clone())
+        }
+        c.task = task
+        return .Connect(c)
+    }
     if i < args.len() { c.command = .Some(join_words(args.view_of()[i..args.len()])) }
     if c.command is .None && word_of(c.options, "sessiontype") is .Some("subsystem") { return .Usage("You must specify a subsystem to invoke.") }
     .Connect(c)

@@ -34,12 +34,15 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 | What | How |
 | --- | --- |
 | Unit tests | `windows/test.ps1` in the VM |
-| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py` or `native.py` |
+| The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py` or `attach.py` |
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
 
 `run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of
 `against_openssh.py` and `native.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
 shell, the exact text of a screen that the console paints again, `LD_PRELOAD`.
+
+A large paste is slow there, and not because of bssh: the console of the VM gives a program about 7 KB per second, also one that only counts
+the keys. `attach.py` skips one case on Windows for that reason.
 
 Microsoft's `ssh-keygen` and `ssh-add` 10.4 hang without a visible console, even for `ssh-keygen -?`. Microsoft's `ssh` and
 our program do not. The test that starts `ssh-keygen` is skipped on Windows for this reason.

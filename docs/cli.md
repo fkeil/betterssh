@@ -8,6 +8,8 @@ bssh user@server                      a shell, as with ssh
 bssh server                           user, port and key from ~/.ssh/config
 bssh -p 2222 user@server uptime       one command, exit status passed on
 bssh                                  no arguments, in a terminal: the host list
+bssh sessions user@server             what goes on there without you
+bssh attach user@server               back into it
 ```
 
 ## 1. Servers you already use
@@ -66,10 +68,8 @@ read after the host name, up to the command.
 | `-A` `-X` `-Y` `-R` `-D` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
 
 Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
-`~d` detaches: the session goes on without bssh for as long as the server keeps it. bssh first says what that means, which
-forwarded connections end and that this version cannot come back to the session (`bssh attach` does not exist yet); `~d` once more
-does it, and the exit status is 0. Without a terminal, or where the server keeps no sessions, `~d` goes to the program like any other
-key, and `~?` does not list it.
+`~d` detaches: the session goes on without bssh for as long as the server keeps it (section 10). Without a terminal, or where the
+server keeps no sessions, `~d` goes to the program like any other key, and `~?` does not list it.
 
 ## 4. ssh_config
 
@@ -185,6 +185,8 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
   the installed `ssh`'s source list, kept in the repository, and fails for a name without a row.
 - Algorithm lists that leave one algorithm, none, or only unknown ones, for both protocols.
 - Subcommand words as host names, and the program called as `ssh`.
+- Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
+  the Windows client.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
 
@@ -238,3 +240,61 @@ program runs, bssh switches off what the program had switched on.
 - `~^Z` does nothing but say so: Windows cannot suspend a program.
 - At a question, Ctrl-D ends the input as Ctrl-Z does.
 - Ctrl-Break and a closed window end bssh at once, and the session on the server with it. Detach with `~d` first to keep it.
+- The command that `~d` prints is quoted for `cmd` and PowerShell 7, with double quotes. The old Windows PowerShell 5.1 loses quotes *inside*
+  of a word, as in `-o SetEnv=A="b c"`, whatever program it starts.
+
+## 10. Coming back to a session
+
+A session on a bssh server can go on without a client: after `~d`, after the computer with the client is gone, or after a pause that was
+too long for it. The server keeps it for its `ResumeTimeout`, 60 minutes unless the administrator says otherwise.
+
+```
+$ bssh sessions server
+SESSION  STARTED         LAST USED   TERMINAL
+9c41d7   12 min ago      in use now  120x40
+03be5a   3 h 5 min ago   48 min ago  80x24
+$ bssh attach server 03be5a
+```
+
+**The commands.** `bssh sessions [option ...] HOST` and `bssh attach [option ...] HOST [SESSION]`. The options are those that lead to the
+server (`-p`, `-l`, `-i`, `-J`, `-o`, `-F` and so on), and ssh_config counts as always. `-G -N -T -W -n -s -t` are refused, because nothing new is
+started there; `sessions` refuses `-L` and `-e` too. `attach -L` opens new forwards. With an ordinary SSH server both say in one sentence that it
+cannot do this, and end with 255.
+
+**Names.** A session is called by the first six digits of its handle, more if two begin alike. Any beginning that fits only one session
+is enough. A handle opens nothing without the login.
+
+**`sessions`** lists on stdout what this login may have, the newest first. The status is 0, also if there is nothing.
+
+**`attach` without a name** takes the only session. If there are several, it takes the newest one that nobody is in, but only if it is also
+the one that was left last, and says which one it took. In every other case it prints the list and asks for a name, with status 255:
+bssh does not guess.
+
+| What happens | What bssh does |
+| --- | --- |
+| Another client is in the session | Asks whether to take it over. Without a terminal, with `BatchMode=yes` and for every answer but yes, it leaves the session alone: 255 |
+| A third client was faster | Says so, waits a second and asks again |
+| The session has ended | Says so: 255 |
+| The connection is lost before the server has answered | The server knows whether the attach has counted. If so, bssh is in the session. If not, bssh says that the session was not touched, logs in and tries again, never by force without a new question |
+| Another client takes the session away later | Says so: 255. bssh never goes back by itself |
+| The session has more than one terminal | Refused. Only other clients can make such sessions, and this version shows one terminal |
+| stdin is no terminal | Refused |
+
+**The screen.** What was on it moves up into the scrollback. One line says how much is missing if the server has not kept
+everything. Then comes the history, so that scrolling back works with it, and then the program is told a change of size and back, so that it
+paints itself. From the history bssh takes out what would act on the terminal now instead of then: questions to it, bells, the title and the
+clipboard, switching the scrollback off, and the drawings of a full-screen program that has ended meanwhile. The mouse and the like are switched
+on only if the program had them on at the end. When bssh leaves, it switches off what is on, as after a lost connection.
+
+If a full-screen program started so long ago that the history does not know its beginning, its drawings land in the scrollback too. What
+it paints after the change of size is right.
+
+**`~d`.** The first press says what will happen: how long the session is kept, and which forwarded connections end. The second one does it.
+What was typed before goes first; if the program does not read it, bssh says so, and one more `~d` leaves without it. bssh says what became
+of the session only when it knows:
+
+| Answer | bssh says | Status |
+| --- | --- | --- |
+| The session goes on | That, and the command that brings it back, with the options you used | 0 |
+| It has ended | That nothing was left that could go on | 255 |
+| None, the connection was lost | That it should go on but is not certain, and the `bssh sessions` command to look | 255 |

@@ -159,7 +159,7 @@ fn Ordinary.start(mut e: Ordinary, ch: u32) needs { crypto.Sys } fails { bssh.pl
             .Shell => e.conn.start_shell(ch)?,
             .Command(c) => e.conn.start_exec(ch, c)?,
             .Subsystem(name) => e.conn.start_subsystem(ch, name)?,
-            .Through { .. } => {}
+            .Through { .. } | .Attached { .. } => {}
         }
     } catch { x => fail inside(x) }
 }
