@@ -21,9 +21,14 @@ pub extern service Os {
     priv fn account(name: [u8], mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account"
     priv fn account_of(uid: u32, mut out: [u8], mut ids: [u32]) -> i64 = "bssh_os_account_of"
     fn is_locked(name: [u8]) -> i32 = "bssh_os_is_locked"
-    fn become(uid: u32, gid: u32) -> i32 = "bssh_os_become"
-    fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
-    fn raise_files() = "bssh_os_raise_files"
+    priv fn become(name: [u8], uid: u32, gid: u32, groups: u32) -> i32 = "bssh_os_become"
+    priv fn join_groups(name: [u8], gid: u32) -> i32 = "bssh_os_join_groups"
+    /// As many descriptors as this process may have; how many that are.
+    fn raise_files() -> u32 = "bssh_os_raise_files"
+    /// The limits this process was started with. Every program it starts gets them.
+    fn old_limits() = "bssh_old_limits"
+    /// The limits of now are to be those.
+    fn keep_limits() = "bssh_os_keep_limits"
     fn lock_memory() -> i32 = "bssh_os_lock_memory"
     /// `fds` is how many descriptors a poll may take from now on; 0 leaves that as it is.
     fn confine(fds: u32) -> i32 = "bssh_os_confine"
@@ -44,10 +49,13 @@ pub extern service Os {
     fn shut(fd: i32, both: i32) = "bssh_os_shut"
     /// Events: 1 to read, 2 to write, 3 both, 0 to skip it. Afterwards what is ready. It ends early when a child does.
     fn poll(fds: [i32], mut events: [i32], ms: i64) -> i32 = "bssh_os_poll"
+    /// The same for one descriptor and one event: whether it is ready in time. It does not hear of children.
+    fn wait_for(fd: i32, what: i32, ms: i64) -> i32 = "bssh_os_wait_for"
     fn listen(address: [u8], port: u32) -> i32 = "bssh_os_listen"
     fn accept(s: i32) -> i32 = "bssh_os_accept"
     priv fn name(s: i32, own: i32, mut out: [u8]) -> i64 = "bssh_os_name"
-    fn dial(host: [u8], port: u32, skip: u32) -> i32 = "bssh_os_dial"
+    fn dial(address: [u8], port: u32) -> i32 = "bssh_os_dial"
+    priv fn addresses(host: [u8], mut out: [u8]) -> i64 = "bssh_os_addresses"
     fn is_connected(s: i32) -> i32 = "bssh_os_is_connected"
     priv fn reason(mut out: [u8]) -> i64 = "bssh_os_reason"
 
@@ -91,6 +99,22 @@ pub fn account_of(uid: u32) -> Option<Account> needs { Os } {
     let ids: [u32; 2] = [0u32; 2]
     read_account(Os.account_of(uid, mut out, mut ids), out, ids)
 }
+/// Which groups a process has besides the account's first one.
+@derive(Copy)
+pub enum Groups {
+    None
+    /// Those the system lists for the account.
+    Own
+    /// Those it has now. Only for a process whose parent has called [[join_groups]] for the same account, where PAM's modules
+    /// may have added some.
+    Inherited
+}
+/// Gives up root for good. Without root there is nothing to give up. False: the process must not go on.
+pub fn become(a: Account, groups: Groups) -> bool needs { Os } {
+    Os.uid() != 0 || Os.become(a.name, a.uid, a.gid, match groups { .None => 0, .Own => 1, .Inherited => 2 }) == 1
+}
+/// The account's groups for this process, which stays root.
+pub fn join_groups(a: Account) -> bool needs { Os } { Os.join_groups(a.name, a.gid) == 1 }
 priv fn read_account(n: i64, out: Vec<u8>, ids: [u32; 2]) -> Option<Account> {
     if n < 0 { return .None }
     let parts = split_zero(out.view_of()[0..n.to_u64()])
@@ -142,6 +166,12 @@ pub fn place(socket: i32, own: bool) -> Option<Place> needs { Os } {
     let .Ok(address) = try std.sys.IpAddr.parse_bytes(s[0..gap]) else { return .None }
     let port: Option<u64> = try std.text.parse_u64(std.text.from_utf8_lossy(s[gap + 1..]))
     .Some(Place { address, port: (port ?? 0).to_u16() })
+}
+/// The numeric addresses of a host, in the order in which they should be tried. This may take a minute and more.
+pub fn addresses(host: str) -> Vec<str> needs { Os } {
+    let out: [u8; 1024] = [0u8; 1024]
+    let n = Os.addresses(host, mut out)
+    split_zero(out[0..n.to_u64()])
 }
 pub fn reason() -> str needs { Os } {
     let out: [u8; 200] = [0u8; 200]

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A net process that lies. This script takes the place of the listener and of net processes, and tells the real helper, signer and
 session whatever it likes. `liar.py PROGRAM`, as an ordinary user."""
-import base64, fcntl, os, random, socket, struct, subprocess, sys, time
+import base64, fcntl, os, random, resource, signal, socket, struct, subprocess, sys, time
 from common import *
 
 (KEY, PASSWORD, DIALOG, ANSWERS, PARCEL, YES, NO, ASK, SIGN, SIGNATURE, HOSTKEYS, ASKER, CLIENT, ENDED, REQUEST, ALLOWED, DENIED, LOGIN,
- READY, REFUSED, START) = range(1, 22)
+ READY, REFUSED, START, SIGNED, BECOME) = range(1, 24)
 LOGGED_IN, FAILED, NO_TRY, TOO_LATE = range(4)
 
 
@@ -41,11 +41,19 @@ def hear(channel, seconds=10):
         return b""
 
 
+def pair():
+    """This script's end of a channel, and that of a process of the server, which never waits in a read."""
+    mine, its = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    its.setblocking(False)
+    return mine, its
+
+
 class Roles:
     """The helper and the signer, each with this script as its parent and listener."""
 
-    def __init__(self, exe, settings=""):
-        self.x = Server(exe, settings)
+    def __init__(self, exe, settings="", files=None, base=None):
+        self.files = files
+        self.x = Server(exe, settings, base)
         self.x.key = keygen(self.x.dir + "/rsa", "-t", "rsa", "-b", "2048", "-m", "PEM")
         self.x.lines = [self.x.key]
         self.x.write()
@@ -54,10 +62,14 @@ class Roles:
         text = open(self.x.dir + "/conf", "rb").read()
         self.host = base64.b64decode(self.x.host.split()[1])
         self.shared = self.memory(s(text) + s(message(HOSTKEYS, lists([self.host]))))
-        self.signer, self.signer_process = self.start("=sign")
+        teller, told = pair()
+        teller.setblocking(False)
+        self.signer, self.signer_process = self.start("=sign", teller.fileno())
         first = hear(self.signer)
         check("the signer knows its key", first == message(HOSTKEYS, lists([self.host])), first)
-        self.helper, self.helper_process = self.start("=help")
+        self.helper, self.helper_process = self.start("=help", told.fileno())
+        teller.close()
+        told.close()
         self.last = 0
         self.seen = {}
         time.sleep(0.2)
@@ -71,7 +83,7 @@ class Roles:
         return fd
 
     def start(self, role, *more):
-        mine, its = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        mine, its = pair()
         fds = [its.fileno(), *more, self.shared]
 
         def place():
@@ -79,34 +91,48 @@ class Roles:
             for i, f in enumerate(up):
                 os.dup2(f, 3 + i)
             os.closerange(3 + len(up), 100)
+            if self.files:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (self.files, self.files))
 
         its.set_inheritable(True)
         p = subprocess.Popen(["bssh-server", role], executable=self.x.exe, preexec_fn=place, close_fds=False, stderr=self.log)
         its.close()
         return mine, p
 
+    def stop(self):
+        self.signer.close()
+        self.helper.close()
+        self.signer_process.kill()
+        self.signer_process.wait()
+        check("the helper ends with the listener", self.helper_process.wait(5) == 0)
+        self.x.remove()
+
     def descriptors(self):
         return [Server.descriptors(p.pid) for p in (self.signer_process, self.helper_process)]
 
-    def asker(self):
-        mine, its = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        tell(self.signer, message(ASKER), [its.fileno()])
+    def asker(self, id=0):
+        mine, its = pair()
+        tell(self.signer, message(ASKER, u(id)), [its.fileno()])
         its.close()
         return mine
 
-    def link(self):
-        """A connection as the helper sees it: the client's end, and the net process's end of the channel."""
+    def link(self, session=bytes(range(32))):
+        """A connection as the helper sees it: the client's end, and the net process's end of the channel. The signer has signed
+        `session` for it."""
         self.last += 1
         listener = socket.create_server(("127.0.0.1", 0))
         client = socket.create_connection(listener.getsockname())
         server, _ = listener.accept()
         listener.close()
-        net, its = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        ask = self.asker()
+        net, its = pair()
+        ask = self.asker(self.last)
+        l = Link(self.last, client, net, ask.dup())
         tell(self.helper, message(CLIENT, u(self.last), s("127.0.0.1"), u(client.getsockname()[1])), [server.fileno(), its.fileno(), ask.fileno()])
         for x in (server, its, ask):
             x.close()
-        return Link(self.last, client, net)
+        if session:
+            l.sign(session)
+        return l
 
     def ended(self, link):
         """How the helper says that the connection ended."""
@@ -131,8 +157,12 @@ class Roles:
 
 
 class Link:
-    def __init__(self, id, client, net):
-        self.id, self.client, self.net = id, client, net
+    def __init__(self, id, client, net, signer):
+        self.id, self.client, self.net, self.signer = id, client, net, signer
+
+    def sign(self, session):
+        tell(self.signer, message(SIGN, s("ssh-ed25519"), s(session)))
+        return hear(self.signer)[0] == SIGNATURE
 
     def ask(self, m):
         tell(self.net, m)
@@ -145,6 +175,9 @@ class Link:
             return self.client.recv(1) == b""
         except socket.timeout:
             return False
+
+
+h32 = bytes(range(32))
 
 
 def signer(r):
@@ -161,14 +194,24 @@ def signer(r):
         ("an SSHSIG", message(SIGN, s("ssh-ed25519"), s(b"SSHSIG" + h[:26])), []), ("no hash", message(SIGN, s("ssh-ed25519"), s(b"")), []),
         ("a login request", message(SIGN, s("ssh-ed25519"), s(r.request())), []), ("31 bytes", message(SIGN, s("ssh-ed25519"), s(h[:31])), []),
         ("40 other bytes", message(SIGN, s("ssh-ed25519"), s(h + h[:8])), []), ("an unknown algorithm", message(SIGN, s("ssh-dss"), s(h)), []),
-        ("a key that it has not", message(SIGN, s("ecdsa-sha2-nistp256"), s(h)), []), ("another kind of message", message(ASKER), []),
-        ("a new asker", message(ASKER), [1]), ("descriptors", good, [1, 1, 1]), ("something behind it", good + b"x", []), ("too short", good[:-1], []),
+        ("a key that it has not", message(SIGN, s("ecdsa-sha2-nistp256"), s(h)), []), ("another kind of message", message(ASKER, u(7)), []),
+        ("a new asker", message(ASKER, u(7)), [1]), ("descriptors", good, [1, 1, 1]), ("something behind it", good + b"x", []), ("too short", good[:-1], []),
         ("a length beyond the end", message(SIGN, s("ssh-ed25519"), u(0xffffffff), h), []), ("a very long message", good + bytes(120000), []),
     ]:
         a = r.asker()
         tell(a, m, fds)
         check("the signer signs nothing for " + name, hear(a) == b"")
         a.close()
+    crowd = [r.asker() for _ in range(20)]
+    time.sleep(0.2)
+    os.kill(r.signer_process.pid, signal.SIGSTOP)
+    for i, a in enumerate(crowd):
+        if i % 5:
+            a.close()
+    os.kill(r.signer_process.pid, signal.SIGCONT)
+    for a in crowd[::5]:
+        tell(a, good)
+    check("the signer goes on when many leave at once", all((hear(a) or b"\0")[0] == SIGNATURE for a in crowd[::5]))
     # One that asks and never reads holds nobody up.
     a = r.asker()
     a.settimeout(0)
@@ -188,28 +231,51 @@ def helper(r):
     check("another account", l.ask(r.key(user="root")) == message(NO, s("")))
     m = r.request()
     for name, what in {
-        "somebody else's signature": r.key(m, r.sign(m)[:-1] + b"x"), "a signature over nothing": r.key(b"", r.sign(b"")), "a message without a signature": r.key(m),
+        "somebody else's signature": r.key(m, r.sign(m)[:-1] + b"x"), "a message without a signature": r.key(m),
     }.items():
         check(name, l.ask(what) == message(NO, s("")))
     l.net.close()
-    check("five failed", r.ended(l) == FAILED and l.is_closed())
+    check("a connection on which tries failed", r.ended(l) == FAILED and l.is_closed())
     for name, m in {
-        "for another account": r.request("root"), "with another algorithm": r.request(alg="rsa-sha2-512"), "of another kind": r.request(kind=80), "with an odd session id": r.request(session=b"x" * 33),
+        "for another account": r.request("root"), "with another algorithm": r.request(alg="rsa-sha2-512"), "of another kind": r.request(kind=80),
         "for another service": r.request(service="ssh-userauth"), "for another method": r.request(method="hostbased"), "with a flag of 0": r.request(flag=0), "for another host": r.request(method="publickey-hostbound-v00@openssh.com", bound=b"x"),
-        "with something behind it": r.request() + b"x", "a git commit": b"SSHSIG" + s("git"),
+        "with something behind it": r.request() + b"x",
     }.items():
         l = r.link()
         check("a good signature over a request " + name, l.ask(r.key(m, r.sign(m))) == message(NO, s("")))
         l.net.close()
         r.ended(l)
+    other = bytes(range(1, 33))
+    theirs = r.link(other)
+    for name, session, said in [("another connection", h32, other), ("no connection", None, h32), ("an odd one", h32, b"x" * 33), ("its first half", h32, h32[:16])]:
+        l = r.link(session)
+        m = r.request(session=said)
+        check("a login request for %s ends this one" % name, l.ask(r.key(m, r.sign(m))) == b"" and l.is_closed() and r.ended(l) is not None)
+    for name, m in {"nothing": b"", "a git commit": b"SSHSIG" + s("git")}.items():
+        l = r.link()
+        check("a signature over %s ends the connection" % name, l.ask(r.key(m, r.sign(m))) == b"" and l.is_closed())
+    l = r.link()
+    check("a second signature for new keys", l.sign(other))
+    m = r.request(session=other)
+    check("only the first hash is the session id", l.ask(r.key(m, r.sign(m))) == b"")
+    m = r.request(session=other)
+    check("the other connection is still there, and its own request counts", theirs.ask(r.key(m, r.sign(m)))[0] == YES and r.ended(theirs) == LOGGED_IN)
+    theirs.net.close()
+    native = b"bssh-v1\0" + h32
+    l = r.link(native)
+    m = r.request(session=native)
+    check("a native session needs the host key in the request", l.ask(r.key(m, r.sign(m))) == message(NO, s("")))
+    m = r.request(session=native, method="publickey-hostbound-v00@openssh.com", bound=r.host)
+    check("a native session", l.ask(r.key(m, r.sign(m)))[0] == YES)
+    l.net.close()
     for name, m in hostile_messages(r).items():
         l = r.link()
         check("the helper ends a connection on " + name, l.ask(m) == b"" and l.is_closed() and r.ended(l) in (FAILED, NO_TRY))
     l = r.link()
     got = [l.ask(r.key()) for _ in range(64)]
-    check("64 questions", all(g and g[0] == YES for g in got) and l.ask(r.key()) == b"" and r.ended(l) == NO_TRY)
+    check("64 questions", all(g and g[0] == YES for g in got) and l.ask(r.key()) == b"" and r.ended(l) == FAILED)
     l = r.link()
-    got = [l.ask(r.key(user="nobody-here", m=b"x")) for _ in range(6)]
+    got = [l.ask(r.key(user="nobody-here", m=r.request())) for _ in range(6)]
     check("six wrong tries", all(g and g[0] == NO for g in got) and l.ask(r.key()) == b"" and r.ended(l) == FAILED)
     l = r.link()
     l.net.settimeout(0)
@@ -219,6 +285,23 @@ def helper(r):
     except (BlockingIOError, BrokenPipeError):
         pass
     check("one that only talks", r.ended(l) is not None)
+
+
+def dialogs(r):
+    """Only for a server that takes passwords, so as root."""
+    ask = message(ASK, s(""), s(""), u(1), s("Password: "), b"\0")
+    l = r.link()
+    check("a dialog", l.ask(message(DIALOG, s("anna"))) == ask)
+    got = l.ask(r.key(user="anna"))
+    check("dropped for a key", got == message(YES, b"\0\0"), got)
+    check("and begun again", l.ask(message(DIALOG, s("anna"))) == ask)
+    check("dropped for itself", l.ask(message(DIALOG, s("anna"))) == ask)
+    check("but not without end", l.ask(message(DIALOG, s("anna"))) == b"" and l.is_closed() and r.ended(l) == FAILED)
+    l = r.link()
+    check("answers to a dialog that was dropped", l.ask(message(DIALOG, s("anna"))) == ask and l.ask(r.key(user="anna"))[0] == YES and l.ask(message(ANSWERS, lists([b"x"]))) == b"")
+    l = r.link()
+    l.net.close()
+    check("one that asks for nothing", r.ended(l) == NO_TRY)
 
 
 def hostile_messages(r):
@@ -284,12 +367,62 @@ def late(exe):
     l = r.link()
     began = time.monotonic()
     check("too late", l.is_closed() and 0.8 < time.monotonic() - began < 2.5 and r.ended(l) == TOO_LATE)
-    # The helper does not start with half a message from the listener, or none of the descriptors.
+    # As if there had been no room for them.
     tell(r.helper, message(CLIENT, u(5), s("127.0.0.1"), u(5)))
-    check("a client without its descriptors ends the helper", r.helper_process.wait(5) == 0)
+    check("a client without its descriptors is over, without a penalty", hear(r.helper) == message(ENDED, u(5), b"\0"))
+    tell(r.helper, message(CLIENT, u(6), s("nowhere"), u(5)))
+    check("a client from nowhere ends the helper", r.helper_process.wait(5) == 0)
     r.signer.close()
+    l.signer.close()
     check("the signer ends when nobody can ask any more", r.signer_process.wait(5) == 0)
     r.x.remove()
+
+
+def no_room(exe):
+    """More connections than descriptors: only those without a place are over."""
+    r = Roles(exe, files=40)
+    links = [r.link(None) for _ in range(40)]
+    time.sleep(0.5)
+    r.helper.setblocking(False)
+    over = set()
+    try:
+        while True:
+            m = r.helper.recv(100)
+            if not m:
+                break
+            over.add(m)
+    except BlockingIOError:
+        pass
+    # Three descriptors for each, and six of its own.
+    check("the connections without a place are over", over == {message(ENDED, u(l.id), b"\0") for l in links[11:]}, sorted(over))
+    check("helper and signer go on", r.helper_process.poll() is None and r.signer_process.poll() is None)
+    for l in links:
+        for x in (l.net, l.signer, l.client):
+            x.close()
+    check("they have room again", eventually(lambda: r.descriptors() == r.rest), (r.rest, r.descriptors()))
+    l = r.link()
+    check("and work", l.ask(r.key()) == message(YES, b"\0\0"))
+    r.stop()
+
+
+def deaf(exe):
+    """The listener has no time to hear how all the connections ended."""
+    r = Roles(exe)
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    links = [r.link(None) for _ in range(600)]
+    for l in links:
+        for x in (l.net, l.signer, l.client):
+            x.close()
+    check("all are over", eventually(lambda: r.descriptors() == r.rest), (r.rest, r.descriptors()))
+    ids = set()
+    while len(ids) < len(links):
+        m = hear(r.helper, 1)
+        if not m:
+            break
+        ids.add(struct.unpack(">I", m[1:5])[0])
+    check("the listener hears of each", ids == {l.id for l in links}, len(ids))
+    r.stop()
 
 
 def main():
@@ -306,7 +439,7 @@ def main():
     a.close()
     r.helper.close()
     check("both end with the last who needs them", r.helper_process.wait(5) == 0 and r.signer_process.wait(5) == 0)
-    late(sys.argv[1])
+    all_at_once([lambda f=f: f(sys.argv[1]) for f in (late, no_room, deaf)])
     if not failures:
         r.x.remove()
     finish("a net process that lies")

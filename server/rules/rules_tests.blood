@@ -9,11 +9,12 @@ priv fn every_message() -> Vec<Msg> {
         .Password { user: "ann", password: b"pass\nword" }, .Dialog { user: "ann" }, .Answers { all: some.clone() }, .Parcel { size: 70000 },
         .Yes { waive_touch: true, need_verified: false }, .No { text: "no\n\tway" },
         .Ask { name: "n", instruction: "i\n", questions: [Question { text: b"Password: ", echo: false }, Question { text: b"Code: ", echo: true }] },
-        .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker,
+        .Sign { alg: "ssh-ed25519", hash: b"hash" }, .Signature { bytes: b"signed" }, .HostKeys { blobs: some }, .Asker { id: 5 },
         .Client { id: 9, address: "192.0.2.1", port: 4711 }, .Ended { id: 9, how: .Failed }, .Request { address: "192.0.2.1", what: b"what" },
         .Allowed { line: b"restrict ssh-ed25519 AAAA", waive_touch: false, need_verified: true }, .Denied { why: "wrong key", known: true },
         .Login { user: "ann", address: "192.0.2.1", line: b"line", blob: b"blob", password: b"secret", dialog: true, until: 77 }, .Ready, .Refused { text: "t\n", why: "w" },
-        .Start { user: "ann", line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" },
+        .Start { line: b"line", blob: b"blob", texts: b"hello\n", environment: b"A=1\0" }, .Signed { id: 5, input: b"hash" }, .Become { user: "ann" },
+        .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] },
     ]
 }
 
@@ -28,9 +29,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 21
-    for i in 0u64..21 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([22u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 25
+    for i in 0u64..25 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([26u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 
@@ -78,8 +79,11 @@ test "the signer signs exchange hashes and session ids and nothing else" {
 }
 
 priv fn request(user: str, service: str, method: str, signed: u8, alg: str, blob: [u8], host: [u8]) -> Vec<u8> {
+    request_in(Vec.filled<u8>(32, 'h'), user, service, method, signed, alg, blob, host)
+}
+priv fn request_in(session: [u8], user: str, service: str, method: str, signed: u8, alg: str, blob: [u8], host: [u8]) -> Vec<u8> {
     let m: Vec<u8> = []
-    keys.push_string(mut m, Vec.filled<u8>(32, 'h'))
+    keys.push_string(mut m, session)
     m.push(50)
     keys.push_string(mut m, user)
     keys.push_string(mut m, service)
@@ -116,6 +120,21 @@ test "only a signed login of this user with this key at this server counts" {
     short.push_bytes(good.view_of()[36..])
     good[36] = 51
     assert !is_login_request(short, "ann", "alg", "blob", hosts) && !is_login_request(good, "ann", "alg", "blob", hosts)
+    // The native protocol: its own id, and always with the host key.
+    let id = Vec.filled<u8>(40, 'n')
+    assert !is_login_request(request_in(id, "ann", "ssh-connection", bound, 1, "alg", "blob", "host one"), "ann", "alg", "blob", hosts)
+    let _ = std.slice.copy_bytes(mut id.slice_mut(0, 8), "bssh-v1\0")
+    assert is_login_request(request_in(id, "ann", "ssh-connection", bound, 1, "alg", "blob", "host one"), "ann", "alg", "blob", hosts)
+    assert !is_login_request(request_in(id, "ann", "ssh-connection", "publickey", 1, "alg", "blob", ""), "ann", "alg", "blob", hosts)
+}
+
+test "a login request is about one session" {
+    let session = Vec.filled<u8>(32, 'h')
+    let good = request("ann", "ssh-connection", "publickey", 1, "alg", "blob", "")
+    assert is_for_session(good, session)
+    session[31] = 'i'
+    assert !is_for_session(good, session) && !is_for_session(good, "") && !is_for_session("", "") && !is_for_session("\0\0\0\0", "")
+    assert !is_for_session(good, session.view_of()[0..31]) && !is_for_session(good.view_of()[0..20], Vec.filled<u8>(32, 'h'))
 }
 
 test "settings: the defaults, every keyword, and mistakes" {
@@ -130,13 +149,13 @@ test "settings: the defaults, every keyword, and mistakes" {
         ListenAddress [::1]:2224
         HostKey /a
         HostKey "/b c"
-        AuthorizedKeysFile %h/.ssh/keys /etc/keys/%u %%x none
-        PermitRootLogin forced-commands-only
+        AuthorizedKeysFile = %h/.ssh/keys /etc/keys/%u %%x None '%U.\\" #1' # rest
+        PermitRootLogin Forced-Commands-Only
         PasswordLogin never
         PasswordLogin always
-        PasswordLoginPrivileged yes
+        PasswordLoginPrivileged = YES
         PasswordChange no
-        UsePAM no
+        UsePAM=No
         PAMServiceName sshd
         NetUser sshd
         HomeDirectory /tmp/home
@@ -150,15 +169,23 @@ test "settings: the defaults, every keyword, and mistakes" {
         PermitUserEnvironment yes
         AllowTcpForwarding no
         PermitTTY no
-        Subsystem sftp /bin/x -l INFO
+        Subsystem sftp "/bin/x y" -l 'IN"FO' a\\ b
+        Subsystem sftp /bin/second
         """)?
     assert s.listen == [Listen { address: "127.0.0.1", port: 2222 }, Listen { address: "127.0.0.1", port: 2223 }, Listen { address: "::1", port: 2224 }]
     assert s.host_keys == ["/a", "/b c"] && s.root_login == .ForcedCommands && s.password_login == .Never && s.password_login_privileged
     assert !s.password_change && !s.use_pam && s.pam_service == "sshd" && s.net_user == "sshd" && s.home == "/tmp/home" && d.home == "" && s.login_ms == 90000 && s.attempts == 3
     assert s.startups == Startups { begin: 5, rate: 50, full: 20 } && !s.penalties && s.key_environment && !s.tcp_forwarding && !s.terminals
-    assert s.sftp == "/bin/x -l INFO"
+    assert s.sftp == """
+        "/bin/x y" -l IN\\"FO "a b"
+        """.trim()
     assert s.accepts_env("A") && s.accepts_env("B_x") && s.accepts_env("C") && !s.accepts_env("AB") && !s.accepts_env("LANG") && !s.accepts_env("B")
-    assert s.key_files("ann", "/home/ann") == ["/home/ann/.ssh/keys", "/etc/keys/ann", "/home/ann/%x"]
+    assert s.key_files("ann", "/home/ann", 1001) == ["/home/ann/.ssh/keys", "/etc/keys/ann", "/home/ann/%x", "/home/ann/1001.\" #1"]
+    // What is put in is not looked at again.
+    assert s.key_files("%h", "/%u%%", 1)[0] == "/%u%%/.ssh/keys" && s.key_files("%h", "/", 1)[1] == "/etc/keys/%h"
+    // sshd has no word for none: this is a variable's name, and the default is gone.
+    let none = Settings.parse("AcceptEnv none\nAllowTcpForwarding ALL")?
+    assert none.accept_env == ["none"] && !none.accepts_env("LANG") && none.tcp_forwarding
     assert d.accepts_env("LC_ALL") && d.accepts_env("LANG") && !d.accepts_env("LD_PRELOAD")
 
     for (line, bad) in [
@@ -166,6 +193,10 @@ test "settings: the defaults, every keyword, and mistakes" {
         (1, "PermitRootLogin yes"), (1, "PasswordLogin yes"), (1, "UsePAM maybe"), (1, "HomeDirectory here"), (1, "LoginGraceTime 0"), (1, "LoginGraceTime 2x"),
         (1, "LoginGraceTime 99999999999999999999s"), (1, "MaxStartups 20:30:10"), (1, "MaxStartups 1:2"), (1, "AcceptEnv *_X"), (1, "HostKey \"/a"),
         (1, "Subsystem other /bin/x"), (1, "AllowTcpForwarding remote"), (3, "UsePAM yes\n\nUsePAM maybe"), (1, "ListenAddress [::1"), (1, "ListenAddress [::1]x"),
+        // What sshd takes in another sense, or not at all.
+        (1, "AuthorizedKeysFile ~/keys"), (1, "AuthorizedKeysFile /k/%i"), (1, "AuthorizedKeysFile /k/%"), (1, "AuthorizedKeysFile a \"\""), (1, "AuthorizedKeysFile /k/*"),
+        (1, "Port = = 22"), (1, "AuthorizedKeysFile 'a"), (1, "AuthorizedKeysFile # a"), (1, "= a"), (1, "Subsystem sftp"), (1, "Subsystem sftp \"\""), (1, "Subsystem sftp internal-sftp"),
+        (1, "AcceptEnv A=1"), (1, "AcceptEnv A \"\""), (1, "AcceptEnv A?"), (1, "PermitUserEnvironment YES"), (1, "HostKey none"), (1, "PermitRootLogin Yes"), (1, "UsePAM \"\""),
     ] {
         match try Settings.parse(bad) {
             .Ok(_) => { let _ = dbg(bad.clone()); assert false }
@@ -226,10 +257,33 @@ test "passwords: ten failures shut a source out, longer each time, and nobody el
     for i in 0u64..30 { now += 90000; g.failed("slow", now) }
     assert g.may_try("m4", "slow", now)
     // Never more than a day, and forgotten after a quiet one.
-    for i in 0u64..20 { for k in 0u64..10 { g.failed("c", now) } }
-    assert g.may_try("m5", "c", now + 86400000)
+    let t = now
+    for i in 0u64..12 { for k in 0u64..10 { g.failed("c", t) }; t += std.num.min(600000 << i, 86400000) }
+    assert !g.may_try("m5", "c", t - 1) && g.may_try("m5", "c", t)
+    now = t
     g.tidy(now + 2 * 86400000)
     assert g.sources.len() == 0
+}
+
+test "passwords: any ten minutes count, and nothing while the source is shut out" {
+    let g = Guesses.new(key())
+    let now: u64 = 1000000
+    g.failed("a", now)
+    // Nine more at the end of the first one's ten minutes.
+    now += 599000
+    for i in 0u64..8 { g.failed("a", now) }
+    assert g.may_try("n0", "a", now)
+    // The first is forgotten by now, so this is the ninth, and the next the tenth.
+    now += 1000
+    g.failed("a", now)
+    assert g.may_try("n1", "a", now)
+    g.failed("a", now)
+    assert !g.may_try("n2", "a", now)
+    // Seven checks were still running.
+    for i in 0u64..7 { g.failed("a", now + 2000) }
+    assert g.may_try("n3", "a", now + 600000)
+    for i in 0u64..9 { g.failed("a", now + 600000) }
+    assert g.may_try("n4", "a", now + 600000)
 }
 
 test "passwords: a name has five tries and one more every 30 s, and a known source its own" {

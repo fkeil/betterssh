@@ -1,6 +1,7 @@
 /* Processes of the server itself: starting them, who they are, and when they end. */
 #include "os.h"
 #include <grp.h>
+#include <limits.h>
 #include <pwd.h>
 #include <shadow.h>
 #include <sys/mman.h>
@@ -14,12 +15,22 @@ void bssh_old_limits(void);
 
 static void woken(int s) { (void)s; }
 
-static struct rlimit old_core, old_locked;
+/* What this process may change of its limits for itself, but not for what it starts. */
+static const int own[] = {RLIMIT_CORE, RLIMIT_MEMLOCK, RLIMIT_NOFILE};
+enum { OWN = sizeof own / sizeof own[0] };
+static struct rlimit old[OWN];
+static int kept;
+void bssh_os_keep_limits(void) {
+    for (int i = 0; i < OWN; i++) getrlimit(own[i], &old[i]);
+    kept = 1;
+}
+void bssh_old_limits(void) { for (int i = 0; kept && i < OWN; i++) setrlimit(own[i], &old[i]); }
 
 /* First of all. SIGCHLD arrives only inside bssh_os_poll, which it ends, so none is missed. */
 void bssh_os_begin(void) {
-    getrlimit(RLIMIT_CORE, &old_core);
-    getrlimit(RLIMIT_MEMLOCK, &old_locked);
+    bssh_os_keep_limits();
+    /* As sshd: whatever starts it, nobody else writes to the files it makes. */
+    umask(umask(077) | 022);
     struct sigaction ignore = {.sa_handler = SIG_IGN}, wake = {.sa_handler = woken};
     sigset_t set;
     sigaction(SIGPIPE, &ignore, NULL);
@@ -53,10 +64,12 @@ int32_t bssh_os_spawn(const uint8_t *role, size_t rn, const int32_t *fds, size_t
     if (!text(name, sizeof name, role, rn)) return GONE;
     pid_t pid = fork();
     if (pid != 0) return pid < 0 ? GONE : pid;
+    bssh_plain_signals();
+    bssh_old_limits();
+    bssh_place(fds, n);
     int null = open("/dev/null", O_RDWR);
     if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0) _exit(126);
-    bssh_plain_signals();
-    bssh_place(fds, n);
+    close(null);
     execve("/proc/self/exe", argv, envp);
     _exit(127);
 }
@@ -122,38 +135,53 @@ int32_t bssh_os_is_locked(const uint8_t *name, size_t nn) {
     const struct spwd *p = getspnam(s);
     return p && p->sp_pwdp && p->sp_pwdp[0] == '!';
 }
-/* Becomes the account for good. Its groups come before that. */
-int32_t bssh_os_become(uint32_t uid, uint32_t gid) {
+static int by_number(const void *a, const void *b) {
+    gid_t x = *(const gid_t *)a, y = *(const gid_t *)b;
+    return x < y ? -1 : x > y;
+}
+/* The groups besides the first: those of an account, or none for an empty name. True only if the system says afterwards that
+   they are these. */
+static int32_t take_groups(const char *name, uint32_t gid) {
+    static gid_t want[NGROUPS_MAX], have[NGROUPS_MAX];
+    int n = NGROUPS_MAX;
+    if (*name ? getgrouplist(name, gid, want, &n) < 0 : (n = 0)) return 0;
+    if (setgroups((size_t)n, want) != 0 || getgroups(NGROUPS_MAX, have) != n) return 0;
+    qsort(want, (size_t)n, sizeof *want, by_number);
+    qsort(have, (size_t)n, sizeof *have, by_number);
+    return memcmp(want, have, (size_t)n * sizeof *want) == 0;
+}
+/* Becomes an account for good. `groups`: 0 none but `gid`, 1 those of the account, 2 those that this process has, because
+   somebody else has set them for this account. */
+int32_t bssh_os_become(const uint8_t *name, size_t nn, uint32_t uid, uint32_t gid, uint32_t groups) {
     uid_t r, e, x;
     gid_t gr, ge, gx;
+    char s[256];
+    if (nn == 0 || !text(s, sizeof s, name, nn) || groups > 2) return 0;
+    if (groups < 2 && !take_groups(groups == 1 ? s : "", gid)) return 0;
     if (setresgid(gid, gid, gid) != 0 || setresuid(uid, uid, uid) != 0) return 0;
     if (getresuid(&r, &e, &x) != 0 || getresgid(&gr, &ge, &gx) != 0) return 0;
     if (r != uid || e != uid || x != uid || gr != gid || ge != gid || gx != gid) return 0;
     return uid == 0 || (setuid(0) != 0 && seteuid(0) != 0);
 }
-/* The groups of an account, or none but `gid` for an empty name. */
+/* The groups of an account, for a process that stays root. */
 int32_t bssh_os_join_groups(const uint8_t *name, size_t nn, uint32_t gid) {
     char s[256];
-    return text(s, sizeof s, name, nn) && setgid(gid) == 0 && (nn > 0 ? initgroups(s, gid) : setgroups(0, NULL)) == 0;
+    return nn > 0 && text(s, sizeof s, name, nn) && setgid(gid) == 0 && take_groups(s, gid);
 }
-/* As many descriptors as the system lets this process have. */
-void bssh_os_raise_files(void) {
+/* As many descriptors as the system lets this process have, and how many that are. */
+uint32_t bssh_os_raise_files(void) {
     struct rlimit files;
-    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return;
+    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return INT32_MAX;
     files.rlim_cur = files.rlim_max;
     setrlimit(RLIMIT_NOFILE, &files);
+    return files.rlim_cur < INT32_MAX ? (uint32_t)files.rlim_cur : INT32_MAX;
 }
 
 /* Keeps this process out of the swap space, if it may. Only without a limit: with one, a later allocation would fail. */
 int32_t bssh_os_lock_memory(void) {
     struct rlimit all = {RLIM_INFINITY, RLIM_INFINITY};
-    if (old_locked.rlim_cur != RLIM_INFINITY && setrlimit(RLIMIT_MEMLOCK, &all) != 0) return 0;
+    if (setrlimit(RLIMIT_MEMLOCK, &all) != 0) return 0;
     return mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) == 0;
-}
-/* In a new process that runs something else: the limits that were there before this program changed them. */
-void bssh_old_limits(void) {
-    setrlimit(RLIMIT_MEMLOCK, &old_locked);
-    setrlimit(RLIMIT_CORE, &old_core);
 }
 
 /* A file whose content nobody can change any more, for the other processes. */
@@ -162,6 +190,7 @@ int32_t bssh_os_store(const uint8_t *b, size_t n) {
     if (fd < 0) return GONE;
     for (size_t at = 0; at < n;) {
         ssize_t r = write(fd, b + at, n - at);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { close(fd); return GONE; }
         at += (size_t)r;
     }

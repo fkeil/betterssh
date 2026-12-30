@@ -90,7 +90,7 @@ pub fn Conn.unpack(parcel: [u8], move o: ServerOptions, now: u64) -> Conn needs 
     c.tx.count = n_out
     if !c.kex.strict && is_terrapin(suite_out) { fail Error.Protocol }
     c.rx.need = take_u32(p, mut at)?.to_u64()
-    if c.rx.need != 0 && (c.rx.need < 9 + c.rx.guard.tag || c.rx.need > 4 + MAX_PACKET + c.rx.guard.tag) { fail Error.Protocol }
+    if c.rx.need != 0 && !is_packet_len(c.rx, c.rx.need.saturating_sub(4 + c.rx.guard.tag), MAX_PACKET) { fail Error.Protocol }
     let unread = take_string(p, mut at)?
     let unsent = take_string(p, mut at)?
     finish(p, at)?
@@ -116,5 +116,8 @@ priv fn take_direction(p: [u8], mut at: u64, mut g: Guard, seal: bool) -> (Suite
     if secret.len() != n + mac_hash(mac).len() || iv.len() != 16 { fail Error.Protocol }
     let old = std.mem.replace(mut g, new_guard(suite, Material { iv, key: secret[0..n], mac: secret[n..] }, seal)?)
     close_guard(move old)
-    (suite, Count { seq: take_u32(p, mut at)?, packets: take_u64(p, mut at)?, bytes: take_u64(p, mut at)?, first: false })
+    let count = Count { seq: take_u32(p, mut at)?, packets: take_u64(p, mut at)?, bytes: take_u64(p, mut at)?, first: false }
+    // Nobody gets this far under one key: new ones come much earlier. Beyond it the counters would overflow.
+    if count.packets >= LAST_PACKET || count.bytes >= 1 << 60 { fail Error.Protocol }
+    (suite, count)
 }

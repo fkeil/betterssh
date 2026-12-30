@@ -75,8 +75,8 @@ pub struct Guesses {
     /// Where accounts logged in from, by the hash of the name.
     priv known: std.SecureMap<str, Vec<Known>>
 }
-@derive(Copy)
-priv struct Failures { count: u32, since: u64, shut: u64, next: u64 }
+/// The failures of the last ten minutes, until when the source is shut out, and for how long it will be the next time.
+priv struct Failures { times: [u64; 10], count: u64, shut: u64, next: u64 }
 priv struct Known { source: str, last: u64, full: u64 }
 
 priv const NAMES: u64 = 4096
@@ -109,21 +109,25 @@ pub fn Guesses.may_try(mut g: Guesses, name: str, source: str, now: u64) -> bool
     let i = g.key.hash24(name) % NAMES
     take(mut g.names[i], now)
 }
+/// A password from there was wrong. Ten within ten minutes shut the source out.
 pub fn Guesses.failed(mut g: Guesses, source: str, now: u64) {
-    let f = g.sources.get_cloned(source) ?? Failures { count: 0, since: now, shut: 0, next: TEN_MINUTES }
-    if now.saturating_sub(f.since) > TEN_MINUTES { f.count = 0; f.since = now }
-    f.count += 1
-    if f.count >= 10 {
+    let f = g.sources.get_cloned(source) ?? Failures { times: [0; 10], count: 0, shut: 0, next: TEN_MINUTES }
+    // Checks that began before the door was shut must not keep it shut for longer.
+    if f.shut > now { return }
+    let n: u64 = 0
+    for i in 0u64..f.count { if now.saturating_sub(f.times[i]) < TEN_MINUTES { f.times[n] = f.times[i]; n += 1 } }
+    f.times[n] = now
+    f.count = n + 1
+    if f.count == 10 {
         f.shut = now + f.next
         f.next = std.num.min(2 * f.next, DAY)
         f.count = 0
-        f.since = f.shut
     }
     if !g.sources.contains(source) && g.sources.len() >= MANY { forget_first(mut g.sources, now) { f => forgotten(f) } }
     g.sources.insert(source.clone(), f)
 }
 /// A source starts from the beginning after a quiet day.
-priv fn forgotten(f: Failures) -> u64 { std.num.max(f.shut, f.since) + DAY }
+priv fn forgotten(f: Failures) -> u64 { (if f.count > 0 { f.times[f.count - 1] } else { f.shut }) + DAY }
 /// Now and then: what no longer counts.
 pub fn Guesses.tidy(mut g: Guesses, now: u64) { g.sources.retain { _, f => forgotten(f) > now } }
 

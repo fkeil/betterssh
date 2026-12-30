@@ -24,6 +24,17 @@ static uint64_t now(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
+/* Whether a long run of Q is anywhere in this program's own variables. */
+extern char __data_start, _end;
+__attribute__((no_sanitize("address"))) static int has_secret(void) {
+    int run = 0;
+    for (volatile char *p = &__data_start; p < &_end; p++) {
+        run = *p == 'Q' ? run + 1 : 0;
+        if (run == 64) return 1;
+    }
+    return 0;
+}
+static char big[40000];
 /* One login in a process of its own; `answers` waits in the channel, `times` over. Returns whether it is let in. */
 static int login(const char *what, const char *answers, size_t n, int times, int closed, char *asked, size_t *an) {
     char rule[4200];
@@ -39,9 +50,19 @@ static int login(const char *what, const char *answers, size_t n, int times, int
         fprintf(f, "auth required %s %s\naccount required %s\nsession required %s\n", module, what, module, module);
         fclose(f);
         if (!bssh_pam_begin(B("test"), B("somebody"), B("127.0.0.1"), B(dir), fds[1], ASK << 8 | ANSWERS, now() + 300)) _exit(2);
-        if (bssh_pam_authenticate(B("typed")) != 0) { bssh_pam_end(); exit(1); }
+        memset(big, 0, sizeof big);
+        if (bssh_pam_authenticate(B("typed")) != 0) { bssh_pam_end(); exit(has_secret() ? 4 : 1); }
+        if (strcmp(what, "wordy") == 0) {
+            static uint8_t said[20000];
+            int64_t l = bssh_pam_texts(said, sizeof said);
+            bssh_pam_end();
+            exit(l > 16000 && said[10000] == '\n' && said[l - 1] == '\n' ? 0 : 5);
+        }
         uint8_t env[100];
         int64_t e = bssh_pam_is_for(B("somebody")) && !bssh_pam_is_for(B("somebod")) && bssh_pam_open() == 0 ? bssh_pam_environment(env, sizeof env) : 0;
+        bssh_pam_end();
+        /* One after the other in one process: nothing of the first is left. */
+        if (!bssh_pam_begin(B("test"), B("somebody"), B("127.0.0.1"), B(dir), fds[1], ASK << 8 | ANSWERS, now() + 300)) _exit(6);
         bssh_pam_end();
         exit(e == 20 && memcmp(env, "GIVEN=by the module", 20) == 0 ? 0 : 3);
     }
@@ -65,7 +86,10 @@ int main(int argc, char **argv) {
     module = argv[1];
     dir = argv[2];
     static const char want[] = "\x08\0\0\0\0\0\0\0\x15Hello \x1b[31m\xff\nCareful\n\0\0\0\2\0\0\0\6Code: \1\0\0\0\0\0";
-    static char asked[1000], big[40000] = "\4\0\0\0\2\0\0\x9c\x00";
+    static char asked[1000];
+    static const char long_answer[] = "\4\0\0\0\2\0\0\x4e\x20";
+    memset(big, 'Q', sizeof big);
+    memcpy(big, long_answer, 9);
     size_t n = sizeof asked;
     check("the typed password", SAY("typed", "", 0, 0) == 0);
     check("two answers", login("more", "\4\0\0\0\2\0\0\0\003123\0\0\0\6second", 22, 1, 0, asked, &n) == 0);
@@ -82,6 +106,7 @@ int main(int argc, char **argv) {
     check("a single byte", SAY("more", "\4", 1, 0) == 1);
     check("a long answer", login("more", big, 9 + 20000, 1, 0, NULL, NULL) == 1);
     check("a message that is too long", login("more", big, sizeof big, 1, 0, NULL, NULL) == 1);
+    check("texts that do not fit are cut", SAY("wordy", "", 0, 0) == 0);
     check("nobody there", SAY("more", "", 0, 1) == 1);
     uint64_t began = now();
     check("no answer", SAY("more", "", 0, 0) == 1 && now() - began >= 250 && now() - began < 2000);

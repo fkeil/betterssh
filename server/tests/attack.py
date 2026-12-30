@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Clients that cut the connection at every step, stall, flood or guess, and processes of the server that get killed. The clients are
 OpenSSH's behind a proxy that does the damage. `attack.py PROGRAM [PART...]`, as an ordinary user."""
-import os, random, select, signal, socket, subprocess, sys, threading, time
+import os, random, resource, select, signal, socket, subprocess, sys, threading, time
 from common import *
 
 
@@ -44,7 +44,10 @@ class Proxy:
                     continue
                 room = self.left[way] - self.passed[way]
                 if len(b) >= room:
-                    if self.how == "damage" and room > 0:
+                    if self.how == "flood" and room > 0:
+                        b = b[:room] + os.urandom(60000)
+                        stalled = True
+                    elif self.how == "damage" and room > 0:
                         b = b[:room - 1] + bytes([b[room - 1] ^ 0x55]) + b[room:]
                     else:
                         b = b[:room]
@@ -180,6 +183,97 @@ def crowds():
     end(s)
 
 
+def cpu(pid):
+    """Seconds of work a process has done."""
+    f = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def files():
+    """The server has few open files, or no standard ones."""
+    s = Server(EXE, "PerSourcePenalties no\nPerSourceMaxStartups none\nMaxStartups 100\n").start(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128)))
+    check("MaxStartups is lowered", "MaxStartups is lowered to 28:" in s.log(), s.log())
+    crowd = [s.connect() for _ in range(60)]
+    check("no more than that", eventually(lambda: s.log().count("too many connections without a login") == 32) and len(s.role("=net")) == 28, s.log())
+    for c in crowd:
+        c.close()
+    check("nothing is left, and the server goes on", eventually(s.is_at_rest) and s.ssh("echo in")[1] == b"in\n", s.log())
+    end(s)
+
+    def closed():
+        os.close(0)
+        os.close(1)
+    s = Server(EXE).start(closed)
+    check("without standard files", s.ssh("cat", input=b"in")[1] == b"in", s.log())
+    pid = s.process.pid
+    limit = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, (s.descriptors(pid), limit[1]))
+    c = s.connect()
+    before = cpu(pid)
+    time.sleep(1)
+    check("a listener without room for a connection does not spin", cpu(pid) - before < 0.2 and s.log().count("cannot take connections: Too many open files") == 1, (cpu(pid) - before, s.log()))
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, limit)
+    check("and takes it when it has some", eventually(lambda: s.role("=net")))
+    c.close()
+    # The same for a session: a forwarded connection needs two descriptors.
+    door = socket.create_server(("127.0.0.1", 0))
+    free = socket.create_server(("127.0.0.1", 0))
+    near = free.getsockname()[1]
+    free.close()
+    p = subprocess.Popen(["ssh", *s.options("key", "-N", "-L", "127.0.0.1:%d:127.0.0.1:%d" % (near, door.getsockname()[1])), "-p", str(s.port), "127.0.0.1"], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    eventually(lambda: s.role("=session"))
+    time.sleep(0.5)
+    session = s.role("=session")[0]
+    limit = resource.prlimit(session, resource.RLIMIT_NOFILE)
+    # It has 0 to 2, 4 and 6, so this leaves it one.
+    resource.prlimit(session, resource.RLIMIT_NOFILE, (5, limit[1]))
+    c = socket.create_connection(("127.0.0.1", near))
+    check("a session without room for a connection closes it", is_closed(c, 5))
+    resource.prlimit(session, resource.RLIMIT_NOFILE, limit)
+    c.close()
+    door.accept()[0].close()
+    c = socket.create_connection(("127.0.0.1", near))
+    far = door.accept()[0]
+    far.sendall(b"x")
+    check("and has room for the next", c.recv(1) == b"x")
+    p.kill()
+    said = p.communicate()[1]
+    check("it says why", b"open failed: resource shortage" in said, said)
+    end(s)
+
+
+def waiting():
+    """Somebody who goes on talking while the server thinks about the login request."""
+    s = Server(EXE, "PerSourcePenalties no\n").start()
+    helper = s.role("=help")[0]
+    os.kill(helper, signal.SIGSTOP)
+
+    def begin(p):
+        return subprocess.Popen(["ssh", *s.options(), "-p", str(p.port), "127.0.0.1", "true"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def settled(p):
+        n = p.passed[0]
+        time.sleep(0.3)
+        return n > 1000 and p.passed[0] == n
+    whole = Proxy(s.port)
+    first = begin(whole)
+    check("a login request without an answer", eventually(lambda: settled(whole)), whole.passed)
+    old = s.role("=net")
+    more = Proxy(s.port, there=whole.passed[0], how="flood")
+    second = begin(more)
+    check("more than the engine takes", eventually(lambda: settled(more)) and more.passed[0] == whole.passed[0] + 60000, (whole.passed, more.passed))
+    pid = next(p for p in s.role("=net") if p not in old)
+    before = cpu(pid)
+    time.sleep(1)
+    check("the net process waits without work", cpu(pid) - before < 0.2, cpu(pid) - before)
+    os.kill(helper, signal.SIGCONT)
+    check("the first gets in", first.wait(10) == 0)
+    more.gone = True
+    second.wait(10)
+    check("nothing is left of them", eventually(s.is_at_rest), s.processes())
+    end(s)
+
+
 def shell(s, words="echo $PPID; cat", **more):
     p = subprocess.Popen(["ssh", *s.options("key", *more.get("options", ())), "-p", str(s.port), "127.0.0.1", words], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return p, int(p.stdout.readline())
@@ -260,6 +354,6 @@ def memory():
 
 if __name__ == "__main__":
     EXE = sys.argv[1]
-    parts = [f for f in (cuts, strangers, crowds, memory, kills) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
+    parts = [f for f in (cuts, strangers, crowds, files, waiting, memory, kills) if len(sys.argv) < 3 or f.__name__ in sys.argv[2:]]
     all_at_once(parts)
     finish("attacks")
