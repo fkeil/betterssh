@@ -18,8 +18,11 @@ pub fn pbkdf2(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) needs { Sys } 
 ///
 /// This is Blood's own. That of OpenSSL takes its memory from the locked heap that [[harden]] makes, which has 1 MiB, so it fails with every
 /// usual setting; and before 3.2 there is none.
-pub fn argon2id(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) fails { Error } {
-    std.crypto.argon2id_into(pass, salt, kib, rounds, lanes, mut out) catch { _ => fail Error.Backend }
+pub fn argon2id(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) needs { Sys } fails { Error } {
+    let r = try std.crypto.argon2id_into(pass, salt, kib, rounds, lanes, mut out)
+    // It wipes its large memory, but not what it had on the stack.
+    Sys.scrub()
+    if r is .Err(_) { fail Error.Backend }
 }
 
 /// Whether the system would give so much memory at once. Without it Blood ends the program.

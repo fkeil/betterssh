@@ -75,6 +75,7 @@ pub shareable extern service Sys {
     priv fn unlock(mut b: [u8]) = "bssh_unlock"
     priv fn pbkdf2(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) -> i32 = "bssh_pbkdf2"
     priv fn has_memory(n: u64) -> i32 = "bssh_has_memory"
+    priv fn scrub() = "bssh_scrub_deep"
     priv fn cbc_seal(key: [u8], iv: [u8], b: [u8], mut out: [u8]) -> i64 = "bssh_cbc_seal"
     priv fn cbc_open(key: [u8], iv: [u8], b: [u8], mut out: [u8]) -> i64 = "bssh_cbc_open"
 }

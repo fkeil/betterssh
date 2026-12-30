@@ -58,8 +58,11 @@ declared early pre-alpha and unaudited (`std/crypto/README.md`).
 | ECDH / ECDSA P-256 | `pkg/tls/p256.blood`, `ecdsa.blood` (TLS internals) | yes |
 | gzip, base64, XML, CBOR, JSON | `std/compress/gzip`, `std/enc/base64.blood`, `pkg/xml`, `pkg/cbor`, `std/json` | n/a |
 
-**Built:** all of it goes through bssh's own shim on libcrypto (`crypto/c/vault.c`): PBKDF2, HMAC, AES-256-CBC, and Argon2id where OpenSSL is 3.2 or
-newer. With an older one Blood's `argon2id_into` does the work, which is unaudited but gives the same result in the tests. Its speed at Bitwarden's settings was not measured.
+**Built:** PBKDF2, HMAC and AES-256-CBC go through bssh's own shim on libcrypto (`crypto/c/vault.c`). **Argon2id is always Blood's `argon2id_into`.** OpenSSL has
+one since 3.2, but takes its memory from OpenSSL's locked heap whenever there is such a heap. bssh makes one of 1 MiB for its keys (`crypto/c/core.c`), so
+every usual setting fails there, and a heap of 1 GiB cannot be locked. Blood's is unaudited, but gives the same results as `openssl kdf` in the tests, and it is
+not slower (release build): 64 MiB with 3 rounds, Bitwarden's usual, takes 0.2 to 0.3 s, and the most, 1 GiB with 10 rounds, some 10 s. It wipes
+its memory; bssh wipes the stack behind it.
 
 ### 0.3 Memory hygiene (all providers)
 
@@ -106,13 +109,23 @@ distribution. On Linux the program now needs `libssl.so.3` beside `libcrypto.so.
 
 What the shim makes sure of, without a switch for any of it:
 
-- TLS 1.2 or 1.3, with keys for each connection and authenticated encryption only. No `openssl.cnf`, so that no file or variable changes this.
+- TLS 1.2 or 1.3, with keys for each connection and authenticated encryption only. No `openssl.cnf`, so that no file or variable changes this (see below).
 - **Who is trusted:** the certificates of `ca_file` and only those, or without one what the computer trusts. On Linux that is the list of the distribution;
   `SSL_CERT_FILE` and `SSL_CERT_DIR` do not count. On Windows it is Windows itself (`CertGetCertificateChain`), which knows the certificates of a company and
   fetches those it does not have yet. `ca_file` may also be the certificate of the server itself.
 - The name in the certificate has to be the one in `url`, on every system by OpenSSL's rules: no names in the subject, no `w*.example.com`. An address needs an
   entry for this address.
 - Whether a certificate was revoked is **not** checked, neither by OpenSSL nor by Windows here.
+
+**`openssl.cnf`.** libcrypto reads this file at its first use, and it can name libraries that then run inside the program. **The client never reads it**, for
+nothing that it does, not only for vaults (`crypto.without_configuration`, the first call in `client/main.blood`). It runs in the environment of its
+user, where `OPENSSL_CONF` may come from a project's settings or another program, and on Windows the usual place is a fixed directory that somebody else
+may be able to make. It loses nothing by that: the client's algorithms are its own fixed list, and what an administrator wants to forbid is said in
+`ssh_config`. A system-wide policy for OpenSSL (`update-crypto-policies` on Fedora and RHEL, a FIPS provider) therefore does **not** reach the client. There is
+no FIPS mode of it: bssh's own protocol needs X25519, ChaCha20-Poly1305 and Ed25519.
+
+**bssh-server goes on reading it.** Its environment and this file belong to root, so nobody gains anything with it, OpenSSH's sshd does the same, and
+whoever sets a policy for a whole machine expects that a server on it keeps to it.
 
 And the HTTP part:
 
@@ -234,8 +247,10 @@ CLI equivalent (not recommended): `bw get item <id>` returns JSON with `.sshKey.
 
 Bound `iterations`, `memory` and `parallelism` from the server to sane maxima, and refuse values below the
 client minimums, since a malicious server can otherwise weaken the password hash or exhaust memory. **Built:** PBKDF2 from 5000 to 2,000,000 rounds;
-Argon2id with 2 to 10 rounds, 16 to 1024 MiB and 1 to 16 lanes. The master password goes nowhere, in no form: with an API key no hash of it is needed.
-**Built:** steps 1, 3, 4, 6 and the first half of 5. Items of organizations are refused.
+Argon2id with 2 to 10 rounds, 16 to 1024 MiB and 1 to 16 lanes, which is all that Bitwarden's clients allow. The master password goes nowhere, in no form: with an API key no hash of it is needed.
+**Built:** steps 1, 3, 4, 6 and the first half of 5. Items of organizations are refused. Step 1 runs in a thread of its own, because it can take many seconds: the
+connection to the SSH server, which may be waiting for the new key, is looked after meanwhile. After a second bssh says that this takes a moment. If the
+computer does not give the memory that the account needs, bssh says so and goes on without the vault.
 
 **V2 accounts are a moving target and the main risk.** Vaultwarden 1.38.0 (released 2026-12-20,
 [release notes](https://github.com/dani-garcia/vaultwarden/releases/tag/1.38.0)) makes new accounts V2 by
@@ -760,7 +775,10 @@ Password or API key: `"type":1,"login":{"username":"<enc>","password":"<enc>","u
 note `"type":2,"secureNote":{"type":0}` with a hidden custom field.
 ([ciphers.rs](https://github.com/dani-garcia/vaultwarden/blob/1.38.0/src/api/core/ciphers.rs))
 
-- Every `<enc>` is an EncString type 2 under the user key with a fresh random IV. Omit the per-item `key`.
+- Every `<enc>` is an EncString type 2 with a fresh random IV. **Built:** each new item gets a random key of its own, sent as `"key":"<enc>"` under the user
+  key, and all its texts are under that one. Bitwarden's clients do the same since server version 2024.2.0, and read such items always; Vaultwarden keeps
+  the field as it is. With the user key alone a hostile server could put a text of one item in the place of another one's, and nobody would notice. With a
+  key per item it can only exchange whole items, or texts within one.
 - `encryptedFor` is **required by 1.37.5** and optional in 1.38.0: always send it. The user id is the one in `client_id` (`user.<uuid>`).
 - `PUT` replaces the whole item. Send `lastKnownRevisionDate`, and preserve every field bssh does not
   understand. If that cannot be done (attachments, passkeys, unknown types), refuse to replace and offer a
@@ -1152,7 +1170,12 @@ Next to `vaults.toml`, same ownership and permission checks, atomic replace, unk
 
 **Built for vaults:** `credential` of a login, and only for `auth = "key"`. bssh looks for the entry with exactly this user, address (after `HostName` of ssh_config) and port. Only if there is one with
 a `resource_id`, a vault is asked at all; for all other logins no vault hears anything. bssh writes `address`, `port`, `user`, `auth` and `credential`, changes no other line of the file, and does not mind keys that it does
-not know, since the host list may have more. If the file is damaged, bssh says so and logs in without it.
+not know, since the host list may have more. If the file is damaged, bssh says so and logs in without it. The same goes for a file that somebody else owns or may
+write to, or whose directory is such a one: wherever bssh reads this file, it checks the same.
+
+If the server does not take the new key, the file becomes what it was, letter by letter, or goes if there was none. If something else changed it in the
+meantime, only `auth` and `credential` of this login get the values back that they had. Before bssh writes `hosts.toml` or `vaults.toml`, it reads the new text as
+it would read the file, and writes nothing that it could not read again. Files that begin with a byte order mark, as Notepad makes them, stay so.
 
 The key of the entry is tried first, before the files in `~/.ssh` and the agent. Because bssh keeps no public halves here, it has to fetch the key before it can ask the server
 whether it takes it. It is left out if `-i` was given together with `IdentitiesOnly`, and with `PubkeyAuthentication=no`.
@@ -1744,7 +1767,7 @@ Rules:
 - A plain path without a scheme means a local file (mind Windows drive letters).
 
 **Built:** `infisical`, `vaultwarden` and files; `ksm` and `kdbx` are understood and refused with `UnsupportedProvider`. Wherever bssh takes a key file, a `resource_id` works only from hosts.toml, not
-with `-i` or `IdentityFile`.
+with `-i` or `IdentityFile`: there bssh says that it uses a key in a vault only for the logins that it was saved for, and asks no vault.
 
 ## 14. VaultError
 

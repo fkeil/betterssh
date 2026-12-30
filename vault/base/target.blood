@@ -27,7 +27,7 @@ pub fn login(user: str, host: str, port: u16) -> Target fails { Error } {
         return .Login { user: user.clone(), host: "${ip.text()}${h[zone..h.len()]}", port }
     }
     if h.ends_with(".") { h = h[0..h.len() - 1].clone() }
-    if !is_word(h) || h.starts_with("-") || h.len() > LONGEST_NAME { fail bad_target("\"${harmless(h, 80)}\" is no host name. International names have to be written as xn--...") }
+    if !is_word(h) || h.starts_with("-") || h.starts_with(".") || h.ends_with(".") || h.contains("..") || h.len() > LONGEST_NAME { fail bad_target("\"${harmless(h, 80)}\" is no host name. International names have to be written as xn--...") }
     .Login { user: user.clone(), host: std.text.ascii_lower_str(h), port }
 }
 pub fn service(url: str, account: str) -> Target fails { Error } {
@@ -40,7 +40,7 @@ pub fn service(url: str, account: str) -> Target fails { Error } {
     if a.len() > LONGEST_NAME || !a.all({ c => c >= ' ' && c != 0x7f }) { fail bad_target("the name of the account is too long or has control characters in it") }
     .Service { url: url.clone(), account: account.clone() }
 }
-priv fn bad_target(text: str) -> Error { trouble(.TargetMissing, "This is not for a login that bssh knows how to name: $text.") }
+priv fn bad_target(text: str) -> Error { trouble(.TargetMissing, "This is not for a login that bssh knows how to name: $text") }
 /// ASCII without anything that ends a host name somewhere.
 priv fn is_word(s: str) -> bool { s.len() > 0 && std.bytes.of_str(s).all({ c => is_letter(c) || c is '.' | '-' | '_' }) }
 priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }

@@ -217,22 +217,40 @@ def unseal(text, key):
     return openssl("-d", key[:32], iv, c)
 
 
-def stretch(password, email, rounds):
-    k = hashlib.pbkdf2_hmac("sha256", password.encode(), email.strip().lower().encode(), rounds)
+def master_key(password, email, rounds, argon=None):
+    """`argon`: MiB and lanes of Argon2id. Nothing means PBKDF2."""
+    salt = email.strip().lower().encode()
+    if argon:
+        ask = {"pass": password.encode().hex(), "salt": hashlib.sha256(salt).hexdigest()}
+        return subprocess.run(["openssl", "kdf", "-keylen", "32", "-binary", *(x for name, v in ask.items() for x in ("-kdfopt", f"hex{name}:{v}")), "-kdfopt", f"iter:{rounds}", "-kdfopt", f"memcost:{argon[0] * 1024}", "-kdfopt", f"lanes:{argon[1]}", "ARGON2ID"],
+            capture_output=True, check=True).stdout
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds)
+
+
+def halves(k):
+    """The keys that open the key of the account."""
     return b"".join(hmac.digest(k, what + b"\1", "sha256") for what in (b"enc", b"mac"))
 
 
-class Vaultwarden(Https):
-    """`version`: "1.37.5" or "1.38.0". `v2`: the account has the new encryption."""
+def stretch(*args):
+    return halves(master_key(*args))
 
-    def __init__(self, certificate, version="1.37.5", v2=False, salt=True, **more):
+
+class Vaultwarden(Https):
+    """`version`: "1.37.5" or "1.38.0". `v2`: the account has the new encryption. `argon`: MiB and lanes of Argon2id."""
+
+    def __init__(self, certificate, version="1.37.5", v2=False, salt=True, rounds=100000, argon=None, **more):
         super().__init__(certificate, **more)
-        self.version, self.v2, self.salt = version, v2, salt
+        self.version, self.v2, self.salt, self.argon = version, v2, salt, argon
         self.user, self.email, self.secret, self.password = str(uuid.uuid4()), "Anna@Example.com", "0123456789abcdefghijklmnopqrst", "correct horse battery staple"
-        self.client, self.rounds, self.key = f"user.{self.user}", 100000, os.urandom(64)
-        self.akey = seal(self.key, stretch(self.password, self.email, self.rounds))
+        self.client, self.rounds, self.key = f"user.{self.user}", rounds, os.urandom(64)
+        self.kdf = {"KdfType": 1 if argon else 0, "Iterations": rounds, "Memory": argon[0] if argon else None, "Parallelism": argon[1] if argon else None}
+        self.akey = seal(self.key, halves(self.master()))
         self.private = seal(b"an RSA key that nobody needs here", self.key)
         self.tokens, self.items = set(), {}
+
+    def master(self):
+        return master_key(self.password, self.email, self.rounds, self.argon)
 
     def error(self, message, status=400):
         m = {"message": message, "object": "error"}
@@ -285,14 +303,14 @@ class Vaultwarden(Https):
         token = f"jwt.{uuid.uuid4()}"
         self.tokens.add(token)
         pair = {"wrappedPrivateKey": self.private, "publicKey": "cHVibGlj", "Object": "publicKeyEncryptionKeyPair"}
-        unlock = {"Kdf": {"KdfType": 0, "Iterations": self.rounds, "Memory": None, "Parallelism": None}, "MasterKeyEncryptedUserKey": self.akey, "MasterKeyWrappedUserKey": self.akey, "Salt": self.email}
+        unlock = {"Kdf": self.kdf, "MasterKeyEncryptedUserKey": self.akey, "MasterKeyWrappedUserKey": self.akey, "Salt": self.email}
         if self.version == "1.38.0":
             unlock = {k[0].lower() + k[1:]: v for k, v in unlock.items()}
         keys = {"publicKeyEncryptionKeyPair": pair, "Object": "privateKeys"}
         if self.v2:
             pair["wrappedPrivateKey"] = "7." + base64.b64encode(os.urandom(200)).decode()
             keys |= {"signatureKeyPair": {"wrappedSigningKey": "7.AAAA", "verifyingKey": "AAAA"}, "securityState": {"securityState": "AAAA", "securityVersion": 2}}
-        return 200, {"access_token": token, "expires_in": 7200, "token_type": "Bearer", "Key": self.akey, "PrivateKey": pair["wrappedPrivateKey"], "Kdf": 0, "KdfIterations": self.rounds, "KdfMemory": None, "KdfParallelism": None,
+        return 200, {"access_token": token, "expires_in": 7200, "token_type": "Bearer", "Key": self.akey, "PrivateKey": pair["wrappedPrivateKey"], "Kdf": self.kdf["KdfType"], "KdfIterations": self.kdf["Iterations"], "KdfMemory": self.kdf["Memory"], "KdfParallelism": self.kdf["Parallelism"],
             "ForcePasswordReset": False, "scope": "api", "AccountKeys": keys, "UserDecryptionOptions": {"HasMasterPassword": True, "MasterPasswordUnlock" if self.version == "1.37.5" else "masterPasswordUnlock": unlock if self.salt else None, "Object": "userDecryptionOptions"}}
 
     def create(self, j):
@@ -323,7 +341,7 @@ class Vaultwarden(Https):
             if isinstance(x, list):
                 return [plain(v) for v in x]
             return unseal(x, key).decode() if isinstance(x, str) and x.startswith("2.") else x
-        return plain(item)
+        return plain({**item, "key": None}) | {"key": item["key"]}
 
     def put(self, name, **parts):
         """An item that another client has made, with a key of its own as those do."""

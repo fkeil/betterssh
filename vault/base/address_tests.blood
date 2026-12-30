@@ -11,7 +11,7 @@ test "logins in the form that is compared" {
         ("jos\u{e9}@web1", "ssh://jos%C3%A9@web1:22"), ("ssh://a%40b@c:23", "ssh://a%40b@c:23"),
     ] { assert login_of(typed) == uri; assert login_of(uri) == uri }
     for bad in ["", "web1", "@web1", "a@", "a@b:0", "a@b:65536", "a@b:", "a@b:2x", "a@[::1", "a@[::1]x", "a@1:2:3", "a@we b", "a@-oProxyCommand", "a\n@b", "a@b/c", "a@b\u{e9}",
-        "ssh://a%0a@b", "ssh://a%4@b"] { assert login_of(bad) == "Why.TargetMissing" }
+        "ssh://a%0a@b", "ssh://a%4@b", "a@b..", "a@.b", "a@b..c", "a@."] { assert login_of(bad) == "Why.TargetMissing" }
     assert login("anna", "Web1", 22)?.shown() == "anna@web1:22"
 }
 

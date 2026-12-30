@@ -1,5 +1,5 @@
-/// Making a key out of a password. That is slow on purpose, and who has made the vault says how slow: up to some 15 seconds with 1 GiB of memory
-/// for Vaultwarden. So it is asked for as if it were a request ([[Ask.work]]), and whoever does it can look after other things meanwhile.
+/// Making a key out of a password. That is slow on purpose, and who has made the vault says how slow: for Vaultwarden up to 1 GiB of memory and
+/// some ten seconds or more. So it is asked for as if it were a request ([[Ask.work]]), and whoever does it can look after other things meanwhile.
 namespace vault.base
 
 @derive(Copy, Eq, Show)
