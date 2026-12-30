@@ -67,7 +67,10 @@ def vault(home, *args, **o):
 
 def add(home, s, name="lab", ca="ca.pem", url=None):
     """All questions up to the login."""
-    t = vault(home, "add")
+    return add_in(vault(home, "add"), s, name, ca, url)
+
+
+def add_in(t, s, name="lab", ca="ca.pem", url=None):
     t.expect("Which kind of vault is it?").expect("The number: ").send("1\r" if is_infisical(s) else "2\r")
     t.expect("A short name for it: ").send(f"{name}\r")
     t.expect("Address of the server").expect(": ").send(f"{url or s.url}\r")
@@ -579,6 +582,93 @@ def nothing_secret_is_left_behind():
         equal(found, {"control"})
         said = t.send("\x03").end()
         equal([l for l, x in find.items() if x.decode("latin-1") in said or x.hex() in said], [])
+
+
+# --- the keychain ---
+
+
+def own_keychain(home, locked=False):
+    """A gnome-keyring of this script's own, on a bus of its own that starts nothing by itself. Returns the environment that leads there."""
+    place = pathlib.Path(tempfile.mkdtemp(dir=dir, prefix="bus-"))
+    bus = f"unix:path={place}/bus"
+    (place / "bus.xml").write_text(f"""<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>{bus}</listen><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>""")
+    env = {"PATH": os.environ["PATH"], "HOME": str(place), "XDG_RUNTIME_DIR": str(place), "XDG_DATA_HOME": str(place), "DBUS_SESSION_BUS_ADDRESS": bus}
+    started.append(subprocess.Popen(["dbus-daemon", "--nofork", "--config-file", place / "bus.xml"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    wait_for((place / "bus").exists, "the bus")
+
+    def daemon(*args):
+        p = subprocess.Popen(["gnome-keyring-daemon", "--foreground", "--components=secrets", *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        started.append(p)
+        if args:
+            p.stdin.write(b"nobody needs this one")
+        p.stdin.close()
+        p.stdout.readline()  # It says where it is when it is there.
+        return p
+    p = daemon("--unlock")
+    if locked:
+        p.terminate()
+        p.wait()
+        daemon()
+    return {"DBUS_SESSION_BUS_ADDRESS": bus, "BSSH_TEST_KEYCHAIN": bus, "XDG_RUNTIME_DIR": str(place), "XDG_DATA_HOME": str(place)}
+
+
+@case
+def a_login_in_the_keychain():
+    if WINDOWS:
+        env, home = {"BSSH_TEST_KEYCHAIN": "yes"}, new_home(key=None)
+    elif not all(map(shutil.which, ("dbus-daemon", "gnome-keyring-daemon"))):
+        return print("skip a login in the keychain: there is no gnome-keyring here")
+    else:
+        home = new_home(key=None)
+        env = own_keychain(home)
+    for name, s in (("lab" + uuid4()[:8], infisical()), ("home" + uuid4()[:8], vaultwarden())):
+        def there(*args):
+            return Terminal(home, *args, env=env)
+        entries = [f"{name}/client-secret"] + ([] if is_infisical(s) else [f"{name}/master-password"])
+        t = add_in(there("vault", "add"), s, name)
+        t = unlock(t, s, name).expect("reading.").expect("Keep this login in the keychain of this computer?")
+        if not is_infisical(s):
+            t.expect("the master password for everything")
+        t.expect("(yes/no) [yes] ").send("\r").expect("is registered").end(0)
+        toml = settings(home, "vaults.toml")
+        has(toml, 'login = "keychain"')
+        equal([x for x in SECRETS if x in toml], [])
+        there("vault", "test", name).expect("are fine").end(0)
+        # A login with a key from there asks nothing at all.
+        port, _ = native("flags=6")
+        (home / ".ssh/known_hosts").write_text(line_for(port))
+        t = Terminal(home, "-p", port, HOST, env=env).expect("assword: ").send(f"{PASSWORD}\r").expect(ASKS).send("yes\r").expect("name of a vault").expect(": ").send(f"{name}\r")
+        if is_infisical(s):
+            t.expect("so that its server can read it").expect("(yes/no): ").send("yes\r")
+        at_work(t.expect("The key works"))
+        equal(run(home, "-p", port, "-oBatchMode=yes", HOST, "echo in", env=env), ("in\n", "", 0))
+        # Somebody has changed it in the vault.
+        s.secret = "a token that nobody may see"
+        t = there("vault", "test", name).expect("in the keychain does not work any more")
+        unlock(t, s, name).expect("Keep this login in the keychain?").expect("[yes] ").send("\r").expect("are fine").end(0)
+        there("vault", "test", name).expect("are fine").end(0)
+        there("vault", "remove", name).expect("(yes/no): ").send("yes\r").expect("not registered any more").end(0)
+        f = home / OWN / "vaults.toml"
+        f.write_text(toml)
+        t = there("vault", "test", name).expect("The keychain does not give the login")
+        t.expect(": ").send("\r").end(1)
+        f.unlink()
+        # Without the word of the test, bssh stays away from any keychain.
+        if not WINDOWS:
+            t = Terminal(home, "vault", "test", name, env={"DBUS_SESSION_BUS_ADDRESS": env["DBUS_SESSION_BUS_ADDRESS"]})
+            t.end(1)
+
+
+@case
+def a_keychain_that_stays_locked():
+    if WINDOWS or not all(map(shutil.which, ("dbus-daemon", "gnome-keyring-daemon"))):
+        return
+    s, home = infisical(), new_home(key=None)
+    env = own_keychain(home, locked=True)
+    t = unlock(add_in(Terminal(home, "vault", "add", env=env), s, "lab"), s, "lab").expect("Keep this login").expect("[yes] ").send("\r")
+    t.expect("The keychain does not take it, so bssh asks for this login each time.").expect("is registered").end(0)
+    has(settings(home, "vaults.toml"), 'login = "prompt"')
 
 
 if __name__ == "__main__":
