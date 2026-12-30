@@ -1,0 +1,808 @@
+/// Section 12: every message in every state. A real client and a real server get to the state, then one of them
+/// sends a frame by hand, with the right keys.
+namespace native
+
+/// RFC 8032 section 7.1, test 1.
+priv const HOST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+
+priv linear struct Duo { priv c: Client, priv s: ServerConn, priv host: keys.PrivateKey, priv config: ServerConfig }
+
+priv fn Duo.new(mode: Mode) -> Duo needs { crypto.Sys } fails { keys.Error } {
+    let host = keys.PrivateKey.parse(HOST_KEY, .None)?
+    let config = ServerConfig {
+        banner: banner("0.1") ?? Vec.new<u8>(), suites: [crypto.Alg.ChaCha20Poly1305], groups: [crypto.Group.X25519],
+        host_keys: [HostKey { alg: 1, blob: host.public().blob().to_vec() }],
+    }
+    let cc = ClientConfig.default(mode, 1)
+    cc.offers.groups = [crypto.Group.X25519]
+    let d = Duo { c: Client.new(move cc, 0), s: ServerConn.new(config, 0), host: move host, config: move config }
+    assert d.c.next(0) == .Some(.Connect { id: 1 })
+    d.c.connected(1, 0)
+    move d
+}
+priv fn Duo.close(move d: Duo) needs { crypto.Sys } {
+    let Duo { c, s, host, .. } = move d
+    c.close()
+    s.close()
+    host.close()
+}
+priv fn to_server(mut s: ServerConn, b: [u8]) -> u64 {
+    let room = s.room()
+    let n = std.num.min(room.len(), b.len())
+    let _ = std.slice.copy_bytes(mut room[0..n], b[0..n])
+    s.filled(n)
+    n
+}
+/// The client's output, as far as the server reads now.
+priv fn Duo.up(mut d: Duo) -> u64 {
+    let n = to_server(mut d.s, d.c.output(1))
+    d.c.wrote(1, n)
+    n
+}
+priv fn Duo.down(mut d: Duo) {
+    let b = d.s.output().to_vec()
+    d.s.wrote(b.len())
+    feed(mut d.c, 1, b)
+}
+/// What `l` wrote, until the server has something to say or nothing is left.
+priv fn hand_over(mut s: ServerConn, config: ServerConfig, mut l: Link) -> Option<ServerEvent> needs { crypto.Sys } {
+    loop {
+        if s.next(0, config) is .Some(e) { return .Some(e) }
+        let n = to_server(mut s, l.output())
+        if n == 0 { return .None }
+        l.wrote(n)
+    }
+}
+priv fn Duo.serve(mut d: Duo) -> Option<ServerEvent> needs { crypto.Sys } {
+    loop {
+        if d.s.next(0, d.config) is .Some(e) { return .Some(e) }
+        if d.up() == 0 { return .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum At { ServerHello, HostKey, Login, Dialog, Informed, Ready, EnrolOnly, Select, Open, Resumed }
+
+/// A pair in which the handshake is complete and, from `Dialog` on, a login is under way.
+priv fn Duo.at(at: At) -> Duo needs { crypto.Sys } fails { keys.Error } {
+    let d = Duo.new(.Native)?
+    errdefer d.close()
+    if at == .ServerHello { d.down(); assert d.c.next(0) is .None; return move d }
+    let first = d.serve()
+    assert first == .Some(.Sign { alg: 1 })
+    d.s.signed(0, d.host.sign(.Ed25519, d.s.session_id())?)
+    d.down()
+    assert d.c.next(0) == .Some(.HostKey)
+    if at == .HostKey { return move d }
+    d.c.host_answer(0, .Known)
+    assert d.c.next(0) == .Some(.Ready { session_lost: false })
+    assert d.serve() == .Some(.Ready)
+    if at is .Login { return move d }
+    let ask = AuthRequest { user: "me", sig_alg: "alg", pubkey: "key", signature: .Some("sig") }
+    assert d.c.send_auth(0, .Request { ask })
+    assert d.serve() == .Some(.Auth)
+    let n: u8 = if at == .Dialog { 2 } else { 0 }
+    if at is .Dialog | .Informed {
+        assert d.s.reply(0, .Prompt { text: "", n, prompts: [Prompt.blank(); 4] })
+        d.down()
+        assert d.c.next(0) == .Some(.Auth)
+    }
+    move d
+}
+
+priv fn kind_of(c: Codec) -> Kind {
+    match c {
+        .Auth => .Auth, .FromClient | .FromServer => .Data, .Session => .Session, .Close => .Close, .KeepAlive => .KeepAlive, .Ack => .Ack,
+        .Rekey => .Rekey, .ServerHello | .ClientHello | .Blob | .Finished | .State => .Handshake,
+    }
+}
+priv fn body_of(s: Sample) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    if kind_of(s.codec) == .Data { b.push_u64_be(0) }
+    b.push_bytes(s.bytes)
+    move b
+}
+
+/// What the server sent since, decrypted by the client's own keys: the code of a Close, if that is all.
+priv fn Duo.server_said(mut d: Duo) -> Option<Code> needs { crypto.Sys } {
+    let b = d.s.output().to_vec()
+    d.s.wrote(b.len())
+    feed(mut d.c, 1, b)
+    if (try d.c.main.link.next()) is .Ok(.Some(f)) {
+        if f.kind == .Close { return .Some((CloseMsg.decode(d.c.main.link.body(f))?).code) }
+    }
+    .None
+}
+
+test "server, before ServerHello: only a ClientHello counts" {
+    provide { crypto.Sys } {
+        for s in samples() {
+            if s.codec == .ClientHello { continue }
+            let d = Duo.new(.Native)?
+            defer d.close()
+            d.s.wrote(d.s.output().len())
+            let l = Link.new(.Client)
+            defer l.close()
+            l.put(0, kind_of(s.codec), 0, body_of(s))?
+            // Closed without a word: this is no native client.
+            assert hand_over(mut d.s, d.config, mut l) == .Some(.Ended { why: .Foreign })
+            assert d.s.output().len() == 0 && d.s.room().len() == 0
+        }
+    }
+}
+
+priv fn plain_hello(version: u8, suite: u8, hostkey_alg: u8, group: u8) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    b.push(1)
+    b.push_bytes("BSSH")
+    b.push_bytes([1, 0, version])
+    b.push_bytes(NO_PSK)
+    b.push_bytes([1, 0, suite, 1, hostkey_alg, 1, 0, group, 0, 32])
+    // The base point: a share that every private key can work with.
+    b.push(9)
+    for _ in 0..31u32 { b.push(0) }
+    b.push_bytes([0, 0])
+    move b
+}
+
+test "server, a ClientHello that does not fit: a Close in the clear that says why" {
+    provide { crypto.Sys } {
+        let small_order = plain_hello(1, 1, 1, 0x1D)
+        small_order[small_order.len() - 34] = 0
+        let longer = plain_hello(1, 1, 1, 0x1D)
+        longer.push(0)
+        let cases: Vec<(Vec<u8>, Option<Code>)> = [
+            (plain_hello(1, 1, 1, 0x1D), .None)
+            (plain_hello(2, 1, 1, 0x1D), .Some(Code.UnsupportedVersion))
+            (plain_hello(1, 9, 1, 0x1D), .Some(Code.NoCommonAlgorithm))
+            (plain_hello(1, 1, 3, 0x1D), .Some(Code.NoCommonAlgorithm))
+            (plain_hello(1, 1, 1, 0x1E), .Some(Code.NoCommonAlgorithm))
+            (move small_order, .Some(Code.ProtocolError))
+            (move longer, .Some(Code.ProtocolError))
+        ]
+        for (b, want) in cases {
+            let d = Duo.new(.Native)?
+            defer d.close()
+            d.s.wrote(d.s.output().len())
+            let l = Link.new(.Client)
+            defer l.close()
+            l.put(0, .Handshake, 0, b)?
+            let e = hand_over(mut d.s, d.config, mut l)
+            if want is .Some(code) {
+                assert e == .Some(.Ended { why: .Closed { code } })
+                let x = code.to_u16()
+                assert std.bytes.eq(d.s.output(), [5, 0, 0, 0, 0, 3, (x >> 8).to_u8(), x.to_u8(), 0])
+            } else { assert e == .Some(.Sign { alg: 1 }) }
+        }
+    }
+}
+
+test "server, waiting for ClientFinished: everything else closes the connection without a frame" {
+    provide { crypto.Sys } {
+        for s in samples() {
+            let d = Duo.at(.HostKey)?
+            defer d.close()
+            // The keys of the client's handshake frames are in place.
+            d.c.main.link.put(0, kind_of(s.codec), 0, body_of(s))?
+            let want: ServerEnd = if s.codec == .Close { .Closed { code: .Busy } } else { .Dropped }
+            assert d.serve() == .Some(.Ended { why: want })
+            assert d.s.output().len() == 0
+        }
+    }
+}
+
+test "server, waiting for the end of a resume: two handshake frames get through, and it never says a word" {
+    provide { crypto.Sys } {
+        for before in 0..2u32 {
+            for s in samples() {
+                let d = Duo.new(.Native)?
+                defer d.close()
+                let l = Link.new(.Client)
+                defer l.close()
+                l.put(0, .Handshake, 0, hello_bytes())?
+                assert hand_over(mut d.s, d.config, mut l) == .Some(.Resume)
+                assert d.s.ask(d.config) is .Some(_)
+                assert d.s.resume_accepted(0, 0, NO_PSK) is .Some(_)
+                let keys = Vec.filled<u8>(2 * KEY_IV_LEN, 7)
+                d.s.resume_keys(0, keys, Flight { state: encode_state(0), finished: encode_finished(MSG_SERVER_FINISHED, NO_PSK) })
+                d.s.wrote(d.s.output().len())
+                l.write_with(0, Traffic.from_key(.ChaCha20Poly1305, keys[0..KEY_IV_LEN], true)?)
+                for _ in 0..before { l.put(0, .Handshake, 0, encode_state(0))? }
+                l.put(0, kind_of(s.codec), 0, body_of(s))?
+                let e = hand_over(mut d.s, d.config, mut l)
+                assert d.s.output().len() == 0
+                if s.codec == .Close { assert e == .Some(.Ended { why: .Closed { code: .Busy } }) }
+                else if kind_of(s.codec) != .Handshake { assert e == .Some(.Ended { why: .Dropped }) }
+                // What a handshake frame says is for the session process, which gets it as it came.
+                else if before == 0 { assert e is .None && std.bytes.eq(d.s.state_frame()[HEADER_LEN..], s.bytes) }
+                else { assert e == .Some(.ResumeFinish) && std.bytes.eq(d.s.finished_frame()[HEADER_LEN..], s.bytes) && d.s.room().len() == 0 }
+            }
+        }
+    }
+}
+
+test "server, login and dialog: every message" {
+    provide { crypto.Sys } {
+        for at in [At.Login, .Dialog, .Informed] {
+            for s in samples() {
+                let d = Duo.at(at)?
+                defer d.close()
+                d.c.main.link.put(0, kind_of(s.codec), 0, body_of(s))?
+                let e = d.serve()
+                let said = d.server_said()
+                match kind_of(s.codec) {
+                    .Close => { assert e == .Some(.Ended { why: .Closed { code: .Busy } }) && said is .None }
+                    // Discarded, whatever it says.
+                    .Data | .Session => { assert e is .None && said is .None }
+                    .Auth => {
+                        let good = match (at, s.bytes[0]) {
+                            // Request, Methods, Password.
+                            (.Login, 1) | (.Login, 5) | (.Login, 7) => true,
+                            // Only the right number of answers, and none to a prompt without questions.
+                            (.Dialog, 9) => s.bytes[1] == 2,
+                            // What the client asked before it saw the prompt was discarded; the server speaks next.
+                            _ => false,
+                        }
+                        if good { assert e == .Some(.Auth) && said is .None && d.s.room().len() == 0 }
+                        else { assert e == .Some(.Ended { why: .Closed { code: .ProtocolError } }) && said == .Some(.ProtocolError) }
+                    }
+                    .Handshake | .KeepAlive | .Ack | .Rekey => { assert e == .Some(.Ended { why: .Closed { code: .BadMac } }) && said == .Some(.BadMac) }
+                }
+            }
+        }
+    }
+}
+
+test "server, dialog: the right number of answers, AuthMethods once, no answer out of turn" {
+    provide { crypto.Sys } {
+        let d = Duo.at(.Dialog)?
+        defer d.close()
+        assert !d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
+        assert d.c.send_auth(0, .Answer { n: 1, answers: [""; 4] }) == false
+        assert d.c.send_auth(0, .Answer { n: 2, answers: ["one", "two", "", ""] })
+        assert d.serve() == .Some(.Auth)
+        assert !d.s.reply(0, .KeyOk { fingerprint: NO_PSK }) && !d.s.reply(0, .MethodsReply { methods: 1 })
+        assert d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
+        assert !d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
+        d.down()
+        assert d.c.next(0) == .Some(.Auth)
+        assert d.c.send_auth(0, .Methods)
+        assert d.serve() == .Some(.Auth)
+        assert !d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
+        assert d.s.reply(0, .MethodsReply { methods: 1 })
+        d.down()
+        assert d.c.next(0) == .Some(.Auth)
+        assert !d.c.send_auth(0, .Methods)
+        assert d.c.main.link.put_auth(0, .Methods)?
+        assert d.serve() == .Some(.Ended { why: .Closed { code: .ProtocolError } })
+    }
+}
+
+test "server: no more than 16 frames or 64 KiB ahead of the login" {
+    provide { crypto.Sys } {
+        for (n, size, good) in [(16u64, 0u64, true), (17, 0, false), (16, 4080, true), (15, 4080, true)] {
+            let d = Duo.at(.Login)?
+            defer d.close()
+            for _ in 0..n { d.c.main.link.put(0, .Data, 0, Vec.filled<u8>(size, 1))? }
+            let e = d.serve()
+            if good { assert e is .None } else { assert e == .Some(.Ended { why: .Closed { code: .ProtocolError } }) }
+        }
+        // 16 x 4080 is just below 64 KiB, so the frame count always comes first; the byte limit stands by itself.
+        let d = Duo.at(.Login)?
+        defer d.close()
+        d.s.early_bytes = EARLY_BYTES
+        d.c.main.link.put(0, .Session, 0, "x")?
+        assert d.serve() == .Some(.Ended { why: .Closed { code: .ProtocolError } })
+    }
+}
+
+test "server, the deadlines of section 11.2 and what it says at each" {
+    provide { crypto.Sys } {
+        // Before the first byte: nothing.
+        let d = Duo.new(.Native)?
+        defer d.close()
+        d.s.wrote(d.s.output().len())
+        assert d.s.deadline() == .Some(10_000)
+        d.s.tick(9999)
+        assert d.s.next(9999, d.config) is .None
+        d.s.tick(10_000)
+        assert d.s.next(10_000, d.config) == .Some(.Ended { why: .Dropped })
+        assert d.s.output().len() == 0 && d.s.deadline() is .None
+
+        // In the middle of a ClientHello: a Close in the clear, 10 s after the first byte.
+        let d = Duo.new(.Native)?
+        defer d.close()
+        d.s.wrote(d.s.output().len())
+        assert to_server(mut d.s, [1, 0, 0]) == 3
+        assert d.s.next(5000, d.config) is .None
+        assert d.s.deadline() == .Some(15_000)
+        d.s.tick(15_000)
+        assert d.s.next(15_000, d.config) == .Some(.Ended { why: .Closed { code: .Deadline } })
+        assert std.bytes.eq(d.s.output(), [5, 0, 0, 0, 0, 3, 1, 6, 0])
+
+        // After ServerHello: nothing again.
+        let d = Duo.at(.HostKey)?
+        defer d.close()
+        assert d.s.deadline() == .Some(20_000)
+        d.s.tick(20_000)
+        assert d.s.next(20_000, d.config) == .Some(.Ended { why: .Dropped })
+        assert d.s.output().len() == 0
+
+        // During the login: sealed.
+        let d = Duo.at(.Dialog)?
+        defer d.close()
+        assert d.s.deadline() == .Some(120_000)
+        d.s.tick(120_000)
+        assert d.s.next(120_000, d.config) == .Some(.Ended { why: .Closed { code: .Deadline } })
+        assert d.server_said() == .Some(.Deadline)
+    }
+}
+
+test "server: a stream that ends inside a frame" {
+    provide { crypto.Sys } {
+        for at in [At.HostKey, .Login] {
+            let d = Duo.at(at)?
+            defer d.close()
+            d.c.main.link.put(0, .Close, 0, [0, 0, 0])?
+            let part = d.c.output(1)[0..10].to_vec()
+            assert to_server(mut d.s, part) == 6
+            assert d.s.next(0, d.config) is .None
+            assert to_server(mut d.s, part[6..]) == 4
+            d.s.lost(0)
+            // BAD_MAC once there are application keys. During the handshake not a word.
+            assert d.s.next(0, d.config) == .Some(.Ended { why: if at == .Login { .Closed { code: .BadMac } } else { .Dropped } })
+            assert d.server_said() == (if at == .Login { .Some(.BadMac) } else { .None })
+        }
+    }
+}
+
+test "server: a wrong ClientFinished, and a password that is left in no buffer" {
+    provide { crypto.Sys } {
+        let d = Duo.at(.HostKey)?
+        defer d.close()
+        d.c.main.link.put(0, .Handshake, 0, encode_finished(MSG_CLIENT_FINISHED, NO_PSK))?
+        assert d.serve() == .Some(.Ended { why: .Dropped })
+        assert d.s.output().len() == 0
+
+        let d = Duo.at(.Login)?
+        defer d.close()
+        let secret: [u8] = "correct horse battery"
+        assert d.c.send_auth(0, .Password { user: "me", password: secret })
+        assert d.serve() == .Some(.Auth)
+        assert has(d.s.link.rx, secret)
+        assert d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
+        assert d.s.next(0, d.config) is .None
+        assert !has(d.s.link.rx, secret) && !has(d.c.main.link.tx, secret)
+    }
+}
+priv fn has(b: [u8], what: [u8]) -> bool { std.bytes.find(b, 0, b.len(), what) < b.len() }
+
+// The client.
+
+/// The server reads what the client said and makes nothing of it.
+priv fn Duo.absorb(mut d: Duo) needs { crypto.Sys } {
+    loop {
+        let n = to_link(mut d.s.link, d.c.output(1))
+        d.c.wrote(1, n)
+        if !((try d.s.link.next()) is .Ok(.Some(_))) && n == 0 { break }
+    }
+}
+/// Everything the server's link has, to the client, and what the client makes of it.
+priv fn Duo.tell_client(mut d: Duo, kind: Kind, body: [u8]) -> Option<ClientEvent> needs { crypto.Sys } fails { Fault } {
+    d.absorb()
+    d.s.wrote(d.s.output().len())
+    d.s.link.shut = false
+    d.s.link.put(0, kind, 0, body)?
+    d.down()
+    let e = d.c.next(0)
+    // Which connection to close is not the point here.
+    if e is .Some(.Hangup { .. }) { d.c.next(0) } else { e }
+}
+/// The code of the Close that the client sent, `.None` if it sent anything else or nothing.
+priv fn Duo.client_said(mut d: Duo) -> Option<Code> needs { crypto.Sys } {
+    let b = d.c.output(1).to_vec()
+    if b.len() == 0 { return .None }
+    d.s.link.shut = false
+    for _ in 0..4u32 {
+        let at = to_link(mut d.s.link, b)
+        if (try d.s.link.next()) is .Ok(.Some(f)) {
+            if f.kind == .Close { return .Some((CloseMsg.decode(d.s.link.body(f))?).code) }
+        }
+        b.consume(at)
+    }
+    .None
+}
+priv fn to_link(mut l: Link, b: [u8]) -> u64 {
+    let room = l.room()
+    let n = std.num.min(room.len(), b.len())
+    let _ = std.slice.copy_bytes(mut room[0..n], b[0..n])
+    l.filled(n)
+    n
+}
+priv fn failed(code: Code) -> ClientEvent { .Ended { why: .Closed { code } } }
+priv const LOST: ClientEvent = .Ended { why: .Lost { maybe_started: false } }
+priv const BROKEN: ClientEvent = .Ended { why: .HandshakeFailed }
+
+test "client, waiting for ServerHello: a Close is a hint, anything else ends the handshake in silence" {
+    provide { crypto.Sys } {
+        for s in samples() {
+            let d = Duo.at(.ServerHello)?
+            defer d.close()
+            let e = d.tell_client(kind_of(s.codec), body_of(s))?
+            assert e == .Some(if s.codec == .Close { .Ended { why: .Hint { code: .Busy } } } else { BROKEN })
+            assert d.c.output(1).len() == 0
+        }
+    }
+}
+
+test "client: a ServerHello may only choose from what was offered" {
+    provide { crypto.Sys } {
+        // Suite, host key algorithm, group, resume index.
+        for (alg, hostkey_alg, group, index, good) in [
+            (crypto.Alg.ChaCha20Poly1305, 1u8, crypto.Group.X25519, NO_INDEX, true),
+            (.Aes256Gcm, 1, .X25519, NO_INDEX, false),
+            (.ChaCha20Poly1305, 3, .X25519, NO_INDEX, false),
+            (.ChaCha20Poly1305, 1, .X25519MlKem768, NO_INDEX, false),
+            (.ChaCha20Poly1305, 0, .X25519, 0, false),
+        ] {
+            let c = Client.new(ClientConfig.default(.Native, 1), 0)
+            defer c.close()
+            c.config.offers = Offers { suites: [crypto.Alg.ChaCha20Poly1305], groups: [crypto.Group.X25519], hostkey_algs: [1, 2] }
+            let _ = c.next(0)
+            c.connected(1, 0)
+            // An honest key exchange with the one share the client has.
+            let theirs = if ClientHello.decode(c.output(1)[HEADER_LEN..]) is .Some(h) { (h.x25519 ?? "").to_vec() } else { Vec.new<u8>() }
+            let share = Vec.filled<u8>(group.server_share_len(), 0)
+            let shared: [u8; 32] = [0u8; 32]
+            crypto.respond(.X25519, theirs, mut share[group.server_share_len() - 32..], mut shared)?
+            let b = ServerHello { random: NO_PSK, alg, hostkey_alg, group, share, resume_index: index }.encode()
+            feed(mut c, 1, "SSH-2.0-bssh_0.1 native=1\r\n")
+            feed(mut c, 1, handshake_header(false, b.len()))
+            feed(mut c, 1, b)
+            let e = c.next(0)
+            if good { assert e is .None && c.main.step == .HostKey } else { assert e == .Some(.Hangup { id: 1 }) && c.next(0) == .Some(BROKEN) }
+        }
+    }
+}
+
+test "client: a host key of another algorithm than the ServerHello said" {
+    provide { crypto.Sys } {
+        let d = Duo.new(.Native)?
+        defer d.close()
+        d.config.host_keys[0].alg = 2
+        assert d.serve() == .Some(.Sign { alg: 2 })
+        d.down()
+        assert d.c.next(0) == .Some(.Hangup { id: 1 })
+        assert d.c.next(0) == .Some(BROKEN)
+        assert d.client_said() == .Some(.HandshakeFailed)
+    }
+}
+
+/// The client has the ServerHello, and `steps` more frames of the server's flight. The next is the test's.
+priv fn Duo.in_flight(steps: u64) -> Duo needs { crypto.Sys } fails { keys.Error } {
+    let d = Duo.new(.Native)?
+    errdefer d.close()
+    assert d.serve() == .Some(.Sign { alg: 1 })
+    if steps > 0 { d.down() } else {
+        // The HostKey frame is ready already: take it back.
+        let host_key = HEADER_LEN + 3 + d.config.host_keys[0].blob.len() + TAG_LEN
+        d.s.link.tx.truncate(d.s.link.tx.len() - host_key)
+        d.s.link.frames_out = 0
+        d.down()
+        assert d.c.next(0) is .None
+        return move d
+    }
+    assert d.c.next(0) == .Some(.HostKey)
+    d.c.host_answer(0, .Known)
+    if steps == 2 {
+        d.s.signed(0, d.host.sign(.Ed25519, d.s.session_id())?)
+        d.s.link.tx.truncate(d.s.link.tx.len() - HEADER_LEN - FINISHED_LEN - TAG_LEN)
+        d.s.link.frames_out = 2
+        d.down()
+    }
+    assert d.c.next(0) is .None
+    move d
+}
+
+test "client, inside the server's flight: nothing but the next message, and no Close from the server" {
+    provide { crypto.Sys } {
+        for steps in 0..3u64 {
+            for s in samples() {
+                let d = Duo.in_flight(steps)?
+                defer d.close()
+                assert d.tell_client(kind_of(s.codec), body_of(s))? == .Some(BROKEN)
+                let want: Code = if kind_of(s.codec) != .Handshake { .BadMac }
+                    // The sample is a HostKey message without a key in it.
+                    else if s.codec == .Blob && steps == 0 { .HandshakeFailed }
+                    else { .ProtocolError }
+                assert d.client_said() == .Some(want)
+            }
+        }
+    }
+}
+
+test "client: a wrong signature, a wrong ServerFinished, another key's signature" {
+    provide { crypto.Sys } {
+        let d = Duo.in_flight(1)?
+        defer d.close()
+        let id = d.s.session_id()
+        id[39] = id[39] ^ 1
+        let sig = d.host.sign(.Ed25519, id)?
+        assert d.tell_client(.Handshake, encode_blob(MSG_HOST_VERIFY, sig) ?? Vec.new<u8>())? == .Some(BROKEN)
+        assert d.client_said() == .Some(.HandshakeFailed)
+
+        let d = Duo.in_flight(2)?
+        defer d.close()
+        assert d.tell_client(.Handshake, encode_finished(MSG_SERVER_FINISHED, NO_PSK))? == .Some(BROKEN)
+        assert d.client_said() == .Some(.HandshakeFailed)
+    }
+}
+
+test "client: an unknown host key is verified to the end, and then nothing is sent" {
+    provide { crypto.Sys } {
+        let d = Duo.at(.HostKey)?
+        defer d.close()
+        d.c.host_answer(0, .Unknown)
+        assert d.c.next(0) == .Some(.Hangup { id: 1 })
+        assert d.c.next(0) == .Some(.Ended { why: .HostUnknown })
+        assert d.c.output(1).len() == 0
+        // The key stays readable for the question.
+        assert std.bytes.eq(d.c.host_key(), d.config.host_keys[0].blob)
+
+        let d = Duo.at(.HostKey)?
+        defer d.close()
+        d.c.host_answer(0, .Refused)
+        assert d.c.next(0) == .Some(.Hangup { id: 1 })
+        assert d.c.next(0) == .Some(.Ended { why: .HostRefused })
+        assert d.client_said() == .Some(.HandshakeFailed)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Ask { Nothing, Query, Methods, Login, Dialog }
+
+test "client, login: only the answer to what it asked" {
+    provide { crypto.Sys } {
+        for ask in [Ask.Nothing, .Query, .Methods, .Login, .Dialog] {
+            for s in samples() {
+                let d = Duo.at(if ask == .Dialog { .Dialog } else { .Login })?
+                defer d.close()
+                let r = AuthRequest { user: "me", sig_alg: "alg", pubkey: "key", signature: .None }
+                match ask {
+                    .Query => { assert d.c.send_auth(0, .Request { ask: r }) }
+                    .Methods => { assert d.c.send_auth(0, .Methods) }
+                    .Login => { r.signature = .Some("sig"); assert d.c.send_auth(0, .Request { ask: r }) }
+                    .Nothing | .Dialog => (),
+                }
+                let e = d.tell_client(kind_of(s.codec), body_of(s))?
+                let good = s.codec == .Auth && match ask {
+                    .Query => s.bytes[0] is 2 | 3,
+                    .Methods => s.bytes[0] == 6,
+                    .Login => s.bytes[0] is 3 | 4 | 8,
+                    .Nothing | .Dialog => false,
+                }
+                if good { assert e == .Some(.Auth) }
+                else if s.codec == .Close { assert e == .Some(failed(.Busy)) }
+                else if s.codec == .Auth { assert e == .Some(failed(.ProtocolError)) && d.client_said() == .Some(.ProtocolError) }
+                // Data and Session have no place before AuthSuccess in this direction.
+                else { assert e == .Some(LOST) && d.client_said() == .Some(.BadMac) }
+            }
+        }
+    }
+}
+
+/// Logged in; from `Open` on a CH_OPEN has gone out, `opened` says whether the server has answered it.
+priv fn Duo.logged_in(at: At, opened: bool) -> Duo needs { crypto.Sys } fails { keys.Error, Fault } {
+    let d = Duo.at(.Ready)?
+    errdefer d.close()
+    let flags: u8 = if at == .EnrolOnly { LOGIN_ENROL_ONLY } else { 0 }
+    let grant = AuthSuccess { max_channels: 10, resume_timeout: 3600, replay_buffer: 0, idle_timeout: 90, flags, failed_logins: 0 }
+    assert d.s.link.put_auth(0, .Success { grant })?
+    d.s.link.open_up()
+    d.down()
+    assert d.c.next(0) == .Some(.Auth)
+    if at is .Open | .Resumed {
+        assert d.c.send(1, .OpenSession { window: 10, mode: 1, command: "", pty: .None, env: List.empty() })
+        assert d.c.next(0) is .None
+        // After a resume the client is in this step without having heard SessionOpened on the new connection.
+        if at == .Resumed { d.c.main.step = .Open }
+        if opened { assert d.tell_client(.Session, opened_bytes())? == .Some(.Session) }
+    }
+    move d
+}
+
+test "client, after the login: every message" {
+    provide { crypto.Sys } {
+        for (at, opened) in [(At.EnrolOnly, false), (.Select, false), (.Open, false), (.Open, true), (.Resumed, false)] {
+            for s in samples() {
+                let d = Duo.logged_in(at, opened)?
+                defer d.close()
+                let e = d.tell_client(kind_of(s.codec), body_of(s))?
+                let first = if s.bytes.len() > 0 { s.bytes[0] } else { 0 }
+                let live = at == .Open && opened
+                // A CH_OPEN is on its way, so there may be a session.
+                let kept = at is .Open | .Resumed
+                let good: Option<ClientEvent> = match s.codec {
+                    .Session => match first {
+                        // SessionOpened: once, and first.
+                        0x07 => if kept && !opened { .Some(.Session) } else { .None },
+                        // Replies about keys and the list of sessions, also to what was asked before the CH_OPEN.
+                        0x02 | 0x09 | 0x0B => if at is .Select | .Open { .Some(.Session) } else { .None },
+                        // Second factor.
+                        0x0D | 0x0F | 0x11 | 0x13 => if at is .Select | .EnrolOnly | .Open { .Some(.Session) } else { .None },
+                        _ => .None,
+                    },
+                    .FromServer => if live { .Some(.Channel) } else { .None },
+                    // Both sides may send these.
+                    .FromClient => if live && (first is 5 | 6 | 7 || (first == 4 && s.bytes[5] == 0)) { .Some(.Channel) } else { .None },
+                    _ => .None,
+                }
+                if good is .Some(_) { assert e == good; continue }
+                match s.codec {
+                    // A session that may exist is resumed after BUSY, whatever that means here.
+                    .Close => { assert e == .Some(if kept { .Reconnecting { stolen: false } } else { failed(.Busy) }) }
+                    .Rekey => { assert e is .None && d.c.output(1).len() == 0 }
+                    .Auth | .ServerHello | .ClientHello | .Blob | .Finished | .State => {
+                        assert e == .Some(if kept { .Reconnecting { stolen: false } } else { LOST })
+                        assert d.client_said() == .Some(.BadMac)
+                    }
+                    // The Ack and the KeepAlive in the samples acknowledge more than was ever sent.
+                    _ => { assert e == .Some(failed(.ProtocolError)) && d.client_said() == .Some(.ProtocolError) }
+                }
+            }
+        }
+    }
+}
+
+test "client, open: a ping is answered before anything else, an Ack must not go back or ahead" {
+    provide { crypto.Sys } {
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        let ping: Vec<u8> = Vec.new<u8>()
+        KeepAlive { pong: false, token: 77, recv_next: 0 }.encode(mut ping)
+        assert d.c.send(1, .Data { stderr: false, bytes: "x" })
+        assert d.tell_client(.KeepAlive, ping)? is .None
+        d.s.link.shut = false
+        let _ = to_link(mut d.s.link, d.c.output(1))
+        if d.s.link.next()? is .Some(f) {
+            assert KeepAlive.decode(d.s.link.body(f)) == .Some(KeepAlive { pong: true, token: 77, recv_next: 0 })
+        } else { assert false }
+        for (upto, good) in [(1u8, true), (2, true), (2, true), (1, false)] {
+            let e = d.tell_client(.Ack, [0, 0, 0, 0, 0, 0, 0, upto])?
+            assert e == (if good { .None } else { .Some(failed(.ProtocolError)) })
+        }
+    }
+}
+
+test "client, open: a gap or a repeated rseq without REPLAY is a protocol error, with it a duplicate" {
+    provide { crypto.Sys } {
+        for (rseq, flags, want) in [(0u64, 0u8, Option.Some(ClientEvent.Channel)), (1, 0, .Some(failed(.ProtocolError))), (1, REPLAY, .Some(failed(.ProtocolError)))] {
+            let d = Duo.logged_in(.Open, true)?
+            defer d.close()
+            assert d.data(rseq, flags)? == want
+        }
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        assert d.data(0, 0)? == .Some(.Channel)
+        assert d.data(0, REPLAY)? is .None
+        assert d.data(1, REPLAY)? == .Some(.Channel)
+        assert d.data(1, 0)? == .Some(failed(.ProtocolError))
+    }
+}
+priv fn Duo.data(mut d: Duo, rseq: u64, flags: u8) -> Option<ClientEvent> needs { crypto.Sys } fails { Fault } {
+    let b: Vec<u8> = Vec.new<u8>()
+    b.push_u64_be(rseq)
+    b.push_bytes([6, 0, 0, 0, 1])
+    d.s.wrote(d.s.output().len())
+    d.s.link.put(0, .Data, flags, b)?
+    d.down()
+    let e = d.c.next(0)
+    if e is .Some(.Hangup { .. }) { d.c.next(0) } else { e }
+}
+
+test "client: what may be sent when" {
+    provide { crypto.Sys } {
+        let open = ChannelMsg.OpenSession { window: 10, mode: 1, command: "", pty: .None, env: List.empty() }
+        let d = Duo.at(.HostKey)?
+        defer d.close()
+        assert !d.c.send_auth(0, .Methods) && !d.c.send_session(0, .List)
+        // Nothing may follow a login that is not one: a query, a password, no login at all.
+        let d = Duo.at(.Login)?
+        defer d.close()
+        assert !d.c.send(1, .Eof) && d.c.send(1, open)
+        assert d.c.next(0) is .None && d.c.output(1).len() == 0
+        assert !d.c.send_session(0, .List)
+        assert !d.c.send_auth(0, .Answer { n: 0, answers: [""; 4] })
+        assert d.c.send_auth(0, .Password { user: "me", password: "x" })
+        let n = d.c.output(1).len()
+        assert d.c.next(0) is .None && d.c.output(1).len() == n
+        assert !d.c.send_session(0, .List) && !d.c.send_auth(0, .Methods)
+
+        // Behind a signature: at once, but at most 16 frames.
+        let d = Duo.at(.Login)?
+        defer d.close()
+        assert d.c.send(1, open)
+        for _ in 0..30u32 { assert d.c.send(1, .Data { stderr: false, bytes: "x" }) }
+        assert d.c.send_auth(0, .Request { ask: AuthRequest { user: "me", sig_alg: "alg", pubkey: "key", signature: .Some("sig") } })
+        assert d.c.next(0) is .None
+        assert d.c.main.link.frames_out == 17
+        assert !d.c.send_session(0, .List)
+        // The server refuses the login: nothing of it was ever sent.
+        assert d.serve() == .Some(.Auth)
+        assert d.s.reply(0, .Failure { attempts_left: 1, methods: 0, reason: 0 })
+        d.down()
+        assert d.c.next(0) == .Some(.Auth)
+        assert d.c.stream.sent == 0 && d.c.stream.high == 0
+    }
+}
+
+test "client: what it makes of the greeting" {
+    provide { crypto.Sys } {
+        for (mode, text, want) in [
+            (Mode.Auto { cached: false }, "SSH-2.0-OpenSSH_9.9\r\nmore", ClientEvent.Ssh2 { id: 1 }),
+            (.Auto { cached: false }, "welcome\r\nSSH-2.0-OpenSSH_9.9\r\nmore", .Ssh2 { id: 1 }),
+            (.Native, "SSH-2.0-OpenSSH_9.9\r\n", .Ended { why: .NotNative }),
+            (.Native, "HTTP/1.1 400\r\nSSH-2.0-x native=2\r\n", .Ended { why: .NotNative }),
+        ] {
+            let c = Client.new(ClientConfig.default(mode, 1), 0)
+            defer c.close()
+            let _ = c.next(0)
+            c.connected(1, 0)
+            // In mode auto nothing goes out before the server's line is there.
+            assert (c.output(1).len() == 0) == (mode != .Native)
+            feed(mut c, 1, std.bytes.of_str(text))
+            let e = c.next(0)
+            if e is .Some(.Hangup { .. }) { e = c.next(0) }
+            assert e == .Some(want)
+            if want is .Ssh2 { .. } {
+                assert std.bytes.eq(c.greeting(), "SSH-2.0-OpenSSH_9.9\r\n") && std.bytes.eq(c.rest(), "more")
+                assert c.output(1).len() == 0 && c.next(0) is .None
+            }
+        }
+        // The cache was wrong: a new connection, which is judged by its own line.
+        let c = Client.new(ClientConfig.default(.Auto { cached: true }, 1), 0)
+        defer c.close()
+        let _ = c.next(0)
+        c.connected(1, 0)
+        assert c.output(1).len() > 0
+        feed(mut c, 1, "SSH-2.0-OpenSSH_9.9\r\n")
+        assert c.next(0) == .Some(.Hangup { id: 1 })
+        assert c.next(0) == .Some(.Connect { id: 2 })
+        c.connected(2, 0)
+        assert c.output(2).len() == 0
+        feed(mut c, 2, "SSH-2.0-OpenSSH_9.9\r\n")
+        assert c.next(0) == .Some(.Ssh2 { id: 2 })
+        // A token was seen: whatever happens then, there is no SSH-2 any more.
+        let c = Client.new(ClientConfig.default(.Auto { cached: false }, 1), 0)
+        defer c.close()
+        let _ = c.next(0)
+        c.connected(1, 0)
+        feed(mut c, 1, "SSH-2.0-bssh_0.1 native=1\r\n")
+        assert c.next(0) is .None && c.output(1).len() > 0
+        c.lost(1, 0)
+        assert c.next(0) == .Some(.Hangup { id: 1 })
+        assert c.next(0) == .Some(LOST)
+        assert c.next(0) is .None
+    }
+}
+
+test "client: a handshake that takes 20 s has failed, a login may take its time" {
+    provide { crypto.Sys } {
+        let d = Duo.at(.ServerHello)?
+        defer d.close()
+        assert d.c.deadline() == .Some(20_000)
+        d.c.tick(20_000)
+        assert d.c.next(20_000) == .Some(.Hangup { id: 1 })
+        assert d.c.next(20_000) == .Some(BROKEN)
+        let d = Duo.at(.Login)?
+        defer d.close()
+        assert d.c.deadline() is .None
+        d.c.tick(500_000)
+        assert d.c.next(500_000) is .None
+    }
+}
+priv fn opened_bytes() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    assert SessionMsg.Opened { handle: ID }.encode(mut b)
+    move b
+}

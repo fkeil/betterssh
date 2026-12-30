@@ -1,0 +1,542 @@
+/// The server's net side: one connection from the first byte to the login (sections 3.2, 4.6, 5 and 12.1,
+/// S0 to S4D). In a resume it only carries bytes between the socket and the session process, which it reaches
+/// through its caller: see [[ResumeAsk]].
+///
+/// The loop is that of [[Client]] with one connection. It never reads past the frame it needs, so whoever gets
+/// the socket next finds the first byte that is theirs.
+namespace native
+
+pub struct HostKey {
+    /// Id of section 4.8.
+    pub alg: u8,
+    /// SSH wire format.
+    pub blob: Vec<u8>,
+}
+pub struct ServerConfig {
+    /// From [[banner]].
+    pub banner: Vec<u8>,
+    pub suites: Vec<crypto.Alg>,
+    pub groups: Vec<crypto.Group>,
+    pub host_keys: Vec<HostKey>,
+}
+
+/// What the net side passes on of a ClientHello that offers a resume: section 8.2, row "ClientHello". The
+/// session process takes ids and attempts from the bytes under the binder, not from what this process claims.
+@derive(Copy)
+pub struct ResumeAsk {
+    pub banner: [u8],
+    /// The whole frame. It ends with `n` binders, and before them come `n` identities.
+    pub hello: [u8],
+    pub n: u8,
+    pub group: crypto.Group,
+    /// Of exactly the size of the group.
+    pub share: [u8],
+    pub alg: crypto.Alg,
+}
+/// Offer `i` as the resume extension lists it, for finding the session: 16 bytes.
+pub fn ResumeAsk.id(a: ResumeAsk, i: u8) -> [u8] from { a } {
+    let at = a.covered() - (a.n - i).to_u64() * IDENTITY_LEN
+    a.hello[at..at + 16]
+}
+pub fn ResumeAsk.attempt(a: ResumeAsk, i: u8) -> u32 {
+    std.bytes.load_u32_be(a.hello, a.covered() - (a.n - i).to_u64() * IDENTITY_LEN + 16)
+}
+/// How many bytes of `hello` the binders cover.
+pub fn ResumeAsk.covered(a: ResumeAsk) -> u64 { a.hello.len() - a.n.to_u64() * HASH_LEN }
+pub fn ResumeAsk.binder(a: ResumeAsk, i: u8) -> [u8] from { a } {
+    let at = a.covered() + i.to_u64() * HASH_LEN
+    a.hello[at..at + HASH_LEN]
+}
+/// Whether the parts have the sizes that the other functions rely on.
+pub fn ResumeAsk.is_sound(a: ResumeAsk) -> bool {
+    a.n >= 1 && a.n <= 2 && a.hello.len() > HEADER_LEN + a.n.to_u64() * (IDENTITY_LEN + HASH_LEN) && a.share.len() == a.group.client_share_len()
+}
+
+/// What the session process answers after the ServerHello, apart from the two handshake keys.
+@derive(Copy)
+pub struct Flight {
+    pub state: [u8; 9],
+    pub finished: [u8; 33],
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServerEnd {
+    /// Neither native nor SSH-2.
+    Foreign,
+    /// Without a frame. During a handshake that is the only way (section 9).
+    Dropped,
+    /// With this Close, ours or the client's.
+    Closed { code: Code },
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServerEvent {
+    /// An SSH-2 client: take [[ServerConn.line]] and [[ServerConn.rest]].
+    Ssh2,
+    /// Take [[ServerConn.ask]] to the session process of one of its ids, then call one of the `resume_*`
+    /// functions.
+    Resume,
+    /// Have [[ServerConn.session_id]] signed with the host key of this id, then call [[ServerConn.signed]].
+    Sign { alg: u8 },
+    /// Take [[ServerConn.state_frame]] and [[ServerConn.finished_frame]] to the session process, which decides.
+    /// This connection's part ends here.
+    ResumeFinish,
+    /// The handshake is complete and the login may start.
+    Ready,
+    /// [[ServerConn.body]] has an [[AuthMsg]]: answer it with `reply`, `admit` or `refuse`.
+    Auth,
+    /// Write what `output` has and close the socket.
+    Ended { why: ServerEnd },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    FirstByte,
+    Hello,
+    /// The caller is asking the session process, or signing.
+    Asking,
+    Accepted,
+    Signing,
+    WaitFinished,
+    WaitState,
+    WaitResumeFinished,
+    /// The session process has the rest.
+    Handed,
+    Ready,
+    /// The caller works on an Auth message. What the client sent behind it stays unread until the answer.
+    Deciding { on: AuthKind },
+    Dialog { n: u8 },
+    /// A prompt without questions went out; the next message is ours again.
+    Informed,
+    Over,
+}
+@derive(Copy, Eq, Show)
+priv enum AuthKind { Query, Methods, Login }
+
+priv const FIRST_BYTE_LIMIT: u64 = 10_000
+priv const HELLO_LIMIT: u64 = 10_000
+priv const FINISHED_LIMIT: u64 = 20_000
+priv const LOGIN_LIMIT: u64 = 120_000
+
+pub linear struct ServerConn {
+    priv link: Link,
+    priv stage: Stage,
+    priv accepted_at: u64,
+    priv spoke_at: u64,
+    /// The ClientHello frame.
+    priv hello: Vec<u8>,
+    priv transcript: Transcript,
+    priv alg: crypto.Alg,
+    priv group: crypto.Group,
+    priv secrets: Option<HandshakeSecrets>,
+    /// Credentials of this connection, for the session that may come of it.
+    priv pair: Option<Pair>,
+    priv session_id: [u8; 40],
+    /// The ServerHello frame of a resume, then the client's last two frames.
+    priv server_hello: Vec<u8>,
+    priv state_frame: Vec<u8>,
+    priv finished_frame: Vec<u8>,
+    priv sent_at: u64,
+    priv round_trip: u64,
+    priv methods_asked: bool,
+    priv early_frames: u64,
+    priv early_bytes: u64,
+    priv seen: Option<Frame>,
+    priv events: Vec<ServerEvent>,
+}
+
+/// A connection was accepted: the banner is ready to be sent.
+pub fn ServerConn.new(config: ServerConfig, now: u64) -> ServerConn {
+    let c = ServerConn {
+        link: Link.new(.Server), stage: .FirstByte, accepted_at: now, spoke_at: now, hello: Vec.new<u8>(), transcript: Transcript.new(config.banner),
+        alg: .ChaCha20Poly1305, group: .X25519, secrets: .None, pair: .None, session_id: [0u8; 40], server_hello: Vec.new<u8>(),
+        state_frame: Vec.new<u8>(), finished_frame: Vec.new<u8>(), sent_at: 0, round_trip: 0, methods_asked: false, early_frames: 0,
+        early_bytes: 0, seen: .None, events: Vec.new<ServerEvent>(),
+    }
+    c.link.put_line(config.banner)
+    move c
+}
+pub fn ServerConn.close(move c: ServerConn) needs { crypto.Sys } {
+    let ServerConn { link, secrets, pair, .. } = move c
+    link.close()
+    if move secrets is .Some(s) { s.close() }
+    if move pair is .Some(p) { p.close() }
+}
+
+// Sockets.
+
+pub fn ServerConn.room(mut c: ServerConn) -> [u8] {
+    let have = c.link.unread().len()
+    let max = match c.stage {
+        .Asking | .Accepted | .Signing | .Handed | .Deciding { .. } | .Over => 0,
+        // Perhaps an SSH-2 client's line, not a header.
+        .FirstByte => MAX_LINE.saturating_sub(have),
+        _ => MAX_FRAME,
+    }
+    c.link.room_to(max)
+}
+pub fn ServerConn.filled(mut c: ServerConn, n: u64) { c.link.filled(n) }
+pub fn ServerConn.output(c: ServerConn) -> [u8] from { c } { c.link.output() }
+pub fn ServerConn.wrote(mut c: ServerConn, n: u64) { c.link.wrote(n) }
+
+/// The socket ended or failed.
+pub fn ServerConn.lost(mut c: ServerConn, now: u64) needs { crypto.Sys } {
+    if c.link.is_mid_frame() && c.is_login() { c.over(now, .BadMac) } else { c.drop_it() }
+}
+
+// What the caller reads after an event.
+
+pub fn ServerConn.line(c: ServerConn) -> [u8] from { c } {
+    let b = c.link.unread()
+    if classify(b) is .Ssh2 { len } { b[0..len] } else { "" }
+}
+pub fn ServerConn.rest(c: ServerConn) -> [u8] from { c } { c.link.unread()[c.line().len()..] }
+pub fn ServerConn.body(c: ServerConn) -> [u8] from { c } { if c.seen is .Some(f) { c.link.body(f) } else { "" } }
+pub fn ServerConn.session_id(c: ServerConn) -> [u8; 40] { c.session_id }
+pub fn ServerConn.ask(c: ServerConn, config: ServerConfig) -> Option<ResumeAsk> {
+    let h = ClientHello.decode(c.hello.view_of()[HEADER_LEN..])?
+    let r = h.resume?
+    let share = (if c.group == .X25519 { h.x25519 } else { h.hybrid })?
+    .Some(ResumeAsk { banner: config.banner, hello: c.hello, n: r.n, group: c.group, share, alg: c.alg })
+}
+pub fn ServerConn.state_frame(c: ServerConn) -> [u8] from { c } { c.state_frame }
+pub fn ServerConn.finished_frame(c: ServerConn) -> [u8] from { c } { c.finished_frame }
+/// ServerFinished to ClientFinished, the first sample of section 7.3.
+pub fn ServerConn.round_trip(c: ServerConn) -> u64 { c.round_trip }
+
+// The end.
+
+priv fn ServerConn.is_login(c: ServerConn) -> bool { c.stage is .Ready | .Deciding { .. } | .Dialog { .. } | .Informed }
+
+priv fn ServerConn.finish_with(mut c: ServerConn, why: ServerEnd) needs { crypto.Sys } {
+    if c.stage == .Over { return }
+    c.stage = .Over
+    c.link.shut()
+    c.seen = .None
+    c.events.clear()
+    c.events.push(.Ended { why })
+}
+priv fn ServerConn.drop_it(mut c: ServerConn) needs { crypto.Sys } { c.finish_with(.Dropped) }
+/// Ends with a Close if one may be sent now: before ServerHello in the clear, after ClientFinished sealed.
+priv fn ServerConn.over(mut c: ServerConn, now: u64, code: Code) needs { crypto.Sys } {
+    if c.stage == .Over { return }
+    if !(c.stage is .Hello | .Asking) && !c.is_login() { c.drop_it(); return }
+    c.link.put_close(now, code, "")
+    c.finish_with(.Closed { code })
+}
+/// Ends the connection, for example with AUTH_LIMIT or BUSY.
+pub fn ServerConn.refuse(mut c: ServerConn, now: u64, code: Code) needs { crypto.Sys } { c.over(now, code) }
+
+// Events.
+
+pub fn ServerConn.next(mut c: ServerConn, now: u64, config: ServerConfig) -> Option<ServerEvent> needs { crypto.Sys } {
+    c.seen = .None
+    loop {
+        if c.events.len() > 0 {
+            let e = c.events[0]
+            c.events.clear()
+            return .Some(e)
+        }
+        match c.stage {
+            .FirstByte => match classify(c.link.unread()) {
+                .Short => return .None,
+                .Foreign => c.finish_with(.Foreign),
+                .Native => { c.stage = .Hello; c.spoke_at = now }
+                .Ssh2 { .. } => { c.stage = .Handed; return .Some(.Ssh2) }
+            },
+            .Hello => {
+                match try c.link.next() {
+                    .Ok(.None) => return .None,
+                    .Ok(.Some(f)) => c.client_hello(now, config, f),
+                    .Err(_) => c.drop_it(),
+                }
+            }
+            .WaitFinished | .WaitState | .WaitResumeFinished => {
+                match try c.link.next() {
+                    .Ok(.None) => return .None,
+                    .Ok(.Some(f)) => c.last_frames(now, f),
+                    .Err(_) => c.drop_it(),
+                }
+            }
+            .Ready | .Dialog { .. } | .Informed => {
+                match try c.link.next() {
+                    .Ok(.None) => return .None,
+                    .Ok(.Some(f)) => match try c.login_frame(f) {
+                        .Ok(.Some(e)) => { c.seen = .Some(f); return .Some(e) }
+                        .Ok(.None) => (),
+                        .Err(e) => c.over(now, e.code()),
+                    },
+                    .Err(e) => c.over(now, e.code()),
+                }
+            }
+            .Asking | .Accepted | .Signing | .Handed | .Deciding { .. } | .Over => return .None,
+        }
+    }
+}
+
+priv fn ServerConn.client_hello(mut c: ServerConn, now: u64, config: ServerConfig, f: Frame) needs { crypto.Sys } {
+    if f.kind != .Handshake || !std.bytes.starts_with(c.link.body(f), "\x01BSSH") { c.finish_with(.Foreign); return }
+    c.hello = c.link.whole(f).to_vec()
+    let resumes = match try c.pick(config) {
+        .Ok(r) => r,
+        .Err(code) => { c.over(now, code); return }
+    }
+    if resumes { c.stage = .Asking; c.events.push(.Resume) } else { c.full(now, config) }
+}
+
+/// Chooses suite and group. True if a resume is offered.
+priv fn ServerConn.pick(mut c: ServerConn, config: ServerConfig) -> bool needs { crypto.Sys } fails { Code } {
+    let .Some(h) = ClientHello.decode(c.hello.view_of()[HEADER_LEN..]) else { fail .ProtocolError }
+    if !lists(h.versions, VERSION) { fail .UnsupportedVersion }
+    let at: u64 = 0
+    let alg: Option<crypto.Alg> = .None
+    while u16_at(h.suites, mut at) is .Some(id) {
+        if suite_of(id) is .Some(a) { if alg is .None && config.suites.contains(a) { alg = .Some(a) } }
+    }
+    let .Some(a) = alg else { fail .NoCommonAlgorithm }
+    c.alg = a
+    if h.hybrid is .Some(_) && config.groups.contains(.X25519MlKem768) && crypto.Group.X25519MlKem768.is_supported() { c.group = .X25519MlKem768 }
+    else if h.x25519 is .Some(_) && config.groups.contains(.X25519) { c.group = .X25519 }
+    else { fail .NoCommonAlgorithm }
+    h.resume is .Some(_)
+}
+
+/// The session process does not take the resume: a full handshake follows (section 8.4).
+pub fn ServerConn.resume_declined(mut c: ServerConn, now: u64, config: ServerConfig) needs { crypto.Sys } {
+    if c.stage == .Asking { c.full(now, config) }
+}
+/// A repeated or overtaken hello (section 8.2).
+pub fn ServerConn.resume_repeated(mut c: ServerConn, now: u64) needs { crypto.Sys } {
+    if c.stage == .Asking { c.over(now, .Busy) }
+}
+/// The session process took offer `index`; this is its key share. Answers the ServerHello frame, which it needs
+/// next.
+pub fn ServerConn.resume_accepted(mut c: ServerConn, now: u64, index: u8, share: [u8]) -> Option<[u8]> from { c } needs { crypto.Sys } {
+    if c.stage != .Asking { return .None }
+    let done: Option<()> = try c.put_server_hello(now, 0, index, share)
+    c.stage = .Accepted
+    if done is .None { c.drop_it(); return .None }
+    .Some(c.server_hello)
+}
+/// `keys` is `key || iv` of the client's handshake frames, then of the server's.
+pub fn ServerConn.resume_keys(mut c: ServerConn, now: u64, keys: [u8], flight: Flight) needs { crypto.Sys } {
+    if c.stage != .Accepted || keys.len() != 2 * KEY_IV_LEN { return }
+    let done: Option<()> = try {
+        c.link.read_with(.Handshake, Traffic.from_key(c.alg, keys[0..KEY_IV_LEN], false)?)
+        c.link.write_with(now, Traffic.from_key(c.alg, keys[KEY_IV_LEN..], true)?)
+        c.link.put(now, .Handshake, 0, flight.state)?
+        c.link.put(now, .Handshake, 0, flight.finished)?
+    }
+    if done is .None { c.drop_it(); return }
+    c.sent_at = now
+    c.stage = .WaitState
+}
+
+priv fn ServerConn.put_server_hello(mut c: ServerConn, now: u64, hostkey_alg: u8, resume_index: u8, share: [u8]) needs { crypto.Sys } fails { crypto.Error, Fault } {
+    let random: [u8; 32] = [0u8; 32]
+    crypto.random(mut random)?
+    let b = ServerHello { random, alg: c.alg, hostkey_alg, group: c.group, share, resume_index }.encode()
+    c.transcript.add("", c.hello)
+    c.link.put_handshake(now, mut c.transcript, b)?
+    c.server_hello.push_bytes(handshake_header(false, b.len()))
+    c.server_hello.push_bytes(b)
+}
+
+/// The server's flight of a full handshake up to the signature.
+priv fn ServerConn.full(mut c: ServerConn, now: u64, config: ServerConfig) needs { crypto.Sys } {
+    let key: Option<u64> = .None
+    if ClientHello.decode(c.hello.view_of()[HEADER_LEN..]) is .Some(h) {
+        for id in h.hostkey_algs { if key is .None { key = config.host_keys.find_index { k => k.alg == id } } }
+    }
+    let .Some(k) = key else { c.over(now, .NoCommonAlgorithm); return }
+    let alg = config.host_keys[k].alg
+    let share = Vec.filled<u8>(c.group.server_share_len(), 0)
+    let shared = Secret.zeros(c.group.secret_len())
+    defer shared.close()
+    if !c.respond(mut share, mut shared) { c.over(now, .ProtocolError); return }
+    let done: Option<()> = try {
+        c.put_server_hello(now, alg, NO_INDEX, share)?
+        let s = HandshakeSecrets.derive(NO_PSK, shared.bytes(), c.transcript.hash()?)?
+        let old = std.mem.replace(mut c.secrets, .Some(move s))
+        if move old is .Some(o) { o.close() }
+        let keys = Secret.zeros(2 * KEY_IV_LEN)
+        defer keys.close()
+        let room = keys.room()
+        if c.secrets is .Some(s) {
+            s.key_iv(.Client, mut room[0..KEY_IV_LEN])?
+            s.key_iv(.Server, mut room[KEY_IV_LEN..])?
+        }
+        c.link.read_with(.Handshake, Traffic.from_key(c.alg, keys.bytes()[0..KEY_IV_LEN], false)?)
+        c.link.write_with(now, Traffic.from_key(c.alg, keys.bytes()[KEY_IV_LEN..], true)?)
+        let .Some(b) = encode_blob(MSG_HOST_KEY, config.host_keys[k].blob) else { fail Fault.Internal }
+        c.link.put_handshake(now, mut c.transcript, b)?
+        c.session_id = session_id(c.transcript.hash()?)
+    }
+    if done is .None { c.stage = .Signing; c.drop_it(); return }
+    c.stage = .Signing
+    c.events.push(.Sign { alg })
+}
+/// False if the client's share is no good.
+priv fn ServerConn.respond(c: ServerConn, mut share: [u8], mut shared: Secret) -> bool needs { crypto.Sys } {
+    let .Some(h) = ClientHello.decode(c.hello.view_of()[HEADER_LEN..]) else { return false }
+    let theirs = (if c.group == .X25519 { h.x25519 } else { h.hybrid }) ?? ""
+    (try crypto.respond(c.group, theirs, mut share, mut shared.room())) is .Ok(_)
+}
+
+/// The host key's signature over [[ServerConn.session_id]], as an SSH signature blob.
+pub fn ServerConn.signed(mut c: ServerConn, now: u64, signature: [u8]) needs { crypto.Sys } {
+    if c.stage != .Signing { return }
+    let done: Option<()> = try {
+        let .Some(b) = encode_blob(MSG_HOST_VERIFY, signature) else { fail Fault.Internal }
+        c.link.put_handshake(now, mut c.transcript, b)?
+        let mac = if c.secrets is .Some(s) { s.finished(.Server, c.transcript.hash()?)? } else { fail Fault.Internal }
+        c.link.put_handshake(now, mut c.transcript, encode_finished(MSG_SERVER_FINISHED, mac))?
+    }
+    if done is .None { c.drop_it(); return }
+    c.sent_at = now
+    c.stage = .WaitFinished
+}
+
+/// The client's last frames of a handshake. Anything wrong with them ends the connection without a frame.
+priv fn ServerConn.last_frames(mut c: ServerConn, now: u64, f: Frame) needs { crypto.Sys } {
+    if f.kind == .Close {
+        let code = if CloseMsg.decode(c.link.body(f)) is .Some(m) { m.code } else { Code.ProtocolError }
+        c.finish_with(.Closed { code })
+        return
+    }
+    let whole = c.link.whole(f)
+    match c.stage {
+        .WaitState => { c.state_frame = whole.to_vec(); c.stage = .WaitResumeFinished; return }
+        .WaitResumeFinished => {
+            c.finished_frame = whole.to_vec()
+            c.round_trip = now.saturating_sub(c.sent_at)
+            c.stage = .Handed
+            c.events.push(.ResumeFinish)
+            return
+        }
+        _ => (),
+    }
+    let done: Option<bool> = try c.check_finished(now, f)
+    if done != .Some(true) { c.drop_it(); return }
+    c.round_trip = now.saturating_sub(c.sent_at)
+    c.stage = .Ready
+    c.events.push(.Ready)
+}
+
+/// Verifies ClientFinished in constant time and moves to the application keys.
+priv fn ServerConn.check_finished(mut c: ServerConn, now: u64, f: Frame) -> bool needs { crypto.Sys } fails { crypto.Error } {
+    let .Some(got) = decode_finished(MSG_CLIENT_FINISHED, c.link.body(f)) else { return false }
+    let taken = std.mem.replace(mut c.secrets, .None)
+    let .Some(hs) = move taken else { return false }
+    defer hs.close()
+    let th2 = c.transcript.hash()?
+    if !crypto.ct_eq(got, hs.finished(.Client, th2)?) { return false }
+    c.transcript.add("", c.link.whole(f))
+    let app = AppSecrets.derive(hs, th2)?
+    defer app.close()
+    let old = std.mem.replace(mut c.pair, .Some(app.pair(c.transcript.hash()?)?))
+    if move old is .Some(p) { p.close() }
+    c.link.read_with(.Login, app.traffic(c.alg, .Client, false)?)
+    c.link.write_with(now, app.traffic(c.alg, .Server, true)?)
+    true
+}
+
+// Login (S4 and S4D).
+
+priv fn ServerConn.login_frame(mut c: ServerConn, f: Frame) -> Option<ServerEvent> needs { crypto.Sys } fails { Fault } {
+    let b = c.link.body(f)
+    match f.kind {
+        .Close => {
+            let .Some(m) = CloseMsg.decode(b) else { fail .Protocol }
+            let code = m.code
+            c.finish_with(.Closed { code })
+            .None
+        }
+        .Data | .Session => {
+            // Sent ahead of a login that did not succeed: no effect, not even an error in it (section 5.2).
+            c.early_frames += 1
+            c.early_bytes += b.len()
+            if c.early_frames > EARLY_FRAMES || c.early_bytes > EARLY_BYTES { fail .Protocol }
+            .None
+        }
+        .Auth => {
+            let .Some(m) = AuthMsg.decode(b) else { fail .Protocol }
+            let on: AuthKind = match (m, c.stage) {
+                (.Request { ask }, .Ready) => if ask.signature is .None { .Query } else { .Login },
+                (.Methods, .Ready) => if c.methods_asked { fail .Protocol } else { .Methods },
+                (.Password { .. }, .Ready) => .Login,
+                (.Answer { n, .. }, .Dialog { n: want }) => if n == want { .Login } else { fail .Protocol },
+                _ => fail .Protocol,
+            }
+            if on == .Methods { c.methods_asked = true }
+            c.stage = .Deciding { on }
+            .Some(.Auth)
+        }
+        _ => fail .Protocol,
+    }
+}
+
+/// Answers the last Auth message with anything but success. False if this is no answer to it.
+pub fn ServerConn.reply(mut c: ServerConn, now: u64, m: AuthMsg) -> bool needs { crypto.Sys } {
+    let next: Stage = match (m, c.stage) {
+        (.KeyOk { .. }, .Deciding { on: .Query }) | (.MethodsReply { .. }, .Deciding { on: .Methods }) => .Ready,
+        (.Failure { .. }, .Deciding { on }) => if on == .Methods { return false } else { .Ready },
+        (.Failure { .. }, .Informed) => .Ready,
+        (.Prompt { n, .. }, .Deciding { on: .Login }) | (.Prompt { n, .. }, .Informed) => if n == 0 { .Informed } else { .Dialog { n } },
+        _ => return false,
+    }
+    match try c.link.put_auth(now, m) {
+        .Ok(sent) => { if sent { c.stage = next }; sent }
+        .Err(e) => { c.over(now, e.code()); false }
+    }
+}
+
+/// Everything the session process needs of a connection that has logged in (section 8.2, last but one point).
+pub linear struct Admitted {
+    pub link: Link,
+    pub pair: Pair,
+    pub grant: AuthSuccess,
+    pub round_trip: u64,
+}
+pub fn Admitted.new(move link: Link, move pair: Pair, grant: AuthSuccess, round_trip: u64) -> Admitted {
+    Admitted { link: move link, pair: move pair, grant, round_trip }
+}
+pub fn Admitted.close(move a: Admitted) needs { crypto.Sys } {
+    let Admitted { link, pair, .. } = move a
+    link.close()
+    pair.close()
+}
+
+pub fn Admitted.into_parts(move a: Admitted) -> (Link, Pair) {
+    let Admitted { link, pair, .. } = move a
+    (move link, move pair)
+}
+
+/// The login succeeded: queues AuthSuccess and gives the connection away. `.None` if there was no login to
+/// answer; the connection is closed then.
+pub fn ServerConn.admit(move c: ServerConn, now: u64, grant: AuthSuccess) -> Option<Admitted> needs { crypto.Sys } {
+    let fits = c.stage is .Deciding { on: .Login } | .Informed
+    if !fits || (try c.link.put_auth(now, .Success { grant })) != .Ok(true) { c.close(); return .None }
+    let ServerConn { link, secrets, pair, round_trip, .. } = move c
+    if move secrets is .Some(s) { s.close() }
+    let .Some(p) = move pair else { link.close(); return .None }
+    link.open_up()
+    .Some(Admitted { link: move link, pair: move p, grant, round_trip })
+}
+
+// Time (section 11.2).
+
+pub fn ServerConn.deadline(c: ServerConn) -> Option<u64> {
+    match c.stage {
+        .FirstByte => .Some(c.accepted_at + FIRST_BYTE_LIMIT),
+        .Hello => .Some(c.spoke_at + HELLO_LIMIT),
+        .Asking | .Accepted | .Signing | .WaitFinished | .WaitState | .WaitResumeFinished | .Handed => .Some(c.accepted_at + FINISHED_LIMIT),
+        .Ready | .Deciding { .. } | .Dialog { .. } | .Informed => .Some(c.accepted_at + LOGIN_LIMIT),
+        .Over => .None,
+    }
+}
+pub fn ServerConn.tick(mut c: ServerConn, now: u64) needs { crypto.Sys } {
+    let .Some(t) = c.deadline() else { return }
+    if now < t { return }
+    c.over(now, .Deadline)
+}

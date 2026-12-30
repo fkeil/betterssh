@@ -1,0 +1,605 @@
+/// Resume: section 8.5 row by row, what declines and what aborts, racing, and new keys.
+namespace native.session
+
+/// A client with a session on connection 0, which has carried a byte each way.
+priv fn open() -> World needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    let w = World.new(client_config(.ChaCha20Poly1305, .X25519))?
+    errdefer w.close()
+    w.settle()?
+    assert w.say("a")
+    assert w.answer_with("A")
+    w.settle()?
+    assert w.current() == 0
+    move w
+}
+/// All that was said arrived, once and in order, and more still does.
+priv fn check_stream(mut w: World, up: str, down: str) needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    assert w.say("!")
+    assert w.answer_with("?")
+    w.settle()?
+    assert std.bytes.eq(w.got_by_server, "$up!")
+    assert std.bytes.eq(w.got_by_client, "$down?")
+}
+/// Connection 0 is gone and N1 is up to the client's last flight, which is still on its way.
+priv fn first_resume_on_its_way(mut w: World) -> u64 needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    w.cut(0)
+    assert w.say("b")
+    assert w.answer_with("B")
+    let n1 = w.redial()?
+    w.up(n1)?
+    w.down(n1)
+    assert w.has(.Resumed)
+    assert w.peers[n1].up.len() > 0
+    n1
+}
+
+test "8.5: the table, steps 1 to 5" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let p0 = w.id()
+        // 1. N1 offers P0. Its ClientFinished is delayed, and the client loses the connection.
+        let n1 = first_resume_on_its_way(mut w)?
+        let first = offered(w.peers[n1].log)
+        assert first.n == 1 && first.ids[0] == p0 && first.attempts[0] == 1
+        assert w.id() == p0
+        w.client_loses(n1)
+        // 2. N2 offers [P1, P0]. The server knows only P0 and aborts N1, without a frame.
+        let quiet = w.peers[n1].down.len()
+        let n2 = w.redial()?
+        w.up(n2)?
+        let second = offered(w.peers[n2].log)
+        assert second.n == 2 && second.ids[0] != p0 && second.ids[1] == p0
+        assert second.attempts[0] == 1 && second.attempts[1] == 2
+        assert w.peers[n1].place == .Gone && w.peers[n1].down.len() == quiet
+        assert w.id() == p0
+        // 3. ClientFinished on N2: the server is at P2.
+        w.down(n2)
+        w.up(n2)?
+        let p2 = w.id()
+        assert p2 != p0 && p2 != second.ids[0] && w.current() == n2
+        // 5. N1's delayed ClientFinished. Even a server that had not closed N1 would do nothing with it.
+        w.peers[n1].place = .Conn
+        w.up(n1)?
+        assert w.server_events.contains(.ResumeFinish)
+        assert w.peers[n1].place == .Gone && w.peers[n1].down.len() == quiet
+        assert w.id() == p2 && w.current() == n2
+        // 4. A frame under s_app: from now on the client has P2 alone.
+        w.settle()?
+        w.cut(n2)
+        let n3 = w.redial()?
+        w.up(n3)?
+        let third = offered(w.peers[n3].log)
+        assert third.n == 1 && third.ids[0] == p2 && third.attempts[0] == 1
+        w.settle()?
+        check_stream(mut w, "ab", "AB")?
+    }
+}
+
+test "8.5: the ClientFinished of N2 is lost as well" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let p0 = w.id()
+        let n1 = first_resume_on_its_way(mut w)?
+        w.cut(n1)
+        let n2 = w.redial()?
+        w.up(n2)?
+        w.down(n2)
+        w.cut(n2)
+        assert w.id() == p0
+        let n3 = w.redial()?
+        w.up(n3)?
+        let third = offered(w.peers[n3].log)
+        assert third.n == 2 && third.ids[0] != p0 && third.ids[0] != offered(w.peers[n2].log).ids[0] && third.ids[1] == p0
+        assert third.attempts[1] == 3
+        w.settle()?
+        assert w.current() == n3
+        check_stream(mut w, "ab", "AB")?
+    }
+}
+
+test "8.5: the ClientFinished of N1 is handled before the hello of N2" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let p0 = w.id()
+        let n1 = first_resume_on_its_way(mut w)?
+        w.client_loses(n1)
+        w.up(n1)?
+        let p1 = w.id()
+        assert p1 != p0
+        let n2 = w.redial()?
+        w.up(n2)?
+        let second = offered(w.peers[n2].log)
+        assert second.n == 2 && second.ids[0] == p1 && second.ids[1] == p0
+        w.down(n2)
+        w.cut(n2)
+        // The client now holds P2 and P1, the server is at P1.
+        let n3 = w.redial()?
+        w.up(n3)?
+        let third = offered(w.peers[n3].log)
+        assert third.n == 2 && third.ids[1] == p1 && third.attempts[1] == 2
+        w.settle()?
+        assert w.current() == n3
+        check_stream(mut w, "ab", "AB")?
+    }
+}
+
+test "8.5: the ClientFinished of N1 and the hello of N2 arrive together, in both orders" {
+    provide { crypto.Sys } {
+        for finish_first in [true, false] {
+            let w = open()?
+            defer w.close()
+            let n1 = first_resume_on_its_way(mut w)?
+            // The net side has both frames of N1, but the session process has not answered it yet.
+            w.hold_finish = true
+            w.client_loses(n1)
+            let n2 = w.redial()?
+            w.up(n1)?
+            if finish_first { w.on_finish(n1)? }
+            w.up(n2)?
+            if !finish_first { w.on_finish(n1)? }
+            w.hold_finish = false
+            assert w.peers[n1].place == .Gone || w.current() == n1
+            w.settle()?
+            assert w.current() == n2
+            check_stream(mut w, "ab", "AB")?
+        }
+    }
+}
+
+test "8.5: the hello of N1, replayed while N2 is in progress, changes nothing" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let n1 = first_resume_on_its_way(mut w)?
+        let hello = w.peers[n1].log.clone()
+        w.client_loses(n1)
+        let n2 = w.redial()?
+        w.up(n2)?
+        let thief = w.intrude(hello)?
+        assert w.peers[thief].place == .Gone
+        let b = w.peers[thief].down.view_of()[w.config.banner.len()..]
+        // Close(BUSY) in the clear.
+        assert std.bytes.eq(b, [5, 0, 0, 0, 0, 3, 1, 7, 0])
+        // The same for the hello of N2 itself, and for everything the client ever sent on N2.
+        w.down(n2)
+        w.up(n2)?
+        w.settle()?
+        assert w.current() == n2
+        let id = w.id()
+        for b in [w.peers[n2].log.clone(), w.peers[0].log.clone(), hello] {
+            let k = w.intrude(b)?
+            w.settle()?
+            assert w.peers[k].place == .Gone || w.peers[k].place == .Conn
+            assert w.id() == id && w.current() == n2
+        }
+        check_stream(mut w, "ab", "AB")?
+    }
+}
+
+test "a hello that was held back and delivered by somebody else costs the client one attempt" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        let n1 = w.redial()?
+        w.down(n1)
+        let _ = w.intrude(w.peers[n1].up.clone())?
+        w.up(n1)?
+        w.down(n1)
+        assert w.peers[n1].place == .Gone && !w.has(.Resumed)
+        let n2 = w.redial()?
+        w.settle()?
+        assert offered(w.peers[n2].log).attempts[0] == 2
+        assert w.current() == n2
+        check_stream(mut w, "a", "A")?
+    }
+}
+
+test "a wrong binder, a raised attempt and a foreign id change nothing, and get a full handshake" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        let id = w.id()
+        let n1 = w.redial()?
+        w.down(n1)
+        let hello = w.peers[n1].up.clone()
+        let end = hello.len()
+        // The binder, the attempt, the id, the client's random.
+        for at in [end - 1, end - 32, end - 33, end - 36, end - 52, 20] {
+            let b = hello.clone()
+            b[at] = b[at] ^ 0x80
+            let k = w.intrude(b)?
+            assert w.server_events.contains(.Sign { alg: 1 })
+            w.server_events.clear()
+            assert w.peers[k].place == .Conn && w.peers[k].ticket is .None
+            assert w.id() == id
+        }
+        // The counter did not move, so the genuine hello is still good.
+        w.settle()?
+        assert w.current() == n1
+        check_stream(mut w, "a", "A")?
+    }
+}
+
+test "a net process that lies: forged frames, a second try, a foreign ticket, a changed hello" {
+    provide { crypto.Sys } {
+        for lie in 0..6u32 {
+            let w = open()?
+            defer w.close()
+            let id = w.id()
+            w.hold_finish = true
+            let n1 = first_resume_on_its_way(mut w)?
+            w.up(n1)?
+            assert w.peers[n1].waits
+            let t = w.peers[n1].ticket ?? Ticket { serial: 0 }
+            let state = w.peers[n1].conn.state_frame().to_vec()
+            let finished = w.peers[n1].conn.finished_frame().to_vec()
+            match lie {
+                // The value itself, the client's recv_next, the header, another type of message.
+                0 => finished[20] = finished[20] ^ 1,
+                1 => state[14] = state[14] ^ 1,
+                2 => finished[5] = finished[5] ^ 1,
+                3 => finished[6] = 5,
+                4 => state.truncate(3),
+                _ => (),
+            }
+            if lie == 5 {
+                // The truth, but asked for the wrong handshake, and without waiting for the answer.
+                assert !w.sessions[0].resumption.finish(Ticket { serial: t.serial + 1 }, state, finished)?
+                assert !w.takes_over(t)?
+                // That spoilt it, so the truth no longer helps.
+            }
+            assert !w.sessions[0].resumption.finish(t, state, finished)?
+            // One chance only.
+            assert !w.sessions[0].resumption.finish(t, w.peers[n1].conn.state_frame(), w.peers[n1].conn.finished_frame())?
+            assert !w.takes_over(t)?
+            assert w.id() == id
+        }
+        // Nor can it raise the attempt that the client signed for: the numbers come from the bytes under the binder.
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        let n1 = w.redial()?
+        w.down(n1)
+        let hello = w.peers[n1].up.clone()
+        w.up(n1)?
+        let share: [u8] = if native.ClientHello.decode(hello[6..]) is .Some(h) { h.x25519 ?? "" } else { "" }
+        let ask = native.ResumeAsk { banner: w.config.banner, hello, n: 1, group: .X25519, share, alg: .ChaCha20Poly1305 }
+        assert w.sessions[0].resumption.check(ask)? == .Repeated
+        // Sizes that do not add up are refused before anything is read.
+        for (n, len) in [(0u8, hello.len()), (3, hello.len()), (2, 100), (1, 58), (1, 0)] {
+            let bad = native.ResumeAsk { banner: "", hello: hello[0..len], n, group: .X25519, share, alg: .ChaCha20Poly1305 }
+            assert w.sessions[0].resumption.check(bad)? == .Unknown
+        }
+        let short = native.ResumeAsk { banner: "", hello, n: 1, group: .X25519, share: share[1..], alg: .ChaCha20Poly1305 }
+        assert w.sessions[0].resumption.check(short)? == .Unknown
+    }
+}
+
+test "changed key options: declined, nothing wiped, nothing aborted" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let n1 = first_resume_on_its_way(mut w)?
+        let id = w.id()
+        w.client_loses(n1)
+        w.policy = .OptionsChanged
+        let n2 = w.redial()?
+        w.up(n2)?
+        w.down(n2)
+        assert w.has(.Ready { session_lost: true })
+        assert w.id() == id
+        // N1 was still in progress and goes on.
+        w.policy = .Allow
+        assert w.peers[n1].place == .Conn
+        w.up(n1)?
+        assert w.current() == n1 || w.sessions[0].resumption.id() is .Some(_)
+        assert w.id() != id
+    }
+}
+
+test "MfaMaxAge: declined, wiped, and a handshake in progress is over" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let n1 = first_resume_on_its_way(mut w)?
+        w.client_loses(n1)
+        w.policy = .TooOld
+        let n2 = w.redial()?
+        w.up(n2)?
+        w.down(n2)
+        assert w.has(.Ready { session_lost: true })
+        assert w.sessions[0].resumption.id() is .None
+        assert w.peers[n1].place == .Gone
+        w.peers[n1].place = .Conn
+        w.up(n1)?
+        assert w.peers[n1].place == .Gone && w.current() == 0xFFFF
+        assert !w.session_events.contains(.Ended { code: .Normal })
+    }
+}
+
+test "access revoked at the last checks: the session ends, on the new connection" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        w.policy = .Revoked
+        let _ = w.redial()?
+        w.settle()?
+        assert w.has(.Ended { why: .Closed { code: .AccessRevoked } })
+        assert w.session_events.contains(.Ended { code: .AccessRevoked })
+        assert w.sessions[0].resumption.id() is .None
+    }
+}
+
+test "a client that acknowledges what the server never sent ends the session" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        // A server that lost its stream state.
+        let old = std.mem.replace(mut w.sessions[0].stream, native.Stream.new(.Server, native.MIN_REPLAY))
+        old.close()
+        let _ = w.redial()?
+        w.settle()?
+        assert w.has(.Ended { why: .Closed { code: .ResumeStateLost } })
+        assert w.session_events.contains(.Ended { code: .ResumeStateLost })
+    }
+}
+
+test "a session that is gone: a full handshake says so, and the client may log in again" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        w.sessions[0].end(w.now, .AdminKill)
+        let _ = w.redial()?
+        w.auto = false
+        w.settle()?
+        assert w.has(.Ready { session_lost: true })
+        w.log_in()
+        w.auto = true
+        w.settle()?
+        check_stream(mut w, "a", "A")?
+    }
+}
+
+test "nobody answers until the resume_timeout: the client gives up" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.cut(0)
+        let gone = w.now
+        let tries: u64 = 0
+        while !w.has(.Ended { why: .Expired }) {
+            let i = w.redial()?
+            if i == w.peers.len_linear() { break }
+            tries += 1
+            w.client_loses(i)
+            assert w.now < gone + 3_700_000
+        }
+        assert w.has(.Ended { why: .Expired })
+        // 0.5 s doubling to 30 s.
+        assert tries > 100 && tries < 170
+    }
+}
+
+// Racing (section 7.4).
+
+/// Connection 0 goes silent without a word, and the client types.
+priv fn stall(mut w: World) -> u64 needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    w.peers[0].dead = true
+    assert w.say("b")
+    let from = w.now
+    let n = w.redial()?
+    // 1.5 s, in steps of 200 ms.
+    assert w.now - from >= 1500 && w.now - from <= 1800
+    n
+}
+
+test "a dead connection is replaced after 1.5 s, and nothing is lost" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let n = stall(mut w)?
+        assert w.answer_with("B")
+        w.settle()?
+        assert w.current() == n && w.peers[0].place == .Gone
+        // The client closed the old connection first, and the server said SUPERSEDED on it.
+        assert w.has(.Hangup { id: 1 }) && !w.has(.Reconnecting { stolen: true })
+        check_stream(mut w, "ab", "AB")?
+    }
+}
+
+test "the old connection speaks before the switch: the race is off and nothing changed" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let id = w.id()
+        let n = stall(mut w)?
+        w.up(n)?
+        // The server accepted the resume; its flight is on the way when the old connection wakes up.
+        w.peers[0].dead = false
+        assert w.answer_with("B")
+        w.run_server(0)?
+        w.down(0)
+        assert w.has(.Hangup { id: w.peers[n].id })
+        w.settle()?
+        assert w.current() == 0 && w.id() == id && !w.has(.Resumed)
+        assert w.peers[n].place == .Gone
+        // `b` was sent into the dead connection, so it is still missing until the next resume.
+        w.cut(0)
+        let _ = w.redial()?
+        w.settle()?
+        check_stream(mut w, "ab", "AB")?
+    }
+}
+
+test "a race that is declined: the old connection carries on, and there is no other race" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.policy = .TooOld
+        let n = stall(mut w)?
+        w.settle()?
+        assert w.has(.Hangup { id: w.peers[n].id })
+        assert !w.has(.Ready { session_lost: true })
+        assert w.current() == 0
+        w.peers[0].dead = false
+        assert w.answer_with("B")
+        w.pass(3000)?
+        assert std.bytes.eq(w.got_by_client, "AB")
+        assert w.peers.len_linear() == n + 1
+        w.cut(0)
+        assert w.has(.Ended { why: .SessionGone })
+    }
+}
+
+test "a decline from a server with another host key does not count" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        // Another host on the same address.
+        let other = keys.PrivateKey.parse("-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n-----END PRIVATE KEY-----\n", .None)?
+        let mine = std.mem.replace(mut w.host, move other)
+        defer mine.close()
+        let real = std.mem.replace(mut w.config, server_config(w.host))
+        w.policy = .OptionsChanged
+        let n = stall(mut w)?
+        w.settle()?
+        assert w.has(.Hangup { id: w.peers[n].id })
+        assert !w.has(.Ended { why: .SessionGone })
+        w.policy = .Allow
+        w.config = move real
+        let _ = w.redial()?
+        w.settle()?
+        check_stream(mut w, "ab", "A")?
+    }
+}
+
+test "patience doubles with every race, up to 30 s" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        let last: u64 = 0
+        for want in [1500u64, 3000, 6000, 12_000, 24_000, 30_000] {
+            let i = w.current()
+            w.peers[i].dead = true
+            assert w.say("x")
+            let from = w.now
+            let _ = w.redial()?
+            last = w.now - from
+            assert last >= want && last <= want + 400
+            w.settle()?
+            assert w.current() != i
+        }
+        w.pass(61_000)?
+        let i = w.current()
+        w.peers[i].dead = true
+        assert w.say("x")
+        let from = w.now
+        let _ = w.redial()?
+        assert w.now - from < 16_000
+    }
+}
+
+test "somebody else resumes the session: the client is told that its secret leaked" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.sessions[0].end(w.now, .Superseded)
+        w.settle()?
+        assert w.has(.Reconnecting { stolen: true })
+        w.pass(3000)?
+        check_stream(mut w, "a", "A")?
+    }
+}
+
+test "a changed network asks at once with half a second of patience, a lost address resumes at once" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.peers[0].dead = true
+        w.client.network_changed(w.now, false)
+        let from = w.now
+        let n = w.redial()?
+        assert w.now - from <= 800
+        w.settle()?
+        assert w.current() == n
+        w.client.network_changed(w.now, true)
+        w.run_client()
+        assert w.peers.len_linear() == n + 2
+        w.settle()?
+        assert w.current() == n + 1
+        check_stream(mut w, "a", "A")?
+    }
+}
+
+test "a client inside another connection that is stalled: no timer, no race, then a ping at once" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        w.peers[0].dead = true
+        assert w.say("b")
+        w.run_client()
+        w.client.pause()
+        assert w.client.deadline() is .None
+        w.now += 40_000
+        w.client.tick(w.now)
+        w.run_client()
+        assert w.peers.len_linear() == 1
+        w.client.unpause(w.now)
+        w.peers[0].dead = false
+        w.run_client()
+        assert w.peers[0].up.len() > 0
+        // The time it was stalled is not held against the connection, but its patience starts now.
+        w.peers[0].dead = true
+        let from = w.now
+        let _ = w.redial()?
+        assert w.now - from >= 1500 && w.now - from <= 1800
+        w.settle()?
+        check_stream(mut w, "ab", "A")?
+    }
+}
+
+// Rekeying (section 10).
+
+test "new keys in both directions, from either side, crossing, and across a resume" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        for round in 0..6u32 {
+            match round % 6 {
+                0 => w.client.rekey(w.now, true),
+                1 => w.sessions[0].rekey(w.now, true),
+                // Both ask at the same time, with data on the way in both directions.
+                2 => { w.client.rekey(w.now, true); w.sessions[0].rekey(w.now, true) }
+                3 => w.client.rekey(w.now, false),
+                4 => { w.sessions[0].rekey(w.now, false); w.sessions[0].rekey(w.now, true); w.client.rekey(w.now, true) }
+                _ => { w.cut(w.current()); let _ = w.redial()? }
+            }
+            assert w.say("x")
+            assert w.answer_with("y")
+            w.settle()?
+        }
+        assert w.current() == 1
+        check_stream(mut w, "axxxxxx", "Ayyyyyy")?
+    }
+}
+
+test "a computer that slept for an hour" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        // The server gave the connection up long ago; the client asks first, then resumes.
+        w.peers[0].dead = true
+        w.now += 3_500_000
+        w.pass(4000)?
+        assert w.has(.Resumed) && w.current() != 0xFFFF
+        check_stream(mut w, "a", "A")?
+    }
+}

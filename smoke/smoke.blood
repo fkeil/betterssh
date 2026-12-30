@@ -1,7 +1,6 @@
-/// The seed and public key are RFC 8032 section 7.1, test 1.
 namespace smoke
 
-priv const PRIVATE: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+/// The public half of [[smoke.both.HOST_KEY]].
 priv const PUBLIC: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
 
 /// `what` shows in a debugger only.
@@ -80,13 +79,13 @@ priv fn exchanges() needs { crypto.Sys, std.sys.Stdio } fails { crypto.Error, Br
 }
 
 priv fn trust() needs { crypto.Sys, keys.Files, std.sys.Clock } fails { keys.Error, hostfiles.KnownError, hostfiles.Denied, Broken } {
-    let k = keys.PrivateKey.parse(PRIVATE, .None)?
+    let k = keys.PrivateKey.parse(smoke.both.HOST_KEY, .None)?
     defer k.close()
     want(k.public().to_text() == PUBLIC, "public key")?
     want(k.public().fingerprint()? == "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8", "fingerprint")?
     let sig = k.sign(.Ed25519, "message")?
     k.public().verify(.Ed25519, "message", sig)?
-    let _ = keys.peek_public(PRIVATE)?
+    let _ = keys.peek_public(smoke.both.HOST_KEY)?
 
     let hosts = hostfiles.KnownHosts.new()
     let _ = hosts.add("example.org $PUBLIC\n")?
@@ -100,6 +99,19 @@ priv fn trust() needs { crypto.Sys, keys.Files, std.sys.Clock } fails { keys.Err
     want((try keys.read_trusted_file("/nonexistent", "/", 0, 8)).is_err(), "missing file")?
 }
 
+/// Login, data, a lost connection, resume, and data again.
+priv fn session() needs { crypto.Sys } fails { crypto.Error, keys.Error, Broken } {
+    let b = smoke.both.Both.new("password")?
+    defer b.close()
+    b.run({ _ => () })?
+    want(b.client.send(1, .Data { stderr: false, bytes: "one " }), "send")?
+    b.run({ _ => () })?
+    want(b.client.send(1, .Data { stderr: false, bytes: "two" }), "send")?
+    b.reconnect()
+    b.run({ _ => () })?
+    want(std.bytes.eq(b.got, "one two"), "data across a resume")?
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     provide { crypto.Sys, keys.Files } {
         std.sys.Stdio.eprintln("info ${crypto.harden()}")
@@ -108,10 +120,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         let b: Option<()> = try hashes()
         let c: Option<()> = try exchanges()
         let d: Option<()> = try trust()
-        for r in [("records", a.is_some()), ("hashes", b.is_some()), ("key exchange", c.is_some()), ("keys and host files", d.is_some())] {
+        let e: Option<()> = try session()
+        for r in [("records", a.is_some()), ("hashes", b.is_some()), ("key exchange", c.is_some()), ("keys and host files", d.is_some()), ("native session", e.is_some())] {
             let (name, ok) = r
             std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $name")
         }
-        if a.is_some() && b.is_some() && c.is_some() && d.is_some() { 0 } else { 1 }
+        if a.is_some() && b.is_some() && c.is_some() && d.is_some() && e.is_some() { 0 } else { 1 }
     }
 }

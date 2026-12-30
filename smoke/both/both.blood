@@ -1,0 +1,146 @@
+/// A native client and server in one process, with nothing between them, for smoke and memtest.
+namespace smoke.both
+
+/// The seed is RFC 8032 section 7.1, test 1.
+pub const HOST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+
+pub linear struct Both {
+    pub client: native.Client,
+    pub conn: native.ServerConn,
+    /// None or one.
+    pub sessions: Vec<native.session.ServerSession>,
+    pub ticket: Option<native.session.Ticket>,
+    pub id: u32,
+    pub now: u64,
+    pub on_session: bool,
+    pub password: Vec<u8>,
+    pub got: Vec<u8>,
+    /// The password goes into the client's output and no further.
+    pub stop_at_login: bool,
+    stopped: bool,
+    host: keys.PrivateKey,
+    config: native.ServerConfig,
+}
+
+/// A client that signs in with this password as soon as it may.
+pub fn Both.new(password: [u8]) -> Both needs { crypto.Sys } fails { keys.Error } {
+    let host = keys.PrivateKey.parse(HOST_KEY, .None)?
+    let config = native.ServerConfig {
+        banner: native.banner("0.1") ?? Vec.new<u8>(), suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm],
+        groups: [crypto.Group.X25519, crypto.Group.X25519MlKem768], host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }],
+    }
+    Both {
+        client: native.Client.new(native.ClientConfig.default(.Native, 1), 0), conn: native.ServerConn.new(config, 0),
+        sessions: Vec.new_linear<native.session.ServerSession>(), ticket: .None, id: 1, now: 0, on_session: false, password: password.to_vec(),
+        got: Vec.new<u8>(), stop_at_login: false, stopped: false, host: move host, config: move config,
+    }
+}
+pub fn Both.close(move b: Both) needs { crypto.Sys } {
+    let Both { client, conn, sessions, host, password, .. } = move b
+    client.close()
+    conn.close()
+    Vec.drain_with(move sessions) { move s => s.close() }
+    host.close()
+    crypto.cleanse(mut password)
+}
+
+/// Lets both sides work and carries their bytes until nothing moves. `on_login` sees the `resume_psk` of a login.
+pub fn Both.run(mut b: Both, on_login: [u8] -> ()) needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    loop {
+        b.client_side()
+        let moved = b.carry()
+        b.server_side(on_login)?
+        if !b.carry() && !moved { break }
+    }
+}
+/// The client's connection breaks and it gets another one.
+pub fn Both.reconnect(mut b: Both) needs { crypto.Sys } {
+    b.client.lost(b.id, b.now)
+    b.sessions[0].lost(b.now)
+    b.now += 1000
+    b.client.tick(b.now)
+}
+
+priv fn Both.client_side(mut b: Both) needs { crypto.Sys } {
+    loop {
+        let .Some(e) = b.client.next(b.now) else { break }
+        match e {
+            .Connect { id } => {
+                b.id = id
+                let old = std.mem.replace(mut b.conn, native.ServerConn.new(b.config, b.now))
+                old.close()
+                b.on_session = false
+                b.client.connected(id, b.now)
+            }
+            .HostKey => b.client.host_answer(b.now, .Known),
+            .Ready { .. } => {
+                b.stopped = b.stop_at_login
+                let _ = b.client.send_auth(b.now, .Password { user: "me", password: b.password })
+                let _ = b.client.send(1, .OpenSession { window: 100, mode: 1, command: "", pty: .None, env: native.List.empty() })
+            }
+            _ => (),
+        }
+    }
+}
+priv fn Both.server_side(mut b: Both, on_login: [u8] -> ()) needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    while !b.on_session {
+        let .Some(e) = b.conn.next(b.now, b.config) else { return }
+        match e {
+            .Sign { .. } => { let sig = b.host.sign(.Ed25519, b.conn.session_id())?; b.conn.signed(b.now, sig) }
+            .Auth => {
+                let conn = std.mem.replace(mut b.conn, native.ServerConn.new(b.config, b.now))
+                let grant = native.AuthSuccess { max_channels: 10, resume_timeout: 60, replay_buffer: 0, idle_timeout: 90, flags: native.LOGIN_PASSWORD, failed_logins: 0 }
+                if conn.admit(b.now, grant) is .Some(a) {
+                    on_login(a.pair.psk())
+                    b.sessions.push_linear(native.session.ServerSession.new(move a, 0, b.now))
+                    b.on_session = true
+                }
+            }
+            .Resume => b.resume()?,
+            .ResumeFinish => {
+                let .Some(t) = b.ticket else { return }
+                if b.sessions[0].resumption.finish(t, b.conn.state_frame(), b.conn.finished_frame())? {
+                    if b.sessions[0].take_over(t, b.now, b.conn.round_trip(), true)? is .Some(old) { old.close(); b.on_session = true }
+                }
+            }
+            _ => (),
+        }
+    }
+    loop {
+        let .Some(e) = b.sessions[0].next(b.now) else { break }
+        if e == .Channel { if native.ChannelMsg.decode(.Client, b.sessions[0].body()) is .Some((_, .Data { bytes, .. })) { b.got.push_bytes(bytes) } }
+    }
+}
+/// What helper and session process do with a ClientHello that offers a resume.
+priv fn Both.resume(mut b: Both) needs { crypto.Sys } fails { crypto.Error } {
+    let .Some(ask) = b.conn.ask(b.config) else { return }
+    if b.sessions[0].resumption.check(ask)? is .Good { index } {
+        let share = Vec.filled<u8>(ask.group.server_share_len(), 0)
+        let got = b.sessions[0].resumption.accept(ask, mut share)?
+        b.ticket = .Some(got.ticket)
+        let hello = (b.conn.resume_accepted(b.now, index, share) ?? "").to_vec()
+        let k = native.Secret.zeros(2 * native.KEY_IV_LEN)
+        defer k.close()
+        let next = b.sessions[0].recv_next()
+        if b.sessions[0].resumption.proceed(got.ticket, hello, next, mut k.room())? is .Some(flight) { b.conn.resume_keys(b.now, k.bytes(), flight) }
+    } else { b.conn.resume_declined(b.now, b.config) }
+}
+
+priv fn pour(mut room: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(room.len(), b.len())
+    let _ = std.slice.copy_bytes(mut room[0..n], b[0..n])
+    n
+}
+priv fn Both.carry(mut b: Both) -> bool {
+    if b.stopped { return false }
+    let room = if b.on_session { b.sessions[0].room() } else { b.conn.room() }
+    let up = pour(mut room, b.client.output(b.id))
+    if b.on_session { b.sessions[0].filled(up) } else { b.conn.filled(up) }
+    b.client.wrote(b.id, up)
+    // What the login connection still had to say went over to the session with its link.
+    let room = b.client.room(b.id)
+    let down = pour(mut room, if b.on_session { b.sessions[0].output() } else { b.conn.output() })
+    b.client.filled(b.id, down)
+    if b.on_session { b.sessions[0].wrote(down) } else { b.conn.wrote(down) }
+    up + down > 0
+}

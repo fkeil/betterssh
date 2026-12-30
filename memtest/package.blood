@@ -1,7 +1,8 @@
 /// Looks for key material left in this process's memory after use. Linux only: it walks /proc/self/maps.
 Package {
     name: "memtest"
-    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "native", allow_ffi: true },
+        Dep { name: "native.session", allow_ffi: true }, Dep { name: "smoke.both", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["probe_*"]
         linux: Link { c_sources: ["probe.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"], libs: ["crypto"] }

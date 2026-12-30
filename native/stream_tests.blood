@@ -1,0 +1,211 @@
+/// The stream and its timers by themselves, and what the path of a frame costs.
+namespace native
+
+priv linear struct Wire {
+    priv a: Stream, priv b: Stream,
+    /// `la` is the client's end.
+    priv la: Link, priv lb: Link,
+    priv p: Pulse,
+}
+priv fn Wire.new(alg: crypto.Alg) -> Wire needs { crypto.Sys } fails { crypto.Error } {
+    let w = Wire { a: Stream.new(.Client, MIN_REPLAY), b: Stream.new(.Server, MIN_REPLAY), la: Link.new(.Client), lb: Link.new(.Server), p: Pulse.new(.Client, 0, IDLE_PING, 0) }
+    errdefer w.close()
+    w.la.open_up()
+    w.lb.open_up()
+    let key = Vec.filled<u8>(32, 5)
+    w.la.write_with(0, Traffic.from_secret(alg, key, true)?)
+    w.lb.read_with(.Open, Traffic.from_secret(alg, key, false)?)
+    w.lb.write_with(0, Traffic.from_secret(alg, NO_PSK, true)?)
+    w.la.read_with(.Open, Traffic.from_secret(alg, NO_PSK, false)?)
+    move w
+}
+priv fn Wire.close(move w: Wire) needs { crypto.Sys } {
+    let Wire { a, b, la, lb, .. } = move w
+    a.close()
+    b.close()
+    la.close()
+    lb.close()
+}
+priv fn carry(mut from: Link, mut to: Link) {
+    let n = to_link(mut to, from.output())
+    from.wrote(n)
+}
+
+/// `rounds` messages from the client through both streams and links, and the Acks back.
+@budget(max_heap_allocs: 0)
+priv fn exchange(mut w: Wire, data: [u8], rounds: u64) -> u64 needs { crypto.Sys } fails { Fault } {
+    let got: u64 = 0
+    for now in 0..rounds {
+        if !w.a.push(1, .Data { stderr: false, bytes: data }) { fail .Internal }
+        if !w.a.send_one(mut w.la, now, mut w.p, MAX_FRAME)? { fail .Internal }
+        while w.la.output().len() > 0 {
+            carry(mut w.la, mut w.lb)
+            let .Some(f) = w.lb.next()? else { continue }
+            let .Some(body) = w.b.accept(now, f.flags, w.lb.body(f))? else { fail .Internal }
+            if ChannelMsg.decode(.Client, body) is .Some((_, .Data { bytes, .. })) { got += bytes.len() }
+        }
+        if w.b.ack_at() is .Some(t) { if t <= now { w.b.put_ack(mut w.lb, now)? } }
+        carry(mut w.lb, mut w.la)
+        if w.la.next()? is .Some(f) {
+            let upto = decode_ack(w.la.body(f)) ?? 0
+            w.a.acked(upto)?
+            w.p.ack(now, upto)
+        }
+    }
+    got
+}
+
+test "a frame costs no allocation: queue, seal, send, open, deliver, acknowledge, with a ring that wraps" {
+    provide { crypto.Sys } {
+        for alg in [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm] {
+            let w = Wire.new(alg)?
+            defer w.close()
+            for size in [1u64, 100, 32768] {
+                let data = Vec.filled<u8>(size, 9)
+                let before = std.perf.heap_allocs()
+                assert exchange(mut w, data, 100)? == size * 100
+                assert std.perf.heap_allocs() == before
+            }
+        }
+    }
+}
+
+test "the replay ring: full, wrapping, and back to any point the peer asks for" {
+    provide { crypto.Sys } {
+        let w = Wire.new(.ChaCha20Poly1305)?
+        defer w.close()
+        let queued: u64 = 0
+        while w.a.push(1, .Data { stderr: false, bytes: Vec.filled<u8>(32768, queued.to_u8()) }) { queued += 1 }
+        // 256 KiB, each message with 10 bytes on top.
+        assert queued == 7 && w.a.room() == MIN_REPLAY - 7 * 32778 - 10
+        assert w.a.push(1, .Data { stderr: false, bytes: Vec.filled<u8>(w.a.room(), 7) })
+        assert w.a.room() == 0 && !w.a.push(1, .Eof)
+        // Sent as far as the link has room: the rest waits.
+        while w.a.send_one(mut w.la, 0, mut w.p, MAX_FRAME)? {}
+        assert w.a.sent == 3 && w.a.high == 3
+        // An Ack beyond what was sent, or behind the last one, is a protocol error and changes nothing.
+        assert (try w.a.acked(4)) == .Err(.Protocol)
+        w.a.acked(2)?
+        assert (try w.a.acked(1)) == .Err(.Protocol)
+        assert w.a.kept == 2
+        // A resume: nothing that never left, but a stale value is no harm.
+        assert (try w.a.resumed(4)) is .Err(_)
+        w.a.resumed(1)?
+        assert w.a.sent == 2 && w.a.kept == 2
+        w.la.wrote(w.la.output().len())
+        assert w.a.send_one(mut w.la, 0, mut w.p, MAX_FRAME)?
+        assert w.la.output()[1] & REPLAY != 0
+        w.la.wrote(w.la.output().len())
+        assert w.a.send_one(mut w.la, 0, mut w.p, MAX_FRAME)?
+        assert w.la.output()[1] & REPLAY == 0
+    }
+}
+
+priv fn frame(rseq: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new<u8>()
+    b.push_u64_be(rseq)
+    b.push(6)
+    move b
+}
+test "what an accepted frame is: the next one, or a marked repetition" {
+    let s = Stream.new(.Server, 0)
+    provide { crypto.Sys } {
+        defer s.close()
+        assert (try s.accept(0, 0, frame(1))) == .Err(.Protocol)
+        assert (try s.accept(0, REPLAY, frame(1))) == .Err(.Protocol)
+        assert (try s.accept(0, 0, "1234567")) is .Err(.Protocol)
+        assert (try s.accept(0, 0, frame(0))) is .Ok(.Some(_))
+        assert (try s.accept(0, 0, frame(0))) == .Err(.Protocol)
+        assert (try s.accept(0, REPLAY, frame(0))) is .Ok(.None)
+        assert s.recv_next() == 1
+        // Acks: half a second late, or at once when asked, after 32 frames, or after 64 KiB.
+        assert s.ack_at() == .Some(500)
+        for i in 1..31u64 { assert (try s.accept(9, 0, frame(i))) is .Ok(.Some(_)) }
+        assert s.ack_at() == .Some(500)
+        assert (try s.accept(9, 0, frame(31))) is .Ok(.Some(_))
+        assert s.ack_at() == .Some(0)
+        let l = Link.new(.Server)
+        defer l.close()
+        l.open_up()
+        l.write_with(0, Traffic.from_secret(.ChaCha20Poly1305, NO_PSK, true)?)
+        s.put_ack(mut l, 9)?
+        assert s.ack_at() is .None
+        assert (try s.accept(9, ACKREQ | REPLAY, frame(3))) is .Ok(.None)
+        assert s.ack_at() == .Some(0)
+    }
+}
+
+test "a client's probes: the first frame of a burst, then a ping when it is quiet" {
+    let p = Pulse.new(.Client, 0, IDLE_PING, 1500)
+    p.sample(50)
+    assert p.wants_probe(0)
+    p.probed(0, .Data { rseq: 4 })
+    assert !p.wants_probe(5000)
+    // Silence for the floor is a race, any frame starts the wait again.
+    assert p.check(1499) == .Nothing && p.check(1500) == .Race
+    p.heard(1000)
+    assert p.check(2499) == .Nothing && p.check(2500) == .Race && p.deadline() == 2500
+    p.ack(1100, 4)
+    assert p.probe is .Some(_)
+    p.ack(1100, 5)
+    assert p.probe is .None
+    assert p.check(15_999) == .Nothing && p.check(16_000) == .Ping
+    let k = p.ping(16_000, 0)
+    p.pong(16_100, k.token + 1)
+    assert p.probe is .Some(_)
+    p.pong(16_100, k.token)
+    assert p.probe is .None
+    // 45 s without a frame, whatever else goes on.
+    assert p.check(46_000) == .Dead
+}
+
+test "a server's probes: one in 2 s, 8 s of patience, a ping at 70 s, the end at idle_timeout" {
+    let p = Pulse.new(.Server, 0, IDLE_TIMEOUT, 0)
+    p.sample(50)
+    assert p.wants_probe(0)
+    p.probed(0, .Data { rseq: 0 })
+    p.heard(10)
+    p.ack(10, 1)
+    assert !p.wants_probe(1999) && p.wants_probe(2000)
+    p.probed(2000, .Data { rseq: 1 })
+    assert p.check(9999) == .Nothing && p.check(10_000) == .Dead
+    p.heard(3000)
+    p.ack(3000, 2)
+    assert p.check(72_999) == .Nothing && p.check(73_000) == .Ping
+    let _ = p.ping(73_000, 0)
+    assert p.check(80_999) == .Nothing && p.check(81_000) == .Dead
+    // A slow link: patience grows with the round trip.
+    let p = Pulse.new(.Server, 0, IDLE_TIMEOUT, 0)
+    p.sample(3000)
+    p.probed(0, .Data { rseq: 0 })
+    assert p.rto() == 5000 && p.check(19_999) == .Nothing && p.check(20_000) == .Dead
+}
+
+test "RFC 6298: the smoothed round trip, within its limits" {
+    let p = Pulse.new(.Client, 0, IDLE_PING, 0)
+    assert p.rto() == 1000
+    p.sample(200)
+    // SRTT 200, RTTVAR 100.
+    assert p.rto() == 600
+    p.sample(200)
+    assert p.rto() == 500
+    p.sample(0)
+    assert p.srtt == 175_000 && p.rttvar == 106_249
+    for _ in 0..50u32 { p.sample(1) }
+    assert p.rto() == 100
+}
+
+test "the waits between attempts: doubling to 30 s, a quarter up or down" {
+    for seed in 0..50u64 {
+        let b = Backoff.new(seed)
+        for want in [500u64, 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000] {
+            let w = b.next()
+            assert w >= want * 3 / 4 && w <= want * 5 / 4
+        }
+        b.reset()
+        assert b.next() <= 625
+    }
+    // Different clients wait differently.
+    let (a, b) = (Backoff.new(1), Backoff.new(2))
+    assert a.next() != b.next()
+}

@@ -1,0 +1,153 @@
+/// Liveness of one authenticated connection (section 7.3). Times are milliseconds of a clock that never goes
+/// back.
+namespace native
+
+priv const SERVER_PROBE_GAP: u64 = 2000
+priv const SERVER_PING: u64 = 70_000
+priv const SERVER_PATIENCE: u64 = 8000
+priv const CLIENT_SILENCE: u64 = 45_000
+pub const IDLE_PING: u64 = 15_000
+pub const IDLE_TIMEOUT: u64 = 90_000
+priv const FIRST_RTO: u64 = 1000
+
+@derive(Copy, Eq, Show)
+pub enum Probe { Ping { token: u64 }, Data { rseq: u64 } }
+
+/// What a deadline asks for.
+@derive(Copy, Eq, Show)
+pub enum Due {
+    Nothing,
+    Ping,
+    /// Client: open a second connection beside this one.
+    Race,
+    /// The connection is dead.
+    Dead,
+}
+
+pub struct Pulse {
+    priv role: Role,
+    /// Client: `idle_ping`. Server: `idle_timeout`.
+    priv idle: u64,
+    priv heard: u64,
+    priv probe: Option<Probe>,
+    priv probed_at: u64,
+    /// Server: no Data frame asks for an Ack before this.
+    priv calm_until: u64,
+    priv token: u64,
+    /// In microseconds. 0: no sample yet.
+    priv srtt: u64,
+    priv rttvar: u64,
+    /// Client: the least patience before a race.
+    priv floor: u64,
+}
+
+pub fn Pulse.new(role: Role, now: u64, idle: u64, floor: u64) -> Pulse {
+    Pulse { role, idle, heard: now, probe: .None, probed_at: now, calm_until: now, token: 0, srtt: 0, rttvar: 0, floor }
+}
+
+/// One round trip took `ms`. RFC 6298 section 2.
+pub fn Pulse.sample(mut p: Pulse, ms: u64) {
+    let r = std.num.max(ms * 1000, 1)
+    if p.srtt == 0 { p.srtt = r; p.rttvar = r / 2; return }
+    let off = if r > p.srtt { r - p.srtt } else { p.srtt - r }
+    p.rttvar = (3 * p.rttvar + off) / 4
+    p.srtt = (7 * p.srtt + r) / 8
+}
+pub fn Pulse.rto(p: Pulse) -> u64 {
+    if p.srtt == 0 { FIRST_RTO } else { std.num.clamp((p.srtt + 4 * p.rttvar) / 1000, 100, 5000) }
+}
+
+/// Any frame verified.
+pub fn Pulse.heard(mut p: Pulse, now: u64) { p.heard = now }
+
+/// Whether the Data frame that goes out now should ask for an Ack.
+pub fn Pulse.wants_probe(p: Pulse, now: u64) -> bool {
+    p.probe is .None && (p.role == .Client || now >= p.calm_until)
+}
+pub fn Pulse.probed(mut p: Pulse, now: u64, what: Probe) {
+    p.probe = .Some(what)
+    p.probed_at = now
+    p.calm_until = now + SERVER_PROBE_GAP
+}
+/// The ping to send now. It takes the place of a probe that is still out.
+pub fn Pulse.ping(mut p: Pulse, now: u64, recv_next: u64) -> KeepAlive {
+    p.token += 1
+    p.probed(now, .Ping { token: p.token })
+    KeepAlive { pong: false, token: p.token, recv_next }
+}
+priv fn Pulse.answered(mut p: Pulse, now: u64) {
+    p.sample(now.saturating_sub(p.probed_at))
+    p.probe = .None
+}
+pub fn Pulse.pong(mut p: Pulse, now: u64, token: u64) {
+    if p.probe is .Some(.Ping { token: t }) { if t == token { p.answered(now) } }
+}
+/// An Ack covers everything below `upto`.
+pub fn Pulse.ack(mut p: Pulse, now: u64, upto: u64) {
+    if p.probe is .Some(.Data { rseq }) { if rseq < upto { p.answered(now) } }
+}
+
+/// How long a client bears silence behind a probe.
+priv fn Pulse.patience(p: Pulse) -> u64 {
+    match p.role { .Client => std.num.max(p.floor, 3 * p.rto()), .Server => std.num.max(SERVER_PATIENCE, 4 * p.rto()) }
+}
+
+/// When to call [[Pulse.check]] at the latest.
+pub fn Pulse.deadline(p: Pulse) -> u64 {
+    let (silence, ping) = match p.role { .Client => (CLIENT_SILENCE, p.idle), .Server => (p.idle, SERVER_PING) }
+    // Section 7.3 says "no frame at all was received for T since it was sent": the silence is counted from the
+    // probe or from the last frame after it, whichever is later.
+    let next = if p.probe is .Some(_) { std.num.max(p.probed_at, p.heard) + p.patience() } else { p.heard + ping }
+    std.num.min(next, p.heard + silence)
+}
+pub fn Pulse.check(p: Pulse, now: u64) -> Due {
+    let silence = match p.role { .Client => CLIENT_SILENCE, .Server => p.idle }
+    if now >= p.heard + silence { return .Dead }
+    if now < p.deadline() { return .Nothing }
+    if p.probe is .None { return .Ping }
+    match p.role { .Client => .Race, .Server => .Dead }
+}
+/// Forgets the probe that is out and the silence so far: the time passed while nothing could be heard.
+pub fn Pulse.restart(mut p: Pulse, now: u64, floor: u64) {
+    p.probe = .None
+    p.heard = now
+    p.floor = floor
+}
+
+/// The patience of a client across connections: section 7.4, "Against flapping".
+@derive(Copy, Eq, Show)
+pub struct Calm { pub floor: u64, priv since: u64 }
+
+priv const MIN_FLOOR: u64 = 1500
+priv const MAX_FLOOR: u64 = 30_000
+priv const CALM_STEP: u64 = 60_000
+
+pub fn Calm.new(now: u64) -> Calm { Calm { floor: MIN_FLOOR, since: now } }
+pub fn Calm.raced(mut c: Calm, now: u64) {
+    c.floor = std.num.min(2 * c.now(now), MAX_FLOOR)
+    c.since = now
+}
+/// The floor after the time without a race.
+pub fn Calm.now(c: Calm, now: u64) -> u64 {
+    let f = c.floor
+    let steps = std.num.min(now.saturating_sub(c.since) / CALM_STEP, 8)
+    for _ in 0..steps { f = std.num.max(f / 2, MIN_FLOOR) }
+    f
+}
+
+/// The waits between attempts to connect: 0.5 s doubling to 30 s, each off by up to a quarter.
+@derive(Copy)
+pub struct Backoff { priv step: u64, priv noise: u64 }
+
+priv const MIN_WAIT: u64 = 500
+priv const MAX_WAIT: u64 = 30_000
+
+/// `seed` only spreads clients apart in time; it need not be secret.
+pub fn Backoff.new(seed: u64) -> Backoff { Backoff { step: MIN_WAIT, noise: seed } }
+pub fn Backoff.reset(mut b: Backoff) { b.step = MIN_WAIT }
+pub fn Backoff.next(mut b: Backoff) -> u64 {
+    b.noise = b.noise.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let wait = b.step * 3 / 4 + (b.noise >> 33) % (b.step / 2 + 1)
+    b.step = std.num.min(2 * b.step, MAX_WAIT)
+    wait
+}

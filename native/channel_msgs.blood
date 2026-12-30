@@ -1,0 +1,209 @@
+/// What a Data frame carries behind its `rseq`: protocol.md sections 6.1 to 6.3.
+namespace native
+
+pub const MAX_DATA: u64 = 32768
+
+@derive(Copy)
+pub struct Pty {
+    pub term: [u8],
+    pub cols: u16,
+    pub rows: u16,
+    pub xpixel: u16,
+    pub ypixel: u16,
+    /// RFC 4254 section 8.
+    pub modes: [u8],
+}
+
+@derive(Copy)
+pub enum ChannelMsg {
+    /// `mode` 1: login shell. 2: command. 3: subsystem. `env`: see [[List.env]].
+    OpenSession { window: u32, mode: u8, command: [u8], pty: Option<Pty>, env: List },
+    OpenTcp { window: u32, host: [u8], port: u16, origin_host: [u8], origin_port: u16 },
+    OpenOk { window: u32 },
+    /// 1: prohibited. 2: connect failed. 3: unknown kind. 4: resource shortage.
+    OpenFail { reason: u16, text: [u8] },
+    Data { stderr: bool, bytes: [u8] },
+    Window { add: u32 },
+    Eof,
+    Close,
+    Resize { cols: u16, rows: u16, xpixel: u16, ypixel: u16 },
+    Signal { name: [u8] },
+    Exit { signalled: bool, status: u32, signal: [u8], core: bool, text: [u8] },
+    Gap { lost: u64 },
+}
+
+/// Who may send it, `.None` for both. Only a server has a stderr to send.
+priv fn ChannelMsg.sender(m: ChannelMsg) -> Option<Role> {
+    match m {
+        .OpenSession { .. } | .OpenTcp { .. } | .Resize { .. } | .Signal { .. } => .Some(.Client),
+        .OpenOk { .. } | .OpenFail { .. } | .Exit { .. } | .Gap { .. } | .Data { stderr: true, .. } => .Some(.Server),
+        .Data { .. } | .Window { .. } | .Eof | .Close => .None,
+    }
+}
+
+/// `b` is `msg`, `channel` and body, as `from` sent it. The first value is the channel, never 0.
+pub fn ChannelMsg.decode(from: Role, b: [u8]) -> Option<(u32, ChannelMsg)> {
+    let at: u64 = 0
+    let kind = u8_at(b, mut at)?
+    let channel = u32_at(b, mut at)?
+    if channel == 0 { return .None }
+    let m = ChannelMsg.read(kind, b, mut at)?
+    if at != b.len() || (m.sender() ?? from) != from { return .None }
+    .Some((channel, m))
+}
+
+priv fn ChannelMsg.read(kind: u8, b: [u8], mut at: u64) -> Option<ChannelMsg> {
+    match kind {
+        1 => read_open(b, mut at),
+        2 => .Some(ChannelMsg.OpenOk { window: u32_at(b, mut at)? }),
+        3 => {
+            let reason = u16_at(b, mut at)?
+            if reason == 0 || reason > 4 { return .None }
+            .Some(ChannelMsg.OpenFail { reason, text: read8(b, mut at)? })
+        }
+        4 => {
+            let stderr = flag_at(b, mut at)?
+            let n = b.len() - at
+            if n == 0 || n > MAX_DATA { return .None }
+            .Some(ChannelMsg.Data { stderr, bytes: take(b, mut at, n)? })
+        }
+        5 => .Some(ChannelMsg.Window { add: u32_at(b, mut at)? }),
+        6 => .Some(ChannelMsg.Eof),
+        7 => .Some(ChannelMsg.Close),
+        8 => {
+            let (cols, rows, xpixel, ypixel) = read_size(b, mut at)?
+            .Some(ChannelMsg.Resize { cols, rows, xpixel, ypixel })
+        }
+        9 => .Some(ChannelMsg.Signal { name: read8(b, mut at)? }),
+        10 => {
+            let signalled = flag_at(b, mut at)?
+            let status = u32_at(b, mut at)?
+            let signal = read8(b, mut at)?
+            let core = flag_at(b, mut at)?
+            .Some(ChannelMsg.Exit { signalled, status, signal, core, text: read8(b, mut at)? })
+        }
+        11 => .Some(ChannelMsg.Gap { lost: u64_at(b, mut at)? }),
+        _ => .None,
+    }
+}
+
+priv fn read_size(b: [u8], mut at: u64) -> Option<(u16, u16, u16, u16)> {
+    let cols = u16_at(b, mut at)?
+    let rows = u16_at(b, mut at)?
+    let xpixel = u16_at(b, mut at)?
+    .Some((cols, rows, xpixel, u16_at(b, mut at)?))
+}
+
+priv fn read_open(b: [u8], mut at: u64) -> Option<ChannelMsg> {
+    let kind = span_at(b, mut at, 1, 2)?
+    let window = u32_at(b, mut at)?
+    if kind == 2 {
+        let host = read8(b, mut at)?
+        let port = u16_at(b, mut at)?
+        let origin_host = read8(b, mut at)?
+        return .Some(ChannelMsg.OpenTcp { window, host, port, origin_host, origin_port: u16_at(b, mut at)? })
+    }
+    let mode = span_at(b, mut at, 1, 3)?
+    let command = read16(b, mut at)?
+    if mode == 1 && command.len() > 0 { return .None }
+    let has_pty = flag_at(b, mut at)?
+    let term = read8(b, mut at)?
+    let (cols, rows, xpixel, ypixel) = read_size(b, mut at)?
+    let modes = read16(b, mut at)?
+    if !has_pty && (term.len() > 0 || modes.len() > 0 || cols | rows | xpixel | ypixel != 0) { return .None }
+    let pty: Option<Pty> = if has_pty { .Some(Pty { term, cols, rows, xpixel, ypixel, modes }) } else { .None }
+    let n = u8_at(b, mut at)?
+    let raw = b[at..]
+    for _ in 0..n {
+        read8(b, mut at)?
+        read16(b, mut at)?
+    }
+    .Some(ChannelMsg.OpenSession { window, mode, command, pty, env: List { n, raw } })
+}
+
+/// The next variable of a CH_OPEN's `env` as name and value. Start with `at` 0.
+pub fn List.env(l: List, mut at: u64) -> Option<([u8], [u8])> {
+    let b = l.raw
+    let name = read8(b, mut at)?
+    let value = read16(b, mut at)?
+    .Some((name, value))
+}
+/// Builds the `raw` of an `env`. False if a part is too long.
+pub fn push_env(mut raw: Vec<u8>, name: [u8], value: [u8]) -> bool {
+    let from = raw.len()
+    let good = push8(mut raw, name) && push16(mut raw, value)
+    settle(mut raw, from, good)
+}
+
+/// Appends `msg`, `channel` and body. False, with `out` as it was, if a field breaks a limit or `from` may not
+/// send this.
+pub fn ChannelMsg.encode(m: ChannelMsg, from: Role, channel: u32, mut out: Vec<u8>) -> bool {
+    let at = out.len()
+    let good = m.write(channel, mut out) && ChannelMsg.decode(from, out.view_of()[at..]) is .Some(_)
+    settle(mut out, at, good)
+}
+
+priv fn head(mut out: Vec<u8>, kind: u8, channel: u32) {
+    out.push(kind)
+    out.push_u32_be(channel)
+}
+priv fn push_size(mut out: Vec<u8>, cols: u16, rows: u16, xpixel: u16, ypixel: u16) {
+    out.push_u16_be(cols)
+    out.push_u16_be(rows)
+    out.push_u16_be(xpixel)
+    out.push_u16_be(ypixel)
+}
+
+priv fn ChannelMsg.write(m: ChannelMsg, channel: u32, mut out: Vec<u8>) -> bool {
+    match m {
+        .OpenSession { window, mode, command, pty, env } => {
+            head(mut out, 1, channel)
+            out.push(1)
+            out.push_u32_be(window)
+            out.push(mode)
+            if !push16(mut out, command) { return false }
+            out.push(bit(pty is .Some(_)))
+            let p = pty ?? Pty { term: "", cols: 0, rows: 0, xpixel: 0, ypixel: 0, modes: "" }
+            if !push8(mut out, p.term) { return false }
+            push_size(mut out, p.cols, p.rows, p.xpixel, p.ypixel)
+            if !push16(mut out, p.modes) { return false }
+            out.push(env.n)
+            out.push_bytes(env.raw)
+        }
+        .OpenTcp { window, host, port, origin_host, origin_port } => {
+            head(mut out, 1, channel)
+            out.push(2)
+            out.push_u32_be(window)
+            if !push8(mut out, host) { return false }
+            out.push_u16_be(port)
+            if !push8(mut out, origin_host) { return false }
+            out.push_u16_be(origin_port)
+        }
+        .OpenOk { window } => { head(mut out, 2, channel); out.push_u32_be(window) }
+        .OpenFail { reason, text } => {
+            head(mut out, 3, channel)
+            out.push_u16_be(reason)
+            return push8(mut out, text)
+        }
+        .Data { stderr, bytes } => {
+            head(mut out, 4, channel)
+            out.push(bit(stderr))
+            out.push_bytes(bytes)
+        }
+        .Window { add } => { head(mut out, 5, channel); out.push_u32_be(add) }
+        .Eof => head(mut out, 6, channel),
+        .Close => head(mut out, 7, channel),
+        .Resize { cols, rows, xpixel, ypixel } => { head(mut out, 8, channel); push_size(mut out, cols, rows, xpixel, ypixel) }
+        .Signal { name } => { head(mut out, 9, channel); return push8(mut out, name) }
+        .Exit { signalled, status, signal, core, text } => {
+            head(mut out, 10, channel)
+            out.push(bit(signalled))
+            out.push_u32_be(status)
+            if !push8(mut out, signal) { return false }
+            out.push(bit(core))
+            return push8(mut out, text)
+        }
+        .Gap { lost } => { head(mut out, 11, channel); out.push_u64_be(lost) }
+    }
+    true
+}

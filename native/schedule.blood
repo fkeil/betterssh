@@ -1,0 +1,174 @@
+/// Transcript (section 4.4) and key schedule (section 4.5).
+namespace native
+
+pub const HASH_LEN: u64 = 32
+
+/// The banner and every handshake frame in the clear. None of it is secret, and a handshake is a few KiB, so
+/// the bytes are kept and hashed when a hash is wanted.
+pub struct Transcript { priv b: Vec<u8> }
+
+/// `banner` is the server's line with its line end, at most 255 bytes.
+pub fn Transcript.new(banner: [u8]) -> Transcript {
+    let b: Vec<u8> = Vec.with_capacity<u8>(6000)
+    b.push_bytes("bssh-v1 transcript\0")
+    let _ = push8(mut b, banner)
+    Transcript { b: move b }
+}
+/// `header` as on the wire, `payload` without the tag.
+pub fn Transcript.add(mut t: Transcript, header: [u8], payload: [u8]) {
+    t.b.push_bytes(header)
+    t.b.push_bytes(payload)
+}
+/// The header that [[Link.put]] gives a handshake frame with `payload` bytes, sealed or not.
+pub fn handshake_header(sealed: bool, payload: u64) -> [u8; 6] {
+    Header { kind: .Handshake, flags: bit(sealed) * ENC, len: (payload + (if sealed { TAG_LEN } else { 0 })).to_u32() }.encode()
+}
+pub fn Transcript.hash(t: Transcript) -> [u8; 32] needs { crypto.Sys } fails { crypto.Error } {
+    let out: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, t.b, mut out)?
+    out
+}
+
+/// `session_id` of section 4.7, from `TH_hk`.
+pub fn session_id(th_hk: [u8]) -> [u8; 40] {
+    let id: [u8; 40] = [0u8; 40]
+    let start: [u8] = "bssh-v1\0"
+    for i in 0..8u64 { id[i] = start[i] }
+    for i in 0..32u64 { id[8 + i] = th_hk[i] }
+    id
+}
+
+/// `Label` of section 4.5. `ctx` is empty or a hash.
+priv fn label(secret: [u8], name: str, ctx: [u8], mut out: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    let info: Vec<u8> = Vec.with_capacity<u8>(64)
+    info.push_u16_be(out.len().to_u16())
+    info.push((6 + name.len()).to_u8())
+    info.push_bytes("bssh1 ")
+    info.push_bytes(name)
+    info.push(ctx.len().to_u8())
+    info.push_bytes(ctx)
+    crypto.hkdf_expand(secret, info, mut out)?
+}
+/// `key || iv` of a traffic secret.
+priv fn key_iv(secret: [u8], mut out: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    label(secret, "key", "", mut out[0..32])?
+    label(secret, "iv", "", mut out[32..44])?
+}
+priv fn empty_hash() -> [u8; 32] needs { crypto.Sys } fails { crypto.Error } {
+    let e: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, "", mut e)?
+    e
+}
+
+/// The binder of one offered identity (section 8.2). `covered` runs from the header of the ClientHello to the
+/// end of its last identity.
+pub fn binder(psk: [u8], covered: [u8]) -> [u8; 32] needs { crypto.Sys } fails { crypto.Error } {
+    let zero: [u8; 32] = [0u8; 32]
+    let e = empty_hash()?
+    let early = Secret.zeros(32)
+    defer early.close()
+    crypto.hkdf_extract(zero, psk, mut early.room())?
+    let k = Secret.zeros(32)
+    defer k.close()
+    label(early.bytes(), "binder", e, mut k.room())?
+    let h = crypto.Hasher.new(.Sha256)?
+    defer h.close()
+    let sum: [u8; 32] = [0u8; 32]
+    h.update("bssh-v1 binder\0")?
+    h.update(covered)?
+    h.peek(mut sum)?
+    let mac: [u8; 32] = [0u8; 32]
+    crypto.hmac(.Sha256, k.bytes(), sum, mut mac)?
+    mac
+}
+
+pub const NO_PSK: [u8; 32] = [0u8; 32]
+
+/// `hs`, `c_hs` and `s_hs`.
+pub linear struct HandshakeSecrets { priv hs: Secret, priv client: Secret, priv server: Secret }
+
+/// `psk` is [[NO_PSK]] in a full handshake. `shared` is the secret of the key exchange.
+pub fn HandshakeSecrets.derive(psk: [u8], shared: [u8], th1: [u8]) -> HandshakeSecrets needs { crypto.Sys } fails { crypto.Error } {
+    let zero: [u8; 32] = [0u8; 32]
+    let e = empty_hash()?
+    let early = Secret.zeros(32)
+    defer early.close()
+    crypto.hkdf_extract(zero, psk, mut early.room())?
+    let salt = Secret.zeros(32)
+    defer salt.close()
+    label(early.bytes(), "derived", e, mut salt.room())?
+    let s = HandshakeSecrets { hs: Secret.zeros(32), client: Secret.zeros(32), server: Secret.zeros(32) }
+    errdefer s.close()
+    crypto.hkdf_extract(salt.bytes(), shared, mut s.hs.room())?
+    label(s.hs.bytes(), "c hs", th1, mut s.client.room())?
+    label(s.hs.bytes(), "s hs", th1, mut s.server.room())?
+    move s
+}
+priv fn HandshakeSecrets.of(s: HandshakeSecrets, sender: Role) -> [u8] from { s } {
+    match sender { .Client => s.client.bytes(), .Server => s.server.bytes() }
+}
+/// `key || iv` for the frames of `sender`, [[KEY_IV_LEN]] bytes.
+pub fn HandshakeSecrets.key_iv(s: HandshakeSecrets, sender: Role, mut out: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    key_iv(s.of(sender), mut out)?
+}
+/// The `Finished` value of `sender` over the transcript hash `th`.
+pub fn HandshakeSecrets.finished(s: HandshakeSecrets, sender: Role, th: [u8]) -> [u8; 32] needs { crypto.Sys } fails { crypto.Error } {
+    let k = Secret.zeros(32)
+    defer k.close()
+    label(s.of(sender), "finished", "", mut k.room())?
+    let mac: [u8; 32] = [0u8; 32]
+    crypto.hmac(.Sha256, k.bytes(), th, mut mac)?
+    mac
+}
+pub fn HandshakeSecrets.close(move s: HandshakeSecrets) needs { crypto.Sys } {
+    let HandshakeSecrets { hs, client, server } = move s
+    hs.close()
+    client.close()
+    server.close()
+}
+
+/// `master`, `c_app` and `s_app`.
+pub linear struct AppSecrets { priv master: Secret, priv client: Secret, priv server: Secret }
+
+pub fn AppSecrets.derive(hs: HandshakeSecrets, th2: [u8]) -> AppSecrets needs { crypto.Sys } fails { crypto.Error } {
+    let zero: [u8; 32] = [0u8; 32]
+    let e = empty_hash()?
+    let salt = Secret.zeros(32)
+    defer salt.close()
+    label(hs.hs.bytes(), "derived", e, mut salt.room())?
+    let s = AppSecrets { master: Secret.zeros(32), client: Secret.zeros(32), server: Secret.zeros(32) }
+    errdefer s.close()
+    crypto.hkdf_extract(salt.bytes(), zero, mut s.master.room())?
+    label(s.master.bytes(), "c app", th2, mut s.client.room())?
+    label(s.master.bytes(), "s app", th2, mut s.server.room())?
+    move s
+}
+/// The keys for the frames of `sender`.
+pub fn AppSecrets.traffic(s: AppSecrets, alg: crypto.Alg, sender: Role, sealing: bool) -> Traffic needs { crypto.Sys } fails { crypto.Error } {
+    Traffic.from_secret(alg, match sender { .Client => s.client.bytes(), .Server => s.server.bytes() }, sealing)?
+}
+/// The resume credentials of this connection.
+pub fn AppSecrets.pair(s: AppSecrets, th3: [u8]) -> Pair needs { crypto.Sys } fails { crypto.Error } {
+    let p = Pair { id: [0u8; 16], psk: Secret.zeros(32) }
+    errdefer p.close()
+    label(s.master.bytes(), "resume", th3, mut p.psk.room())?
+    let id: [u8; 32] = [0u8; 32]
+    label(s.master.bytes(), "resume id", th3, mut id)?
+    for i in 0..16u64 { p.id[i] = id[i] }
+    move p
+}
+pub fn AppSecrets.close(move s: AppSecrets) needs { crypto.Sys } {
+    let AppSecrets { master, client, server } = move s
+    master.close()
+    client.close()
+    server.close()
+}
+
+/// `resume_id`, a public name, and `resume_psk`, the secret behind it (section 8.1).
+pub linear struct Pair { pub id: [u8; 16], priv psk: Secret }
+
+pub fn Pair.psk(p: Pair) -> [u8] from { p } { p.psk.bytes() }
+pub fn Pair.close(move p: Pair) needs { crypto.Sys } {
+    let Pair { psk, .. } = move p
+    psk.close()
+}

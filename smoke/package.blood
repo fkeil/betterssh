@@ -3,5 +3,6 @@
 Package {
     name: "smoke"
     caps: [.Clock, .Stdio]
-    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", caps: [.Clock], allow_ffi: true }]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", caps: [.Clock], allow_ffi: true },
+        Dep { name: "native", allow_ffi: true }, Dep { name: "native.session", allow_ffi: true }, Dep { name: "smoke.both", allow_ffi: true }]
 }

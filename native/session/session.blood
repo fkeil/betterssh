@@ -1,0 +1,298 @@
+/// One session on the server: S5 to S6 of protocol.md section 12.1 and all of 12.2 except attach, which is a
+/// later step. It is created at AuthSuccess and outlives its connections. The loop is that of `native.Client`,
+/// with one socket: that of the current connection.
+namespace native.session
+
+@derive(Copy, Eq, Show)
+pub enum SessionEvent {
+    /// The first channel opens, so the session exists from now on: enter [[Resumption.id]] in the table.
+    Created,
+    /// [[ServerSession.body]] is for `native.ChannelMsg.decode` from the client.
+    Channel,
+    /// [[ServerSession.body]] has a `native.SessionMsg` to answer.
+    Session,
+    /// The connection is over: write what [[ServerSession.output]] has and close the socket. The session waits
+    /// for a resume.
+    Detached,
+    /// The same, and the session is over too.
+    Ended { code: native.Code },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    EnrolOnly,
+    Select,
+    /// A SessionAttach waits for its answer.
+    Attaching,
+    Open,
+    /// No connection.
+    Detached,
+    Ended,
+}
+
+priv const ENROL_LIMIT: u64 = 600_000
+
+pub linear struct ServerSession {
+    pub resumption: Resumption,
+    priv link: native.Link,
+    priv stream: native.Stream,
+    priv pulse: native.Pulse,
+    priv idle_timeout: u64,
+    priv stage: Stage,
+    priv since: u64,
+    /// 16 bytes, once the session exists.
+    priv handle: Vec<u8>,
+    priv seen: Option<native.Frame>,
+    priv seen_from: u64,
+    /// The CH_OPEN behind a `Created`.
+    priv again: Option<native.Frame>,
+    priv events: std.VecDeque<SessionEvent>,
+}
+
+/// A connection has logged in. `replay` is the size of the replay buffer in bytes.
+pub fn ServerSession.new(move a: native.Admitted, replay: u64, now: u64) -> ServerSession {
+    let (grant, round_trip) = (a.grant, a.round_trip)
+    let (link, pair) = a.into_parts()
+    let idle_timeout = grant.idle_timeout.to_u64() * 1000
+    let s = ServerSession {
+        resumption: Resumption.new(move pair), link: move link, stream: native.Stream.new(.Server, replay),
+        pulse: native.Pulse.new(.Server, now, idle_timeout, 0), idle_timeout,
+        stage: if grant.flags & native.LOGIN_ENROL_ONLY != 0 { .EnrolOnly } else { .Select }, since: now, handle: Vec.new<u8>(), seen: .None,
+        seen_from: 0, again: .None, events: std.VecDeque.new<SessionEvent>(),
+    }
+    s.pulse.sample(round_trip)
+    move s
+}
+pub fn ServerSession.close(move s: ServerSession) needs { crypto.Sys } {
+    let ServerSession { resumption, link, stream, .. } = move s
+    resumption.close()
+    link.close()
+    stream.close()
+}
+
+/// The session's name, empty before it exists.
+pub fn ServerSession.handle(s: ServerSession) -> [u8] from { s } { s.handle }
+pub fn ServerSession.recv_next(s: ServerSession) -> u64 { s.stream.recv_next() }
+pub fn ServerSession.body(s: ServerSession) -> [u8] from { s } {
+    if s.seen is .Some(f) { return s.link.body(f)[s.seen_from..] }
+    ""
+}
+
+pub fn ServerSession.room(mut s: ServerSession) -> [u8] { s.link.room() }
+pub fn ServerSession.filled(mut s: ServerSession, n: u64) { s.link.filled(n) }
+pub fn ServerSession.output(s: ServerSession) -> [u8] from { s } { s.link.output() }
+pub fn ServerSession.wrote(mut s: ServerSession, n: u64) { s.link.wrote(n) }
+
+priv fn ServerSession.is_live(s: ServerSession) -> bool { s.stage is .EnrolOnly | .Select | .Attaching | .Open }
+
+/// The connection ended or failed.
+pub fn ServerSession.lost(mut s: ServerSession, now: u64) needs { crypto.Sys } {
+    if !s.is_live() { return }
+    // The stream ended inside a frame: a header failure (section 4.1).
+    if s.link.is_mid_frame() { s.link.put_close(now, .BadMac, "") }
+    s.detach(.BadMac)
+}
+/// Without a session there is nothing to keep.
+priv fn ServerSession.detach(mut s: ServerSession, code: native.Code) needs { crypto.Sys } {
+    s.link.shut()
+    if s.stage == .Open { s.stage = .Detached; s.events.push_back(.Detached) } else { s.finish(code) }
+}
+priv fn ServerSession.finish(mut s: ServerSession, code: native.Code) needs { crypto.Sys } {
+    s.link.shut()
+    s.stage = .Ended
+    let _ = s.resumption.wipe()
+    s.events.push_back(.Ended { code })
+}
+
+/// Sends a Close and ends the connection, and with it the session unless the code says otherwise. Also for a
+/// session without a connection. A resume handshake under way dies with the session.
+pub fn ServerSession.end(mut s: ServerSession, now: u64, code: native.Code) needs { crypto.Sys } {
+    if s.stage == .Ended { return }
+    if s.is_live() { s.link.put_close(now, code, "") }
+    if code.after() == .Resume && s.stage != .Detached { s.detach(code) } else { s.finish(code) }
+}
+
+/// Moves the session to the connection of `t`, whose [[Resumption.finish]] was good. `allowed`: what the helper
+/// said to its last checks (section 8.3 item 4); if not, the session ends with ACCESS_REVOKED on the new
+/// connection. Answers the old connection, with its Close still to be written, or `.None` if the handshake was
+/// dead and nothing changed.
+pub fn ServerSession.take_over(mut s: ServerSession, t: Ticket, now: u64, round_trip: u64, allowed: bool) -> Option<native.Link> needs { crypto.Sys } fails { crypto.Error } {
+    if !(s.stage is .Open | .Detached) { return .None }
+    let got = s.resumption.take_over(t)?
+    let .Some(sw) = move got else { return .None }
+    let Switch { reader, writer, peer_next } = move sw
+    if s.stage == .Open { s.link.put_close(now, .Superseded, "") }
+    let fresh = native.Link.new(.Server)
+    fresh.open_up()
+    fresh.read_with(.Open, move reader)
+    fresh.write_with(now, move writer)
+    let old = std.mem.replace(mut s.link, move fresh)
+    s.stage = .Open
+    s.seen = .None
+    s.since = now
+    s.pulse = native.Pulse.new(.Server, now, s.idle_timeout, 0)
+    s.pulse.sample(round_trip)
+    if !allowed { s.end(now, .AccessRevoked) }
+    else if (try s.stream.resumed(peer_next)) is .Err(_) { s.end(now, .ResumeStateLost) }
+    else if (try s.link.put_session(now, .Opened { handle: s.handle })) != .Ok(true) { s.end(now, .InternalError) }
+    .Some(move old)
+}
+
+// Events.
+
+pub fn ServerSession.next(mut s: ServerSession, now: u64) -> Option<SessionEvent> needs { crypto.Sys } {
+    s.seen = std.mem.replace(mut s.again, .None)
+    if s.seen is .Some(_) { return .Some(.Channel) }
+    loop {
+        if s.events.len() > 0 { return s.events.pop_front() }
+        if s.stage is .Attaching | .Detached | .Ended { return .None }
+        match try s.link.next() {
+            .Ok(.None) => {
+                s.flush(now)
+                if s.events.len() == 0 { return .None }
+            }
+            .Ok(.Some(f)) => {
+                s.pulse.heard(now)
+                match try s.frame(now, f) {
+                    .Ok(.Some(e)) => { s.seen = .Some(f); return .Some(e) }
+                    .Ok(.None) => (),
+                    .Err(e) => s.end(now, e.code()),
+                }
+            }
+            .Err(e) => s.end(now, e.code()),
+        }
+    }
+}
+
+/// What a verified frame means in this state. What section 12.1 does not list is a protocol error.
+priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> Option<SessionEvent> needs { crypto.Sys } fails { native.Fault } {
+    let b = s.link.body(f)
+    s.seen_from = 0
+    match f.kind {
+        .Close => {
+            let .Some(m) = native.CloseMsg.decode(b) else { fail .Protocol }
+            let code = m.code
+            if code.after() == .Resume { s.detach(code) } else { s.finish(code) }
+            .None
+        }
+        .Session => {
+            let .Some(m) = native.SessionMsg.decode(b) else { fail .Protocol }
+            if m.sender() != .Client { fail .Protocol }
+            match (s.stage, m) {
+                (.EnrolOnly, _) => if !m.is_mfa() { fail .Protocol },
+                (.Select, .Detach) | (.Open, .Attach { .. }) => fail .Protocol,
+                (.Select, .Attach { .. }) => s.stage = .Attaching,
+                _ => (),
+            }
+            .Some(.Session)
+        }
+        .Data => {
+            if !(s.stage is .Select | .Open) { fail .Protocol }
+            let .Some(body) = s.stream.accept(now, f.flags, b)? else { return .None }
+            let .Some((_, m)) = native.ChannelMsg.decode(.Client, body) else { fail .Protocol }
+            s.seen_from = b.len() - body.len()
+            if s.stage == .Select {
+                if !(m is .OpenSession { .. } | .OpenTcp { .. }) { fail .Protocol }
+                s.create(now)?
+                s.again = .Some(f)
+                return .Some(.Created)
+            }
+            .Some(.Channel)
+        }
+        .Ack => {
+            let .Some(upto) = native.decode_ack(b) else { fail .Protocol }
+            if s.stage != .Open { fail .Protocol }
+            s.stream.acked(upto)?
+            s.pulse.ack(now, upto)
+            .None
+        }
+        .KeepAlive => {
+            let .Some(k) = native.KeepAlive.decode(b) else { fail .Protocol }
+            s.stream.acked(k.recv_next)?
+            s.pulse.ack(now, k.recv_next)
+            if k.pong { s.pulse.pong(now, k.token) }
+            else { s.link.put_keepalive(now, native.KeepAlive { pong: true, token: k.token, recv_next: s.stream.recv_next() })? }
+            .None
+        }
+        .Rekey => { s.link.rekeyed(f)?; .None }
+        .Handshake | .Auth => fail .Protocol,
+    }
+}
+
+/// The first CH_OPEN makes the session, and SessionOpened goes out before any answer to it.
+priv fn ServerSession.create(mut s: ServerSession, now: u64) needs { crypto.Sys } fails { native.Fault } {
+    let handle: [u8; 16] = [0u8; 16]
+    if (try crypto.random(mut handle)) is .Err(_) { fail .Internal }
+    s.handle.push_bytes(handle)
+    s.stage = .Open
+    if !s.link.put_session(now, .Opened { handle })? { fail .Internal }
+}
+
+// Sending.
+
+/// Answers a Session message. False if it has no place now, breaks a limit, or does not fit yet.
+/// `AttachOk` and `Opened` are not for the caller to say.
+pub fn ServerSession.reply(mut s: ServerSession, now: u64, m: native.SessionMsg) -> bool needs { crypto.Sys } {
+    let fits = match (s.stage, m) {
+        (_, .AttachOk { .. }) | (_, .Opened { .. }) => false,
+        (.Attaching, .AttachFail { .. }) => true,
+        (.EnrolOnly, _) => m.is_mfa(),
+        (.Select, _) | (.Open, _) => !(m is .AttachFail { .. }),
+        _ => false,
+    }
+    if !fits || m.sender() != .Server { return false }
+    match try s.link.put_session(now, m) {
+        .Ok(sent) => {
+            // An attach that failed, or an enrolment that is complete.
+            if sent && (s.stage == .Attaching || (s.stage == .EnrolOnly && m is .MfaCodes { status: 0, .. })) { s.stage = .Select }
+            sent
+        }
+        .Err(e) => { s.end(now, e.code()); false }
+    }
+}
+
+/// Queues a channel message, also while no client is connected. False if the replay buffer is full or a field
+/// breaks a limit.
+pub fn ServerSession.send(mut s: ServerSession, channel: u32, m: native.ChannelMsg) -> bool {
+    if s.stage is .Open | .Detached { s.stream.push(channel, m) } else { false }
+}
+/// The most channel data [[ServerSession.send]] takes at once now.
+pub fn ServerSession.send_room(s: ServerSession) -> u64 { s.stream.room() }
+/// Asks for new keys in both directions, or changes only ours.
+pub fn ServerSession.rekey(mut s: ServerSession, now: u64, both: bool) needs { crypto.Sys } {
+    if s.is_live() { if (try s.link.rekey(now, both)) is .Err(e) { s.end(now, e.code()) } }
+}
+
+priv fn ServerSession.flush(mut s: ServerSession, now: u64) needs { crypto.Sys } {
+    if s.stage != .Open { return }
+    let done = try s.flush_inner(now)
+    if done is .Err(e) { s.end(now, e.code()) }
+}
+priv fn ServerSession.flush_inner(mut s: ServerSession, now: u64) needs { crypto.Sys } fails { native.Fault } {
+    if s.stream.ack_at() is .Some(t) { if t <= now { s.stream.put_ack(mut s.link, now)? } }
+    while s.stream.send_one(mut s.link, now, mut s.pulse, native.MAX_FRAME)? {}
+}
+
+// Time.
+
+/// Call [[ServerSession.tick]] at this time at the latest.
+pub fn ServerSession.deadline(s: ServerSession) -> Option<u64> {
+    if !s.is_live() { return .None }
+    let at = s.pulse.deadline()
+    if s.stream.ack_at() is .Some(t) { at = std.num.min(at, t) }
+    if s.stage == .EnrolOnly { at = std.num.min(at, s.since + ENROL_LIMIT) }
+    .Some(at)
+}
+pub fn ServerSession.tick(mut s: ServerSession, now: u64) needs { crypto.Sys } {
+    if !s.is_live() { return }
+    if s.stage == .EnrolOnly && now >= s.since + ENROL_LIMIT { s.end(now, .Deadline); return }
+    match s.pulse.check(now) {
+        .Ping => {
+            let k = s.pulse.ping(now, s.stream.recv_next())
+            if (try s.link.put_keepalive(now, k)) is .Err(e) { s.end(now, e.code()); return }
+        }
+        .Dead | .Race => { s.end(now, .KeepAliveTimeout); return }
+        .Nothing => (),
+    }
+    s.flush(now)
+}

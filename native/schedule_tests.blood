@@ -1,0 +1,169 @@
+/// The handshake against testdata/schedule.txt, which schedule.py computed from the document without any code
+/// of this package.
+namespace native
+
+priv struct Known { priv rows: Map<str, Vec<u8>> }
+priv fn Known.load() -> Known needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    for line in std.sys.Fs.read_text("native/testdata/schedule.txt")?.lines() {
+        let parts = line.split("|")
+        rows.insert(parts[0].clone(), std.enc.hex_decode_vec(parts[1])?)
+    }
+    Known { rows: move rows }
+}
+/// Missing names give an empty value, which matches nothing.
+priv fn Known.at(k: Known, name: str) -> [u8] from { k } { if k.rows.get_view(name) is .Some(v) { v[0..] } else { "" } }
+
+priv fn same(what: str, got: [u8], want: [u8]) -> bool {
+    if want.len() > 0 && std.bytes.eq(got, want) { return true }
+    dbg("$what: got ${std.enc.hex_str(got)}, want ${std.enc.hex_str(want)}")
+    false
+}
+
+/// A client that has sent this ClientHello, from this key.
+priv fn midway(k: Known, name: str, move creds: Credentials) -> Client needs { crypto.Sys } fails { crypto.Error } {
+    let c = Client.new(ClientConfig.default(.Native, 1), 0)
+    errdefer c.close()
+    let _ = c.next(0)
+    let old = std.mem.replace(mut c.creds, move creds)
+    old.close()
+    c.main.step = .ServerHello
+    c.main.hello = k.at("${name}_hello").to_vec()
+    c.main.offered = c.creds.len()
+    let key = k.at("${name}_client_key")
+    let none = if key.len() == 32 { std.mem.replace(mut c.main.x25519, .Some(crypto.Ephemeral.from_private(.X25519, key)?)) }
+        else { std.mem.replace(mut c.main.hybrid, .Some(crypto.Ephemeral.from_private(.X25519MlKem768, key)?)) }
+    if move none is .Some(e) { e.close() }
+    c.main.transcript = Transcript.new("SSH-2.0-bssh_0.1 native=1\r\n")
+    c.main.transcript.add("", c.main.hello)
+    move c
+}
+priv fn feed(mut c: Client, id: u32, b: [u8]) {
+    let room = c.room(id)
+    let n = std.slice.copy_bytes(mut room[0..b.len()], b)
+    c.filled(id, n)
+}
+
+test "a full handshake matches the document byte for byte" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let k = Known.load()?
+        let c = midway(k, "full", Credentials.none())?
+        defer c.close()
+        feed(mut c, 1, k.at("full_flight"))
+        assert c.next(0) == .Some(.HostKey)
+        assert same("session_id", c.session_id(), k.at("full_session_id"))
+        c.host_answer(0, .Known)
+        assert c.next(0) == .Some(.Ready { session_lost: false })
+        assert same("ClientFinished frame", c.output(1), k.at("full_client_last"))
+        c.wrote(1, c.output(1).len())
+        assert c.send_auth(0, .Methods)
+        assert same("first frame under c_app", c.output(1), k.at("full_methods"))
+        feed(mut c, 1, k.at("full_methods_reply"))
+        assert c.next(0) == .Some(.Auth)
+        assert std.bytes.eq(c.body(), [6, 3])
+        assert c.creds.len() == 1
+        let ids: Vec<u8> = Vec.new<u8>()
+        c.creds.push_ids(mut ids)
+        assert same("resume_id", ids[0..16], k.at("full_resume_id"))
+        assert same("resume_psk", c.creds.psk(0) ?? "", k.at("full_resume_psk"))
+    }
+}
+
+test "a hybrid handshake with AES matches the document byte for byte" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        if !crypto.Group.X25519MlKem768.is_supported() { return }
+        let k = Known.load()?
+        let c = midway(k, "hybrid", Credentials.none())?
+        defer c.close()
+        feed(mut c, 1, k.at("hybrid_flight"))
+        assert c.next(0) == .Some(.HostKey)
+        c.host_answer(0, .Known)
+        assert c.next(0) == .Some(.Ready { session_lost: false })
+        assert same("ClientFinished frame", c.output(1), k.at("hybrid_client_last"))
+    }
+}
+
+test "a resume matches the document byte for byte" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let k = Known.load()?
+        let creds = Credentials.none()
+        creds.replace(known_pair(k.at("full_resume_id"), k.at("full_resume_psk")))
+        creds.finished(0, known_pair(k.at("other_id"), k.at("other_psk")))
+        let c = midway(k, "resume", move creds)?
+        defer c.close()
+        // Four frames that the first connection carried, of which the server says that it has three.
+        c.grant.resume_timeout = 60
+        c.resumable = true
+        for text in ["a", "b", "c", "ls"] { assert c.stream.push(1, .Data { stderr: false, bytes: text }) }
+        c.stream.sent = 4
+        c.stream.sent_at = c.stream.next_at
+        c.stream.high = 4
+        feed(mut c, 1, k.at("resume_flight"))
+        assert c.next(0) == .Some(.Resumed)
+        assert c.next(0) == .None
+        let out = c.output(1)
+        let last = k.at("resume_client_last").len()
+        assert same("ResumeState and ClientFinished", out[0..last], k.at("resume_client_last"))
+        assert same("the frame that was lost", out[last..], k.at("resume_replay"))
+        feed(mut c, 1, k.at("resume_opened"))
+        assert c.next(0) == .Some(.Session)
+    }
+}
+priv fn known_pair(id: [u8], psk: [u8]) -> Pair {
+    let p = Pair { id: [0u8; 16], psk: Secret.copy_of(psk) }
+    for i in 0..16u64 { p.id[i] = id[i] }
+    move p
+}
+
+test "the server's half of the key schedule matches the document" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let k = Known.load()?
+        for name in ["full", "resume", "hybrid"] {
+            let psk: [u8] = if name == "resume" { k.at("full_resume_psk") } else { NO_PSK }
+            let hs = HandshakeSecrets.derive(psk, k.at("${name}_shared"), k.at("${name}_th1"))?
+            defer hs.close()
+            let b: [u8; 44] = [0u8; 44]
+            hs.key_iv(.Client, mut b)?
+            assert same("c_hs", b, k.at("${name}_c_hs_key_iv"))
+            hs.key_iv(.Server, mut b)?
+            assert same("s_hs", b, k.at("${name}_s_hs_key_iv"))
+            let app = AppSecrets.derive(hs, k.at("${name}_th2"))?
+            defer app.close()
+            assert same("c_app", app.client.bytes(), k.at("${name}_c_app"))
+            assert same("s_app", app.server.bytes(), k.at("${name}_s_app"))
+            let p = app.pair(k.at("${name}_th3"))?
+            defer p.close()
+            assert same("resume_id", p.id, k.at("${name}_resume_id"))
+            assert same("resume_psk", p.psk(), k.at("${name}_resume_psk"))
+        }
+    }
+}
+
+test "the binders match the document" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let k = Known.load()?
+        let frame = k.at("resume_hello")
+        let .Some(h) = ClientHello.decode(frame[HEADER_LEN..]) else { assert false; return }
+        let .Some(r) = h.resume else { assert false; return }
+        assert r.n == 2
+        let covered = frame[0..HEADER_LEN + r.covered]
+        assert same("binder 0", binder(k.at("other_psk"), covered)?, r.binders[0..32])
+        assert same("binder 1", binder(k.at("full_resume_psk"), covered)?, r.binders[32..64])
+    }
+}
+
+test "a rekey matches the document" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let k = Known.load()?
+        let l = Link.new(.Client)
+        defer l.close()
+        l.open_up()
+        l.write_with(0, Traffic.from_secret(.ChaCha20Poly1305, k.at("full_c_app"), true)?)
+        l.frames_out = 1
+        l.rekey(0, true)?
+        l.put(0, .Ack, 0, [0, 0, 0, 0, 0, 0, 0, 0])?
+        let n = k.at("full_rekey").len()
+        assert same("Rekey", l.output()[0..n], k.at("full_rekey"))
+        assert same("the frame after it", l.output()[n..], k.at("full_after_rekey"))
+    }
+}

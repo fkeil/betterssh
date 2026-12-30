@@ -1,0 +1,7 @@
+/// For checks only: a native client and server that talk to each other in memory.
+Package {
+    name: "smoke.both"
+    caps: []
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }, Dep { name: "native", allow_ffi: true },
+        Dep { name: "native.session", allow_ffi: true }]
+}

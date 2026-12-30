@@ -1,0 +1,183 @@
+/// The bodies of Auth frames: protocol.md section 5.1, auth.md sections A3.1 and A9.
+namespace native
+
+pub const PASSWORD_LEN: u64 = 640
+pub const ANSWER_LEN: u64 = 2112
+pub const MAX_PROMPTS: u64 = 4
+priv const MAX_USER: u64 = 64
+priv const MAX_ANSWER: u64 = 512
+priv const MAX_TEXT: u64 = 1024
+
+@derive(Copy)
+pub struct Prompt {
+    /// 0: free text. 1: the password. 2: a one-time code. 3: a new password.
+    pub kind: u8,
+    pub echo: bool,
+    pub label: [u8],
+}
+
+@derive(Copy)
+pub struct AuthRequest {
+    pub user: [u8],
+    pub sig_alg: [u8],
+    pub pubkey: [u8],
+    /// `.None` asks whether the key would do.
+    pub signature: Option<[u8]>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuthSuccess {
+    pub max_channels: u16,
+    pub resume_timeout: u32,
+    pub replay_buffer: u32,
+    pub idle_timeout: u16,
+    /// [[LOGIN_PASSWORD]] and so on.
+    pub flags: u8,
+    pub failed_logins: u16,
+}
+pub const LOGIN_PASSWORD: u8 = 1
+pub const LOGIN_MAY_REGISTER: u8 = 2
+pub const LOGIN_SHOULD_REGISTER: u8 = 4
+pub const LOGIN_ENROL_ONLY: u8 = 8
+
+@derive(Copy)
+pub enum AuthMsg {
+    Request { ask: AuthRequest },
+    KeyOk { fingerprint: [u8] },
+    Failure { attempts_left: u8, methods: u8, reason: u8 },
+    Success { grant: AuthSuccess },
+    Methods,
+    MethodsReply { methods: u8 },
+    Password { user: [u8], password: [u8] },
+    Prompt { text: [u8], n: u8, prompts: [Prompt; 4] },
+    Answer { n: u8, answers: [[u8]; 4] },
+}
+
+pub fn Prompt.blank() -> Prompt { Prompt { kind: 0, echo: false, label: "" } }
+
+pub fn AuthMsg.sender(m: AuthMsg) -> Role {
+    match m {
+        .Request { .. } | .Methods | .Password { .. } | .Answer { .. } => .Client,
+        .KeyOk { .. } | .Failure { .. } | .Success { .. } | .MethodsReply { .. } | .Prompt { .. } => .Server,
+    }
+}
+
+pub fn AuthMsg.decode(b: [u8]) -> Option<AuthMsg> {
+    let at: u64 = 0
+    match u8_at(b, mut at)? {
+        1 => {
+            let signed = flag_at(b, mut at)?
+            let user = read_user(b, mut at)?
+            let sig_alg = read8(b, mut at)?
+            let pubkey = read16(b, mut at)?
+            let sig = read16(b, mut at)?
+            if signed == (sig.len() == 0) { return .None }
+            let signature: Option<[u8]> = if signed { .Some(sig) } else { .None }
+            whole(b, at, AuthMsg.Request { ask: AuthRequest { user, sig_alg, pubkey, signature } })
+        }
+        2 => { let fingerprint = take(b, mut at, 32)?; whole(b, at, AuthMsg.KeyOk { fingerprint }) }
+        3 => {
+            let attempts_left = u8_at(b, mut at)?
+            let methods = span_at(b, mut at, 0, 3)?
+            let reason = span_at(b, mut at, 0, 4)?
+            whole(b, at, AuthMsg.Failure { attempts_left, methods, reason })
+        }
+        4 => {
+            let max_channels = u16_at(b, mut at)?
+            let resume_timeout = u32_at(b, mut at)?
+            let replay_buffer = u32_at(b, mut at)?
+            let idle_timeout = u16_at(b, mut at)?
+            let flags = span_at(b, mut at, 0, 15)?
+            let failed_logins = u16_at(b, mut at)?
+            whole(b, at, AuthMsg.Success { grant: AuthSuccess { max_channels, resume_timeout, replay_buffer, idle_timeout, flags, failed_logins } })
+        }
+        5 => whole(b, at, AuthMsg.Methods),
+        6 => { let methods = span_at(b, mut at, 0, 3)?; whole(b, at, AuthMsg.MethodsReply { methods }) }
+        7 => {
+            if b.len() != PASSWORD_LEN { return .None }
+            let user = read_user(b, mut at)?
+            let password = read16(b, mut at)?
+            // Section A3.1 calls an empty password "refused before any check": here it is a malformed message.
+            if password.len() == 0 || password.len() > MAX_ANSWER || !all_zero(b[at..]) { return .None }
+            .Some(AuthMsg.Password { user, password })
+        }
+        8 => {
+            let text = read16(b, mut at)?
+            let n = span_at(b, mut at, 0, MAX_PROMPTS.to_u8())?
+            if text.len() > MAX_TEXT { return .None }
+            let prompts: [Prompt; 4] = [Prompt.blank(); 4]
+            for i in 0..n.to_u64() {
+                let kind = span_at(b, mut at, 0, 3)?
+                let echo = flag_at(b, mut at)?
+                prompts[i] = Prompt { kind, echo, label: read8(b, mut at)? }
+            }
+            whole(b, at, AuthMsg.Prompt { text, n, prompts })
+        }
+        9 => {
+            if b.len() != ANSWER_LEN { return .None }
+            let n = span_at(b, mut at, 0, MAX_PROMPTS.to_u8())?
+            let answers: [[u8]; 4] = [""; 4]
+            for i in 0..n.to_u64() {
+                let a = read16(b, mut at)?
+                if a.len() > MAX_ANSWER { return .None }
+                answers[i] = a
+            }
+            if !all_zero(b[at..]) { return .None }
+            .Some(AuthMsg.Answer { n, answers })
+        }
+        _ => .None,
+    }
+}
+
+priv fn read_user(b: [u8], mut at: u64) -> Option<[u8]> {
+    let user = read8(b, mut at)?
+    if user.len() == 0 || user.len() > MAX_USER { .None } else { .Some(user) }
+}
+
+/// Appends the message. False, with `out` as it was, if a field breaks a limit.
+pub fn AuthMsg.encode(m: AuthMsg, mut out: Vec<u8>) -> bool {
+    let from = out.len()
+    let good = m.write(mut out, from) && AuthMsg.decode(out.view_of()[from..]) is .Some(_)
+    settle(mut out, from, good)
+}
+
+priv fn AuthMsg.write(m: AuthMsg, mut out: Vec<u8>, from: u64) -> bool {
+    match m {
+        .Request { ask } => {
+            out.push(1)
+            out.push(bit(ask.signature is .Some(_)))
+            push8(mut out, ask.user) && push8(mut out, ask.sig_alg) && push16(mut out, ask.pubkey) && push16(mut out, ask.signature ?? "")
+        }
+        .KeyOk { fingerprint } => { out.push(2); out.push_bytes(fingerprint); true }
+        .Failure { attempts_left, methods, reason } => { out.push_bytes([3, attempts_left, methods, reason]); true }
+        .Success { grant } => {
+            out.push(4)
+            out.push_u16_be(grant.max_channels)
+            out.push_u32_be(grant.resume_timeout)
+            out.push_u32_be(grant.replay_buffer)
+            out.push_u16_be(grant.idle_timeout)
+            out.push(grant.flags)
+            out.push_u16_be(grant.failed_logins)
+            true
+        }
+        .Methods => { out.push(5); true }
+        .MethodsReply { methods } => { out.push_bytes([6, methods]); true }
+        .Password { user, password } => { out.push(7); push8(mut out, user) && push16(mut out, password) && pad(mut out, from, PASSWORD_LEN) }
+        .Prompt { text, n, prompts } => {
+            out.push(8)
+            if n.to_u64() > MAX_PROMPTS || !push16(mut out, text) { return false }
+            out.push(n)
+            for i in 0..n.to_u64() {
+                out.push_bytes([prompts[i].kind, bit(prompts[i].echo)])
+                if !push8(mut out, prompts[i].label) { return false }
+            }
+            true
+        }
+        .Answer { n, answers } => {
+            out.push_bytes([9, n])
+            if n.to_u64() > MAX_PROMPTS { return false }
+            for i in 0..n.to_u64() { if !push16(mut out, answers[i]) { return false } }
+            pad(mut out, from, ANSWER_LEN)
+        }
+    }
+}

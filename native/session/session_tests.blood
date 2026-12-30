@@ -1,0 +1,252 @@
+/// Section 12.1, S5E to S6, and 12.2: a session and a client's end made by hand.
+namespace native.session
+
+priv linear struct Hand { priv s: ServerSession, priv l: native.Link }
+
+priv fn hand(flags: u8) -> Hand needs { crypto.Sys } fails { crypto.Error } {
+    let zero: [u8; 32] = [0u8; 32]
+    let hs = native.HandshakeSecrets.derive(native.NO_PSK, zero, zero)?
+    defer hs.close()
+    let app = native.AppSecrets.derive(hs, zero)?
+    defer app.close()
+    let l = native.Link.new(.Client)
+    errdefer l.close()
+    l.open_up()
+    l.write_with(0, app.traffic(.ChaCha20Poly1305, .Client, true)?)
+    l.read_with(.Open, app.traffic(.ChaCha20Poly1305, .Server, false)?)
+    let link = native.Link.new(.Server)
+    errdefer link.close()
+    link.open_up()
+    link.read_with(.Open, app.traffic(.ChaCha20Poly1305, .Client, false)?)
+    link.write_with(0, app.traffic(.ChaCha20Poly1305, .Server, true)?)
+    let grant = native.AuthSuccess { max_channels: 10, resume_timeout: 3600, replay_buffer: 0, idle_timeout: 90, flags, failed_logins: 0 }
+    let pair = app.pair(zero)?
+    Hand { s: ServerSession.new(native.Admitted.new(move link, move pair, grant, 50), native.MIN_REPLAY, 0), l: move l }
+}
+priv fn Hand.close(move h: Hand) needs { crypto.Sys } {
+    let Hand { s, l } = move h
+    s.close()
+    l.close()
+}
+priv fn Hand.send(mut h: Hand, now: u64, kind: native.Kind, flags: u8, body: [u8]) -> Option<SessionEvent> needs { crypto.Sys } fails { native.Fault } {
+    h.l.put(now, kind, flags, body)?
+    let room = h.s.room()
+    let n = pour(mut room, h.l.output())
+    h.s.filled(n)
+    h.l.wrote(n)
+    h.s.next(now)
+}
+/// The next frame from the session: its kind and body.
+priv fn Hand.hear(mut h: Hand) -> Option<(native.Kind, Vec<u8>)> needs { crypto.Sys } fails { native.Fault } {
+    let room = h.l.room()
+    let n = pour(mut room, h.s.output())
+    h.l.filled(n)
+    h.s.wrote(n)
+    let .Some(f) = h.l.next()? else { return .None }
+    .Some((f.kind, h.l.body(f).to_vec()))
+}
+/// The code of the Close that comes last.
+priv fn Hand.last_word(mut h: Hand) -> Option<native.Code> needs { crypto.Sys } fails { native.Fault } {
+    let last: Option<native.Code> = .None
+    loop {
+        let .Some((kind, b)) = h.hear()? else { break }
+        last = if kind == .Close { let m = native.CloseMsg.decode(b)?; .Some(m.code) } else { .None }
+    }
+    last
+}
+
+priv const OPEN: str = "\0\0\0\0\0\0\0\0\x01\0\0\0\x01\x01\0\0\0\x09\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+priv const EOF_1: str = "\0\0\0\0\0\0\0\x01\x06\0\0\0\x01"
+
+/// One of each kind of Session message.
+priv fn session_messages() -> Vec<native.SessionMsg> {
+    [
+        native.SessionMsg.List
+        native.SessionMsg.ListReply { entries: native.List.empty() }
+        native.SessionMsg.Attach { handle: "0123456789abcdef", force: false, window: 1, cols: 1, rows: 1, xpixel: 0, ypixel: 0 }
+        native.SessionMsg.AttachFail { reason: 1 }
+        native.SessionMsg.Detach
+        native.SessionMsg.Opened { handle: "0123456789abcdef" }
+        native.SessionMsg.KeyRegister { shared_file_ok: false, sig_alg: "a", pubkey: "k", comment: "c", signature: "s" }
+        native.SessionMsg.KeyRegisterReply { status: 0, text: "" }
+        native.SessionMsg.KeyRemove { pubkey: "k" }
+        native.SessionMsg.KeyRemoveReply { status: 0, text: "" }
+        native.SessionMsg.MfaStatus
+        native.SessionMsg.MfaStatusReply { policy: 0, totp: false, recovery_left: 0, fresh: false }
+        native.SessionMsg.MfaEnrolStart { ticket: "" }
+        native.SessionMsg.MfaEnrolConfirm { code: "123456" }
+        native.SessionMsg.MfaCodes { status: 1, codes: native.List.empty() }
+        native.SessionMsg.MfaRemove
+        native.SessionMsg.MfaReply { status: 0 }
+        native.SessionMsg.MfaNewRecovery
+    ]
+}
+
+@derive(Copy, Eq, Show)
+priv enum In { EnrolOnly, Select, Open }
+
+priv fn at(state: In) -> Hand needs { crypto.Sys } fails { crypto.Error, native.Fault } {
+    let h = hand(if state == .EnrolOnly { native.LOGIN_ENROL_ONLY } else { 0 })?
+    errdefer h.close()
+    if state == .Open {
+        assert h.send(0, .Data, 0, std.bytes.of_str(OPEN))? == .Some(.Created)
+        assert h.s.next(0) == .Some(.Channel)
+        assert h.s.next(0) is .None
+        // SessionOpened comes before anything else.
+        let .Some((kind, b)) = h.hear()? else { assert false; return move h }
+        assert kind == .Session && b[0] == 7 && std.bytes.eq(b[1..], h.s.handle())
+    }
+    move h
+}
+
+test "server, S5E, S5 and S6: every Session message" {
+    provide { crypto.Sys } {
+        for state in [In.EnrolOnly, .Select, .Open] {
+            for m in session_messages() {
+                let h = at(state)?
+                defer h.close()
+                let b: Vec<u8> = Vec.new<u8>()
+                assert m.encode(mut b)
+                let good = match b[0] {
+                    // MfaStatus, EnrolStart, EnrolConfirm, Remove, NewRecovery.
+                    0x0C | 0x0E | 0x10 | 0x12 | 0x14 => true,
+                    // List, KeyRegister, KeyRemove.
+                    0x01 | 0x08 | 0x0A => state != .EnrolOnly,
+                    // Attach, Detach.
+                    0x03 => state == .Select,
+                    0x06 => state == .Open,
+                    _ => false,
+                }
+                let e = h.send(0, .Session, 0, b)?
+                if good { assert e == .Some(.Session) && std.bytes.eq(h.s.body(), b); continue }
+                assert e == .Some(.Ended { code: .ProtocolError })
+                assert h.last_word()? == .Some(.ProtocolError)
+                assert h.s.resumption.id() is .None && h.s.room().len() == 0
+            }
+        }
+    }
+}
+
+test "server, S5E, S5 and S6: every other type of frame" {
+    provide { crypto.Sys } {
+        let ping: str = "\0\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0\0"
+        for state in [In.EnrolOnly, .Select, .Open] {
+            for (kind, body, open, other) in [
+                // In the last two columns: the outcome in S6, and in S5E and S5. `Channel` stands for "accepted".
+                (native.Kind.KeepAlive, ping.clone(), Option.Some(SessionEvent.Channel), Option.Some(SessionEvent.Channel)),
+                (.Rekey, "\0", .Some(.Channel), .Some(.Channel)),
+                (.Ack, "\0\0\0\0\0\0\0\0", .Some(.Channel), .Some(.Ended { code: .ProtocolError })),
+                (.Ack, "\0\0\0\0\0\0\0\x01", .Some(.Ended { code: .ProtocolError }), .Some(.Ended { code: .ProtocolError })),
+                (.Data, EOF_1, .Some(.Channel), .Some(.Ended { code: .ProtocolError })),
+                (.Session, "\x01\0", .Some(.Ended { code: .ProtocolError }), .Some(.Ended { code: .ProtocolError })),
+                (.KeepAlive, "\x02", .Some(.Ended { code: .ProtocolError }), .Some(.Ended { code: .ProtocolError })),
+                (.Rekey, "\x02", .Some(.Ended { code: .ProtocolError }), .Some(.Ended { code: .ProtocolError })),
+                (.Close, "\0", .Some(.Ended { code: .ProtocolError }), .Some(.Ended { code: .ProtocolError })),
+                // Header failures: the session, if there is one, stays.
+                (.Auth, "\x05", .Some(.Detached), .Some(.Ended { code: .BadMac })),
+                (.Handshake, "\x05", .Some(.Detached), .Some(.Ended { code: .BadMac })),
+                // The codes of a Close.
+                (.Close, "\0\0\0", .Some(.Ended { code: .Normal }), .Some(.Ended { code: .Normal })),
+                (.Close, "\x05\x01\0", .Some(.Ended { code: .InternalError }), .Some(.Ended { code: .InternalError })),
+                (.Close, "\x01\x02\0", .Some(.Detached), .Some(.Ended { code: .BadMac })),
+                (.Close, "\x7F\x7F\0", .Some(.Ended { code: .ProtocolError }), .Some(.Ended { code: .ProtocolError })),
+            ] {
+                let h = at(state)?
+                defer h.close()
+                let want = if state == .Open { open } else { other }
+                let e = h.send(0, kind, 0, std.bytes.of_str(body))?
+                if want == .Some(.Channel) {
+                    assert e == (if kind == .Data { .Some(.Channel) } else { .None })
+                    if kind == .KeepAlive {
+                        let .Some((k, b)) = h.hear()? else { assert false; return }
+                        assert k == .KeepAlive && b[0] == 1 && b[8] == 5
+                    }
+                    continue
+                }
+                assert e == want
+                let said = h.last_word()?
+                if kind == .Close && body.len() == 3 { assert said is .None }
+                else { assert said == .Some(if kind is .Auth | .Handshake { .BadMac } else { .ProtocolError }) }
+                assert (h.s.resumption.id() is .Some(_)) == (e == .Some(.Detached))
+            }
+        }
+    }
+}
+
+test "server, S5: only a CH_OPEN with rseq 0 makes a session" {
+    provide { crypto.Sys } {
+        let late = std.bytes.of_str(OPEN)
+        late[7] = 1
+        for b in [std.bytes.of_str(EOF_1), late, std.bytes.of_str("\0\0\0\0\0\0\0\0\x06\0\0\0\x01"), std.bytes.of_str("\0\0")] {
+            let h = at(.Select)?
+            defer h.close()
+            assert h.send(0, .Data, native.REPLAY, b)? == .Some(.Ended { code: .ProtocolError })
+            assert h.s.handle().len() == 0
+        }
+    }
+}
+
+test "server: what it may say in each state" {
+    provide { crypto.Sys } {
+        let h = at(.EnrolOnly)?
+        defer h.close()
+        assert !h.s.reply(0, .ListReply { entries: native.List.empty() }) && !h.s.send(1, .Eof)
+        assert h.s.reply(0, .MfaCodes { status: 1, codes: native.List.empty() })
+        // Enrolment complete: now a session may be opened.
+        assert h.s.reply(0, .MfaCodes { status: 0, codes: native.List.empty() })
+        assert h.send(0, .Data, 0, std.bytes.of_str(OPEN))? == .Some(.Created)
+        assert !h.s.reply(0, .Opened { handle: "0123456789abcdef" }) && !h.s.reply(0, .List) && !h.s.reply(0, .AttachFail { reason: 1 })
+
+        // An attach that waits: nothing else is read until it is answered.
+        let h = at(.Select)?
+        defer h.close()
+        let b: Vec<u8> = Vec.new<u8>()
+        assert native.SessionMsg.Attach { handle: "0123456789abcdef", force: false, window: 1, cols: 1, rows: 1, xpixel: 0, ypixel: 0 }.encode(mut b)
+        assert h.send(0, .Session, 0, b)? == .Some(.Session)
+        assert h.send(0, .Session, 0, "\x01")? is .None
+        assert !h.s.reply(0, .ListReply { entries: native.List.empty() })
+        assert h.s.reply(0, .AttachFail { reason: 1 })
+        assert h.s.next(0) == .Some(.Session) && std.bytes.eq(h.s.body(), "\x01")
+    }
+}
+
+test "server: ten minutes to enrol, 8 s without an answer, a ping at 70 s, 90 s of silence" {
+    provide { crypto.Sys } {
+        let h = at(.EnrolOnly)?
+        defer h.close()
+        let now: u64 = 0
+        while now < 599_000 {
+            now += 30_000
+            h.s.tick(now - 1)
+            assert h.s.next(now - 1) is .None
+            if now < 600_000 { assert h.send(now, .KeepAlive, 0, std.bytes.of_str("\0\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0\0"))? is .None }
+        }
+        h.s.tick(600_000)
+        assert h.s.next(600_000) == .Some(.Ended { code: .Deadline })
+        assert h.last_word()? == .Some(.Deadline)
+
+        let h = at(.Open)?
+        defer h.close()
+        // The Ack for the CH_OPEN is due first.
+        assert h.s.deadline() == .Some(500)
+        h.s.tick(500)
+        assert h.s.send(1, .Eof)
+        assert h.s.next(600) is .None
+        assert h.s.deadline() == .Some(8600)
+        h.s.tick(8600)
+        assert h.s.next(8600) == .Some(.Detached)
+        assert h.last_word()? == .Some(.KeepAliveTimeout)
+        // Detached: no timers, and it still takes output.
+        assert h.s.deadline() is .None && h.s.send(1, .Close) && h.s.resumption.id() is .Some(_)
+        h.s.end(9000, .AdminKill)
+        assert h.s.next(9000) == .Some(.Ended { code: .AdminKill }) && !h.s.send(1, .Close)
+
+        let h = at(.Open)?
+        defer h.close()
+        h.s.tick(70_000)
+        let .Some((kind, b)) = h.hear()? else { assert false; return }
+        assert kind == .KeepAlive && b[0] == 0
+        h.s.tick(78_000)
+        assert h.s.next(78_000) == .Some(.Detached)
+    }
+}

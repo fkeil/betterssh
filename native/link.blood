@@ -1,0 +1,313 @@
+/// The frames of one connection: bytes from the socket in, checked and decrypted frames out, and the reverse.
+/// Both buffers have a fixed size, so nothing here allocates per frame.
+namespace native
+
+/// Why a connection ends, as far as frames go.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// A header failure of section 4.1: any check up to the tag. The session survives.
+    BadFrame,
+    /// A verified frame that breaks the protocol. The session ends.
+    Protocol,
+    /// libcrypto failed, or this program is wrong.
+    Internal,
+}
+
+/// The Close that says so.
+pub fn Fault.code(f: Fault) -> Code {
+    match f { .BadFrame => .BadMac, .Protocol => .ProtocolError, .Internal => .InternalError }
+}
+
+/// A frame that verified. Its bytes are [[Link.body]] until the next call of [[Link.next]].
+@derive(Copy, Eq, Show)
+pub struct Frame { pub kind: Kind, pub flags: u8, priv at: u64, priv len: u64 }
+
+/// Room for bytes to send before AuthSuccess on the server, and otherwise.
+priv const SMALL_OUT: u64 = 16384
+priv const FULL_OUT: u64 = 131072
+/// Data frames leave this much for everything else.
+priv const SPARE_OUT: u64 = 12288
+/// Two frames of the largest size, so that moving the rest to the front stays rare.
+priv const FULL_IN: u64 = 65676
+
+pub linear struct Link {
+    priv role: Role,
+    /// What the peer may send now.
+    priv phase: Phase,
+    priv rx: Vec<u8>,
+    /// `rx[at..end]` is unread.
+    priv at: u64,
+    priv end: u64,
+    /// `rx[used..at]` is the last Auth or Session frame, to be wiped.
+    priv used: u64,
+    priv tx: Vec<u8>,
+    /// `tx[sent..]` waits for the socket.
+    priv sent: u64,
+    priv cap: u64,
+    priv reader: Option<Traffic>,
+    priv writer: Option<Traffic>,
+    /// Frames under the current key of each direction, and bytes under the sending one.
+    priv frames_in: u64,
+    priv frames_out: u64,
+    priv bytes_out: u64,
+    /// When the current sending key was first used.
+    priv key_since: u64,
+    priv owes_rekey: bool,
+    /// No more frames in either direction.
+    priv shut: bool,
+}
+
+/// No connection: nothing to read or write.
+pub fn Link.none() -> Link {
+    Link {
+        role: .Client, phase: .Clear, rx: Vec.new<u8>(), at: 0, end: 0, used: 0, tx: Vec.new<u8>(), sent: 0, cap: 0, reader: .None, writer: .None,
+        frames_in: 0, frames_out: 0, bytes_out: 0, key_since: 0, owes_rekey: false, shut: true,
+    }
+}
+/// A connection without keys.
+pub fn Link.new(role: Role) -> Link {
+    let (rx, cap) = match role { .Server => (MAX_LOGIN_FRAME, SMALL_OUT), .Client => (FULL_IN, FULL_OUT) }
+    Link {
+        role, phase: .Clear, rx: Vec.filled<u8>(rx, 0), at: 0, end: 0, used: 0, tx: Vec.with_capacity<u8>(cap), sent: 0, cap,
+        reader: .None, writer: .None, frames_in: 0, frames_out: 0, bytes_out: 0, key_since: 0, owes_rekey: false, shut: false,
+    }
+}
+
+pub fn Link.close(move l: Link) needs { crypto.Sys } {
+    let Link { rx, tx, reader, writer, .. } = move l
+    crypto.cleanse(mut rx)
+    tx.zeroize()
+    if move reader is .Some(t) { t.close() }
+    if move writer is .Some(t) { t.close() }
+}
+
+pub fn Link.phase(l: Link) -> Phase { l.phase }
+
+/// Changes what the peer may send and how it is read.
+pub fn Link.read_with(mut l: Link, phase: Phase, move t: Traffic) needs { crypto.Sys } {
+    l.phase = phase
+    l.frames_in = 0
+    let old = std.mem.replace(mut l.reader, .Some(move t))
+    if move old is .Some(o) { o.close() }
+}
+pub fn Link.write_with(mut l: Link, now: u64, move t: Traffic) needs { crypto.Sys } {
+    l.key_since = now
+    l.frames_out = 0
+    l.bytes_out = 0
+    let old = std.mem.replace(mut l.writer, .Some(move t))
+    if move old is .Some(o) { o.close() }
+}
+
+/// After AuthSuccess or a resume: larger frames, larger buffers.
+pub fn Link.open_up(mut l: Link) needs { crypto.Sys } {
+    l.phase = .Open
+    if l.cap < FULL_OUT {
+        let rx = Vec.filled<u8>(FULL_IN, 0)
+        rx.copy_from_slice(0, l.rx, l.at, l.end - l.at)
+        let tx = Vec.with_capacity<u8>(FULL_OUT)
+        tx.push_bytes(l.tx.view_of()[l.sent..])
+        crypto.cleanse(mut l.rx)
+        l.rx = move rx
+        l.tx = move tx
+        l.end -= l.at
+        l.at = 0
+        l.used = 0
+        l.sent = 0
+        l.cap = FULL_OUT
+    }
+}
+
+// Receiving.
+
+/// Where the socket's next bytes go; tell [[Link.filled]] how many came. Empty: read nothing now.
+/// Before a server has let the client in, this never asks for more than the frame at hand, so that no byte
+/// that belongs to the next process is read (section 8.2).
+pub fn Link.room(mut l: Link) -> [u8] { l.room_to(MAX_FRAME * 2) }
+/// The same, but no more than `max` bytes.
+pub fn Link.room_to(mut l: Link, max: u64) -> [u8] {
+    let have = l.end - l.at
+    let want = if l.shut { 0u64 } else if l.role == .Client || l.phase == .Open { l.rx.len() - l.end } else {
+        // The header itself is checked in `next`, before this asks for the rest.
+        let need = if have < HEADER_LEN { HEADER_LEN } else { HEADER_LEN + std.bytes.load_u32_be(l.rx, l.at + 2).to_u64() }
+        std.num.min(need.saturating_sub(have), l.rx.len() - l.end)
+    }
+    l.rx.slice_mut(l.end, l.end + std.num.min(want, max))
+}
+pub fn Link.filled(mut l: Link, n: u64) { l.end = std.num.min(l.end + n, l.rx.len()) }
+
+/// Bytes that came but are not a whole frame yet. If the stream ends with some, that is a header failure.
+pub fn Link.is_mid_frame(l: Link) -> bool { !l.shut && l.end > l.at }
+
+/// The unread bytes, for a peer that turned out to speak something else.
+pub fn Link.unread(l: Link) -> [u8] from { l } { l.rx.view_of()[l.at..l.end] }
+pub fn Link.skip(mut l: Link, n: u64) { l.at += n; l.used = l.at }
+
+pub fn Link.body(l: Link, f: Frame) -> [u8] from { l } { l.rx.view_of()[f.at..f.at + f.len] }
+/// Header and body, as a transcript wants them.
+pub fn Link.whole(l: Link, f: Frame) -> [u8] from { l } { l.rx.view_of()[f.at - HEADER_LEN..f.at + f.len] }
+
+/// The next complete frame. After a failure there is no other.
+pub fn Link.next(mut l: Link) -> Option<Frame> needs { crypto.Sys } fails { Fault } {
+    // What the last frame said may have been a password.
+    if l.used < l.at {
+        crypto.cleanse(mut l.rx.slice_mut(l.used, l.at))
+        l.used = l.at
+    }
+    if l.shut { return .None }
+    if l.at == l.end { l.at = 0; l.end = 0; l.used = 0 }
+    if l.end - l.at < HEADER_LEN { l.make_room(HEADER_LEN); return .None }
+    let .Some(h) = Header.check(l.rx.view_of()[l.at..l.end], l.phase, l.role) else { l.shut = true; fail .BadFrame }
+    let total = HEADER_LEN + h.len.to_u64()
+    if l.end - l.at < total { l.make_room(total); return .None }
+    let (from, to) = (l.at, l.at + total)
+    l.at = to
+    if h.kind is .Data { l.used = to }
+    if l.phase == .Clear { return .Some(Frame { kind: h.kind, flags: h.flags, at: from + HEADER_LEN, len: h.len.to_u64() }) }
+    let opened: Result<(), crypto.Error> = if l.reader is .Some(t) { try t.open(l.frames_in, mut l.rx.slice_mut(from, to)) } else { .Err(crypto.Error.Backend) }
+    if opened is .Err(e) {
+        l.shut = true
+        fail if e == .Refused { Fault.BadFrame } else { Fault.Internal }
+    }
+    l.frames_in += 1
+    if l.frames_in > MAX_FRAMES_IN { l.shut = true; fail .Protocol }
+    .Some(Frame { kind: h.kind, flags: h.flags, at: from + HEADER_LEN, len: h.len.to_u64() - TAG_LEN })
+}
+
+/// Makes sure that a frame of `total` bytes fits in one piece behind `at`.
+priv fn Link.make_room(mut l: Link, total: u64) {
+    if l.at + total <= l.rx.len() { return }
+    let n = l.end - l.at
+    l.rx.copy_within(0, l.at, n)
+    l.at = 0
+    l.end = n
+    l.used = 0
+}
+
+/// A Rekey arrived: its body, and the change of key.
+pub fn Link.rekeyed(mut l: Link, f: Frame) needs { crypto.Sys } fails { Fault } {
+    let .Some(request) = decode_rekey(l.body(f)) else { fail .Protocol }
+    if request { l.owes_rekey = true }
+    let next: Result<Traffic, crypto.Error> = if l.reader is .Some(t) { try t.next() } else { .Err(crypto.Error.Backend) }
+    match move next { .Ok(t) => l.read_with(.Open, move t), .Err(_) => fail .Internal }
+}
+
+// Sending.
+
+/// What waits for the socket; tell [[Link.wrote]] how much went out.
+pub fn Link.output(l: Link) -> [u8] from { l } { l.tx.view_of()[l.sent..] }
+pub fn Link.wrote(mut l: Link, n: u64) {
+    l.sent = std.num.min(l.sent + n, l.tx.len())
+    if l.sent == l.tx.len() { l.tx.clear(); l.sent = 0 }
+}
+
+/// Whether `n` more payload bytes fit, with their header, tag and perhaps a Rekey before them.
+priv fn Link.fits(mut l: Link, n: u64) -> bool {
+    let need = 2 * (HEADER_LEN + TAG_LEN) + 1 + n
+    if l.tx.len() + need <= l.cap { return true }
+    if l.tx.len() - l.sent + need > l.cap { return false }
+    l.tx.consume(l.sent)
+    l.sent = 0
+    true
+}
+/// Whether a Data frame with `n` payload bytes may be queued now.
+pub fn Link.fits_data(mut l: Link, n: u64) -> bool { !l.shut && l.fits(n + SPARE_OUT) }
+
+/// Starts a frame. Append its payload to `tx`, then call [[Link.commit]] with what this returned.
+pub fn Link.begin(mut l: Link, now: u64) -> u64 needs { crypto.Sys } fails { Fault } {
+    if l.shut { fail .Internal }
+    l.rekey_if_due(now)?
+    let mark = l.tx.len()
+    l.tx.push_bytes([0, 0, 0, 0, 0, 0])
+    mark
+}
+
+pub fn Link.commit(mut l: Link, mark: u64, kind: Kind, flags: u8) needs { crypto.Sys } fails { Fault } {
+    if l.writer is .Some(t) {
+        l.tx.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        l.put_header(mark, kind, flags | ENC)
+        let sealed = try t.seal(l.frames_out, mut l.tx.slice_mut(mark, l.tx.len()))
+        if sealed is .Err(_) { l.shut = true; fail .Internal }
+        l.frames_out += 1
+        l.bytes_out += l.tx.len() - mark
+    } else { l.put_header(mark, kind, flags) }
+}
+priv fn Link.put_header(mut l: Link, mark: u64, kind: Kind, flags: u8) {
+    let h = Header { kind, flags, len: (l.tx.len() - mark - HEADER_LEN).to_u32() }.encode()
+    l.tx.copy_from_slice(mark, h, 0, HEADER_LEN)
+}
+
+/// The server's banner, which is no frame.
+pub fn Link.put_line(mut l: Link, line: [u8]) { l.tx.push_bytes(line) }
+
+/// One whole frame. Fails `.Internal` if it does not fit: these frames are small and rare.
+pub fn Link.put(mut l: Link, now: u64, kind: Kind, flags: u8, body: [u8]) needs { crypto.Sys } fails { Fault } {
+    if !l.fits(body.len()) { fail .Internal }
+    let mark = l.begin(now)?
+    l.tx.push_bytes(body)
+    l.commit(mark, kind, flags)?
+}
+
+/// A handshake frame that also goes into the transcript.
+pub fn Link.put_handshake(mut l: Link, now: u64, mut transcript: Transcript, body: [u8]) needs { crypto.Sys } fails { Fault } {
+    transcript.add(handshake_header(l.writer is .Some(_), body.len()), body)
+    l.put(now, .Handshake, 0, body)?
+}
+
+/// False if a field of the message breaks a limit or there is no room now; nothing was sent then.
+pub fn Link.put_auth(mut l: Link, now: u64, m: AuthMsg) -> bool needs { crypto.Sys } fails { Fault } {
+    if !l.fits(MAX_LOGIN_FRAME) { return false }
+    let mark = l.begin(now)?
+    if !m.encode(mut l.tx) || l.tx.len() - mark > MAX_LOGIN_FRAME - TAG_LEN { l.tx.truncate_zeroize(mark); return false }
+    l.commit(mark, .Auth, 0)?
+    true
+}
+pub fn Link.put_session(mut l: Link, now: u64, m: SessionMsg) -> bool needs { crypto.Sys } fails { Fault } {
+    if !l.fits(MAX_LOGIN_FRAME) { return false }
+    let mark = l.begin(now)?
+    if !m.encode(mut l.tx) || l.tx.len() - mark > MAX_LOGIN_FRAME - TAG_LEN { l.tx.truncate_zeroize(mark); return false }
+    l.commit(mark, .Session, 0)?
+    true
+}
+pub fn Link.put_keepalive(mut l: Link, now: u64, m: KeepAlive) needs { crypto.Sys } fails { Fault } {
+    if !l.fits(17) { fail .Internal }
+    let mark = l.begin(now)?
+    m.encode(mut l.tx)
+    l.commit(mark, .KeepAlive, 0)?
+}
+
+/// The last frame of this connection. Best effort: without room for it the connection just ends.
+pub fn Link.put_close(mut l: Link, now: u64, code: Code, text: [u8]) needs { crypto.Sys } {
+    // A failure on the receiving side has already shut the link.
+    l.shut = false
+    if l.fits(258) {
+        let mark = l.tx.len()
+        let sent: Option<()> = try {
+            let mark = l.begin(now)?
+            CloseMsg { code, text }.encode(mut l.tx)
+            l.commit(mark, .Close, 0)?
+        }
+        if sent is .None { l.tx.truncate(mark) }
+    }
+    l.shut = true
+}
+/// Nothing more goes in or out.
+pub fn Link.shut(mut l: Link) { l.shut = true }
+
+// Rekeying (section 10).
+
+/// Asks the peer for new keys in its direction as well.
+pub fn Link.rekey(mut l: Link, now: u64, request: bool) needs { crypto.Sys } fails { Fault } {
+    if l.shut || l.phase != .Open || !l.fits(1) { fail .Internal }
+    l.owes_rekey = false
+    let mark = l.tx.len()
+    l.tx.push_bytes([0, 0, 0, 0, 0, 0, bit(request)])
+    l.commit(mark, .Rekey, 0)?
+    let next: Result<Traffic, crypto.Error> = if l.writer is .Some(t) { try t.next() } else { .Err(crypto.Error.Backend) }
+    match move next { .Ok(t) => l.write_with(now, move t), .Err(_) => { l.shut = true; fail .Internal } }
+}
+/// Before every frame. The peer accepts a Rekey only once it let us in (section 11.1).
+priv fn Link.rekey_if_due(mut l: Link, now: u64) needs { crypto.Sys } fails { Fault } {
+    if l.phase != .Open { return }
+    let worn = l.frames_out >= REKEY_FRAMES || l.bytes_out >= REKEY_BYTES || now.saturating_sub(l.key_since) >= REKEY_AGE
+    if l.owes_rekey || worn { l.rekey(now, false)? }
+}
