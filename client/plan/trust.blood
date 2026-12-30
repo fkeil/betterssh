@@ -108,7 +108,8 @@ pub fn bits(blob: [u8]) -> u64 {
     used
 }
 
-/// Whether a file for `RevokedHostKeys` names the key: public keys, one on a line.
+/// Whether a file for `RevokedHostKeys` names the key: public keys, one on a line. After the type and the key comes a comment, which may
+/// be anything. A line that cannot be read is an error: it may have been meant for this key.
 pub fn is_revoked(file: str, text: [u8], key: keys.PublicKey) -> bool fails { Wrong } {
     if std.bytes.starts_with(text, "SSHKRL\n") { fail wrong("$file is a binary revocation list, which bssh cannot read") }
     let at: u64 = 0
@@ -118,7 +119,7 @@ pub fn is_revoked(file: str, text: [u8], key: keys.PublicKey) -> bool fails { Wr
         let start = at
         let end = std.bytes.next_line(text, mut at)
         number += 1
-        let words = split_words(std.text.from_utf8_lossy(text[start..end])) ?? []
+        let words = fields(text[start..end])
         if words.len() == 0 || words[0].starts_with("#") { continue }
         let bad = "$file line $number is not a public key, so bssh cannot tell which host keys are revoked"
         if words.len() < 2 || !keys.is_key_type(words[0]) { fail wrong(bad) }

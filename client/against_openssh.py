@@ -388,7 +388,7 @@ def changed_and_revoked_keys():
     has(run(home, "-p", plain, "127.0.0.1", "echo in")[1], "REVOKED")
     home = new_home([plain])
     list = home / "revoked"
-    list.write_text((dir / "host-ed25519.pub").read_text())
+    list.write_text((dir / "host-ed25519.pub").read_text().strip() + " bob's old key\n")
     has(run(home, f"-oRevokedHostKeys={list}", "-p", plain, "127.0.0.1", "echo in")[1], "is revoked by")
     list.write_text((dir / "host-other.pub").read_text())
     equal(run(home, f"-oRevokedHostKeys={list}", "-p", plain, "127.0.0.1", "echo in")[0], "in\n")
@@ -479,6 +479,8 @@ def login_with_the_agent():
         equal(go("-oIdentitiesOnly=yes")[2], 255)
         # The file has the public key only; the agent has the other half.
         equal(go("-oIdentitiesOnly=yes", "-i", f"{dir}/user-ed25519.pub"), ("in\n", "", 0))
+        (home / "old.pub").write_bytes((dir / "user-ed25519.pub").read_bytes().strip() + b"\tJos\xe9's\n")
+        equal(go("-oIdentitiesOnly=yes", "-i", f"{home}/old.pub"), ("in\n", "", 0))
         _, err, _ = go("-v", "-oIdentitiesOnly=yes", "-i", f"{dir}/user-rsa.pub")
         equal(err.count("offering"), 1, err)
     # A key that the agent may use for one server only: this needs the binding to the connection.

@@ -40,11 +40,10 @@ priv fn public_of(path: str) -> Option<Vec<u8>> needs { bssh.os.Os, crypto.Sys }
     let n = std.num.max(bssh.os.Os.read_file("$path.pub", 0, mut buf), 0).to_u64()
     public_line(buf.view_range(0, n))
 }
-/// `type base64 comment`
+/// `type base64 comment`, where the comment may be anything.
 priv fn public_line(text: [u8]) -> Option<Vec<u8>> {
     let end = std.bytes.find_byte(text, 0, text.len(), '\n')
-    let line = std.text.from_utf8_slice(text[0..end]) catch { std.Malformed { .. } => { return .None } }
-    let words = std.text.split(std.text.trim(line), " ")
+    let words = bssh.plan.fields(text[0..end])
     if words.len() < 2 || !keys.is_key_type(words[0]) { return .None }
     match try keys.UserKey.from_text(words[0], words[1]) { .Ok(k) => .Some(k.blob().to_vec()), .Err(_) => .None }
 }

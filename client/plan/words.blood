@@ -61,6 +61,11 @@ priv fn split_words(s: [u8]) -> Option<Vec<str>> {
     .Some(words)
 }
 
+/// What stands between blanks, whatever it is: for lines that know neither quotes nor backslashes.
+pub fn fields(line: [u8]) -> Vec<str> {
+    [w.clone() for w in std.text.split(std.text.replace(std.text.from_utf8_lossy(line), "\t", " "), " ") if w.len() > 0]
+}
+
 priv fn same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
 
 /// Digits only, at most `max`.

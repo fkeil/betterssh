@@ -80,10 +80,17 @@ test "the size of a key" {
 
 test "a list of revoked keys" {
     let key = test_key(KEY)?
-    let hits = ["# x\nssh-ed25519 $OTHER\n\nssh-ed25519 $KEY someone\n", "ssh-ed25519 $KEY"]
+    let hits = [
+        "# x\nssh-ed25519 $OTHER\n\nssh-ed25519 $KEY someone\n", "ssh-ed25519 $KEY",
+        "ssh-ed25519 $KEY bob's old key\n", "ssh-ed25519 $KEY \"\n", " \tssh-ed25519\t $KEY\tx\\\r\n",
+    ]
     for text in hits { assert is_revoked("f", text, key)? }
+    let old: Vec<u8> = []
+    old.push_bytes("ssh-ed25519 $KEY ")
+    old.push(0xE9) // Latin-1
+    assert is_revoked("f", old, key)?
     assert !is_revoked("f", "ssh-ed25519 $OTHER\n", key)? && !is_revoked("f", "", key)?
-    for text in ["SSHKRL\n\x00", "ssh-ed25519\n", "ssh-ed25519 AAAA\n", "garbage", "ssh-ed25519 $KEY\nhost ssh-ed25519 $KEY\n"] {
+    for text in ["SSHKRL\n\x00", "ssh-ed25519\n", "ssh-ed25519 AAAA\n", "garbage", "ssh-ed25519 'AAAA\n", "'", "ssh-ed25519 $KEY\nhost ssh-ed25519 $KEY\n"] {
         assert (try is_revoked("f", text, key)) is .Err(_)
     }
 }
