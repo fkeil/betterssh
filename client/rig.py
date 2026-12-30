@@ -382,7 +382,7 @@ def main(setup):
             if os.environ.get("BUILT") != "yes":
                 subprocess.run(["blood", "build", target, mode, "-o", name], check=True, cwd=root, env=blood, stdout=subprocess.DEVNULL)
         subprocess.run(["gcc", "-std=c11", "-O2", "-shared", "-fPIC", "-o", look, "memtest/look.c"], check=True, cwd=root)
-        (dir / "home").mkdir()
+        (dir / "home").mkdir(mode=0o700)
         (dir / "remote").mkdir()
         kinds = {"ed25519": "-ted25519", "ecdsa": "-tecdsa", "rsa": "-trsa", "other": "-ted25519", "third": "-ted25519", "stranger": "-ted25519", "long": "-ted25519", "ed25519-locked": "-ted25519"}
         made = [("user", k) for k in ("ed25519", "ecdsa", "rsa", "stranger", "long", "ed25519-locked")] + [("host", k) for k in ("ed25519", "ecdsa", "other", "third")]

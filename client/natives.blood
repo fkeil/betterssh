@@ -6,7 +6,7 @@ priv const MAX_NATIVES: u64 = 1048576
 
 priv fn natives_file(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
     let place = "$home/.cache"
-    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { if x.starts_with("/") && test_home() is .None { place = x } }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) { if x.starts_with("/") && !has_test_home() { place = x } }
     "$place/bssh/native_hosts"
 }
 /// Whoever keeps no list of hosts wants none here either.

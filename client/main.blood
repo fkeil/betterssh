@@ -40,7 +40,7 @@ priv fn run() -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Std
             let s = o.settle(c.host, me)?
             let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
             provide { Say.To(s.level, log, if bssh.os.Os.is_terminal(log) != 0 { "\r\n" } else { "\n" }) } {
-                if test_home() is .Some(h) { debug("BSSH_TEST_HOME is set, so the home directory is $h") }
+                if has_test_home() { debug("BSSH_TEST_HOME is set, so the home directory is ${me.home}") }
                 for w in c.warnings { info(w) }
                 for w in s.warnings { info("bssh: $w") }
                 for r in s.remarks { debug(r) }

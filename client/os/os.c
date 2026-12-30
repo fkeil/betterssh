@@ -20,6 +20,7 @@ int64_t bssh_os_account(int32_t what, uint8_t *out, size_t n) { (void)what; (voi
 int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8_t *out, size_t n) {
     (void)path; (void)pn; (void)checked; (void)out; (void)n; return FAILED;
 }
+int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) { (void)path; (void)pn; (void)out; (void)n; return FAILED; }
 int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) { (void)path; (void)pn; (void)line; (void)n; return FAILED; }
 int32_t bssh_os_is_terminal(int32_t fd) { (void)fd; return 0; }
 int32_t bssh_os_open_terminal(void) { return -1; }
@@ -209,6 +210,17 @@ int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8
     }
     close(fd);
     return (int64_t)at;
+}
+int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
+    char p[PATH_MAX], real[PATH_MAX];
+    struct stat st;
+    if (!c_path(p, path, pn) || !realpath(p, real) || lstat(real, &st) != 0) return MISSING;
+    if (!S_ISDIR(st.st_mode)) return FAILED;
+    if (st.st_uid != getuid() || (st.st_mode & 022) != 0) return INSECURE;
+    size_t len = strlen(real);
+    if (len > n) return FAILED;
+    memcpy(out, real, len);
+    return (int64_t)len;
 }
 int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size_t n) {
     char p[PATH_MAX], last = '\n';

@@ -150,6 +150,15 @@ def whose_home_it_is():
         equal([l.split()[1:] for l in text.splitlines() if l.startswith("userknownhostsfile ")], [[f"{REAL_HOME}/.ssh/known_hosts", f"{REAL_HOME}/.ssh/known_hosts2"]], program)
     has(run(elsewhere, "-v", "-G", "x")[1], f"BSSH_TEST_HOME is set, so the home directory is {elsewhere}")
     has(run(elsewhere, "-G", "x")[0], "port 77")
+    # Whoever can only set variables brings no home of their own: not with a directory of somebody else, and not with one that others can fill.
+    link = dir / "link-to-a-home"
+    link.symlink_to(elsewhere)
+    has(run(link, "-v", "-G", "x")[1], f"the home directory is {elsewhere}")
+    for place, mode in ((elsewhere, 0o777), (elsewhere, 0o770), (elsewhere, 0o702), (link, 0o777), ("/usr", None), ("/tmp", None), (elsewhere / "none", None), (elsewhere / ".ssh/config", None)):
+        elsewhere.chmod(mode or 0o700)
+        out, err, code = run(elsewhere, "-G", "x", env={"BSSH_TEST_HOME": str(place)})
+        equal((out, code), ("", 255), f"{place} {mode}")
+        has(err, f"BSSH_TEST_HOME: {place} is not a directory that belongs to you")
 
 
 @case

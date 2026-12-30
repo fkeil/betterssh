@@ -25,6 +25,8 @@ pub extern service Os {
     fn uid() -> u32 = "bssh_os_uid"
     /// The user's name (`what` 0) or home directory (1), from the system's list of users.
     fn account(what: i32, mut out: [u8]) -> i64 = "bssh_os_account"
+    /// The path without links of a directory that belongs to this user and that nobody else may write to.
+    fn own_directory(path: [u8], mut out: [u8]) -> i64 = "bssh_os_own_directory"
     /// Reads a file up to the length of `out`. `checked`: only if nobody but this user and root can write to it.
     fn read_file(path: [u8], checked: i32, mut out: [u8]) -> i64 = "bssh_os_read_file"
     /// Adds a line to the end of a text file, and a line end before it if one is missing.

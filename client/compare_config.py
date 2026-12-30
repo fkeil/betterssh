@@ -145,6 +145,7 @@ def lists(job):
 def home(_):
     """Without -F the files come from the home directory, and a file others can write is refused."""
     os.makedirs(base + "/home/.ssh")
+    os.chmod(base + "/home", 0o700)
     with open(base + "/home/.ssh/config", "w") as f: f.write("Host foo\nPort 77\nInclude more\n")
     with open(base + "/home/.ssh/more", "w") as f: f.write("User included\n")
     for n in ("config", "more"): os.chmod(f"{base}/home/.ssh/{n}", 0o600)
