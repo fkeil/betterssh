@@ -81,6 +81,8 @@ def servers():
     os.makedirs("/etc/ssh", exist_ok=True)
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/etc/ssh/host"], check=True)
     write("/etc/ssh/ours", "Port 2201\nListenAddress 127.0.0.1\nHostKey /etc/ssh/host\nPerSourcePenalties no\n")
+    for d in ("/", "/var"):  # The server wants that of every directory above its store.
+        os.chmod(d, 0o755)
     # One server where a key alone is enough, and one that lets nobody in without a second factor.
     for port, mfa in ((2203, "Mfa available\nMfaAfter password"), (2204, "Mfa required"), (2205, "Mfa available\nMfaAfter password\nPasswordLogin always")):
         os.makedirs(f"/var/mfa{port}", mode=0o700)
