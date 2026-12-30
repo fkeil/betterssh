@@ -103,11 +103,13 @@ priv fn empty_helper() -> Helper needs { server.os.Os } fails { server.rules.Mis
         binders: server.rules.Binders.new(), reserve: -1,
     }
 }
+/// Of a login with a password.
+priv fn a_pass() -> Pass { Pass { key: [], alg: "", line: [0u8; 32], restricted: false, stamp: [], granted: b"granted", address: "10.0.0.1", port: 1 } }
 /// A session after a login with a password. Its end of the channel.
 priv fn Helper.begin(mut h: Helper) -> i32 needs { server.os.Os } {
     let .Some((mine, its)) = server.os.pair() else { return -1 }
     h.last += 1
-    h.lives.push(Life { held: server.rules.Held { id: h.last, user: "ann", key: [], restricted: false, alone: .None }, steady: mine, alg: "", line: [0u8; 32], stamp: [] })
+    h.lives.push(Life { held: server.rules.Held { id: h.last, user: "ann", key: [], restricted: false, alone: .None }, steady: mine, line: [0u8; 32], pass: a_pass() })
     its
 }
 /// A connection. The net process's end of its channel.

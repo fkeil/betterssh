@@ -518,7 +518,7 @@ def rules():
     def requests():
         d = session()
         d.do("list", "register", "mfa")
-        check("rules: the lists are empty, and keys are not taken", d.wait("list 0") and d.wait("register 3") and d.wait("mfa 0"), d.said)
+        check("rules: the lists are empty, and keys are not taken", d.wait("register 3") and d.wait("mfa 0") and d.wait("list 0"), d.said)
         d.do("rekey")
         d.type(1, "new keys")
         check("rules: goes on with new keys", d.has(1, b"new keys"), d.said)

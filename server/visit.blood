@@ -1,0 +1,213 @@
+/// The session's part in detaching, lists and attaching (protocol.md 8.8; the order is in `server/attach.blood`), and how it lets go
+/// of a connection.
+namespace server
+
+/// How many lists a client may ask for ahead. They are answered one per second (protocol.md 11.3).
+priv const MOST_LISTS: u32 = 8
+/// How long somebody who may come in can take.
+priv const COMING_IN: u64 = 3000
+/// How long the old connection has for its last bytes.
+priv const LEAVING: u64 = 2000
+
+/// What this session has allowed the helper: a connection of a login with this AuthSuccess comes through the door.
+@derive(Copy)
+struct Guest { door: i32, granted: native.AuthSuccess, until: u64 }
+
+/// A connection whose keys are gone: sealed bytes that still have to go out, and then its end, which the client answers with its own.
+struct Leaving { fd: i32, rest: Vec<u8>, at: u64 = 0, ended: bool = false, until: u64 }
+
+/// The session has no connection from here on. `rest`: what the old one has to say.
+fn Stay.leave(mut h: Stay, rest: [u8]) needs { server.os.Os } {
+    if h.wire < 0 { return }
+    if h.leaving.len() >= 4 { server.os.Os.close(h.leaving[0].fd); h.leaving = h.leaving.view_of()[1..].to_vec() }
+    let now = server.os.Os.ms()
+    h.leaving.push(Leaving { fd: h.wire, rest: rest.to_vec(), until: now + LEAVING })
+    h.wire = -1
+    h.forget_lists()
+    h.see_off(now)
+}
+/// Data that nobody has read would turn the end of a connection into a reset, and the client would miss why.
+fn Stay.see_off(mut h: Stay, now: u64) needs { server.os.Os } {
+    if h.leaving.len() == 0 { return }
+    let nowhere = Vec.filled<u8>(65536, 0)
+    for i in 0u64..h.leaving.len() {
+        let fd = h.leaving[i].fd
+        let over = now >= h.leaving[i].until
+        while !over && h.leaving[i].at < h.leaving[i].rest.len() {
+            let n = server.os.Os.write(fd, h.leaving[i].rest.view_of()[h.leaving[i].at..])
+            if n == server.os.BLOCKED { break }
+            if n < 0 { over = true } else { h.leaving[i].at += n.to_u64() }
+        }
+        if h.leaving[i].at == h.leaving[i].rest.len() && !h.leaving[i].ended { server.os.Os.shut(fd, 0); h.leaving[i].ended = true }
+        while !over { let n = server.os.Os.read(fd, mut nowhere); if n == server.os.BLOCKED { break }; if n < 0 { over = true } }
+        if over { server.os.Os.close(fd); h.leaving[i].fd = -1 }
+    }
+    h.leaving.retain { l => l.fd >= 0 }
+}
+
+// Detaching.
+
+/// The client goes and the terminals stay (protocol.md 8.8.2). Without one, or where nobody could find the session again, it ends.
+fn Session.detach(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs { server.os.Os, crypto.Sys } {
+    x.keep_terminals(mut c)
+    if c.all.len() == 0 || h.helper < 0 || !h.listed || h.resume_ms == 0 { return c.s.end(now, .Normal) }
+    let _ = c.s.detach(now)
+    h.drop_coming()
+}
+/// Ends whatever only the client could use that has begun it.
+fn Session.keep_terminals(mut x: Session, mut c: Channels) needs { server.os.Os } {
+    for i in 0u64..x.tasks.len() { if !x.tasks[i].keeps && !x.tasks[i].closed { x.tasks[i].stop(); x.tasks[i].over = true } }
+    x.tasks.retain { t => !t.over || t.keeps }
+    c.all.retain { ch => x.find(ch.id) is .Some(_) }
+    for _ in 0u64..c.owed.len() { if c.owed.pop_front() is .Some(o) { if x.find(o.0) is .Some(_) { c.owed.push_back(o) } } }
+}
+
+// Lists.
+
+/// How many terminals there are, and the size of the first.
+@derive(Copy, Eq)
+struct About { terminals: u8 = 0, cols: u32 = 0, rows: u32 = 0 }
+fn Session.about(x: Session) -> About {
+    let a = About {}
+    for t in x.tasks { if t.keeps && !t.closed { if a.terminals == 0 { a.cols = t.cols; a.rows = t.rows }; a.terminals += 1 } }
+    a
+}
+/// The helper hears of every change, but not of every step while somebody drags a window.
+fn Stay.tell_about(mut h: Stay, c: Channels, x: Session, now: u64) needs { server.os.Os, crypto.Sys } {
+    let about = x.about()
+    if about == h.about || now < h.next_about || !h.listed || h.helper < 0 { return }
+    h.next_about = now + 200
+    if tell(h.helper, .About { handle: c.s.handle().to_vec(), terminals: about.terminals, cols: about.cols.to_u16(), rows: about.rows.to_u16() }) { h.about = about }
+}
+/// Another client has nothing to do with what the last one has asked for.
+fn Stay.forget_lists(mut h: Stay) {
+    h.serial = h.serial.wrapping_add(1)
+    h.lists = 0
+    h.listing = 0
+    h.list = .None
+}
+fn Stay.go_on_with_lists(mut h: Stay, mut c: Channels, now: u64) needs { server.os.Os, crypto.Sys } {
+    if h.list is .None && h.helper < 0 && h.lists + h.listing > 0 { h.list = .Some([]) }
+    if h.list is .Some(raw) {
+        if !c.s.reply(now, .ListReply { entries: native.List { n: (raw.len() / native.ENTRY_LEN).to_u8(), raw } }) { return }
+        if h.listing > 0 { h.listing -= 1 } else { h.lists -= 1 }
+        h.list = .None
+    }
+    if h.lists == 0 || h.listing > 0 || now < h.next_list || h.helper < 0 { return }
+    if !tell(h.helper, .List { serial: h.serial }) { let _ = h.leave_helper(); return }
+    h.next_list = now + 1000
+    h.lists -= 1
+    h.listing = 1
+}
+/// An answer to somebody who is gone meanwhile counts for nothing.
+fn Stay.on_sessions(mut h: Stay, serial: u32, entries: [u8]) { if serial == h.serial && h.listing > 0 { h.list = .Some(entries.to_vec()) } }
+
+// The side of the login that asks for a session.
+
+/// The helper's answer. False once this process has to hand its connection on.
+fn Stay.on_welcome(mut h: Stay, mut c: Channels, reason: u8, door: i32) -> bool needs { server.os.Os, crypto.Sys } {
+    h.asks = false
+    if reason == 0 && door >= 0 { h.door = door; return false }
+    server.os.Os.close(door)
+    let now = server.os.Os.ms()
+    if !c.s.reply(now, .AttachFail { reason: if reason == 0 { NOT_FOUND } else { reason } }) { c.s.end(now, .ProtocolError) }
+    true
+}
+/// The connection with all its keys goes to the other session's process. False if it does not get there; then it is over.
+priv fn hand_on(move c: Channels, door: i32, wire: i32) -> bool needs { server.os.Os, crypto.Sys } {
+    let Channels { s, .. } = move c
+    let packed = s.hand_over(server.os.Os.ms())
+    let .Some(p) = move packed else { return false }
+    let m: server.rules.Msg = .Step { parcel: p.bytes().to_vec() }
+    p.close()
+    let sent = tell_with(door, m, [wire])
+    wipe(move m)
+    server.os.close_all([door, wire])
+    sent
+}
+
+// The side of the session that is asked for.
+
+/// Somebody may have this session, says the helper. False if this is not the time for it.
+fn Session.on_visit(x: Session, c: Channels, mut h: Stay, granted: [u8], force: bool, door: i32) -> bool needs { server.os.Os, crypto.Sys } {
+    let now = server.os.Os.ms()
+    let success = native.AuthMsg.decode(granted)
+    let .Some(.Success { grant }) = success else { server.os.Os.close(door); return false }
+    if door < 0 || h.guest is .Some(_) { server.os.Os.close(door); return false }
+    let present = h.alone is .None
+    // Once a second, so that two who both insist do not keep the session busy with that alone.
+    let often = if h.forced is .Some(at) { now < at + 1000 } else { false }
+    let reason = if x.about().terminals == 0 || c.s.handle().len() == 0 { NOT_FOUND } else if present && !force { IN_USE } else if present && often { TOO_OFTEN } else { 0u8 }
+    if !tell(h.helper, .Welcome { reason }) || reason != 0 { server.os.Os.close(door); return true }
+    if present { h.forced = .Some(now) }
+    h.guest = .Some(Guest { door, granted: grant, until: now + COMING_IN })
+    true
+}
+/// Nobody comes in any more.
+fn Stay.turn_away(mut h: Stay, door: i32) needs { server.os.Os, crypto.Sys } {
+    server.os.Os.close(door)
+    h.guest = .None
+    if h.helper >= 0 { if !tell(h.helper, .NoVisit) { let _ = h.leave_helper() } }
+}
+/// Something has come through the door: the connection, if all is as it should be.
+fn Session.on_guest(mut x: Session, mut c: Channels, mut h: Stay) needs { server.os.Os, crypto.Sys } {
+    let .Some(g) = h.guest else { return }
+    let wire: [i32; 1] = [-1]
+    let parcel: Vec<u8> = match move hear(g.door, mut wire) { .Msg(.Step { parcel }) => parcel, .Nothing => return, _ => [] }
+    let in = if parcel.len() > 0 && wire[0] >= 0 { x.let_in(mut c, mut h, g, parcel, wire[0]) } else { false }
+    crypto.cleanse(mut parcel)
+    if !in { server.os.close_all(wire); return h.turn_away(g.door) }
+    server.os.Os.close(g.door)
+    h.guest = .None
+}
+/// All of protocol.md 8.8.4 at once. False, and nothing has changed, if this is not a connection that asked for this session.
+fn Session.let_in(mut x: Session, mut c: Channels, mut h: Stay, g: Guest, parcel: [u8], wire: i32) -> bool needs { server.os.Os, crypto.Sys } {
+    let .Some(box) = opened(.Attach, parcel) else { return false }
+    defer box.close()
+    let content = box.content() ?? ""
+    let .Some(.Attach { handle, window, cols, rows, xpixel, ypixel, .. }) = native.session.attach_request(content) else { return false }
+    if !std.bytes.eq(handle, c.s.handle()) || x.about().terminals == 0 || server.os.place(wire, false) is .None { return false }
+    let came = native.session.open_attach(content, g.granted, server.os.Os.ms())
+    let .Some(a) = move came else { return false }
+
+    // The helper has to know the id before the client can come back with it. If it does not take it, nobody comes back with it, but
+    // the session can be attached to again.
+    let found = false
+    if h.helper >= 0 {
+        if tell_parcel(h.helper, native.pack_id(a.pair.id)) { found = h.wait_recheck() == .Some(.Allowed) } else { let _ = h.leave_helper() }
+    }
+    x.keep_terminals(mut c)
+    let raw: Vec<u8> = []
+    let n: u8 = 0
+    for ch in c.all {
+        let .Some(i) = x.find(ch.id) else { continue }
+        let t = x.tasks[i]
+        if native.push_pty(mut raw, native.PtyEntry { channel: ch.id, window: t.window(), term: if t.term.len() <= 255 { t.term } else { "" }, history: t.ring.held().to_u32() }) { n += 1 }
+    }
+    let old = c.s.attach(move a, server.os.Os.ms(), .AttachOk { next_channel: c.last.saturating_add(1), ptys: native.List { n, raw } })
+    let .Some(link) = move old else { return false }
+    h.leave(link.output())
+    link.close()
+    if !found { let _ = c.s.resumption.wipe() }
+    h.drop_coming()
+    c.owed.clear()
+    for k in 0u64..c.all.len() {
+        let .Some(i) = x.find(c.all[k].id) else { continue }
+        c.all[k] = Channel { id: c.all[k].id, program: true, open: true, credit: window, grant: x.tasks[i].window() }
+        x.tasks[i].show_all(cols.to_u32(), rows.to_u32(), xpixel.to_u32(), ypixel.to_u32())
+    }
+    x.move_to(mut h, wire)
+    true
+}
+/// What a new client may send: what the last one sent and the program has not taken yet has its place in the window.
+fn Task.window(t: Task) -> u32 { WINDOW.saturating_sub((t.input.len() - t.at).to_u32()) }
+/// Everything from the start of the ring, the end of the program included, is for a new client.
+fn Task.show_all(mut t: Task, cols: u32, rows: u32, width: u32, height: u32) needs { server.os.Os } {
+    t.ring.behind = t.ring.total
+    t.said_end = false
+    t.said_eof = false
+    t.done = false
+    // The kernel says so to the program if the size is a new one.
+    t.repaint = t.cols == cols && t.rows == rows
+    t.resize(cols, rows, width, height)
+}

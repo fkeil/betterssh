@@ -18,6 +18,8 @@ priv fn every_message() -> Vec<Msg> {
         .Find { host: "here" }, .Found { addresses: ["127.0.0.1", "::1"] }, .Random { bytes: b"random" },
         .FirstSsh2 { alg: "ssh-ed25519", inputs: b"inputs" }, .FirstNative { alg: "ssh-ed25519", banner: b"banner", client: b"hello", server: b"server" },
         .Step { parcel: b"parcel" }, .Left, .Alone, .NoRoom, .GiveWay, .Again { user: "ann", alg: "ssh-ed25519", blob: b"blob", stamp: b"stamp" },
+        .List { serial: 3 }, .Sessions { serial: 3, entries: b"entries" }, .About { handle: b"handle", terminals: 2, cols: 80, rows: 0xffff },
+        .Attach { handle: b"handle", force: true }, .Visit { granted: b"granted", force: false }, .Welcome { reason: 2 }, .NoVisit,
     ]
 }
 
@@ -32,9 +34,9 @@ test "every message arrives as it was sent, and nothing but whole messages does"
         assert (try Msg.unpack(b)) is .Err(_)
     }
     // Each kind once, and none missing.
-    assert kinds.len() == 34
-    for i in 0u64..34 { assert kinds[i].to_u64() == i + 1 }
-    assert (try Msg.unpack([35u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
+    assert kinds.len() == 41
+    for i in 0u64..41 { assert kinds[i].to_u64() == i + 1 }
+    assert (try Msg.unpack([42u8])) is .Err(_) && (try Msg.unpack([0u8])) is .Err(_) && (try Msg.unpack(Vec.filled<u8>(MAX_MESSAGE + 1, 1))) is .Err(_)
     assert Msg.Ask { name: "", instruction: "", questions: [] }.pack()[0] == ASK && Msg.Answers { all: [] }.pack()[0] == ANSWERS
 }
 

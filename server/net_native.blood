@@ -35,7 +35,7 @@ priv fn opened(kind: native.Parcel, parcel: [u8]) -> Option<native.Inbox> needs 
     if box.content() is .None { box.close(); return .None }
     .Some(move box)
 }
-priv const ASK_PARCEL: u8 = 3
+priv const RECHECK_PARCEL: u8 = 11
 
 /// How a connection that began with a native server's banner goes on.
 @derive(Copy)

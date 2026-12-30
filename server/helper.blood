@@ -114,6 +114,7 @@ priv fn helper_main() -> i32 needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
         for v in h.lives {
             for fd in [v.steady, v.child] { fds.push(fd); ready.push(1) }
             if v.child >= 0 { next = std.num.min(next, v.child_until) }
+            next = std.num.min(next, v.thinks_until())
         }
         for p in h.lates { next = std.num.min(next, p.1) }
         if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }

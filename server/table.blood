@@ -13,10 +13,20 @@ struct Life {
     /// Its current resume_id, once it exists.
     listed: bool = false
     current: [u8; 16] = [0u8; 16]
-    /// What let it in: the key's algorithm and its line, hashed, or what changes with the password.
-    alg: str
+    /// The login that has it now: that of its creation or of the last attach. `held` and `line` are about the first of these, which
+    /// alone counts for what the session may do and for the limits (protocol.md 8.8.5).
+    pass: Pass
     line: [u8; 32]
-    stamp: Vec<u8>
+    /// Since when it exists, and what it has said about itself, for lists (protocol.md 8.8.3): its handle, how many terminals, and the
+    /// size of the first one.
+    since: u64 = 0
+    handle: Vec<u8> = []
+    terminals: u8 = 0
+    cols: u16 = 0
+    rows: u16 = 0
+    /// Somebody wants to attach to it. `asks`: it waits for the answer of another session itself.
+    visit: Option<Visit> = .None
+    asks: bool = false
     /// The connection that has asked for it, while the session has not said yet whether the question is a good one.
     asking: Option<u32> = .None
     /// Where the connection is that may take over now.
@@ -49,13 +59,19 @@ fn Helper.has_place(h: Helper, user: str) -> bool {
 /// A login of the native protocol is through.
 fn Helper.begin_life(mut h: Helper, i: u64, stamp: [u8]) {
     h.last += 1
-    let key: Vec<u8> = if h.links[i].method == "publickey" { h.links[i].blob.clone() } else { [] }
-    let held = server.rules.Held { id: h.last, user: h.links[i].user.clone(), key, restricted: h.links[i].restricted, alone: .None }
-    h.lives.push(Life { held, steady: h.links[i].steady, alg: h.links[i].alg.clone(), line: h.links[i].line, stamp: stamp.to_vec() })
+    let granted = h.grant(i)
+    let l = h.links[i]
+    let key: Vec<u8> = if l.method == "publickey" { l.blob.clone() } else { [] }
+    let held = server.rules.Held { id: h.last, user: l.user.clone(), key: key.clone(), restricted: l.restricted, alone: .None }
+    let pass = Pass { key, alg: l.alg.clone(), line: l.line, restricted: l.restricted, stamp: stamp.to_vec(), granted, address: l.address.clone(), port: l.port }
+    h.lives.push(Life { held, steady: l.steady, line: l.line, pass })
     h.links[i].steady = -1
 }
 /// The session is over, or can no longer be believed. In that case it goes on on the connection it has, as without a helper.
 fn Helper.bury(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    h.end_waiting(k)
+    if h.lives[k].visit is .Some(v) { server.os.Os.close(v.door) }
+    h.lives[k].visit = .None
     if h.lives[k].pid > 0 { server.os.Os.kill(h.lives[k].pid, KILL) }
     server.os.close_all([h.lives[k].steady, h.lives[k].child])
     h.lives[k].steady = -1
@@ -186,9 +202,9 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
             defer asked.close()
             let .Some(ask) = native.ResumeAsk.unpack(asked.content() ?? "") else { return false }
             if !verdict.is_about(ask, h.lives[k].current) { return false }
-            if h.lives[k].held.key.len() == 0 { return h.go_on(i, k, now) }
+            if h.lives[k].pass.key.len() == 0 { return h.go_on(i, k, now) }
             // Whether the key's line is still the same, seen from the new address.
-            let what: server.rules.Msg = .Key { user: h.lives[k].held.user.clone(), alg: h.lives[k].alg.clone(), blob: h.lives[k].held.key.clone(), message: [], signature: [] }
+            let what: server.rules.Msg = .Key { user: h.lives[k].held.user.clone(), alg: h.lives[k].pass.alg.clone(), blob: h.lives[k].pass.key.clone(), message: [], signature: [] }
             let packed = what.pack()
             h.links[i].step = .Lines
             if !h.ask_checker(i, .Lines, packed, now) { h.drop(i) }
@@ -209,7 +225,7 @@ fn Helper.forget_question(mut h: Helper, k: u64, now: u64) -> bool needs { serve
 /// which end the session (protocol.md 8.3).
 fn Helper.on_lines(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(k) = h.life_of(h.links[i].life) else { return h.decline(i) }
-    let same = match m { .Allowed { line, .. } => hash_of(line) == h.lives[k].line, .Denied { .. } => true, _ => return false }
+    let same = match m { .Allowed { line, .. } => hash_of(line) == h.lives[k].pass.line, .Denied { .. } => true, _ => return false }
     if !same {
         log("resume of ${h.lives[k].held.user} from ${h.links[i].address} port ${h.links[i].port} declined: the key's options have changed")
         if !h.decline(i) { h.drop(i) }
@@ -254,12 +270,18 @@ fn Helper.live(mut h: Helper, k: u64, by: Woken) -> bool needs { server.os.Os, c
         }
         if now >= h.lives[k].child_until { server.os.Os.kill(h.lives[k].pid, KILL); return h.recheck(k, .None, now) }
     }
+    if now >= h.lives[k].thinks_until() { h.end_waiting(k) }
     if !by.other { return true }
     match move hear(h.lives[k].steady, mut none) {
         .Nothing => true,
         .Msg(.Alone) if h.lives[k].listed => { h.lives[k].held.alone = .Some(now); h.make_room(k); true }
         .Msg(.Step { parcel }) if parcel.len() > 1 && parcel[1] == NEW_ID_PARCEL => h.on_new_id(k, parcel, now),
         .Msg(.Step { parcel }) => h.on_verdict(k, parcel, now),
+        .Msg(.List { serial }) => h.on_list(k, serial, now),
+        .Msg(.About { handle, terminals, cols, rows }) => h.on_about(k, handle, terminals, (cols, rows)),
+        .Msg(.Attach { handle, force }) => h.on_attach(k, handle, force, now),
+        .Msg(.Welcome { reason }) => h.on_welcome(k, reason),
+        .Msg(.NoVisit) => h.on_no_visit(k),
         _ => false,
     }
 }
@@ -295,13 +317,15 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
             .No => { log("${h.lives[k].held.user} has too many sessions"); return tell(h.lives[k].steady, .NoRoom) }
         }
         h.lives[k].listed = true
+        h.lives[k].since = now
         h.lives[k].current = id
         return tell_parcel(h.lives[k].steady, native.Recheck.Allowed.pack())
     }
+    if h.lives[k].visit is .Some(v) { if v.answered { return h.move_in(k, id) } }
     // Only after a connection was let through to it, and once for each.
     let .Some(from) = h.lives[k].coming else { return false }
     let v = h.lives[k]
-    let what: server.rules.Msg = .Again { user: v.held.user.clone(), alg: v.alg.clone(), blob: v.held.key.clone(), stamp: v.stamp.clone() }
+    let what: server.rules.Msg = .Again { user: v.held.user.clone(), alg: v.pass.alg.clone(), blob: v.pass.key.clone(), stamp: v.pass.stamp.clone() }
     let packed = what.pack()
     let .Some((mine, its)) = server.os.pair() else { return false }
     let pid = server.os.Os.spawn("=check", [its, h.shared])
