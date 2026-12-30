@@ -419,7 +419,7 @@ priv fn Client.dial_main(mut c: Client, now: u64) -> Option<ClientEvent> needs {
                 // Nothing of this is proven yet, so it must not end the session. Which host it is on is known.
                 if !std.bytes.eq(c.main.host_key, c.host) {
                     c.tell(.OtherHost)
-                    c.dial_failed(now, .Say { code: .HandshakeFailed })
+                    c.dial_failed(now, .Quiet)
                     return .None
                 }
                 c.host_answer(now, .Known)

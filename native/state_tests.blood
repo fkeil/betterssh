@@ -1403,3 +1403,35 @@ test "the signer signs for a full handshake only, with a host key algorithm of t
         }
     }
 }
+
+/// The client's connection is lost, and it connects again. The server is another one, in the state of a new connection.
+priv fn Duo.reconnect(mut d: Duo, now: u64) needs { crypto.Sys } {
+    d.c.lost(d.c.main.id, now)
+    while d.c.next(now) is .Some(_) {}
+    let t = d.c.deadline() ?? now
+    d.c.tick(t)
+    assert d.c.next(t) is .Some(.Connect { .. })
+    let old = std.mem.replace(mut d.s, ServerConn.new(d.config, t))
+    old.close()
+    d.c.connected(d.c.main.id, t)
+}
+
+test "client: a resume that meets another host key sends nothing there" {
+    provide { crypto.Sys } {
+        let d = Duo.logged_in(.Open, true)?
+        defer d.close()
+        d.reconnect(0)
+        let id = d.c.main.id
+        d.c.host = Vec.filled<u8>(51, 1)
+        let hello = d.c.output(id).to_vec()
+        d.c.wrote(id, hello.len())
+        let l = Link.new(.Client)
+        defer l.close()
+        l.put(0, .Handshake, 0, hello.view_of()[HEADER_LEN..])?
+        assert hand_over(mut d.s, d.config, mut l) == .Some(.Resume)
+        d.s.resume_declined(0, d.config)
+        feed(mut d.c, id, d.s.output())
+        assert d.c.next(0) == .Some(.OtherHost) && d.c.next(0) == .Some(.Hangup { id })
+        assert d.c.output(id).len() == 0 && d.c.resumable && d.c.creds.len() > 0
+    }
+}
