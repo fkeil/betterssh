@@ -54,7 +54,7 @@ read after the host name, up to the command.
 | `ssh://user@host:port` | Accepted |
 | `-a` `-x` `-k` | Accepted. They switch off things bssh does not have. |
 | `-C` | Accepted, one line with `-v`: v1 does not compress (protocol.md Q1) |
-| `-J` | **Open question**, see section 6 |
+| `-J [user@]host[:port][,...]` | As in OpenSSH, see section 6 |
 | `-A` `-X` `-Y` `-R` `-D` `-W` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
 
 Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
@@ -71,7 +71,8 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 | `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` | Honoured |
 | `Match` with `all`, `host`, `originalhost`, `user`, `localuser` | Evaluated |
 | `Match` with anything else | Stop, name the line: bssh cannot know whether it applies |
-| `ProxyCommand` or `ProxyJump` other than `none` | Stop: connecting directly would take another route than the user set up |
+| `ProxyJump` | Honoured, see section 6 |
+| `ProxyCommand` other than `none` | Stop: connecting directly would take another route than the user set up. For the old form `ssh -W %h:%p HOST` the message suggests `ProxyJump HOST`. |
 | `StrictHostKeyChecking no` or `off` | An unknown key is accepted as in OpenSSH. A **changed** key still stops, which is stricter. |
 | Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Not applied, one line with `-v`. bssh's own lists are at least as strict (protocol.md 13). |
 | Options for something bssh lacks (`ForwardAgent`, `ForwardX11`, `RemoteForward`, `DynamicForward`, `Tunnel`) | The connection is made without it, with one line on stderr |
@@ -99,14 +100,46 @@ These calls were recorded from the real programs on 2026-12-30 and must work unc
 | rsync 3.5 | `rsync -e bssh` | `-l user host rsync --server ...` |
 | OpenSSH scp | `scp -S bssh` | `-x -oPermitLocalCommand=no -oClearAllForwardings=yes -oRemoteCommand=none -oRequestTTY=no -oControlMaster=no -oForwardAgent=no -p 22 -l user -s -- host sftp` |
 
-## 6. Tests and open question
+## 6. Jump hosts
+
+`bssh -J bastion user@inner` reaches `inner` through `bastion`. No protocol change: the client logs in to the
+jump host, opens a forwarded channel to the next server (the channel type of `-L`), and makes a complete second
+connection inside it. Several hosts, separated by commas, are passed in order; at most 8.
+
+**Who can see what**
+
+- Every hop has its own host key check under its **own** name and its own login. The target's key is never taken
+  from, or vouched for by, the jump host.
+- The jump host carries only encrypted bytes. No key, password, code or agent goes to it for the next hop.
+- A stored password or code for one hop is offered only to that hop (vaults.md 10.1, 11.2). Every prompt names
+  the server it is for.
+
+**Settings.** As in OpenSSH, options on the command line belong to the target; only `-F` and `-v` also
+apply to the jump hosts. Settings for a jump host come from hosts.toml or ssh_config. `ProxyJump none` and
+`-J none` switch jumping off. Without `-J`, a jump host's own `ProxyJump` counts; a host that appears twice in the
+chain is an error. If both `ProxyJump` and `ProxyCommand` apply, the first one in the file wins.
+
+**The jump host's side.** The login needs port forwarding only: the client opens no shell there. A key with
+`restrict,port-forwarding,permitopen="inner:22"` is enough. If the jump host refuses the channel, the message says
+that the **jump host** refused, not the target.
+
+**Mixed servers and resume.** Every hop can be a bssh server or an ordinary SSH server.
+
+| Jump host | Target | When the network drops |
+| --- | --- | --- |
+| bssh | bssh | The outer connection resumes and the channel in it goes on (protocol.md Q11). While the outer one is down, the inner one's timers are paused and it dials nothing. |
+| bssh | ordinary | The same: the target only sees a pause. It may close the connection itself if its own timeout is short. |
+| ordinary | bssh | The outer connection and its channel are lost. The client logs in to the jump host again, which may ask the user, opens a new channel and resumes the inner session in it. |
+| ordinary | ordinary | The connection is lost, as with `ssh`. |
+
+If the outer session cannot be resumed (expired, server restarted), a bssh target is reached as in the third row.
+Ending the inner connection closes the outer ones. They never remain as detached sessions.
+
+## 7. Tests
 
 - A table of command lines and config files is resolved by both `ssh -G` and `bssh -G`; host, user, port, key
-  files, known_hosts files and forwards must agree. No network is needed.
-- The three calls above run against a bssh server and an OpenSSH server.
+  files, known_hosts files, jump hosts and forwards must agree. No network is needed.
+- The three calls of section 5 run against a bssh server and an OpenSSH server.
 - Subcommand words as host names, and the program called as `ssh`.
-
-**Open:** `-J` / `ProxyJump` (reaching a server through another one). It was not in the agreed v1 list, but people
-who use it cannot switch without it. It needs no new protocol: the first connection opens a forwarded channel
-to the second server, and the second connection runs inside it, with its own host key check. Recommendation:
-add it to v1.
+- Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
+  target (must fail the host key check); a jump host that refuses the channel; two jumps.
