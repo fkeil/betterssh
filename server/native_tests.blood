@@ -167,9 +167,9 @@ test "a session cannot say an id that is another's, nor change its own without a
         assert h.say(0, a, new_id(1)) && next_parcel(a) == [11u8, 0] && h.lives[0].listed
         // Taken: the owner keeps it.
         assert h.say(1, b, new_id(1)) && next_parcel(b) == [11u8, 2] && !h.lives[1].listed
-        assert h.lives[0].current == [1u8; 16] && h.lives.count({ v => v.listed }) == 1
+        assert h.lives[0].current == .Some([1u8; 16]) && h.lives.count({ v => v.listed }) == 1
         // Another id than at the start, with nobody there who could have taken over.
-        assert !h.say(0, a, new_id(3)) && h.lives[0].current == [1u8; 16]
+        assert !h.say(0, a, new_id(3)) && h.lives[0].current == .Some([1u8; 16])
         h.bury(0)
         assert h.lives[0].steady == -1 && h.life_of(1) is .None && next_parcel(a) == []
         server.os.close_all([a, b])

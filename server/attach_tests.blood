@@ -111,7 +111,7 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
         assert h.say(3, b, .Attach { handle: name(1), force: false }) && why_not(b) == 2
         assert !h.say(2, a, .Attach { handle: name(2), force: true }) && !h.say(0, t, .NoVisit) && !h.say(0, t, .Welcome { reason: 4 })
         // Before its yes the id cannot change.
-        assert !h.say(0, t, new_id(5)) && h.lives[0].current == [1u8; 16]
+        assert !h.say(0, t, new_id(5)) && h.lives[0].current == .Some([1u8; 16])
         assert h.say(0, t, .Welcome { reason: 0 })
         let (m, door) = next_message(a)
         assert m is .Welcome { reason: 0 } && door && !h.say(0, t, .Welcome { reason: 0 })
@@ -125,7 +125,9 @@ test "an attach goes from step to step, and whoever leaves one out is over" {
             assert h.say(0, t, .Welcome { reason: 0 }) && next_message(a).1
             h.lives[0].held.alone = .Some(5)
             assert h.say(0, t, new_id(id)) && next_parcel(t) == [11u8, said]
-            assert h.lives[0].current == [if id == 5 { 5u8 } else { 0u8 }; 16] && h.lives[1].current == [2u8; 16]
+            assert h.lives[0].current == (if id == 5 { .Some([5u8; 16]) } else { .None }) && h.lives[1].current == .Some([2u8; 16])
+            // Nobody finds it with zeros, and an id of zeros is free for the next one.
+            assert !h.is_taken([0u8; 16]) && h.is_taken([5u8; 16]) == (id == 5)
             assert h.lives[0].held.alone is .None && h.lives[0].pass.key == b"new" && h.lives[0].held.key.len() == 0
         }
         server.os.close_all([t, other, a, b])

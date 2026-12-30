@@ -139,7 +139,7 @@ fn Helper.move_in(mut h: Helper, k: u64, id: [u8; 16]) -> bool needs { server.os
     let taken = h.is_taken(id)
     log("Attached to a session of ${h.lives[k].held.user} from ${v.pass.address} port ${v.pass.port} bssh")
     h.lives[k].pass = v.pass
-    h.lives[k].current = if taken { [0u8; 16] } else { id }
+    h.lives[k].current = if taken { .None } else { .Some(id) }
     h.lives[k].held.alone = .None
     h.lives[k].ending = false
     h.lives[k].coming = .None

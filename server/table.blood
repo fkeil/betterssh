@@ -14,9 +14,9 @@ struct Life {
     held: server.rules.Held
     /// The channel to the session process. -1: it is over.
     steady: i32
-    /// Its current resume_id, once it exists.
+    /// The session exists. Its current resume_id: none if nobody can come back to it, except by attaching.
     listed: bool = false
-    current: [u8; 16] = [0u8; 16]
+    current: Option<[u8; 16]> = .None
     /// The login that has it now: that of its creation or of the last attach. `held` and `line` are about the first of these, which
     /// alone counts for what the session may do and for the limits (protocol.md 8.8.5).
     pass: Pass
@@ -161,7 +161,7 @@ fn Helper.look_up(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os,
     let found: Option<u64> = .None
     for n in 0u8..ask.count() {
         let id = ask.id(n) ?? ""
-        if found is .None { found = h.lives.find_index { v => v.listed && !v.ending && std.bytes.eq(v.current, id) } }
+        if found is .None { found = h.lives.find_index { v => v.listed && !v.ending && v.is_known_as(id) } }
     }
     let .Some(k) = found else { return h.decline(i) }
     if h.s.settings.resume_ms == 0 { return h.decline(i) }
@@ -228,7 +228,8 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
             let .Some(asked) = opened(.Ask, h.links[i].ask) else { return false }
             defer asked.close()
             let .Some(ask) = native.ResumeAsk.unpack(asked.content() ?? "") else { return false }
-            if !verdict.is_about(ask, h.lives[k].current) { return false }
+            let .Some(current) = h.lives[k].current else { return false }
+            if !verdict.is_about(ask, current) { return false }
             if h.lives[k].pass.key.len() == 0 { return h.go_on(i, k, now) }
             // Whether the key's line is still the same, seen from the new address.
             let what: server.rules.Msg = .Key { user: h.lives[k].held.user.clone(), alg: h.lives[k].pass.alg.clone(), blob: h.lives[k].pass.key.clone(), message: [], signature: [] }
@@ -317,7 +318,8 @@ priv const NEW_ID_PARCEL: u8 = 10
 
 /// The sessions that count.
 fn Helper.held(h: Helper) -> Vec<server.rules.Held> { [v.held.clone() for v in h.lives if v.listed && !v.ending] }
-fn Helper.is_taken(h: Helper, id: [u8; 16]) -> bool { h.lives.any { v => v.listed && v.current == id } }
+fn Helper.is_taken(h: Helper, id: [u8; 16]) -> bool { h.lives.any { v => v.listed && v.is_known_as(id) } }
+fn Life.is_known_as(v: Life, id: [u8]) -> bool { if v.current is .Some(x) { std.bytes.eq(x, id) } else { false } }
 
 /// Session `k` has lost its connection.
 fn Helper.make_room(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
@@ -348,7 +350,7 @@ fn Helper.on_new_id(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool needs
         // If it was to make room, it has a session now, and that counts.
         h.lives[k].ending = false
         h.lives[k].since = now
-        h.lives[k].current = id
+        h.lives[k].current = .Some(id)
         return tell_parcel(h.lives[k].steady, native.Recheck.Allowed.pack())
     }
     if h.lives[k].visit is .Some(v) { if v.answered { return h.move_in(k, id) } }
@@ -384,7 +386,7 @@ fn Helper.recheck(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) 
     }
     if said == .Allowed {
         log("Resumed the session of $who bssh")
-        h.lives[k].current = h.lives[k].next
+        h.lives[k].current = .Some(h.lives[k].next)
         h.lives[k].held.alone = .None
         h.lives[k].ending = false
     }
