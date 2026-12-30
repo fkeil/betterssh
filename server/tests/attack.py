@@ -168,9 +168,10 @@ def crowds():
     s = Server(EXE, "MaxStartups 6:100:6\nPerSourceMaxStartups 4\n").start()
     waiting = [s.connect() for _ in range(4)]
     eventually(lambda: len(s.role("=net")) == 4)
-    check("the fifth from one address", is_closed(s.connect(), 3))
+    # The reserve process keeps those that are refused for 3 s.
+    check("the fifth from one address", is_closed(s.connect(), 5))
     other = [socket.create_connection(("127.0.0.1", s.port), source_address=("127.0.2.%d" % n, 0)) for n in range(1, 4)]
-    check("the seventh of all", is_closed(other[2], 3) and not is_closed(other[1], 0.2) and len(s.role("=net")) == 6, s.log())
+    check("the seventh of all", is_closed(other[2], 5) and not is_closed(other[1], 0.2) and len(s.role("=net")) == 6, s.log())
     for c in waiting + other:
         c.close()
     check("room again", eventually(lambda: s.ssh("echo in")[1] == b"in\n"), s.log())
