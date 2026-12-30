@@ -171,7 +171,12 @@ def crowds():
     # The reserve process keeps those that are refused for 3 s.
     check("the fifth from one address", is_closed(s.connect(), 5))
     other = [socket.create_connection(("127.0.0.1", s.port), source_address=("127.0.2.%d" % n, 0)) for n in range(1, 4)]
-    check("the seventh of all", is_closed(other[2], 5) and not is_closed(other[1], 0.2) and eventually(lambda: len(s.role("=net")) == 6), s.log())
+    # Who says nothing at all is closed after 10 s, and on a busy machine the next checks take longer.
+    for c in waiting + other[:2]:
+        c.sendall(b"SSH-2.0-x\r\n")
+    check("the seventh of all", is_closed(other[2], 5), s.log())
+    check("but not the sixth", not is_closed(other[1], 0.2), s.log())
+    check("and six are there", eventually(lambda: len(s.role("=net")) == 6), (s.processes(), s.log()))
     for c in waiting + other:
         c.close()
     check("room again", eventually(lambda: s.ssh("echo in")[1] == b"in\n"), s.log())
