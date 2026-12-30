@@ -2,10 +2,11 @@
 """The second factor at a login (auth.md A7 to A10), as an ordinary user, whose first factor here is always a key: enrolment, codes, the
 policy, what a damaged store does, and the administrator's commands. `factor.py PROGRAM CLIENT DRIVER [PART...]`; the arguments are
 those of native.py. What passwords have to do with it is in whole.py."""
-import base64, fcntl, hashlib, hmac, os, re, signal, struct, sys
+import base64, fcntl, os, re, signal, sys
 from common import *
 import drive
 from drive import Drive
+from codes import admin, ask, enrol, rewind, ticket, totp
 
 os.umask(0o022)
 EXE, CLIENT, drive.PROGRAM = map(os.path.abspath, sys.argv[1:4])
@@ -31,13 +32,6 @@ print(answer)
 """
 
 
-def totp(seed, step=0):
-    """The code that an app shows, or that of an earlier or later time step."""
-    b = hmac.new(seed, struct.pack(">Q", int(time.time()) // 30 + step), hashlib.sha1).digest()
-    at = b[19] & 15
-    return "%06d" % ((struct.unpack(">I", b[at:at + 4])[0] & 0x7FFFFFFF) % 1000000)
-
-
 def server(settings):
     """It has run without a second factor before, so that a look at the home is behind it."""
     s = Server(EXE, "PerSourcePenalties no\nMaxStartups 100\nPerSourceMaxStartups none\n").start()
@@ -59,26 +53,6 @@ def again(s, settings=None):
     # Otherwise the lines of the last start would count for this one.
     os.rename(s.dir + "/log", s.dir + "/log.old%d" % len(os.listdir(s.dir)))
     s.start()
-
-
-def admin(s, *words):
-    return run([s.exe, "-f", s.dir + "/conf", "mfa", *words])
-
-
-def ticket(s):
-    r = admin(s, "ticket", ME)
-    return re.search(rb"\n    ([A-Z2-7]{4}(?:-[A-Z2-7]{4}){3})\n", r[1]).group(1).decode()
-
-
-def rewind(s, more=()):
-    """The steps of the clock are free again. Only while nobody logs in."""
-    text = open(s.file).read()
-    open(s.file, "w").write(re.sub(r"(?m)^used .*$", "used 0", text))
-
-
-def ask(d, what, answer, seconds=20):
-    d.do(what)
-    return d.wait("(?:" + answer + ") .*|ended .*|refused .*", seconds) or "nothing"
 
 
 def login(s, code=None, key="key"):
@@ -105,16 +79,6 @@ def is_in(said, flags=2):
 
 def no(said, reason):
     return said.startswith("failure ") and said.endswith(" %d" % reason)
-
-
-def enrol(d, first=""):
-    """The seed and the recovery codes."""
-    said = ask(d, "enrol " + (first.encode().hex() or "-"), "challenge").split()
-    if said[:2] != ["challenge", "0"]:
-        return None, said
-    seed = bytes.fromhex(said[2])
-    codes = ask(d, "confirm " + totp(seed).encode().hex(), "codes").split()
-    return (seed, codes[2:]) if codes[:2] == ["codes", "0"] else (None, codes)
 
 
 def with_ssh(s, *answers, key="key", words=("echo in",), options=()):
@@ -168,7 +132,7 @@ def life():
         d.quit()
 
         check("life: the code of the enrolment is used", no(ends(s, totp(seed)), 0))
-        rewind(s)
+        rewind(s.file)
         d = login(s, totp(seed))
         check("life: a login with a code", d.first == "code - " + b"Verification code: ".hex() and is_in(d.last), d.said)
         d.run("echo out")
@@ -189,7 +153,7 @@ def life():
         check("life: the others are not", is_in(ends(s, codes[1])))
         check("life: the log says so", eventually(lambda: "has used a recovery code, 8 are left" in s.log()), s.log())
 
-        rewind(s)
+        rewind(s.file)
         same = totp(seed)
         ds = all_at_once([lambda: login(s)] * 6)
         said = all_at_once([lambda d=d: ask(d, "answer " + same.encode().hex(), "success|failure") for d in ds])
@@ -199,7 +163,7 @@ def life():
 
         # With an ordinary client.
         admin(s, "unlock", ME)
-        rewind(s)
+        rewind(s.file)
         r = with_ssh(s, totp(seed))
         check("life: ssh is asked after its key", is_ssh_in(r) and r[3].endswith(") Verification code: \n"), r)
         r = with_ssh(s, "000000", codes[2])
@@ -214,7 +178,7 @@ def life():
         d = login(s, codes[3])
         new, more = enrol(d)
         check("life: another app", new and new != seed and len(more) == 10 and is_in(d.last), d.said)
-        rewind(s)
+        rewind(s.file)
         check("life: the old one is worth nothing", no(ends(s, totp(seed)), 0) and no(ends(s, codes[4]), 0))
         check("life: new recovery codes", len(ask(d, "newcodes", "codes").split()) == 12 and no(ends(s, more[0]), 0), d.said)
         check("life: the new app is", is_in(ends(s, totp(new))))
@@ -327,7 +291,7 @@ def policy():
         x.quit()
         d = login(s, t)
         seed, codes = enrol(d)
-        rewind(s)
+        rewind(s.file)
         check("policy: and with one", is_in(ends(s, totp(seed), "tool"), 0) and no(ends(s, totp(seed), "tool"), 0))
         d.quit()
     finally:

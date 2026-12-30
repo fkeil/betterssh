@@ -64,11 +64,12 @@ priv fn Helper.say_factor(h: Helper, k: u64, serial: u32, move m: server.rules.M
     sent
 }
 /// The process has answered. `.None`: it has not, so nobody knows whether it has changed anything.
-fn Helper.factor_done(mut h: Helper, k: u64, m: Option<server.rules.Msg>, serial: u32, what: server.rules.FactorWork, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
-    let answer = m ?? factor_answer(LATER)
-    let .FactorResult { status, enrolled, ticket, all, .. } = answer else { return false }
+fn Helper.factor_done(mut h: Helper, k: u64, move m: Option<server.rules.Msg>, serial: u32, what: server.rules.FactorWork, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let silent = m is .None
+    let answer: server.rules.Msg = match move m { .Some(x) => x, .None => factor_answer(LATER) }
+    let .FactorResult { status, policy, enrolled, left, fresh, ticket, all, .. } = move answer else { return false }
     let who = "${h.lives[k].held.user} from ${h.lives[k].at()}"
-    if status == LATER { log("Second factor of $who: ${if m is .None { "the process for it has ended or takes too long" } else { "the store cannot be used" }}") }
+    if status == LATER { log("Second factor of $who: ${if silent { "the process for it has ended or takes too long" } else { "the store cannot be used" }}") }
     match (what, status) {
         (.Start, DONE) if all.len() == 3 => {
             h.lives[k].papers.ticket = ticket.clone()
@@ -93,9 +94,7 @@ fn Helper.factor_done(mut h: Helper, k: u64, m: Option<server.rules.Msg>, serial
         (.NewCodes, DONE) => log("New recovery codes for $who"),
         _ => {}
     }
-    let sent = h.say_factor(k, serial, answer.clone())
-    wipe(answer.clone())
-    sent
+    h.say_factor(k, serial, .FactorResult { serial, status, policy, enrolled, left, fresh, ticket: [], all: move all })
 }
 
 // In the session.

@@ -15,9 +15,9 @@ fn Helper.wants(mut h: Helper, k: u64, its: i32, handle: [u8], force: bool) -> b
     h.say(k, its, .Attach { handle: handle.to_vec(), force }) && (h.lives[k].child < 0 || h.finds(k, .Some(.Allowed { line: [], waive_touch: false, need_verified: false, restricted: false, new: false, verified: false })))
 }
 /// As if the checker had said this.
-fn Helper.finds(mut h: Helper, k: u64, m: Option<server.rules.Msg>) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+fn Helper.finds(mut h: Helper, k: u64, move m: Option<server.rules.Msg>) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     server.os.Os.kill(h.lives[k].pid, KILL)
-    h.checked(k, m, server.os.Os.ms())
+    h.checked(k, move m, server.os.Os.ms())
 }
 /// What waits on a channel, and whether a descriptor came with it.
 priv fn next_message(fd: i32) -> (server.rules.Msg, bool) needs { server.os.Os, crypto.Sys } {

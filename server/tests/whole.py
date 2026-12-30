@@ -2,7 +2,7 @@
 import ctypes, fcntl, os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
-import daily, drive, liar
+import codes, daily, drive, liar
 
 # Throwaway passwords of a machine that lives for a minute.
 OLD, NEW, LONG = "correct horse 7", "battery staple 8", "Zq7-lena-only-0123456789-abcdefghijklmnop"
@@ -62,6 +62,11 @@ open(d + ".asked", "a").write(sys.argv[1] + "\\n")
 lines = open(d).read().split("\\n")
 if lines[0].startswith("slowly:"):
     time.sleep(6)
+if lines[0] == "@first":
+    # The first code of the app that the question shows the seed for.
+    sys.path.insert(0, "/test")
+    import base64, codes, re
+    lines[0] = codes.totp(base64.b32decode(re.search(r"secret=([A-Z2-7]{32})", open(d + ".asked").read()).group(1)))
 print(lines[0].removeprefix("slowly:"))
 open(d, "w").write("\\n".join(lines[1:]))
 """, mode=0o755)
@@ -852,6 +857,10 @@ def main():
         native_protocol()
     if not parts or "registering" in parts:
         registering()
+    if not parts or "codes" in parts:
+        all_at_once([lambda f=f: f(sys.modules[__name__]) for f in (codes.an_account, codes.others, codes.strangers)])
+    if not parts or "clock" in parts:
+        codes.clock(sys.modules[__name__])
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")

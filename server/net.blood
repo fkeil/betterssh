@@ -95,7 +95,7 @@ priv fn talk(mut c: ssh2.Conn, mut w: Wire, helper: i32, signer: i32, started: u
         let left = if heard { 60000 } else { started + FIRST_BYTE - now }
         if server.os.Os.poll([w.fd, helper, signer], mut ready, wait_ms(c, now, left)) < 0 { return false }
         if ready[1] != 0 {
-            match move hear(helper, mut none) { .Msg(m) => obey(mut c, m)?, .Nothing => {}, .Gone => return false }
+            match move hear(helper, mut none) { .Msg(m) => { let done = try obey(mut c, m); wipe(move m); done? }, .Nothing => {}, .Gone => return false }
         }
         if ready[2] != 0 {
             match move hear(signer, mut none) {

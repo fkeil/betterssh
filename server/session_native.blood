@@ -120,7 +120,11 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     if x.ready[3] != 0 { x.on_guest(mut c, mut h) }
     if x.ready[2] != 0 { if !x.on_net(mut c, mut h) { h.drop_coming() } }
     let good = x.ready[1] == 0 || x.on_helper(mut c, mut h)
-    for m in std.mem.replace(mut h.later, []) { if good { good = x.on_message(mut c, mut h, m.0, m.1) } else { server.os.close_all(m.1) } }
+    for _ in 0u64..h.later.len() {
+        let .Ok((m, fds)) = try h.later.remove(0) else { break }
+        if good { good = x.on_message(mut c, mut h, m, fds) } else { server.os.close_all(fds) }
+        wipe(move m)
+    }
     good
 }
 /// Reads once from the connection.
@@ -358,7 +362,7 @@ fn Session.on_helper(mut x: Session, mut c: Channels, mut h: Stay) -> bool needs
     let fds: [i32; 2] = [-1; 2]
     match move hear(h.helper, mut fds) {
         .Nothing => true,
-        .Msg(m) => x.on_message(mut c, mut h, m, fds),
+        .Msg(m) => { let good = x.on_message(mut c, mut h, m, fds); wipe(move m); good }
         .Gone => { server.os.close_all(fds); h.leave_helper() }
     }
 }
@@ -374,7 +378,7 @@ fn Session.on_message(mut x: Session, mut c: Channels, mut h: Stay, m: server.ru
         }
         .Sessions { serial, entries } => { h.on_sessions(serial, entries); true }
         .Visit { granted, force, keys_ms } => x.on_visit(c, mut h, granted, force, keys_ms, fds[0]) || h.leave_helper(),
-        .FactorResult { .. } => { h.on_factor_result(mut c, m, server.os.Os.ms()); wipe(m.clone()); true }
+        .FactorResult { .. } => { h.on_factor_result(mut c, m, server.os.Os.ms()); true }
         .Welcome { reason } if h.asks => h.on_welcome(mut c, reason, fds[0]),
         _ => { server.os.close_all(fds); h.leave_helper() }
     }

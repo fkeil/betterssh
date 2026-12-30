@@ -427,14 +427,14 @@ fn Helper.check_again(mut h: Helper, k: u64, move job: Job, address: str, until:
     true
 }
 /// Its answer. `.None`: the check itself has failed, or took too long.
-fn Helper.checked(mut h: Helper, k: u64, m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+fn Helper.checked(mut h: Helper, k: u64, move m: Option<server.rules.Msg>, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     server.os.Os.close(h.lives[k].child)
     h.lives[k].child = -1
     h.lives[k].pid = 0
     match std.mem.replace(mut h.lives[k].job, .Resume) {
         .Resume => h.recheck(k, m, now),
         .Attach { handle, force } => h.may_attach(k, m, handle, force, now),
-        .Factor { serial, what } => { let good = h.factor_done(k, m, serial, what, now); if m is .Some(x) { wipe(x.clone()) }; good }
+        .Factor { serial, what } => h.factor_done(k, move m, serial, what, now),
     }
 }
 /// The last checks of a resume are done (protocol.md 8.3 item 4). Only now the table changes, together with the answer.
