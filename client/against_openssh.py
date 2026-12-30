@@ -4,7 +4,7 @@
 Runs sshd as this user on 127.0.0.1, with keys made for this run and a home directory of its own. Nothing outside a
 temporary directory is read or changed. Takes about 15 seconds; KEEP=DIR keeps the directory. Needs what test.sh needs, and
 git, rsync, scp and setsid."""
-import base64, concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, pwd, queue, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
+import base64, concurrent.futures, contextlib, fcntl, hashlib, os, pathlib, pwd, queue, re, resource, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile
 import termios, threading, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -413,6 +413,22 @@ def changed_and_revoked_keys():
 
 
 @case
+def no_room_for_a_known_host():
+    # Half a line would be a line that nobody can read, or one that means something else.
+    home = new_home()
+    file = home / ".ssh/known_hosts"
+    file.write_text(line_for(other, "other"))
+
+    def little():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (file.stat().st_size + 30, resource.RLIM_INFINITY))
+
+    p = subprocess.run([bssh, "-oStrictHostKeyChecking=accept-new", "-p", str(plain), "127.0.0.1", "echo in"], stdin=subprocess.DEVNULL, capture_output=True, env=home_env(home), preexec_fn=little, timeout=10)
+    equal((p.stdout, p.returncode, file.read_text()), (b"in\n", 0, line_for(other, "other")))
+    has(p.stderr.decode(), "Failed to add the host")
+
+
+@case
 def host_with_an_authority():
     line = f"@cert-authority [127.0.0.1]:* {(dir / 'host-other.pub').read_text()}"
     for strict in ("no", "accept-new", "ask"):
@@ -687,6 +703,9 @@ def terminal():
     t.resize(44, 88)
     time.sleep(0.3)
     has(t.send("\r").expect("44 88").end(9), "Connection to 127.0.0.1 closed.")
+    # The settings of the terminal are the same there.
+    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty -a; echo end", shell='old=$(stty -g); stty -ixon intr ^g; "$@"; stty $old')
+    has(t.expect("end").end(0), " cs8 ", " -ixon ", "intr = ^G")
     # A shell, and Ctrl-C goes to it and not to bssh.
     t = Terminal(home, "-p", plain, "127.0.0.1", env={"PS1": "$ "})
     t.send("echo a$((1+1))b\r").expect("a2b").send("sleep 9\r")
@@ -749,6 +768,13 @@ def escape_keys():
     # Suspended, the terminal is the shell's again.
     t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "echo go; exec cat", shell='set -m; "$@"; echo stopped; fg; echo "=$?"').expect("go").send("\r~\x1a").expect("stopped")
     has(t.send("back\r").expect("back").send("\r~.").end(0), "=255")
+    # The same when somebody else stops it, also after the key was used once.
+    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "echo go; exec cat", shell='set -m; "$@"; echo stopped 1; fg; echo "stopped 2 $(stty -a | grep -ow -e "-*icanon")"; fg; echo "=$?"').expect("go")
+    t.send("\r~\x1a").expect("stopped 1").send("back\r").expect("back")
+    pid = int(sh("pgrep", "-s", os.getsid(t.p.pid), "-x", "bssh"))
+    os.kill(pid, signal.SIGTSTP)
+    t.expect("stopped 2 icanon")
+    has(t.send("again\r").expect("again").send("\r~.").end(0), "=255")
 
 
 @case
@@ -864,6 +890,22 @@ def more_connections_than_channels():
         s.close()
     p.terminate()
     equal((p.wait(5), p.stderr.read()), (255, b""))
+
+
+@case
+def many_forwards():
+    home = known_home()
+    echo, _ = raw_server(lambda c, n: copy_back(c))
+    # Two listeners each, for both kinds of address. The first ports of a range that is free.
+    first = next(p for p in range(20000, 30000, 200) if not any(listens(q) for q in range(p, p + 150)))
+    p = subprocess.Popen([bssh, *[x for q in range(first, first + 150) for x in ("-L", f"{q}:127.0.0.1:{echo}")], "-p", str(plain), "127.0.0.1", "echo go; cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=home_env(home), start_new_session=True)
+    equal(p.stdout.read(3), b"go\n")
+    for q in (first, first + 149):
+        with socket.create_connection(("127.0.0.1", q)) as s:
+            s.sendall(b"x")
+            equal(s.recv(1), b"x")
+    equal((*p.communicate(b"in"), p.returncode), (b"in", b"", 0))
 
 
 @case

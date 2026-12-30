@@ -7,6 +7,7 @@
 #define FAILED (-2)
 #define MISSING (-3)
 #define INSECURE (-4)
+#define GONE (-5)
 
 #ifdef _WIN32
 void bssh_os_start(void) {}
@@ -52,7 +53,7 @@ void bssh_os_keep_alive(int32_t fd) { (void)fd; }
 #include <termios.h>
 #include <unistd.h>
 
-/* The one terminal whose settings are changed at a time. Signal handlers read this, so `changed` is set last and cleared first. */
+/* The one terminal whose settings are changed at a time. Signal handlers use this too, so it changes only while they cannot run. */
 static struct termios before, during;
 static int terminal = -1;
 static volatile sig_atomic_t changed;
@@ -60,10 +61,22 @@ static volatile sig_atomic_t changed;
 static volatile sig_atomic_t catching, resized, ended;
 static int wake[2] = {-1, -1};
 
-void bssh_os_restore(void) {
-    if (!changed) return;
+/* At once: waiting for the output would be for ever while Ctrl-S holds it, and a signal handler cannot be interrupted. */
+static void put_back(void) {
+    if (changed) tcsetattr(terminal, TCSANOW, &before);
     changed = 0;
-    tcsetattr(terminal, TCSADRAIN, &before);
+}
+static void change_again(void) {
+    if (tcsetattr(terminal, TCSANOW, &during) == 0) changed = 1;
+}
+void bssh_os_restore(void) {
+    sigset_t all, was;
+    if (!changed) return;
+    tcdrain(terminal); /* What is still on its way was meant for the terminal as it is now. A signal ends the wait. */
+    sigfillset(&all);
+    sigprocmask(SIG_BLOCK, &all, &was);
+    put_back();
+    sigprocmask(SIG_SETMASK, &was, NULL);
 }
 /* Puts the default action back and lets it happen, inside the handler. */
 static void let_happen(int sig) {
@@ -82,7 +95,7 @@ static void on_deadly(int sig) {
         errno = was;
         return;
     }
-    bssh_os_restore();
+    put_back();
     let_happen(sig);
 }
 static void on_resize(int sig) {
@@ -104,10 +117,10 @@ static void listen_for(int sig, void (*handler)(int)) {
 }
 static void on_stop(int sig) {
     int was = errno, again = changed;
-    bssh_os_restore();
+    put_back();
     let_happen(sig);
     listen_for(sig, on_stop);
-    if (again && tcsetattr(terminal, TCSADRAIN, &during) == 0) changed = 1;
+    if (again) change_again();
     errno = was;
 }
 
@@ -192,9 +205,19 @@ int64_t bssh_os_append(const uint8_t *path, size_t pn, const uint8_t *line, size
     memcpy(whole + at, line, n);
     at += n;
     whole[at++] = '\n';
-    ssize_t r = write(fd, whole, at);
+    size_t done = 0;
+    while (done < at) {
+        ssize_t r = write(fd, whole + done, at - done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        done += (size_t)r;
+    }
     free(whole);
-    return close(fd) == 0 && r == (ssize_t)at ? 0 : FAILED;
+    /* Part of a line may mean something else. It goes, unless somebody else wrote after it. */
+    struct stat st;
+    int good = done == at;
+    if (!good && done > 0 && fstat(fd, &st) == 0 && st.st_size == end + (off_t)done && ftruncate(fd, end) != 0) {}
+    return close(fd) == 0 && good ? 0 : FAILED;
 }
 
 int32_t bssh_os_is_terminal(int32_t fd) { return isatty(fd) == 1; }
@@ -251,10 +274,18 @@ int32_t bssh_os_quiet(int32_t fd) {
 }
 void bssh_os_suspend(void) {
     int again = changed;
+    struct sigaction now, usual;
+    sigset_t all, was;
     bssh_os_restore();
-    signal(SIGTSTP, SIG_DFL);
+    memset(&now, 0, sizeof now);
+    now.sa_handler = SIG_DFL;
+    sigaction(SIGTSTP, &now, &usual);
     kill(getpid(), SIGTSTP);
-    if (again && tcsetattr(terminal, TCSADRAIN, &during) == 0) changed = 1;
+    sigaction(SIGTSTP, &usual, NULL);
+    sigfillset(&all);
+    sigprocmask(SIG_BLOCK, &all, &was);
+    if (again) change_again();
+    sigprocmask(SIG_SETMASK, &was, NULL);
     resized = 1;
 }
 
@@ -321,7 +352,8 @@ int64_t bssh_os_modes(int32_t fd, uint8_t *out, size_t n) {
     FLAG(71, c_oflag, OLCUC);
 #endif
     FLAG(72, c_oflag, ONLCR); FLAG(73, c_oflag, OCRNL); FLAG(74, c_oflag, ONOCR); FLAG(75, c_oflag, ONLRET);
-    PUT(90, (t.c_cflag & CSIZE) == CS7); PUT(91, (t.c_cflag & CSIZE) == CS8);
+    /* The bits of CS7 are among those of CS8, and OpenSSH sets or clears each as it comes: so CS8 is first, and has both. */
+    PUT(91, (t.c_cflag & CSIZE) == CS8); PUT(90, (t.c_cflag & CSIZE) == CS7 || (t.c_cflag & CSIZE) == CS8);
     FLAG(92, c_cflag, PARENB); FLAG(93, c_cflag, PARODD);
     out[at++] = 0;
     return (int64_t)at;
@@ -342,10 +374,10 @@ int64_t bssh_os_write(int32_t fd, const uint8_t *b, size_t n) {
     if (r < 0 && errno == ENOTSOCK) {
         /* A pipe that is ready takes 512 bytes at least, and on Linux 4096, without making anybody wait. */
         struct pollfd p = {.fd = fd, .events = POLLOUT};
-        if (poll(&p, 1, 0) == 0) return AGAIN;
+        if (poll(&p, 1, 0) <= 0) return AGAIN; /* Not known to be ready is not ready. */
         r = write(fd, b, n < PIPE_BUF ? n : PIPE_BUF);
     }
-    return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : FAILED;
+    return r >= 0 ? r : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : errno == EPIPE || errno == ECONNRESET ? GONE : FAILED;
 }
 void bssh_os_shut(int32_t fd) { shutdown(fd, SHUT_WR); }
 void bssh_os_end_output(int32_t fd) {
@@ -362,9 +394,15 @@ void bssh_os_cut(int32_t fd) {
 }
 
 void bssh_os_poll(const int32_t *fds, size_t n, int32_t *events, size_t ne, int32_t ms) {
-    struct pollfd p[256];
+    static struct pollfd *p;
+    static size_t room;
     char bin[64];
-    if (n > 255 || ne != n) abort();
+    if (n >= room) {
+        /* A few hundred with many -L options. */
+        struct pollfd *more = realloc(p, (n + 64) * sizeof *p);
+        if (more) { p = more; room = n + 64; }
+    }
+    if (n >= room || ne != n) { put_back(); abort(); }
     for (size_t i = 0; i < n; i++) {
         p[i].fd = events[i] ? fds[i] : -1;
         p[i].events = (short)((events[i] & 1 ? POLLIN : 0) | (events[i] & 2 ? POLLOUT : 0));

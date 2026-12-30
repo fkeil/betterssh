@@ -5,6 +5,7 @@ pub const AGAIN: i64 = -1
 pub const FAILED: i64 = -2
 pub const MISSING: i64 = -3
 pub const INSECURE: i64 = -4
+pub const GONE: i64 = -5
 
 /// What [[Os.poll]] waits for and reports.
 pub const READ: i32 = 1
@@ -49,7 +50,7 @@ pub extern service Os {
 
     /// Bytes read, 0 at the end and only there, [[AGAIN]] or [[FAILED]]. Without room in `out` it is [[AGAIN]].
     fn read(fd: i32, mut out: [u8]) -> i64 = "bssh_os_read"
-    /// Bytes written, [[AGAIN]], or [[FAILED]] when nobody reads any more. Never waits.
+    /// Bytes written, [[AGAIN]], [[GONE]] when nobody reads any more, or [[FAILED]]. Never waits.
     fn write(fd: i32, b: [u8]) -> i64 = "bssh_os_write"
     /// The other end of a socket is told that no more comes.
     fn shut(fd: i32) = "bssh_os_shut"
