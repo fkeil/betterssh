@@ -31,6 +31,8 @@ test "Ctrl+] and the key after it" {
     // Twice is once, and any other key goes on with it: it was meant for the program there.
     assert passed(["\x1d\x1d", "x\x1dj\x1d\x1b[A"], menu()) == "\x1dx\x1dj\x1d\x1b[A"
     assert passed(["\x1d\x1d\x1d\x1dd"], menu()) == "\x1d\x1dd"
+    // So a bssh inside this one gets its own: twice here is once there, and the key after it is its.
+    assert passed(["\x1d\x1dd"], menu()) == "\x1dd" && passed(["\x1dd"], menu()) == "<Press.Leave>"
     // The keys after `~` are as they were, and the two do not mix.
     assert passed(["\r~?\r~d\r~\x1dd~."], menu()) == "\r<Press.Help>\r<Press.Detach>\r~<Press.Leave>~."
     assert passed(["\r\x1d~."], menu()) == "\r\x1d~."

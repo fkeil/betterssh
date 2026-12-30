@@ -180,7 +180,7 @@ test "the picture at every size: fewer panes, never a lost choice" {
         assert s.mode == .Help
         assert s.help_top == help_most(40, s.help_room) && s.help_top > 0
         assert app.contains("the end")
-        assert app.contains("Enter ~ ?")
+        assert app.contains("Enter ~ .")
         // No line of it is wider than its frame: 36 columns inside at 40, 86 from 90 on, less the column of the keys.
         for l in help_lines(40) { assert l.text.len() <= (if l.whole { 36 } else { 24 }) }
         for l in help_lines(200) { assert l.text.len() <= (if l.whole { 86 } else { 67 }) }

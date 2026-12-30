@@ -88,6 +88,11 @@ def nothing_of_it_as_ssh_in_a_pipe_or_for_a_script():
     # With `-e none` the session is the program's alone, but the title costs nothing.
     w, text = session("-e", "none")
     equal((text.count("\x1b]2;box - bssh\x1b\\"), "\x1b[?1049h" in text), (1, False), "with -e none")
+    # Whoever made Ctrl+] the escape key has it for that, after Enter.
+    w = Window(home, "-e", "^]", "box").prompt()
+    equal(w.screen.title, "box - bssh")
+    got(w, MENU + "s", "^]s").key("\r" + MENU + ".")
+    has(w.end(255), "Connection to 127.0.0.1 closed.")
     # Called as `ssh`, by its name or by the option: nothing that ssh does not write.
     ways = [(["--as-ssh"], None)]
     if not WINDOWS:

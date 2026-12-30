@@ -66,7 +66,9 @@ priv fn new_focus(s: bssh.plan.Settings, trip: Trip, wanted: bool) -> Focus need
     }
     let through: Vec<str> = []
     for i in 0..trip.route.len().saturating_sub(1) { through.push(trip.route[i].host.clone()) }
-    Focus { on: true, ink, began: now(), name: s.typed.clone(), account: "${s.user}@${s.host} port ${s.port}", through, list: bssh.plan.again("sessions", trip.way) }
+    // On the server itself there is no name that was typed, and no port.
+    let (name, account) = if s.host == HERE { (HERE.clone(), "${s.user}, without the network") } else { (s.typed.clone(), "${s.user}@${s.host} port ${s.port}") }
+    Focus { on: true, ink, began: now(), name, account, through, list: bssh.plan.again("sessions", trip.way) }
 }
 
 /// The window says where it is. The title that was there comes back at the end, where the terminal keeps it.

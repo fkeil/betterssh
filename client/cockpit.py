@@ -282,7 +282,7 @@ def keys_help_and_the_mouse():
     w.resize(20, 60).see("native").key("?").see("╭─ Keys ─", "more below").whole().shot("help").key(" ").gone("╭─ Keys ─")
     # Where the help is longer than the terminal, it scrolls, by key and by wheel.
     w.resize(12, 40).see("native").key("?").see("╭─ Keys ─", "letters", "more below").whole().shot("help")
-    w.key(DOWN).gone("letters").key(PAGE_DOWN * 9).see("all keys of this kind", "the end").wheel("the end", down=False).see("more below")
+    w.key(DOWN).gone("letters").key(PAGE_DOWN * 9).see("then the dot.", "the end").wheel("the end", down=False).see("more below")
     w.key(PAGE_UP * 9).see("letters").key("x").gone("╭─ Keys ─").whole()
     w.quit()
 
@@ -449,11 +449,11 @@ def a_session_is_left_running_and_found_again():
     t.send("exit\r")
     equal("To leave this session running" in t.end(0), False, "the reminder without the list")
     # From the list: one line before the shell says how to leave it running.
-    w = Window(home).in_list().pick("box").see("Protocol  bssh", "Sessions on this server", "Enter  ~  d   leave it running", "Enter  ~  .   end a frozen connection",
+    w = Window(home).in_list().pick("box").see("Protocol  bssh", "Sessions on this server", "Ctrl+]  d     leave it running", "Ctrl+]  s     how to come back", "Enter  ~  .   end a frozen connection",
                                                 "Ctrl+D        log out, ends the session", "Ctrl+S        your sessions here", "If ~ does not appear: Space after it.").shot("reminder")
     # The same keys in every size that has room for the host.
-    w.resize(24, 80).see("Enter  ~  d   leave it running", "Ctrl+D        log out, ends the session").shot("reminder")
-    w.resize(20, 60).see("Enter ~ d  leave a session running").shot("reminder").resize(36, 120).see("╭─ Network ─")
+    w.resize(24, 80).see("Ctrl+]  d     leave it running", "Ctrl+D        log out, ends the session").shot("reminder")
+    w.resize(20, 60).see("Ctrl+] d   leaves a session running").shot("reminder").resize(36, 120).see("╭─ Network ─")
     w.key("\r").in_session().see("To leave this session running: Ctrl+] d. To see how to come back: Ctrl+] s").prompt()
     w.key("echo mar''ker\r").see("marker").prompt().key("\r~d").see("press ~d again").key("~d")
     w.in_list().see("goes on there without you, for up to 24 hours. Ctrl+S brings you back.", "session left", "Session left", ", just now", "kept for up to 24 hours", "Ctrl+S  go back in").whole().shot("left")
