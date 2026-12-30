@@ -122,7 +122,8 @@ def life():
         seed = bytes.fromhex(said[2])
         check("life: a wrong first code", ask(d, "confirm " + b"12345".hex(), "codes") == "codes 3", d.said)
         check("life: which changes nothing", is_in(ends(s)))
-        codes = ask(d, "confirm " + totp(seed).encode().hex(), "codes").split()[2:]
+        first = totp(seed)
+        codes = ask(d, "confirm " + first.encode().hex(), "codes").split()[2:]
         check("life: ten recovery codes", len(codes) == 10 and all(re.fullmatch("[A-Z2-7]{12}", c) for c in codes), d.said)
         check("life: the state afterwards", ask(d, "mfa", "mfa") == "mfa 1 1 10 1", d.said)
         text = open(s.file).read()
@@ -131,16 +132,18 @@ def life():
         check("life: the ticket is used up", ask(d, "enrol " + t.encode().hex(), "challenge").startswith("challenge 2 "), d.said)
         d.quit()
 
-        check("life: the code of the enrolment is used", no(ends(s, totp(seed)), 0))
+        check("life: the code of the enrolment is used", no(ends(s, first), 0))
         rewind(s.file)
-        d = login(s, totp(seed))
+        # The same one three times, although the next 30 s may begin meanwhile.
+        used = totp(seed)
+        d = login(s, used)
         check("life: a login with a code", d.first == "code - " + b"Verification code: ".hex() and is_in(d.last), d.said)
         d.run("echo out")
         check("life: which is one like any other", d.has(1, b"out\n"), d.said)
         d.quit()
-        check("life: not twice", no(ends(s, totp(seed)), 0))
+        check("life: not twice", no(ends(s, used), 0))
         again(s)
-        check("life: not even after a restart", no(ends(s, totp(seed)), 0))
+        check("life: not even after a restart", no(ends(s, used), 0))
         d = login(s, "")
         check("life: an empty code", no(d.last, 0), d.said)
         # The key is good for another try on the same connection.
@@ -292,7 +295,8 @@ def policy():
         d = login(s, t)
         seed, codes = enrol(d)
         rewind(s.file)
-        check("policy: and with one", is_in(ends(s, totp(seed), "tool"), 0) and no(ends(s, totp(seed), "tool"), 0))
+        code = totp(seed)
+        check("policy: and with one", is_in(ends(s, code, "tool"), 0) and no(ends(s, code, "tool"), 0))
         d.quit()
     finally:
         s.clear()
