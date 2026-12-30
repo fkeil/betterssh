@@ -429,6 +429,8 @@ def main(setup):
         sys.exit(1 if failed else 0)
     finally:
         for p in started:
+            if p.poll() is not None:
+                continue
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(p.pid, signal.SIGTERM) if os.getpgid(p.pid) == p.pid else p.terminate()
         if os.environ.get("KEEP"):

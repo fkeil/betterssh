@@ -21,6 +21,7 @@ def begin(home, *args, input=None):
     """A command that goes on while the test does something to the network."""
     file = None if input is None else open(input, "rb")
     p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True)
+    started.append(p)
     if file is None:
         p.stdin.close()
         p.stdin = None
@@ -218,6 +219,9 @@ class Pid:
 
     def __init__(self, pid):
         self.pid = pid
+
+    def poll(self):
+        return None
 
     def terminate(self):
         os.kill(self.pid, signal.SIGTERM)
@@ -445,16 +449,19 @@ def another_host_at_the_reconnect():
 
     port, count = raw_server(go)
     home = home_for(port)
-    p = begin(home, "-p", port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
-    wait_for(lambda: ends, "the connection")
-    time.sleep(0.7)
+    p = begin(home, "-v", "-p", port, "127.0.0.1", "for i in $(seq 60); do echo $i; sleep 0.05; done; exit 9")
+    equal(p.stdout.readline(), b"1\n")
     where[0] = stranger
     for s in ends[0]:
-        s.shutdown(socket.SHUT_RDWR)
-    wait_for(lambda: len(count) >= 4, "some tries", 20)
+        with contextlib.suppress(OSError):
+            s.shutdown(socket.SHUT_RDWR)
+    try:
+        wait_for(lambda: len(count) >= 4, "some tries", 20)
+    except Wrong as e:
+        raise Wrong(f"{e}: {len(count)}, {len(ends)}\n{finish(p)}") from None
     where[0] = good
     out, err, code = finish(p)
-    equal((out.split(), code), ([b"%d" % i for i in range(1, 61)], 9), err)
+    equal((out.split(), code), ([b"%d" % i for i in range(2, 61)], 9), err)
     equal(err.count("another host key answers"), 1, err)
 
 
@@ -522,6 +529,8 @@ def only_forwards_and_a_cut():
             p.terminate()
             equal(finish(p), (b"", "", 255))
         else:
+            # The look whether it listens was a forwarded connection, too.
+            time.sleep(0.5)
             net.cut()
             out, err, code = finish(p)
             equal((out, code), (b"", 255), err)
@@ -594,10 +603,12 @@ def speed():
         equal(len(run(home, "-p", port, "127.0.0.1", "head -c 200000000 /dev/zero", text=False, timeout=60)[0]), 200000000)
         return time.time() - begun
 
-    home = home_for(good, plain)
-    ordinary, own = min(bulk(home, plain) for _ in range(2)), min(bulk(home, good) for _ in range(2))
+    # Its own server, because the other cases keep the common one busy.
+    alone = server()
+    home = home_for(alone, plain)
+    ordinary, own = min(bulk(home, plain) for _ in range(2)), min(bulk(home, alone) for _ in range(2))
     took = {}
-    for name, port in (("ordinary", plain), ("native", good)):
+    for name, port in (("ordinary", plain), ("native", alone)):
         t = Terminal(home, "-tt", "-p", port, "127.0.0.1", "stty raw -echo; echo go; exec cat").expect("go")
         all_ = []
         for i in range(200):
