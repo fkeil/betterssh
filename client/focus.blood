@@ -11,9 +11,11 @@ struct Focus {
     on: bool = false
     ink: bssh.plan.Ink = bssh.plan.Ink {}
     page: Page = .None
-    /// A page that waits until the terminal has everything that came before it, and since when.
+    /// A page that waits until the terminal has everything that came before it, since when, and how much of that is still to be written.
+    /// What comes later waits behind the page: output without end would keep it away for ever.
     wanted: Page = .None
     wanted_at: u64 = 0
+    owed: u64 = 0
     /// The terminal was on its usual screen when the page came, so the other one is the page's alone.
     covered: bool = false
     /// It shows something that is not so any more; when it was painted. `wipe`: the window has another size, and with it what is left of
@@ -88,6 +90,9 @@ fn Session.title_silence(mut x: Session, silent: bool) needs { bssh.os.Os } {
     put(x.me.err_fd, if silent { "${bssh.plan.KEEP_TITLE}$title" } else { "$title${bssh.plan.OLD_TITLE}" })
 }
 
+/// How much of the output may go to the terminal now: none behind a page of bssh's own, and before one only what came before it was asked for.
+fn Session.due(x: Session) -> u64 { if x.focus.page != .None { 0 } else if x.focus.wanted != .None { std.num.min(x.focus.owed, x.out.len()) } else { x.out.len() } }
+
 /// What is known about the session now.
 priv fn Session.about(x: Session, w: Way) -> bssh.plan.About needs { bssh.os.Os } {
     let i = w.last()
@@ -107,9 +112,9 @@ fn Session.open_page(mut x: Session, mut w: Way, page: Page) needs { bssh.os.Os,
     if !x.focus.on || x.out_fd < 0 || x.closed { return }
     if x.focus.page == .None {
         let half = !x.out.traces.is_whole()
-        if x.focus.wanted == .None { x.focus.wanted_at = now() }
+        if x.focus.wanted == .None { x.focus.wanted_at = now(); x.focus.owed = x.out.len() }
         x.focus.wanted = page
-        if x.out.len() > 0 || (half && now() < x.focus.wanted_at + HALF_WAIT) { return }
+        if x.focus.owed > 0 || (half && now() < x.focus.wanted_at + HALF_WAIT) { return }
         // A program on the other screen has to give its place, and paints again afterwards.
         x.focus.covered = !x.out.traces.is_elsewhere()
         let own = if x.focus.covered && bssh.os.Os.cover(1) == 0 { "\x1b[?1049h" } else { "" }
@@ -197,7 +202,7 @@ fn Session.attend(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os,
     if x.focus.wanted != .None {
         let page = x.focus.wanted
         x.open_page(mut w, page)
-        if x.focus.wanted != .None && x.out.len() == 0 { next = sooner(next, .Some(HALF_WAIT)) }
+        if x.focus.wanted != .None && x.focus.owed == 0 { next = sooner(next, .Some(HALF_WAIT)) }
     }
     if x.focus.page != .None {
         if x.closed { x.leave_page(); return next }

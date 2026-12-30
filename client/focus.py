@@ -151,6 +151,14 @@ def the_two_pages():
     time.sleep(1.5)
     equal("later" in w.screen.text(), False, "output over the page")
     shell(w.key(" ")).see("later").prompt()
+    # Output without end does not keep the page waiting, and goes on afterwards.
+    w.key("yes yyyyyyy | tr '\\n' '\\r'\r").see("\nyyyyyyy")
+    page(w.key(MENU + "s"), "Session").key(ESC)
+    shell(w).see("\nyyyyyyy").key("\x03").prompt()
+    # A program that stopped in the middle of a colour gets a moment to finish it, and no more.
+    w.key("printf 'ha\\033[3'; sleep 2; printf '1mlf\\033[0m\\n'\r").see("ha")
+    page(w.key(MENU + "s"), "Session").key(ESC)
+    shell(w).see("lf").prompt()
     # Twice is once for the program there, and any other key after it goes there with it.
     got(w, MENU + MENU + "y", "^]y")
     got(w, MENU + "x", "^]x")

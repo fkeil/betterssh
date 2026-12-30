@@ -153,7 +153,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         let fds: Vec<i32> = [0, x.out_fd, x.me.err_fd]
         let events: Vec<i32> = [
             if x.me.reading && x.takes(w) > 0 { bssh.os.READ } else { 0 },
-            if x.out.len() > 0 && x.focus.page == .None { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
+            if x.due() > 0 { bssh.os.WRITE } else { 0 }, if x.err.len() > 0 { bssh.os.WRITE } else { 0 },
         ]
         f.watch(w, mut fds, mut events)
         if w.silent_since() is .Some(t) { x.silent = t }
@@ -351,10 +351,11 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
     if x.err.write_to(x.me.err_fd) < 0 { x.err = new_queue(); x.me.err_fd = -1 }
     // Once the channel is gone, its number may be another one's.
     if !x.closed { w.hops[i].engine.consumed(x.ch, had - x.err.len())? }
-    // A page of bssh's own is there. The server waits with more than its window.
-    if x.focus.page != .None { return }
+    // Behind a page of bssh's own the output waits, and the server with more than its window.
+    let due = x.due()
+    if due == 0 && x.out.len() > 0 { return }
     let had = x.out.len()
-    let n = x.out.write_to(x.out_fd)
+    let n = x.out.write_first(x.out_fd, due)
     if n < 0 {
         if x.out_fd >= 0 { complain(n) }
         // Nobody reads what the command writes, so there is no use for the command: `bssh host yes | head`.
@@ -367,6 +368,7 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
     }
     let old = std.num.min(x.replayed, had - x.out.len())
     x.focus.shown += had - x.out.len() - old
+    x.focus.owed = x.focus.owed.saturating_sub(had - x.out.len())
     x.replayed -= old
     if !x.closed { w.hops[i].engine.consumed(x.ch, had - x.out.len() - old)? }
     if x.ends && x.out.len() == 0 { x.ends = false; bssh.os.Os.end_output(x.out_fd) }
