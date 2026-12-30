@@ -140,6 +140,16 @@ Without root all of them run as the one account, and are confined just the same.
 - A session without a connection keeps what its programs say until 4 MB are full. Then those without a terminal wait, as they
   would for a slow client. Those with one never do: the newest 256 KB of each terminal are kept, and the client hears how much is
   lost. With at most 8 terminals this takes at most 6 MB for each session and 192 MB for each user.
+- What a program without a client says is in the memory of its session only, and is wiped there when the terminal ends. The two
+  buffers through which all of a session's data goes, sent or not, keep the newest 4 MB until something else takes their place
+  or the session ends.
+- A client can leave its session on purpose, and any later login of the same account can list the sessions and take one over, also
+  while somebody is in it (protocol.md 8.8). A key whose line restricts it gets only to sessions that it has begun itself, under
+  the same options; every other key and the password get to all. The helper decides that. Then the new login's process hands its
+  connection to that of the session, over a channel between the two, and ends. The session stays what it was: the account, the
+  groups, the restrictions and PAM's session of the login that began it. PAM's session of the new login is closed at once.
+- A session tells the helper how many terminals it has and of what size. A lie about that shows up in the lists of its own account
+  and nowhere else.
 - A session has the account's groups and, with PAM, those that a module adds, but never those of whoever started the server.
 - Descriptors that a process does not need are closed. Passwords are wiped as soon as they have been checked.
 - As root, the processes with keys in them lock their memory, so that nothing reaches the swap space, if the system allows it.
@@ -165,7 +175,8 @@ Without root all of them run as the one account, and are confined just the same.
 
 ## 6. Not there yet
 
-- `bssh attach`, detaching on purpose, and lists of sessions (protocol.md 8.8). A client that detaches ends its session.
+- `bssh attach` and `bssh sessions` in a shell on the server, for a login with `ssh` (protocol.md 8.8.8).
+- `ResumeOverflow block` (protocol.md 8.6): a program with a terminal always goes on, and loses output that nobody fetches.
 - Sessions that outlive a restart of the server.
 - How often somebody else has failed to log in, in the greeting of bssh's own protocol.
 - Second factors and registration of a key over the connection (auth.md A6 to A9).
@@ -181,10 +192,11 @@ Without root all of them run as the one account, and are confined just the same.
 
 | | |
 | --- | --- |
-| `./test.sh` | Includes the next four, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
+| `./test.sh` | Includes the next five, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
 | `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. `--client out/bssh` takes our client as the `ssh` of all of them, with `--ssh2` without bssh's own protocol. |
 | `server/tests/native.py out/bssh-server out/bssh out/nativedrive` | Sessions that outlive their connection: cuts at every step, a frozen connection, two clients with one session, crowds, limits, and processes that get killed. |
+| `server/tests/attach.py out/bssh-server out/bssh out/nativedrive` | Terminals that nobody looks at, detaching, lists, attaching, who may have what, and two who want the same at the same time. |
 | `server/tests/liar.py out/bssh-server` | A net process that lies to the helper, the signer and the session, and a reserve process that does. |
 | `server/tests/attack.py out/bssh-server` | Clients that cut, damage, stall, flood and guess, and processes that get killed. Without a part's name it also runs `strangers` and `stuck`, which wait for time limits. |
 | `server/tests/pam/run.sh` | PAM's questions, with wrong answers. |
-| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords left in memory, and `daily.py` again. In four virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |
+| `server/tests/machine.py out/bssh-server` | As root: accounts, PAM, policies, what runs as whom, passwords and output left in memory, and `daily.py` again. In four virtual machines without a network, a minute and a half. Needs `qemu-system-x86_64`, `busybox` and a kernel that you may read (`BSSH_TEST_KERNEL`). |
