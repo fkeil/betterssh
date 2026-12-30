@@ -104,6 +104,7 @@ priv fn Session.about(x: Session, w: Way) -> bssh.plan.About needs { bssh.os.Os 
         host: x.focus.name.clone(), account: x.focus.account.clone(), through: x.focus.through.clone(), native: w.hops[i].engine.is_native(), keeps,
         silent: match w.silent_since() { .Some(t) if time >= t + NOTICED => .Some((time - t) / 1000), _ => .None },
         here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, factor: x.focus.factor, sessions: x.focus.sessions,
+        key: w.hops[i].vault.clone(),
         name: if keeps > 0 { bssh.plan.session_name(w.hops[i].engine.handle()) } else { "" },
         back: x.me.back.clone(), list: x.focus.list.clone(), escape: x.me.escape,
     }

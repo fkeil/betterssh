@@ -652,8 +652,9 @@ keys and the mouse do nothing, and nothing typed there reaches the server.
 
 Every value is one that bssh has: the names and the port it connected to, the jump hosts, the protocol, the time and the bytes since this
 bssh came into the session, and what the server answers when the page asks it about the second factor (section 12) and the sessions of the
-account. What is not known is not shown: there is no time that an answer takes, because bssh does not measure one yet, and no line about the
-second factor from a server that does not say. Both pages begin with how to leave the session running and how to come back, with the name
+account. If the key that the server took at this login came out of a vault (section 14), a line `Key` says `from the vault` and its name;
+for a key from a file or the agent, and for a password, there is no such line. What is not known is not shown: there is no time that an
+answer takes, because bssh does not measure one yet, and no line about the second factor from a server that does not say. Both pages begin with how to leave the session running and how to come back, with the name
 of this session. The frame about the link stands beside the other one from 90 columns and 14 rows on; below that its lines are in the one
 frame, and a window that is too small for everything loses the lines that are only good to know first.
 

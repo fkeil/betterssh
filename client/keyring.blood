@@ -17,6 +17,8 @@ linear struct Keyring {
     /// The key that was offered last, and its private half if that was in a file: the server may want it again with another code.
     last: Option<bssh.plan.Offer>
     device: bool = false
+    /// The vault that gave the key which has signed last, as long as nobody has asked: see [[Keyring.signed_from]].
+    vault: str = ""
     open: Vec<keys.PrivateKey>
 }
 
@@ -155,6 +157,7 @@ fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
     let i = w.last()
+    r.vault = ""
     let again = r.last == .Some(o)
     if !again { r.last = .Some(o); r.forget() }
     let shown: Option<Vec<u8>> = match o.agent { .Some(a) => .Some(r.held[a].blob.clone()), .None => r.files[o.file ?? 0].public.clone() }
@@ -185,8 +188,12 @@ fn Keyring.offer(mut r: Keyring, mut w: Way, s: bssh.plan.Settings, o: bssh.plan
         r.open.push_linear(move key)
     }
     let blob = r.open[0].public().blob().to_vec()
-    if sign_and_send(mut w, s, r.open[0], shown, blob, source)? { .Some(w.reply()?) } else { .None }
+    if !sign_and_send(mut w, s, r.open[0], shown, blob, source)? { return .None }
+    if (try vault.base.ResourceId.parse(source)) is .Ok(id) { r.vault = id.profile.clone() }
+    .Some(w.reply()?)
 }
+/// The vault of the key that has signed since the last call, or nothing: for the one answer of the server that is about this signature.
+fn Keyring.signed_from(mut r: Keyring) -> str { let name = r.vault.clone(); r.vault = ""; name }
 priv fn sign_and_send(mut w: Way, s: bssh.plan.Settings, key: keys.PrivateKey, shown: Option<Vec<u8>>, blob: Vec<u8>, source: str) -> bool
     needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong }
 {

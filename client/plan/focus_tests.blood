@@ -116,6 +116,10 @@ test "the page about the session says what is known" {
     let text = std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n")
     assert !text.contains("Second factor") && !text.contains("Sessions there") && !text.contains("Latency") && !text.contains("Connected")
     assert text.contains("No answer for 1 min 15 s") && text.contains("│ Through           gate, inner")
+    // A key out of a vault: which one. The name is the user's own, and still only text.
+    assert !text.contains("Key ")
+    a.key = "work\x1b[2J"
+    assert std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n").contains("│ Key               from the vault work")
 }
 
 test "a server that keeps no session" {

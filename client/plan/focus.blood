@@ -77,6 +77,8 @@ pub struct About {
     pub shown: u64
     pub typed: u64
     pub forwards: u64 = 0
+    /// The vault that gave the key of this login, if one did.
+    pub key: str = ""
     /// What the server says about the account's second factor, once it has said it.
     pub factor: Option<Factor> = .None
     /// The session's name there, and how many sessions the account has there in all.
@@ -138,6 +140,7 @@ pub fn about_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
     facts.push(gap())
     facts.push(fact("Host", a.account))
     if a.through.len() > 0 { facts.push(fact("Through", std.text.join(a.through, ", "))) }
+    if a.key.len() > 0 { facts.push(fact("Key", "from the vault ${harmless_line(a.key, 32)}")) }
     if a.factor is .Some(f) { facts.push(fact("Second factor", f.words())) }
     if a.sessions is .Some(n) { facts.push(fact("Sessions there", if n <= 1 { "this one" } else { "this one and ${n - 1} more" })) }
     let keys: Vec<(str, str, str)> = if a.keeps > 0 { [("d", "Leave it running", "Leave")] } else { [] }

@@ -4,6 +4,9 @@
 The window's title, Ctrl+] with the keys after it, the two pages, and that everything else is as without them. PICTURES=DIR saves the
 screens. See rig.py and cockpit/window.py."""
 from rig import *
+import vault as vaults
+
+cases.clear()  # Those of vault.py have their own run.
 
 sys.path.insert(0, str(root / "client" / "cockpit"))
 from window import *
@@ -266,6 +269,21 @@ def cell(w, text):
     """The colours of the text's first character: its own, and its ground."""
     r, c = w.screen.find(text)
     return w.screen.colours(w.screen.grid[r][c])
+
+
+@case
+def the_key_of_the_login_came_from_a_vault():
+    """The page names the vault. Without one it has no line about a key: see the_two_pages."""
+    if WINDOWS:
+        return
+    vaults.vs.certificates(dir / "certs")
+    s, (port, _) = vaults.infisical(), real_server()
+    home = vaults.register(home_for(port, key=None), lab=s)
+    t = vaults.vault(home, "save", "key", dir / "user-ed25519", "--target", f"{me}@127.0.0.1:{port}", "--name", "mine").expect("The key: ssh-ed25519")
+    vaults.unlock(t, s, "lab").expect("came back from there as it was").end(0)
+    w = Window(home, "box").see('client secret of the vault "lab"').key(s.secret + "\r").prompt()
+    page(w.key(MENU + "s"), "Session", "Key               from the vault lab", "Second factor     not used on this server").shot("session-vault")
+    shell(w.key(ESC)).key("exit\r").end(0)
 
 
 def setup():
