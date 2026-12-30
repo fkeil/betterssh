@@ -756,6 +756,43 @@ def names_at_the_reconnect():
 
 
 @case
+def few_channels():
+    """What the server does not allow is not asked for: more connections wait, and without any hope they are told."""
+    port, own = server("channels=4"), free_port()
+    echo, _ = raw_server(lambda c, n: ([c.sendall(data) for data in iter(lambda: c.recv(1000), b"")], c.close()))
+    home = home_for(port, one := server("channels=1"))
+    p = begin(home, "-L", f"127.0.0.1:{own}:127.0.0.1:{echo}", "-p", port, "127.0.0.1", "echo go; sleep 30")
+    equal(p.stdout.readline(), b"go\n")
+
+    def talk(s, seconds):
+        s.settimeout(seconds)
+        s.sendall(b"x")
+        try:
+            return s.recv(1)
+        except TimeoutError:
+            return None
+
+    many = [socket.create_connection(("127.0.0.1", own)) for _ in range(6)]
+    equal([talk(s, 5) for s in many[:3]] + [talk(s, 0.4) for s in many[3:]], [b"x"] * 3 + [None] * 3, "six at once")
+    many[0].close()
+    many[1].close()
+    many[3].settimeout(5)
+    many[4].settimeout(5)
+    equal((many[3].recv(1), many[4].recv(1), talk(many[5], 0.4), talk(many[2], 5)), (b"x", b"x", None, b"x"), "after the end of two")
+    p.terminate()
+    equal(finish(p)[1:], ("", 255))
+    # The session has the only one.
+    own = free_port()
+    p = begin(home, "-L", f"127.0.0.1:{own}:127.0.0.1:{echo}", "-p", one, "127.0.0.1", "echo go; sleep 30")
+    equal(p.stdout.readline(), b"go\n")
+    with contextlib.suppress(ConnectionResetError):
+        with socket.create_connection(("127.0.0.1", own)) as s:
+            equal(talk(s, 5), b"")
+    p.terminate()
+    has(finish(p)[1], "the server allows only 1 at a time, and the session counts")
+
+
+@case
 def forwards_through_cuts():
     net = Net(good)
     home = home_for(net.port)
