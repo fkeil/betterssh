@@ -73,7 +73,9 @@ class Roles:
         self.signer, self.signer_process = self.start("=sign", teller.fileno())
         first = hear(self.signer)
         check("the signer knows its key", first == message(HOSTKEYS, lists([self.host])), first)
-        self.helper, self.helper_process = self.start("=help", told.fileno())
+        self.reserve, asks = pair()
+        self.helper, self.helper_process = self.start("=help", told.fileno(), behind=[asks.fileno()])
+        asks.close()
         teller.close()
         told.close()
         self.last = 0
@@ -88,9 +90,9 @@ class Roles:
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, 15)
         return fd
 
-    def start(self, role, *more):
+    def start(self, role, *more, behind=()):
         mine, its = pair()
-        fds = [its.fileno(), *more, self.shared]
+        fds = [its.fileno(), *more, self.shared, *behind]
 
         def place():
             up = [fcntl.fcntl(f, fcntl.F_DUPFD, 50) for f in fds]

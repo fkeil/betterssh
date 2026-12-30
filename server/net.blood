@@ -12,13 +12,7 @@ priv fn net_main() -> i32 needs { server.os.Os, crypto.Sys } {
     server.os.Os.be_silent()
     let .Some(s) = read_shared(FIRST + 3) else { return 1 }
     server.os.Os.close(FIRST + 3)
-    if server.os.Os.uid() == 0 { let _ = server.os.Os.lock_memory() }
-    if !leave_root(s.settings.net_user) { return 1 }
-    let _ = crypto.harden()
-    // libcrypto looks for its settings and its source of random numbers now, or never.
-    let warm: [u8; 32] = [0u8; 32]
-    if (try crypto.random(mut warm)) is .Err(_) || (try crypto.digest(.Sha256, "warm", mut warm)) is .Err(_) { return 1 }
-    if server.os.Os.confine(3) == 0 { return 1 }
+    if !shut_in(s, 3) { return 1 }
 
     let started = server.os.Os.ms()
     // It is there already, unless the signer has much to do.
@@ -54,6 +48,17 @@ priv fn net_main() -> i32 needs { server.os.Os, crypto.Sys } {
         .Some(parcel) => { let p = move parcel; if hand_over(mut p, helper) { 0 } else { 1 } }
         .None => 0,
     }
+}
+
+/// Gives up everything that a process with strangers does not need. `fds`: how many descriptors it may have.
+priv fn shut_in(s: Shared, fds: u32) -> bool needs { server.os.Os, crypto.Sys } {
+    if server.os.Os.uid() == 0 { let _ = server.os.Os.lock_memory() }
+    if !leave_root(s.settings.net_user) { return false }
+    let _ = crypto.harden()
+    // libcrypto looks for its settings and its source of random numbers now, or never.
+    let warm: [u8; 32] = [0u8; 32]
+    if (try crypto.random(mut warm)) is .Err(_) || (try crypto.digest(.Sha256, "warm", mut warm)) is .Err(_) { return false }
+    server.os.Os.confine(fds) == 1
 }
 
 /// The connection, packed for the session, once the client is logged in. `.None` if it comes to nothing.

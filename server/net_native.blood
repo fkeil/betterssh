@@ -50,7 +50,47 @@ priv enum Going {
 @derive(Copy, Eq)
 priv enum Due { Nothing, Answer(crypto.Group), Keys, Result }
 
-struct Native { config: native.ServerConfig, settings: server.rules.Settings, fd: i32, helper: i32, signer: i32, due: Due = .Nothing, host: Vec<u8> = [], blob: Vec<u8> = [], tries: u32 = 0, words: u32 = 0 }
+/// `asked`: the helper knows the client's question for a resume already.
+struct Native { config: native.ServerConfig, settings: server.rules.Settings, asked: bool = false, fd: i32, helper: i32, signer: i32, due: Due = .Nothing, host: Vec<u8> = [], blob: Vec<u8> = [], tries: u32 = 0, words: u32 = 0 }
+
+/// The net process of a client that comes back and that the limits had refused (protocol.md 11.3): the reserve process has read its
+/// first frame, and the session has found that good. So there is nothing to sign and no login. Its descriptors: the connection, the
+/// session, the settings.
+priv fn late_main() -> i32 needs { server.os.Os, crypto.Sys } {
+    server.os.Os.be_silent()
+    let .Some(s) = read_shared(FIRST + 2) else { return 1 }
+    server.os.Os.close(FIRST + 2)
+    if !shut_in(s, 3) { return 1 }
+    let now = server.os.Os.ms()
+    let .Some(.Step { parcel }) = wait_for(FIRST + 1, now + 5000) else { return 1 }
+    let .Some(box) = opened(.Ask, parcel) else { return 1 }
+    defer box.close()
+    let .Some(ask) = native.ResumeAsk.unpack(box.content() ?? "") else { return 1 }
+    let config = native_config(s)
+    config.host_keys = []
+    let c = native.ServerConn.new(config, now)
+    // The client has had the banner.
+    let n = c.output().len()
+    c.wrote(n)
+    if give(mut c, ask.hello()) {
+        let x = Native { config, settings: s.settings.clone(), asked: true, fd: FIRST, helper: FIRST + 1, signer: -1 }
+        let _ = x.talk(mut c)
+    }
+    c.close()
+    0
+}
+priv fn give(mut c: native.ServerConn, bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let room = c.room()
+        let n = std.num.min(room.len(), bytes.len() - at)
+        if n == 0 { return false }
+        let _ = std.slice.copy_bytes(mut room[0..n], bytes[at..at + n])
+        c.filled(n)
+        at += n
+    }
+    true
+}
 
 fn Native.talk(mut x: Native, mut c: native.ServerConn) -> Going needs { server.os.Os, crypto.Sys } {
     let none: [i32; 0] = []
@@ -71,7 +111,7 @@ fn Native.talk(mut x: Native, mut c: native.ServerConn) -> Going needs { server.
                 .Resume => {
                     let .Some(ask) = c.ask(x.config) else { return .Over }
                     x.due = .Answer(ask.group())
-                    if !tell_parcel(x.helper, ask.pack()) { return .Over }
+                    if !x.asked && !tell_parcel(x.helper, ask.pack()) { return .Over }
                 }
                 .ResumeFinish => { x.due = .Result; if !tell_parcel(x.helper, c.last().pack()) { return .Over } }
             }

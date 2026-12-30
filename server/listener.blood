@@ -11,7 +11,14 @@ priv const EACH: u32 = 4
 /// What it holds besides, with room to start one more process.
 priv const OTHERS: u32 = 16
 
-priv struct Listener { s: Shared, shared: i32, gate: server.rules.Gate, signer: i32, helper: i32, signer_pid: i32, helper_pid: i32, nets: Vec<Net>, last: u32 }
+/// `reserve` leads to the reserve process, which has `reserve_side` for the helper.
+priv struct Listener {
+    s: Shared, shared: i32, gate: server.rules.Gate, signer: i32, helper: i32, signer_pid: i32, helper_pid: i32, nets: Vec<Net>, last: u32
+    reserve: i32 = -1
+    reserve_side: i32
+    reserve_pid: i32 = 0
+    reserve_since: u64 = 0
+}
 
 priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, crypto.Sys, keys.Files, std.sys.Stdio } {
     let .Some(text) = read_config(path) else { return 1 }
@@ -19,7 +26,8 @@ priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, c
     if !is_possible(settings, path) { return 1 }
     if only_test { return 0 }
     let files = server.os.Os.raise_files()
-    if settings.startups.lower_to(files.saturating_sub(OTHERS) / EACH) {
+    // Of few files, half are for sessions of the native protocol.
+    if settings.startups.lower_to(files.saturating_sub(OTHERS) / EACH / (if settings.native { 2 } else { 1 })) {
         log("MaxStartups is lowered to ${settings.startups.full}: this server may only have $files open files")
     }
 
@@ -32,8 +40,9 @@ priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, c
     if blobs.len() == 0 { log("there is no host key; see HostKey in $path"); return 1 }
     let shared = share(text, blobs)
     let .Some((helper, its)) = server.os.pair() else { return 1 }
-    let helper_pid = server.os.Os.spawn("=help", [its, told, shared])
-    server.os.close_all([its, told])
+    let .Some((asks, reserve_side)) = server.os.pair() else { return 1 }
+    let helper_pid = server.os.Os.spawn("=help", [its, told, shared, asks])
+    server.os.close_all([its, told, asks])
     if shared < 0 || helper_pid < 0 { log("the helper does not start"); return 1 }
 
     let sockets: Vec<i32> = []
@@ -46,7 +55,8 @@ priv fn listener_main(path: str, only_test: bool) -> i32 needs { server.os.Os, c
     if sockets.len() == 0 { return 1 }
     let .Some(key) = random_key() else { return 1 }
     let gate = server.rules.Gate.new(settings, key)
-    let l = Listener { s: Shared { settings, host_keys: blobs.clone() }, shared, gate, signer, helper, signer_pid, helper_pid, nets: [], last: 0 }
+    let l = Listener { s: Shared { settings, host_keys: blobs.clone() }, shared, gate, signer, helper, signer_pid, helper_pid, nets: [], last: 0, reserve_side }
+    if l.s.settings.native { l.start_reserve() }
     l.run(sockets)
 }
 priv fn read_config(path: str) -> Option<str> needs { server.os.Os, std.sys.Stdio } {
@@ -97,7 +107,7 @@ priv fn Listener.run(mut l: Listener, sockets: Vec<i32>) -> i32 needs { server.o
             if pid <= 0 { break }
             // Without these two nobody can log in. Whoever watches over the server starts it again; sessions go on.
             if pid == l.signer_pid || pid == l.helper_pid { log("the ${if pid == l.helper_pid { "helper" } else { "signer" }} has ended"); return 1 }
-            l.ended(pid, how)
+            if pid == l.reserve_pid { l.reserve_ended(how) } else { l.ended(pid, how) }
         }
         if ready[1] != 0 {
             loop { match move hear(l.helper, mut none) { .Msg(.Ended { id, how }) => l.over(id, how), .Nothing => break, _ => { log("the helper has ended"); return 1 } } }
@@ -122,6 +132,7 @@ priv fn Listener.accept(mut l: Listener, socket: i32) -> bool needs { server.os.
     if l.gate.enter(l.last, server.rules.source_of(from.address), server.os.Os.ms(), dice(100)) is .Some(why) {
         let reason = match why { .Penalty => "too many failures from there", .Source => "too many connections from there without a login", .Total => "too many connections without a login" }
         log("refused ${from.address.text()} port ${from.port}: $reason")
+        l.keep(fd, from)
         return true
     }
     if !l.start_net(fd, from) {
@@ -129,6 +140,29 @@ priv fn Listener.accept(mut l: Listener, socket: i32) -> bool needs { server.os.
         l.gate.leave(l.last, .LoggedIn, false, server.os.Os.ms())
     }
     true
+}
+/// A refused connection may still be somebody who comes back to a session (protocol.md 11.3).
+priv fn Listener.keep(mut l: Listener, client: i32, from: server.os.Place) needs { server.os.Os, crypto.Sys } {
+    if !l.s.settings.native || l.s.settings.resume_ms == 0 { return }
+    if l.reserve < 0 && server.os.Os.ms() >= l.reserve_since + 1000 { l.start_reserve() }
+    // If it does not follow, this one is closed after all.
+    if l.reserve >= 0 { let _ = tell_with(l.reserve, .Client { id: 1, address: server.rules.source_of(from.address), port: from.port.to_u32() }, [client]) }
+}
+priv fn Listener.start_reserve(mut l: Listener) needs { server.os.Os } {
+    l.reserve_since = server.os.Os.ms()
+    let .Some((mine, its)) = server.os.pair() else { return }
+    let pid = server.os.Os.spawn("=reserve", [its, l.reserve_side, l.shared])
+    server.os.Os.close(its)
+    if pid < 0 { server.os.Os.close(mine); return }
+    l.reserve = mine
+    l.reserve_pid = pid
+}
+/// The next one that is refused starts another.
+priv fn Listener.reserve_ended(mut l: Listener, how: i32) needs { server.os.Os, std.sys.Stdio } {
+    log(if is_crash(how) { "the reserve process has crashed" } else { "the reserve process has ended" })
+    server.os.Os.close(l.reserve)
+    l.reserve = -1
+    l.reserve_pid = 0
 }
 /// The net process, and its other ends with the signer and the helper.
 priv fn Listener.start_net(mut l: Listener, client: i32, from: server.os.Place) -> bool needs { server.os.Os, crypto.Sys } {

@@ -11,6 +11,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
         let code = match role {
             "=sign" => signer_main(),
             "=net" => net_main(),
+            "=late" => late_main(),
+            "=reserve" => reserve_main(),
             "=help" => helper_main(),
             "=check" => checker_main(),
             "=login" => login_main(),

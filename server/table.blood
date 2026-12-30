@@ -31,7 +31,9 @@ struct Life {
 }
 
 /// How many sessions leave room for `startups` connections without a login. A poll takes 8192.
-priv fn lives_for(files: u64, startups: u32) -> u64 { std.num.clamp(files.saturating_sub((OTHERS + EACH * startups).to_u64()) / 2, 1, 3000) }
+priv fn lives_for(files: u64, startups: u32) -> u64 {
+    std.num.clamp(files.saturating_sub((OTHERS + EACH * startups).to_u64()) / 2, 1, 4080 - startups.to_u64())
+}
 
 fn hash_of(b: [u8]) -> [u8; 32] needs { crypto.Sys } {
     let sum: [u8; 32] = [0u8; 32]
@@ -78,6 +80,40 @@ fn Helper.on_ask(mut h: Helper, i: u64, parcel: [u8], now: u64) -> bool needs { 
     h.links[i].child_until = now + TURN
     h.look_up(i, now)
 }
+/// The same from the reserve process, about a connection that the listener has refused.
+fn Helper.welcome_back(mut h: Helper) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    let fd: [i32; 1] = [-1]
+    match move hear(h.reserve, mut fd) {
+        .Msg(.Step { parcel }) => {
+            let from = server.os.place(fd[0], false)
+            let .Some(p) = from else { return server.os.Os.close(fd[0]) }
+            if h.links.count({ l => l.late }) >= PLACES { return server.os.Os.close(fd[0]) }
+            let now = server.os.Os.ms()
+            h.last_late -= 1
+            h.links.push(Link { id: h.last_late, address: p.address.text(), port: p.port.to_u32(), source: server.rules.source_of(p.address), client: fd[0], net: -1, signer: -1, until: now + TURN, late: true })
+            let i = h.links.len() - 1
+            if !h.on_ask(i, parcel, now) { h.drop(i) }
+        }
+        .Msg(_) => server.os.Os.close(fd[0]),
+        .Nothing => {}
+        // The listener holds the other end, too, so this does not happen.
+        .Gone => { server.os.Os.close(h.reserve); h.reserve = -1 }
+    }
+}
+/// The net process for such a connection, once its session has found the question good. Its channel.
+fn Helper.start_late(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
+    let .Some((mine, its)) = server.os.pair() else { return false }
+    let pid = server.os.Os.spawn("=late", [h.links[i].client, its, h.shared])
+    server.os.Os.close(its)
+    if pid < 0 || !tell(mine, .Step { parcel: h.links[i].ask.clone() }) { server.os.Os.close(mine); return false }
+    h.links[i].net = mine
+    h.lates.push((pid, now + PATIENCE))
+    true
+}
+fn Helper.end_lates(mut h: Helper, now: u64) needs { server.os.Os } {
+    for p in h.lates { if now >= p.1 { server.os.Os.kill(p.0, KILL) } }
+    h.lates.retain { p => now < p.1 }
+}
 /// Finds the session and asks it, or waits for its turn. False: this connection has to go.
 fn Helper.look_up(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys } {
     let .Some(box) = opened(.Ask, h.links[i].ask) else { return false }
@@ -103,6 +139,8 @@ fn Helper.look_up(mut h: Helper, i: u64, now: u64) -> bool needs { server.os.Os,
 fn Helper.decline(mut h: Helper, i: u64) -> bool needs { server.os.Os, crypto.Sys } {
     h.links[i].step = .Request
     h.links[i].life = 0
+    // Without a net process nothing else can come of it.
+    if h.links[i].late { return false }
     tell_parcel(h.links[i].net, native.ResumeAnswer.Declined.pack())
 }
 /// Session `k` is free for the next question. The order is that of their arrival.
@@ -138,10 +176,10 @@ fn Helper.on_verdict(mut h: Helper, k: u64, parcel: [u8], now: u64) -> bool need
         }
         .Repeated => {
             h.lives[k].asking = .None
-            let _ = tell_parcel(h.links[i].net, native.ResumeAnswer.Busy.pack())
             // The net process says so to the client and ends by itself.
             h.links[i].step = .Request
             h.links[i].life = 0
+            if h.links[i].late || !tell_parcel(h.links[i].net, native.ResumeAnswer.Busy.pack()) { h.drop(i) }
         }
         .Good { .. } => {
             let .Some(asked) = opened(.Ask, h.links[i].ask) else { return false }
@@ -184,6 +222,11 @@ fn Helper.on_lines(mut h: Helper, i: u64, m: server.rules.Msg, now: u64) -> bool
 /// The connection and its net process go to the session. Nobody here waits for a login on it any more, so it does not count as one
 /// without a login (protocol.md 11.3). False if the session does not take it.
 fn Helper.go_on(mut h: Helper, i: u64, k: u64, now: u64) -> bool needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
+    if h.links[i].late && !h.start_late(i, now) {
+        h.links[i].step = .Request
+        h.drop(i)
+        return h.forget_question(k, now)
+    }
     let l = h.links[i]
     let .Some(yes) = native.Decision.GoOn.pack() else { return false }
     let m: server.rules.Msg = .Step { parcel: yes.bytes().to_vec() }
@@ -191,7 +234,7 @@ fn Helper.go_on(mut h: Helper, i: u64, k: u64, now: u64) -> bool needs { server.
     h.lives[k].asking = .None
     if !tell_with(h.lives[k].steady, m, [l.client, l.net]) { return false }
     h.lives[k].coming = .Some((h.links[i].address.clone(), h.links[i].port))
-    h.over.push(Over { id: h.links[i].id, how: .LoggedIn })
+    if !l.late { h.over.push(Over { id: h.links[i].id, how: .LoggedIn }) }
     h.links[i].let_go()
     h.next_turn(k, now)
     true

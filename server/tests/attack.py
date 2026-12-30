@@ -197,9 +197,9 @@ def cpu(pid):
 def files():
     """The server has few open files, or no standard ones."""
     s = Server(EXE, "PerSourcePenalties no\nPerSourceMaxStartups none\nMaxStartups 100\n").start(lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128)))
-    check("MaxStartups is lowered", "MaxStartups is lowered to 28:" in s.log(), s.log())
+    check("MaxStartups is lowered", "MaxStartups is lowered to 14:" in s.log(), s.log())
     crowd = [s.connect() for _ in range(60)]
-    check("no more than that", eventually(lambda: s.log().count("too many connections without a login") == 32) and len(s.role("=net")) == 28, s.log())
+    check("no more than that", eventually(lambda: s.log().count("too many connections without a login") == 46) and len(s.role("=net")) == 14, s.log())
     for c in crowd:
         c.close()
     check("nothing is left, and the server goes on", eventually(s.is_at_rest) and s.ssh("echo in")[1] == b"in\n", s.log())
@@ -218,7 +218,9 @@ def files():
     check("without stderr", eventually(lambda: mute.ssh("echo in")[1] == b"in\n") and mute.process.poll() is None and mute.ssh("cat", input=b"x" * 1000000)[1] == b"x" * 1000000, mute.process.poll())
     check("no other file is its stderr then", os.readlink("/proc/%d/fd/2" % mute.process.pid) == "/dev/null")
     end(mute)
-    resource.prlimit(pid, resource.RLIMIT_NOFILE, (s.descriptors(pid), limit[1]))
+    # The next descriptor would be the first number that is free.
+    used = {int(f) for f in os.listdir("/proc/%d/fd" % pid)}
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, (min(set(range(100)) - used), limit[1]))
     c = s.connect()
     before = cpu(pid)
     time.sleep(1)

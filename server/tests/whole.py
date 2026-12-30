@@ -279,7 +279,7 @@ def secrets(s):
         check("a session to look at", eventually(lambda: s.role("=session"), 10))
         time.sleep(1)
         seen = {r: finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
-        check("no password in memory after " + method, len(seen) == 5 and not any(seen.values()), seen)
+        check("no password in memory after " + method, len(seen) == 6 and not any(seen.values()), seen)
         # The search itself must work: every process has the server's own version in it.
         check("the search finds what is there", finds(s.role("=session")[0], b"SSH-2.0-bssh_") > 0)
         t.join()
@@ -291,7 +291,7 @@ def secrets(s):
     check("a wrong password", eventually(lambda: "Failed keyboard-interactive/pam for lena" in s.log(), 10))
     time.sleep(3)
     seen = {r: finds(p, LONG[8:].encode()) for p, r in s.processes().items()}
-    check("no wrong password in memory", len(seen) == 4 and "=net" in seen and not any(seen.values()), seen)
+    check("no wrong password in memory", len(seen) == 5 and "=net" in seen and not any(seen.values()), seen)
     t.join()
 
 
