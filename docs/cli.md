@@ -205,6 +205,8 @@ output, input, forwarded connections (`-L`, `-W`) and the exit status.
 - A second connection is tried as soon as the first one looks dead, and the first that works carries on. After suspend, or when
   this computer's address changes, that happens at once. Tries come after 0.5, 1, 2, 4 and up to 30 seconds.
   In a terminal **a key brings the next try forward**, at most one try every 2 seconds.
+- The server's name is looked up again for every try. bssh does not wait for that: the last address is tried at once, and a new
+  one after it. A name server that is slow or fails stops nothing.
 - A server with **another host key** at the same address is told nothing. bssh says so once and goes on trying.
 - It ends with status 255 when the server has ended or forgotten the session. If the server had not yet confirmed the command,
   bssh says that **nobody can tell whether it was started**; look before you repeat it.

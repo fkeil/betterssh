@@ -17,10 +17,10 @@ def home_for(*ports, **more):
     return new_home(ports or None, **more)
 
 
-def begin(home, *args, input=None):
+def begin(home, *args, input=None, env={}):
     """A command that goes on while the test does something to the network."""
     file = None if input is None else open(input, "rb")
-    p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home), cwd=home, start_new_session=True, bufsize=0)
+    p = subprocess.Popen([bssh, *map(str, args)], stdin=file or subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home, **env), cwd=home, start_new_session=True, bufsize=0)
     started.append(p)
     if file is None:
         p.stdin.close()
@@ -712,6 +712,47 @@ def sleep_and_wake():
     p.send_signal(signal.SIGCONT)
     out, err, code = finish(p)
     equal((out.split(), err, code), ([b"%d" % i for i in range(1, 61)], "", 9))
+
+
+@case
+def names_at_the_reconnect():
+    """Nobody waits for the name server. The server's last address goes on being tried, and a new one gets its chance."""
+
+    def go(jump, what):
+        net = Net(plain if jump else good)
+        port = net.port
+        if what == "silent":
+            # Takes one connection, and then its queue is full: it does not even refuse.
+            deaf = socket.create_server(("127.0.0.1", 0), backlog=0)
+            port = deaf.getsockname()[1]
+            threading.Thread(target=lambda: net.carry(deaf.accept()[0], 1), daemon=True).start()
+        home = home_for(good)
+        with (home / ".ssh/known_hosts").open("a") as f:
+            f.write(line_for(port, name=f"[server.test]:{port}"))
+        file = home / "names"
+        file.write_text("0 127.0.0.1")
+        way = ("-J", f"server.test:{port}", "-p", good, "127.0.0.1") if jump else ("-p", port, "server.test")
+        p = begin(home, "-v", *way, "echo go; sleep 1; echo end; exit 3", env={"LD_PRELOAD": names, "NAMES": str(file)})
+        equal(p.stdout.readline(), b"go\n")
+        file.write_text({"slow": "30 127.0.0.1", "none": "0 -", "moved": "0 127.0.0.2", "silent": "1 127.0.0.2"}[what])
+        if what == "silent":
+            full = [socket.socket() for _ in range(3)]
+            for c in full:
+                c.setblocking(False)
+                c.connect_ex(("127.0.0.1", port))
+        new = Net(net.target, at=("127.0.0.2", port)) if what in ("moved", "silent") else None
+        begun = time.time()
+        net.cut(closed=what in ("moved", "silent"))
+        out, err, code = finish(p)
+        equal((out, code), (b"end\n", 3), f"{what}: {err}")
+        equal(time.time() - begun < 8, True, f"{what}: {time.time() - begun:.1f} s\n{err}")
+        equal(new is None or len(new.count) > 0, True, what)
+
+    # Refused or silent, the old address is no use any more in the last two.
+    ways = [(jump, what) for jump in (False, True) for what in ("slow", "none", "moved", "silent")]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for f in [pool.submit(go, *w) for w in ways]:
+            f.result()
 
 
 @case

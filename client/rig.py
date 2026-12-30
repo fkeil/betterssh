@@ -14,7 +14,7 @@ blood = {**os.environ, "PATH": f"{os.environ['HOME']}/.blood/bin:{os.environ['PA
 me = subprocess.check_output(["id", "-un"], text=True).strip()
 dir = pathlib.Path(tempfile.mkdtemp(prefix="bssh-e2e-"))
 bssh, drive, hostile = (str(root / "out" / n) for n in ("bssh", "ssh2drive", "testserver"))
-look = str(dir / "look.so")
+look, names = str(dir / "look.so"), str(dir / "names.so")
 SFTP = next((p for p in ("/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server", "/usr/libexec/openssh/sftp-server") if os.path.exists(p)), "")
 SECRETS = ["right answer", "secret words", "another secret", "123456789012"]
 LONG = "a password that is long enough to be found again in memory"  # Not a secret: it is the same as in the servers' arguments.
@@ -132,9 +132,9 @@ def dialog_server(name, *more):
     return with_port_file(name, [drive, "server", f"hostkey={dir}/host-ed25519", f"authorized={dir}/authorized", "port=PORT", "version=SSH-2.0-drive", *more])
 
 
-def raw_server(answer):
+def raw_server(answer, at=("127.0.0.1", 0)):
     """Hands each connection to `answer` and counts them."""
-    s = socket.create_server(("127.0.0.1", 0))
+    s = socket.create_server(at)
     count = []
 
     def quietly(*args):
@@ -175,9 +175,9 @@ def relay(target, gone=None):
 class Net:
     """The network on the way to a port: it can be slow, silent in one direction or both, or gone."""
 
-    def __init__(self, target, delay=0):
+    def __init__(self, target, delay=0, at=("127.0.0.1", 0)):
         self.target, self.delay, self.links, self.closed, self.silent, self.cuts = target, delay, [], False, (), 0
-        self.port, self.count = raw_server(self.carry)
+        self.port, self.count = raw_server(self.carry, at)
 
     def carry(self, c, n):
         cuts = self.cuts
@@ -428,7 +428,8 @@ def main(setup):
             name = {"bssh.main": bssh, "ssh2drive.main": drive, "bssh.testserver.main": hostile}[target]
             if os.environ.get("BUILT") != "yes":
                 subprocess.run(["blood", "build", target, mode, "-o", name], check=True, cwd=root, env=blood, stdout=subprocess.DEVNULL)
-        subprocess.run(["gcc", "-std=c11", "-O2", "-shared", "-fPIC", "-o", look, "memtest/look.c"], check=True, cwd=root)
+        for out, source in ((look, "memtest/look.c"), (names, "client/names.c")):
+            subprocess.run(["gcc", "-std=c11", "-O2", "-shared", "-fPIC", "-o", out, source], check=True, cwd=root)
         (dir / "home").mkdir(mode=0o700)
         (dir / "remote").mkdir()
         kinds = {"ed25519": "-ted25519", "ecdsa": "-tecdsa", "rsa": "-trsa", "other": "-ted25519", "third": "-ted25519", "stranger": "-ted25519", "long": "-ted25519", "ed25519-locked": "-ted25519"}
