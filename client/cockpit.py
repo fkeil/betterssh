@@ -672,21 +672,28 @@ def a_session_is_left_running_and_found_again():
     t.send("exit\r")
     equal("To leave this session running" in t.end(0), False, "the reminder without the list")
     # From the list: one line before the shell says how to leave it running.
-    w = Window(home).in_list().pick("box").see("Protocol  bssh", "Sessions on this server", "Enter  ~  d   leave it running", "Enter  ~  .   end a frozen connection",
-                                                "Ctrl+D        log out, ends the session", "Ctrl+S        your sessions here", "If ~ does not appear: Space after it.").shot("reminder")
+    w = Window(home).in_list().pick("box").see("Protocol  bssh", "In a session there", "Enter  ~  d   leave it running", "Enter  ~  .   end a frozen connection",
+                                                "Ctrl+D        log out, ends the session", "If ~ does not appear: Space after it.", "Here in the list", "Ctrl+G        your sessions there", "Ctrl+G Sessions").shot("reminder")
+    # Two blocks, a line apart: what is pressed in a session, and the key of the list. Ctrl+S, which stops a terminal, is named nowhere.
+    rows = [w.screen.find(x)[0] for x in ("In a session there", "Ctrl+D        log out", "If ~ does not appear", "Here in the list", "Ctrl+G        your sessions")]
+    equal((rows, w.screen.line(rows[2] + 1).split("│")[2].strip()), ([rows[0], rows[0] + 3, rows[0] + 4, rows[0] + 6, rows[0] + 7], ""), "the two blocks")
+    w.key("?").see("╭─ Keys ─", "Ctrl+G", "the sessions that the chosen server keeps for you").key(PAGE_DOWN * 9).see("In a session on a bssh server, not here:", "Back here in the list:", "come back to a session that was left")
+    w.key(ESC).gone("╭─ Keys ─")
     # The same keys in every size that has room for the host.
-    w.resize(24, 80).see("Enter  ~  d   leave it running", "Ctrl+D        log out, ends the session").shot("reminder")
+    w.resize(24, 80).see("Enter  ~  d   leave it running", "Ctrl+D        log out, ends the session", "Ctrl+G        your sessions there").shot("reminder")
     w.resize(20, 60).see("Enter ~ d  leave a session running").shot("reminder").resize(36, 120).see("╭─ Network ─")
     w.key("\r").in_session().see("To leave this session running: Enter ~ d").prompt()
-    w.key("echo mar''ker\r").see("marker").prompt().key("\r~d").see("press ~d again").key("~d")
-    w.in_list().see("goes on there without you, for up to 24 hours. Ctrl+S brings you back.", "session left", "Session left", ", just now", "kept for up to 24 hours", "Ctrl+S  go back in").whole().shot("left")
+    # The key of the list, pressed in the shell by mistake, stops nothing there.
+    w.key("\x07echo mar''ker\r").see("marker").prompt().key("\r~d").see("press ~d again").key("~d")
+    w.in_list().see("goes on there without you, for up to 24 hours. Ctrl+G brings you back.", "session left", "Session left", ", just now", "kept for up to 24 hours", "Ctrl+G  go back in").whole().shot("left")
+    equal("Ctrl+S" in w.screen.text(), False, "a key that stops the output of a shell")
     equal((cell(w, "session left").fg, cell(w, "Session left").fg), (DARK["amber"], DARK["amber"]), "a session that waits is amber")
     name = re.search(r"box: session ([0-9a-f]+) goes on", w.screen.text())[1]
     equal((re.sub(r"^\d+", "N", text_of(left)), for_the_user_alone(left)), (f"N 86400 {name} box\n", True))
     w.quit()
-    # The next start of the list still says so, and Ctrl+S asks the server what is there.
+    # The next start of the list still says so, and Ctrl+G asks the server what is there.
     other = Terminal(home, "box", env={"TERM": "xterm-256color"}).expect("$ ")
-    w = Window(home).in_list().see("session left", "Session left", f"{name}, ").key("\x13")
+    w = Window(home).in_list().see("session left", "Session left", f"{name}, ").key("\x07")
     w.see("╭─ Sessions on box ─", "bssh  Sessions", "in use now", "free, left", "Enter Go in", "Esc Close", "Its screen comes back").whole().shot("sessions")
     w.resize(20, 60).see("╭─ Sessions on box ─", "free, left", "Enter Go in").whole().shot("sessions").resize(36, 120).see("STARTED", "╭─ Hosts ─")
     row = w.screen.find(f"▸ {name}")
@@ -699,15 +706,17 @@ def a_session_is_left_running_and_found_again():
     w.click("go back in").see("╭─ Sessions on box ─", "Enter Go in").click("Go in").in_session().see("marker").prompt().key("exit\r")
     w.in_list().see("box: the session ended.").gone("session left")
     equal(text_of(left), "")
-    w.key("\x13").see("box keeps no session of yours now.")
+    w.key("\x07").see("box keeps no session of yours now.")
     # A server of ordinary SSH keeps none, and says so itself.
-    w.key("\x15").pick("old").key("\x13").in_session().see("press Enter for the host list.").key("\r").in_list().see("old: bssh could not ask for the sessions.")
+    w.key("\x15").pick("old").key("\x07").in_session().see("press Enter for the host list.").key("\r").in_list().see("old: bssh could not ask for the sessions.")
     w.quit()
     # What the list remembers is no fact: when the server has no such session any more, the entry goes.
     # (The clock of the VM is its own.)
     now = int(vm("[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()").strip()) if WINDOWS else int(time.time())
     left.write_text(f"{now - 600} 86400 abcdef box\n{now - 90000} 86400 123456 box\nnonsense\n")
-    w = Window(home).in_list().pick("box").see("Session left", "abcdef, 10 min ago").key("\x13").see("box keeps no session of yours now.").gone("session left")
+    w = Window(home).in_list().pick("box").see("Session left", "abcdef, 10 min ago")
+    # Ctrl+S, the key of before, still does it for those who know it.
+    w.key("\x13").see("box keeps no session of yours now.").gone("session left")
     equal(text_of(left), "")
     w.quit()
 

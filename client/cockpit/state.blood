@@ -568,7 +568,8 @@ priv fn State.key_in_list(mut s: State, code: u32, mods: u8) -> tui.Action needs
         else if is_ctrl(code, mods, 'r') { return on_msg(mut s, .Remove) }
         else if is_ctrl(code, mods, 't') { return on_msg(mut s, .Probe) }
         else if is_ctrl(code, mods, 'o') { return on_msg(mut s, .Type) }
-        else if is_ctrl(code, mods, 's') { return on_msg(mut s, .Sessions) }
+        // Ctrl+S was the key for it once. Nothing names it: in a shell it stops the output.
+        else if is_ctrl(code, mods, 'g') || is_ctrl(code, mods, 's') { return on_msg(mut s, .Sessions) }
         else if is_ctrl(code, mods, 'l') { s.load(); say(mut s, "Read the files again.", .Plain) }
         // No host has a question mark in its name.
         else if code == '?' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.mode = .Help; s.help_top = 0 }
