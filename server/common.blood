@@ -5,6 +5,7 @@ priv const VERSION: str = "SSH-2.0-bssh_0.1"
 
 priv const HUP: i32 = 1
 priv const KILL: i32 = 9
+priv const TERM: i32 = 15
 
 /// The first own descriptor of every process; the others follow in the order in which its parent lists them.
 priv const FIRST: i32 = 3

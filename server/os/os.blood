@@ -7,6 +7,7 @@ pub const GONE: i64 = -2
 pub extern service Os {
     fn begin() = "bssh_os_begin"
     fn spawn(role: [u8], fds: [i32]) -> i32 = "bssh_os_spawn"
+    fn end_with_child() = "bssh_os_end_with_child"
     fn be_silent() = "bssh_os_be_silent"
     /// A child that has ended: `pid`, or any if that is -1. 0 if there is none.
     fn reap(pid: i32, mut how: i32) -> i32 = "bssh_os_reap"

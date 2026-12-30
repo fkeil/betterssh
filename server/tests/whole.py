@@ -1,5 +1,5 @@
 """The server as root, for all accounts. machine.py runs this in a virtual machine of its own; it writes accounts into /etc."""
-import os, pwd, re, socket, subprocess, sys, threading, time
+import os, pwd, re, signal, socket, subprocess, sys, threading, time
 import common
 from common import *
 import daily, liar
@@ -360,6 +360,42 @@ def other_settings():
     s.stop()
 
 
+def slow_pam():
+    """PAM's session takes long to open, and is closed all the same."""
+    write("/etc/slow", "#!/bin/bash\n[ $PAM_TYPE = open_session ] && sleep 1.5\necho $PAM_TYPE >> /var/log/slow\n", mode=0o755)
+    write("/etc/pam.d/slow", "auth required pam_permit.so\naccount required pam_permit.so\nsession required pam_exec.so quiet /etc/slow\n")
+    def one(seconds, stop):
+        s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\nLoginGraceTime %d\n" % seconds, "/srv")
+        prepare(s, "anna")
+        s.start()
+        write("/var/log/slow", "")
+        said = []
+        t = threading.Thread(target=lambda: said.append(s.ssh("echo in", user="anna")))
+        t.start()
+        check("a login process", eventually(lambda: s.role("=login")))
+        if stop:
+            os.kill(s.role("=help")[0], signal.SIGSTOP)
+            time.sleep(seconds + 0.5)
+            os.kill(s.role("=help")[0], signal.SIGCONT)
+        t.join()
+        check("nothing is left", eventually(s.is_at_rest), s.processes())
+        s.stop()
+        return said[0], open("/var/log/slow").read().split(), s.log()
+    r, sessions, log = one(1, False)
+    check("too late while PAM opens the session, which is closed again", is_out(r) and "Timeout before" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
+    r, sessions, log = one(2, True)
+    check("a login that is ready in time, but that the helper sees late, is closed, too", "Accepted" in log and sessions == ["open_session", "close_session"], (r, sessions, log))
+    s = Server("/usr/sbin/bssh-server", QUIET + "PAMServiceName slow\n", "/srv")
+    prepare(s, "anna")
+    s.start()
+    write("/var/log/slow", "")
+    p = subprocess.Popen(["ssh", *s.options("key"), "-p", str(s.port), "anna@127.0.0.1", "echo in; sleep 20"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p.stdout.readline()
+    os.kill(s.role("=login")[0], signal.SIGTERM)
+    check("a login process that is told to end ends the session first", p.wait(5) == 255 and eventually(s.is_at_rest) and open("/var/log/slow").read().split()[-1] == "close_session")
+    s.stop()
+
+
 def root_with_groups():
     """Whoever starts the server may have groups that are nobody else's business."""
     os.setgroups([0, 42])
@@ -416,6 +452,8 @@ def main():
         print(s.log())
     if not parts or "sshd" in parts:
         rules_of_sshd()
+    if not parts or "slow" in parts:
+        slow_pam()
     if not parts or "other" in parts:
         other_settings()
     finish("the server as root")

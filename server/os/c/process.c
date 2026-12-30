@@ -86,10 +86,19 @@ int32_t bssh_os_reap(int32_t pid, int32_t *how) {
     *how = WIFSIGNALED(st) ? 256 + WTERMSIG(st) : WEXITSTATUS(st);
     return r;
 }
+/* From now on SIGTERM ends not this process, but the child that it waits for, if there is one. */
+static volatile sig_atomic_t child;
+static void pass_on(int s) { if (child > 1) kill(child, s); }
+void bssh_os_end_with_child(void) {
+    struct sigaction a = {.sa_handler = pass_on};
+    sigaction(SIGTERM, &a, NULL);
+}
 int32_t bssh_os_wait(int32_t pid) {
     int st;
     pid_t r;
+    child = pid;
     while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    child = 0;
     return r < 0 ? 0 : WIFSIGNALED(st) ? 256 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 void bssh_os_kill(int32_t pid, int32_t sig) { if (pid > 1) kill(pid, sig); }
