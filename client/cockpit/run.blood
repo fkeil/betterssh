@@ -115,7 +115,7 @@ pub fn run(me: bssh.plan.Local) -> u8
                     let note = match told(s.paths.note) {
                         .Left { keeps, session: left } => {
                             note_left(s.paths.left, name, left, keeps)
-                            Note { text: "$name: session $left goes on there without you, for up to ${long(keeps)}. Ctrl+S brings you back.", tone: .Good }
+                            Note { text: "$name: session $left goes on there without you, for up to ${long(keeps)}. Ctrl+G brings you back.", tone: .Good }
                         }
                         _ => {
                             // A session that was entered again and has ended since is not waiting any more.

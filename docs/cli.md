@@ -252,6 +252,10 @@ program runs, bssh switches off what the program had switched on.
 
 - No `ProxyCommand` and no `-f`, as on Linux. `ProxyJump` works, and starts no second program.
 - `~^Z` does nothing but say so: Windows cannot suspend a program.
+- Ctrl+S does not stop the output of a session and Ctrl+Q is not needed to go on: bssh.exe asks the server for a terminal without that
+  (`IXON` off in the terminal modes it sends), because no Windows console has it and there is no setting of the user to copy. The key goes
+  to the program: bash searches forward with it, nano saves. On Linux and macOS the terminal there gets the settings of the user's own
+  terminal, as with `ssh`.
 - At a question, Ctrl-D ends the input as Ctrl-Z does.
 - Ctrl-Break and a closed window end bssh at once, and the session on the server with it. Detach with `~d` first to keep it.
 - The command that `~d` prints is quoted for `cmd` and PowerShell 7, with double quotes. The old Windows PowerShell 5.1 loses quotes *inside*
@@ -515,7 +519,7 @@ the panes.
 | Up, Down, PgUp, PgDn, Home, End, the wheel | choose |
 | Enter, double click | connect |
 | Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
-| Ctrl+S | ask the chosen server for the sessions it keeps (section 10), and go into one |
+| Ctrl+G | ask the chosen server for the sessions it keeps (section 10), and go into one |
 | Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
 | Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
 | Ctrl+L | read the files again |
@@ -532,12 +536,18 @@ wins over ssh_config, which fills in the rest. The session is the one of `bssh h
 list comes back and says what became of it. After status 255 the message of bssh stays on the screen until Enter is pressed. Ctrl-C at a
 question of the client ends the client and not the list. If the list is killed, the terminal is put back; only `kill -9` cannot be caught.
 
-**Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line: `Ctrl+]`
-`d` leaves a session running, `Ctrl+]` `s` shows how to come back (section 15), Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session, Ctrl+S shows the sessions there. A session that is started from the list says one line before the shell appears:
-`To leave this session running: Ctrl+] d. To see how to come back: Ctrl+] s`. After that the list says with that host that a session was left, when, and for how long the
-server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as a fact: Ctrl+S asks the server, and
-what the server does not name is forgotten. Ctrl+S runs `bssh sessions` for the host and shows its answer; Enter runs `bssh attach HOST
-SESSION`, which asks before it takes a session over that another client is in.
+**Sessions that go on.** With a server that speaks bssh's protocol, the list shows the keys for it with the host, one to a line, in two
+blocks that stand apart. `In a session there`: `Ctrl+]` `d` leaves a session running, `Ctrl+]` `s` shows how to come back (section 15),
+Enter `~` `.` ends a frozen connection, Ctrl+D logs out and ends the session. `Here in the list`: Ctrl+G shows the sessions there. A session
+that is started from the list says one line before the shell appears:
+`To leave this session running: Ctrl+] d. To see how to come back: Ctrl+] s`. After that the list says with that host that a session was
+left, when, and for how long the server keeps it. This is kept in `left_sessions`, next to `recent_hosts`, as what happened here and not as
+a fact: Ctrl+G asks the server, and what the server does not name is forgotten. Ctrl+G runs `bssh sessions` for the host and shows its
+answer; Enter runs `bssh attach HOST SESSION`, which asks before it takes a session over that another client is in.
+
+The key is Ctrl+G because a key of the list is sometimes pressed a moment late, in the shell of a session: there Ctrl+G rings the bell and
+does nothing else. Until 2026-12-30 it was Ctrl+S, which makes a terminal on Linux hold all output until Ctrl+Q, so the session looked dead.
+The list still takes Ctrl+S, and names it nowhere. (If a shell stands still after Ctrl+S: Ctrl+Q.)
 
 The list tells its client where to say these things in the variable `BSSH_LIST_NOTE`, a file in bssh's own cache directory. Nothing else
 reads it.
