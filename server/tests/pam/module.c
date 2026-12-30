@@ -1,6 +1,7 @@
 /* A PAM module that asks what its argument says, and lets in who answers as expected. */
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 struct pam_message { int msg_style; const char *msg; };
 struct pam_response { char *resp; int resp_retcode; };
@@ -47,10 +48,23 @@ int pam_sm_authenticate(void *h, int flags, int argc, const char **argv) {
         const char *want[40] = {0};
         for (int i = 0; i < 40; i++) m[i] = (struct pam_message){4, "x"};
         good = put(h, 40, m, want);
+    } else if (strcmp(what, "wordy") == 0) {
+        static char text[10001];
+        memset(text, 'x', 10000);
+        struct pam_message m[] = {{4, text}, {4, text}, {1, "Password: "}};
+        const char *want[] = {NULL, NULL, "typed"};
+        good = put(h, 3, m, want);
     }
     return good ? 0 : 7;
 }
-int pam_sm_setcred(void *h, int flags, int argc, const char **argv) { (void)h; (void)flags; (void)argc; (void)argv; return 0; }
+/* Nothing may be taken back that was not done. */
+static int established, opened;
+int pam_sm_setcred(void *h, int flags, int argc, const char **argv) {
+    (void)h; (void)argc; (void)argv;
+    if (flags & 4 && !established) _exit(8);
+    established = 1;
+    return 0;
+}
 int pam_sm_acct_mgmt(void *h, int flags, int argc, const char **argv) { (void)h; (void)flags; (void)argc; (void)argv; return 0; }
-int pam_sm_open_session(void *h, int flags, int argc, const char **argv) { (void)flags; (void)argc; (void)argv; return pam_putenv(h, "GIVEN=by the module"); }
-int pam_sm_close_session(void *h, int flags, int argc, const char **argv) { (void)h; (void)flags; (void)argc; (void)argv; return 0; }
+int pam_sm_open_session(void *h, int flags, int argc, const char **argv) { (void)flags; (void)argc; (void)argv; opened = 1; return pam_putenv(h, "GIVEN=by the module"); }
+int pam_sm_close_session(void *h, int flags, int argc, const char **argv) { if (!opened) _exit(9); (void)h; (void)flags; (void)argc; (void)argv; return 0; }

@@ -1,6 +1,5 @@
 /* What a session runs for its user: programs with pipes or a terminal. */
 #include "os.h"
-#include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <termios.h>
@@ -14,13 +13,14 @@ static const struct { uint8_t op; int place; } keys[] = {
     {1, VINTR}, {2, VQUIT}, {3, VERASE}, {4, VKILL}, {5, VEOF}, {6, VEOL}, {7, VEOL2}, {8, VSTART}, {9, VSTOP}, {10, VSUSP},
     {12, VREPRINT}, {13, VWERASE}, {14, VLNEXT}, {18, VDISCARD},
 };
+/* Without 90 and 91, the size of a character: Linux keeps it at 8 bits for these terminals. */
 static const struct { uint8_t op; char field; tcflag_t bit; } flags[] = {
     {30, 'i', IGNPAR}, {31, 'i', PARMRK}, {32, 'i', INPCK}, {33, 'i', ISTRIP}, {34, 'i', INLCR}, {35, 'i', IGNCR}, {36, 'i', ICRNL},
     {37, 'i', IUCLC}, {38, 'i', IXON}, {39, 'i', IXANY}, {40, 'i', IXOFF}, {41, 'i', IMAXBEL}, {42, 'i', IUTF8},
     {50, 'l', ISIG}, {51, 'l', ICANON}, {52, 'l', XCASE}, {53, 'l', ECHO}, {54, 'l', ECHOE}, {55, 'l', ECHOK}, {56, 'l', ECHONL},
     {57, 'l', NOFLSH}, {58, 'l', TOSTOP}, {59, 'l', IEXTEN}, {60, 'l', ECHOCTL}, {61, 'l', ECHOKE}, {62, 'l', PENDIN},
     {70, 'o', OPOST}, {71, 'o', OLCUC}, {72, 'o', ONLCR}, {73, 'o', OCRNL}, {74, 'o', ONOCR}, {75, 'o', ONLRET},
-    {90, 'c', CS7}, {91, 'c', CS8}, {92, 'c', PARENB}, {93, 'c', PARODD},
+    {92, 'c', PARENB}, {93, 'c', PARODD},
 };
 static void set_modes(int fd, const uint8_t *m, size_t n) {
     struct termios t;
@@ -65,6 +65,12 @@ static char **split(const uint8_t *b, size_t n) {
     }
     return list;
 }
+/* For a new process before it runs its program, where only few functions are safe: `a`, `b` and the reason to stderr. */
+static void complain(const char *a, const char *b) {
+    const char *part[] = {a, b, ": ", strerrordesc_np(errno), "\n"};
+    for (size_t i = 0; i < sizeof part / sizeof part[0]; i++)
+        if (part[i] && write(2, part[i], strlen(part[i])) < 0) return;
+}
 /* Runs a program: `command` is its path and then its arguments, `env` the whole environment, each with a zero byte behind it.
    `tty` is a terminal's path, or empty for pipes, whose ends come back in `fds`: to the program, from it, and its stderr. */
 int32_t bssh_os_start(const uint8_t *command, size_t cn, const uint8_t *env, size_t en, const uint8_t *home, size_t hn,
@@ -83,18 +89,18 @@ int32_t bssh_os_start(const uint8_t *command, size_t cn, const uint8_t *env, siz
         setsid();
         prctl(PR_SET_PDEATHSIG, SIGHUP);
         if (tn > 0) {
-            ioctl(s, TIOCSCTTY, 0);
+            if (ioctl(s, TIOCSCTTY, 0) != 0) _exit(1);
             in[0] = out[1] = err[1] = s;
         }
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0) _exit(1);
         bssh_place(NULL, 0);
         bssh_old_limits();
         if (chdir(dir) != 0) {
-            dprintf(2, "Could not chdir to home directory %s: %s\n", dir, strerror(errno));
+            complain("Could not chdir to home directory ", dir);
             if (chdir("/") != 0) _exit(1);
         }
         execve(argv[0], argv + 1, envp);
-        dprintf(2, "%s: %s\n", argv[0], strerror(errno));
+        complain("", argv[0]);
         _exit(1);
     }
     free(argv);

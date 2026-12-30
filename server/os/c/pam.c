@@ -44,15 +44,19 @@ static int channel;
 static uint8_t ask_kind, answers_kind;
 static int rounds;
 static uint64_t patience;
+/* What has to be undone at the end. */
+static int established, opened;
 
 static uint64_t now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
+/* What does not fit any more is cut off. */
 static void tell(const char *s) {
-    size_t n = s ? strlen(s) : 0;
-    if (n == 0 || told + n + 1 > sizeof texts) return;
+    size_t n = s ? strlen(s) : 0, room = sizeof texts - told;
+    if (n == 0 || room < 2) return;
+    if (n > room - 1) n = room - 1;
     memcpy(texts + told, s, n);
     told += n;
     texts[told++] = '\n';
@@ -88,47 +92,52 @@ static int wait_for(short what) {
     }
     return 0;
 }
-/* Puts the prompts among `msg` that have no answer yet to the client. */
+static int ask_with(struct note *m, int n, const struct pam_message **msg, struct pam_response *out, int open);
+/* Puts the prompts among `msg` that have no answer yet to the client. No answer stays here, whatever comes of it. */
 static int ask(int n, const struct pam_message **msg, struct pam_response *out, int open) {
     static struct note m;
+    int good = ask_with(&m, n, msg, out, open);
+    explicit_bzero(&m, sizeof m);
+    return good;
+}
+static int ask_with(struct note *m, int n, const struct pam_message **msg, struct pam_response *out, int open) {
     int32_t fds[1];
     size_t at = 1;
     uint32_t count, len;
     int good = 0;
     if (channel < 0 || ++rounds > 8) return 0;
-    m.n = 0;
-    m.full = 0;
-    put(&m, &ask_kind, 1);
-    put_string(&m, "", 0);
-    put_string(&m, texts, told);
-    put_number(&m, (size_t)open);
+    m->n = 0;
+    m->full = 0;
+    put(m, &ask_kind, 1);
+    put_string(m, "", 0);
+    put_string(m, texts, told);
+    put_number(m, (size_t)open);
     for (int i = 0; i < n; i++) {
         int style = msg[i]->msg_style;
         uint8_t echo = style == PAM_PROMPT_ECHO_ON;
         if ((style != PAM_PROMPT_ECHO_ON && style != PAM_PROMPT_ECHO_OFF) || out[i].resp) continue;
         const char *s = msg[i]->msg ? msg[i]->msg : "";
-        put_string(&m, s, strlen(s));
-        put(&m, &echo, 1);
+        put_string(m, s, strlen(s));
+        put(m, &echo, 1);
     }
     told = 0;
     int64_t bssh_os_send(int32_t, const uint8_t *, size_t, const int32_t *, size_t);
     int64_t bssh_os_recv(int32_t, uint8_t *, size_t, int32_t *, size_t);
-    if (m.full || !wait_for(POLLOUT) || bssh_os_send(channel, m.b, m.n, NULL, 0) < 0 || !wait_for(POLLIN)) return 0;
-    int64_t r = bssh_os_recv(channel, m.b, sizeof m.b, fds, 0);
+    if (m->full || !wait_for(POLLOUT) || bssh_os_send(channel, m->b, m->n, NULL, 0) < 0 || !wait_for(POLLIN)) return 0;
+    int64_t r = bssh_os_recv(channel, m->b, sizeof m->b, fds, 0);
     if (r < 1) return 0;
-    m.n = (size_t)r;
-    if (m.b[0] == answers_kind && take_number(&m, &at, &count) && count == (uint32_t)open) {
+    m->n = (size_t)r;
+    if (m->b[0] == answers_kind && take_number(m, &at, &count) && count == (uint32_t)open) {
         good = 1;
         for (int i = 0; good && i < n; i++) {
             int style = msg[i]->msg_style;
             if ((style != PAM_PROMPT_ECHO_ON && style != PAM_PROMPT_ECHO_OFF) || out[i].resp) continue;
-            good = take_number(&m, &at, &len) && len <= m.n - at && len < 1024 && !memchr(m.b + at, 0, len) &&
-                   (out[i].resp = strndup((char *)m.b + at, len));
+            good = take_number(m, &at, &len) && len <= m->n - at && len < 1024 && !memchr(m->b + at, 0, len) &&
+                   (out[i].resp = strndup((char *)m->b + at, len));
             if (good) at += len;
         }
-        good = good && at == m.n;
+        good = good && at == m->n;
     }
-    explicit_bzero(m.b, sizeof m.b);
     return good;
 }
 static int converse(int n, const struct pam_message **msg, struct pam_response **resp, void *data) {
@@ -175,6 +184,7 @@ int32_t bssh_pam_begin(const uint8_t *service, size_t sn, const uint8_t *user, s
     if (!text(s, sizeof s, service, sn) || !text(u, sizeof u, user, un) || !text(f, sizeof f, from, fn) || !text(d, sizeof d, rules, rn)) return 0;
     if (handle || !load() || (rn > 0 && !pam.start_confdir)) return 0;
     channel = chan;
+    rounds = 0;
     ask_kind = (uint8_t)(kinds >> 8);
     answers_kind = (uint8_t)kinds;
     patience = until;
@@ -201,9 +211,10 @@ int32_t bssh_pam_is_for(const uint8_t *user, size_t un) {
 }
 int32_t bssh_pam_account(void) { return last = pam.acct_mgmt(handle, 0); }
 int32_t bssh_pam_new_password(void) { return last = pam.chauthtok(handle, PAM_CHANGE_EXPIRED_AUTHTOK); }
-static int opened;
 int32_t bssh_pam_open(void) {
     channel = -1;
+    /* A module that comes before one that fails may have done its part. */
+    established = 1;
     if ((last = pam.setcred(handle, PAM_ESTABLISH_CRED)) != PAM_SUCCESS) return last;
     last = pam.open_session(handle, 0);
     opened = last == PAM_SUCCESS;
@@ -213,9 +224,11 @@ void bssh_pam_end(void) {
     if (!handle) return;
     channel = -1;
     if (opened) last = pam.close_session(handle, PAM_SILENT);
-    pam.setcred(handle, PAM_DELETE_CRED | PAM_SILENT);
+    if (established) pam.setcred(handle, PAM_DELETE_CRED | PAM_SILENT);
     pam.end(handle, last);
     handle = NULL;
+    established = opened = 0;
+    told = 0;
 }
 /* What the modules said since the last time. */
 int64_t bssh_pam_texts(uint8_t *out, size_t n) {
