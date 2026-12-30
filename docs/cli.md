@@ -596,7 +596,7 @@ runs in the same window, as a `bssh.exe` of its own that the list starts from wh
 question of that client ends the client, and the list comes back; Ctrl-Break and a closed window end both. After a client that was killed
 the list puts the console back as it was. If the list itself is killed, nothing can: the window keeps the list's screen, and a new tab is the
 way out. The list gives the window no title there: the console of Windows passes a title on to the terminal only when it paints
-next, and never the one that it began with, so after the list the tab would often still say `bssh`, whatever is set at the end. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
+next, and never the one that it began with, so the title of before cannot be given back through the console. hosts.toml and the list's own files (section 9) are written into directories that only the user, the system and the administrators
 can write to, and take their rights from there; a hosts.toml that somebody else can write to is not used.
 
 **The keys of the list in a shell.** A key that is pressed a moment late, or by habit, lands in the shell of a session. None of the list's

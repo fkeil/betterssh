@@ -143,7 +143,8 @@ def names_that_are_wide_long_or_not_text():
     (home / ".ssh" / "known_hosts").write_bytes(f"evil\x1b]0;owned\x07\x1b[2J\x1b[31mhost {key}bell\x07name,10.9.8.7 {key}\x9b2Jc1 {key}tab\tbed {key}fine.example.org {key}".encode("latin1"))
     for size in ((36, 120), (20, 60), (12, 40)):
         w = Window(home, size=size).in_list().see("東京-web", *(["10.9.8.7", "From known_hosts: "] if size[0] > 20 else [])).whole().shot("odd-names")
-        equal((w.screen.title, w.screen.bells), ("bssh", 0), "what a name did to the terminal")
+        # The list names the window itself, where it does (not on Windows).
+        equal((w.screen.title, w.screen.bells), ("" if WINDOWS else "bssh", 0), "what a name did to the terminal")
         text = w.screen.text()
         equal(sum(line.count("東京-web") for line in text.split("\n")) >= 1, True)
         # What is no text never reaches the terminal as it is.
@@ -270,7 +271,9 @@ def keys_help_and_the_mouse():
     w = Window(sample()).in_list().see("backup-nas")
     # What is open takes the place of the panes: its name is in the first line, its keys in the last, and no frame is cut.
     w.key("?").see("╭─ Keys ─", "bssh  Keys", "Esc Close", "Ctrl+O").whole().shot("help").key("x").gone("╭─ Keys ─")
-    equal(("Search: x" in w.screen.text(), "Enter Connect" in w.screen.line(35)), (False, True), "the key that closed the help was typed")
+    # The console of Windows passes a picture on in parts: the last line may come after the first.
+    w.until(lambda: "Enter Connect" in w.screen.line(35), "the keys of the list in the last line")
+    equal("Search: x" in w.screen.text(), False, "the key that closed the help was typed")
     w.click("? Help").see("╭─ Keys ─").gone("Enter Connect").click("Esc Close").gone("╭─ Keys ─")
     # A click chooses.
     w.click("backup-nas").until(lambda: w.chosen() == "backup-nas", "the click").see("Through", "office-gw")

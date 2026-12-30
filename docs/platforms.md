@@ -91,12 +91,15 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   it with Ctrl+Q, so the Arm laptop says whether that works there.
   On the Arm laptop `check.cmd` shows and closes it, too.
   The page of the vaults (Tab) was checked there as well: a test, a new vault, the favourite and a removal as `bssh vault ...` in the
-  same window, Ctrl-C at the question of a vault, and the inverted row with 16 colours and with none.
+  same window, Ctrl-C at the question of a vault, and the inverted row with 16 colours and with none; a KeePass file on the page,
+  `bssh vault link` and `bssh vault scan` from there, and the password of a host in the form. With the vaults' second stage in the
+  same program, `cockpit.py`, `focus.py`, `vault.py` and `saved.py` ran there whole, four cases at a time: 19, 8, 22 and 12 cases, all good.
   The window's title: on the Arm laptop the tab was still called `bssh` after the list. The list names the window no more on Windows.
   Tried in the pseudo console with a copy that asked the console for its title (`GetConsoleTitleW`) and set it again: the console passes a
   title on to the terminal when it paints next, only the last one, and never the one that it began with. So neither that title nor an
   empty one reaches the terminal for certain when the shell sets its own right afterwards, and nothing set is the only thing that leaves
-  nothing behind. The case `the title of the window comes back` checks it there, also with a session between.
+  nothing behind. The case `the title of the window comes back` checks it there, also with a session between. What a session does at
+  its end, an empty title as a sequence of its own, which the console passes on as it is (below), was not tried for the list.
   **Not checked:** the other keys of the list on Arm; a real Windows Terminal window by a test (the VM has a pseudo console, which keeps the list's question about the colour
   of the ground to itself, so a light scheme was only tried with `BSSH_THEME=light`); the console before Windows Terminal with its own
   font; Ctrl-Break. **Known:** when the list itself is killed, its screen stays in the window. To build there, the machine needs the
@@ -112,9 +115,13 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   Also checked there: how long an answer took and by how much the answers differ, over a path that holds each packet back, to our server
   and to sshd; a title that a program on the server gives the window, with bssh's words behind it (the pseudo console passes on the
   title that is there when it paints, so not each of them is seen).
-  **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those bring the old title back
-  (where they do not, the title is empty after the session; and under a shell that sets its own first title right after bssh, as
-  `cmd` may, the console may pass on neither, and the session's title stays: seen for the list, not tried for a session); how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
+  The title after a session that was started in `cmd` and in PowerShell 5.1 there: the name of the server does not stay. The empty
+  title and the sequence that brings the old one back reach the terminal as bssh wrote them, in that order, and the console itself has
+  its title of before again (`[Console]::Title` says the same before and after). Under `cmd` a terminal that keeps titles then shows
+  `cmd.exe - bssh ...`, which is cmd's own: cmd names the window after each program that it runs, and the console does not pass on the
+  title that cmd sets when the program has ended. `ping` leaves the same behind. So nothing was changed for it.
+  **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those keep titles and what they
+  draw for an empty one; how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
   the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
 - **Ctrl+S on Windows.** bssh.exe asks for a terminal on the server that does not hold its output at Ctrl+S (`IXON` off): a console
   has no such thing, and a shell that stands still until Ctrl+Q looks dead. Checked in the VM, 2026-12-30, with `client/windows/run.py
