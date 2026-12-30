@@ -248,7 +248,8 @@ def a_server_that_behaves_badly():
             (login, vs.answer(200, "[" * 100000), "no token"), (login, vs.endless, "long"), (login, vs.answer(500, "<html>"), "HTTP 500"), (login, vs.answer(429, {}, "Retry-After: 7"), "7 seconds"),
             (login, vs.answer(307, "", "Location: https://evil.example.com/x"), "elsewhere to https://evil.example.com"), (look, vs.answer(302, "", f"Location: {s.url}/other"), "elsewhere"),
             (login, vs.answer(401, {"message": f"no: {CLIENT}"}), "does not take"), (login, vs.answer(400, {"message": "\x1b]0;x\x07\u202eevil\r\nmore"}), "does not take"),
-            (look, vs.answer(401, {"message": "gone"}), "does not accept the login"), (look, vs.answer(200, "{}"), "not that of Infisical"), (login, vs.answer(200, {"accessToken": "a\r\nX: y"}), "")):
+            (look, vs.answer(401, {"message": "gone"}), "does not accept the login"), (login, vs.answer(403, "<html>Just a moment"), "through to the API"),
+            (look, vs.answer(403, "<html>Log in first"), "through to the API"), (look, vs.answer(401, ""), "through to the API"), (look, vs.answer(200, "{}"), "not that of Infisical"), (login, vs.answer(200, {"accessToken": "a\r\nX: y"}), "")):
         s.tricks = []
         s.trick(pattern, trick)
         t = vault(home, "-v", "test")

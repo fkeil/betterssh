@@ -292,7 +292,7 @@ def the_key_of_the_login_came_from_a_vault():
     s, (port, _) = vaults.infisical(), real_server()
     home = vaults.register(home_for(port, key=None), lab=s)
     t = vaults.vault(home, "save", "key", dir / "user-ed25519", "--target", f"{me}@127.0.0.1:{port}", "--name", "mine").expect("The key: ssh-ed25519")
-    vaults.unlock(t, s, "lab").expect("came back from there as it was").end(0)
+    vaults.stays(vaults.unlock(t, s, "lab").expect("came back from there as it was")).end(0)
     w = Window(home, "box").see('client secret of the vault "lab"').key(s.secret + "\r").prompt()
     page(w.key(MENU + "s"), "Session", "Key               from the vault lab", "Second factor     not used on this server").shot("session-vault")
     shell(w.key(ESC)).key("exit\r").end(0)

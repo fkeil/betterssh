@@ -9,17 +9,21 @@ priv fn settings_dir(home: str) -> str needs { bssh.os.Os, std.sys.Env } {
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) { if x.starts_with("/") && !has_test_home() { place = x } }
     "$place/bssh"
 }
-priv const NO_KEY_OFFER: str = "no_key_offer"
+/// What bssh asks after a login.
+@derive(Copy)
+enum Offer { Key, Password }
+priv fn Offer.file(o: Offer) -> str { match o { .Key => "no_key_offer", .Password => "no_password_offer" } }
 
-priv fn is_declined(home: str, file: str, account: str) -> bool needs { bssh.os.Os, std.sys.Env, Say } {
-    let .Some(path) = own_file(settings_dir(home), file) else { return false }
+priv fn is_declined(home: str, offer: Offer, account: str) -> bool needs { bssh.os.Os, std.sys.Env, Say } {
+    let .Some(path) = own_file(settings_dir(home), offer.file()) else { return false }
     let buf = Vec.filled<u8>(MAX_NATIVES, 0)
     let n = bssh.os.Os.read_file(path, 2, mut buf)
     if n <= 0 { return false }
     std.text.split(std.text.from_utf8_lossy(buf.view_range(0, n.to_u64())), "\n").any({ l => std.text.trim(l) == account })
 }
-/// `instead`: the command for those who change their mind.
-priv fn decline(home: str, file: str, account: str, instead: str) needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Say } {
+priv fn decline(home: str, offer: Offer, account: str) needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Say } {
+    let file = offer.file()
+    let instead = match offer { .Key => "bssh key add", .Password => "bssh vault save password" }
     make_directories(settings_dir(home))
     if own_file(settings_dir(home), file) is .Some(path) {
         if bssh.os.Os.append(path, account, 1) == 0 { info("bssh does not ask about $account again. If you change your mind: $instead"); return }

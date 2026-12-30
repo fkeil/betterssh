@@ -69,7 +69,8 @@ pub fn Vault.find(mut v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> 
 pub fn Vault.probe(mut v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
     if v.is_kdbx() {
         let logins = v.kdbx[0].logins()?.len()
-        return " The file has ${v.kdbx[0].count()} entries, $logins of them for logins with ssh."
+        let all = v.kdbx[0].count()
+        return " The file has ${if all == 1 { "one entry" } else { "$all entries" }}, $logins of them for logins with ssh."
     }
     if v.is_infisical() { v.infisical[0].probe(net)? } else { v.vaultwarden[0].probe(net)? }
 }
