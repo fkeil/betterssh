@@ -12,7 +12,8 @@
 ///     helper -> T  Recheck
 namespace server
 
-/// How long a session may think about a visit before A hears that it cannot have it.
+/// How long a session may take for each of its two steps in a visit. After that nobody waits for it: A hears that it cannot have
+/// the session, and so does everybody else until the session has said the next word.
 priv const THINKING: u64 = 5000
 /// In a list (protocol.md 8.8.3).
 priv const MOST_LISTED: u64 = 32
@@ -82,7 +83,7 @@ fn Helper.on_attach(mut h: Helper, k: u64, handle: [u8], force: bool, now: u64) 
     for i in 0u64..h.lives.len() { if std.bytes.eq(h.lives[i].handle, handle) && h.may_have(k, i) { found = .Some(i) } }
     let .Some(t) = found else { return h.answer_attach(k, NOT_FOUND, -1) }
     // One after the other: whoever is about to get in is in.
-    if h.lives[t].visit is .Some(_) { return h.answer_attach(k, if force { TOO_OFTEN } else { IN_USE }, -1) }
+    if h.lives[t].visit is .Some(v) { return h.answer_attach(k, if now >= v.until { NOT_FOUND } else if force { TOO_OFTEN } else { IN_USE }, -1) }
     let .Some((its, door)) = server.os.pair() else { return h.answer_attach(k, NOT_FOUND, -1) }
     let pass = h.lives[k].pass.clone()
     let sent = tell_with(h.lives[t].steady, .Visit { granted: pass.granted.clone(), force }, [its])
@@ -108,7 +109,7 @@ fn Helper.on_welcome(mut h: Helper, k: u64, reason: u8) -> bool needs { server.o
     // Without the other end the session finds out that nobody comes.
     if h.life_of(v.from) is .Some(a) { if !h.answer_attach(a, reason, v.door) { h.bury(a) } }
     server.os.Os.close(v.door)
-    h.lives[k].visit = if reason == 0 { .Some(Visit { door: -1, answered: true, ..v }) } else { .None }
+    h.lives[k].visit = if reason == 0 { .Some(Visit { door: -1, answered: true, until: server.os.Os.ms() + THINKING, ..v }) } else { .None }
     true
 }
 fn Helper.on_no_visit(mut h: Helper, k: u64) -> bool {
@@ -119,7 +120,9 @@ fn Helper.on_no_visit(mut h: Helper, k: u64) -> bool {
 fn Helper.end_waiting(mut h: Helper, k: u64) needs { server.os.Os, crypto.Sys, std.sys.Stdio } {
     let .Some(v) = h.lives[k].visit.clone() else { return }
     if v.answered || v.from == 0 { return }
-    h.lives[k].visit = .Some(Visit { from: 0, ..v })
+    // The session finds the door closed.
+    server.os.Os.close(v.door)
+    h.lives[k].visit = .Some(Visit { from: 0, door: -1, ..v })
     if h.life_of(v.from) is .Some(a) { if !h.answer_attach(a, NOT_FOUND, -1) { h.bury(a) } }
 }
 /// When that is.

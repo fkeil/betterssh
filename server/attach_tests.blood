@@ -144,12 +144,28 @@ test "whoever waits for a session that does not answer, or ends, hears a no" {
                 let v = h.lives[0].visit.clone() ?? { assert false; return }
                 h.lives[0].visit = .Some(Visit { until: 0, ..v })
                 assert h.live(0, Woken { other: false, child: false }) && h.lives[0].thinks_until() == 0xffff_ffff_ffff_ffff
+                // Nothing waits here for it, and the next ones hear the same, at once.
+                assert h.lives[0].visit is .Some(Visit { door: -1, .. })
+                let b = h.begin()
+                for force in [false, true] { assert h.say(2, b, .Attach { handle: name(1), force }) && why_not(b) == 1 }
+                server.os.Os.close(b)
             }
             assert why_not(a) == 1 && !h.lives[1].asks
             // An answer that comes too late is taken, but nobody hears of it.
             if !ends { assert h.say(0, t, .Welcome { reason: 0 }) && next_message(a).0 is .Left && h.say(0, t, .NoVisit) }
             server.os.close_all([t, a])
         }
+        // A session that has said yes and then nothing.
+        let h = empty_helper()?
+        let (t, a, b) = (h.settle(1), h.begin(), h.begin())
+        assert h.say(1, a, .Attach { handle: name(1), force: true }) && h.say(0, t, .Welcome { reason: 0 }) && next_message(a).0 is .Welcome { reason: 0 }
+        assert h.say(2, b, .Attach { handle: name(1), force: true }) && why_not(b) == 3
+        let v = h.lives[0].visit.clone() ?? { assert false; return }
+        h.lives[0].visit = .Some(Visit { until: 0, ..v })
+        assert h.say(2, b, .Attach { handle: name(1), force: true }) && why_not(b) == 1
+        // It goes on after all.
+        assert h.say(0, t, .NoVisit) && h.say(2, b, .Attach { handle: name(1), force: true }) && h.say(0, t, .Welcome { reason: 0 }) && next_message(b).0 is .Welcome { reason: 0 }
+        server.os.close_all([t, a, b])
         // The other way round: nobody waits any more.
         let h = empty_helper()?
         let t = h.settle(1)
