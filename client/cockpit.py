@@ -153,7 +153,7 @@ def names_that_are_wide_long_or_not_text():
 @case
 def every_size_gives_a_whole_picture():
     # The hosts of hosts.toml by their groups, then where one is added, then the two files of ssh.
-    w = Window(sample()).in_list().see("╭─ Network ─", "Vault: none", "Ctrl+T  test it", "╭─ closed ─")
+    w = Window(sample()).in_list().see("╭─ Network ─", "Vaults: none", "Ctrl+T  test it", "╭─ closed ─")
     order = [w.where(t)[0] for t in ("closed", "test ", "native", "prod ", "web1", "+ Add host", "From ~/.ssh/config: 5", "sshd", "office-gw", "From known_hosts: 2", "local-pi", "git.example.org")]
     equal(order, sorted(order), f"the order of the list:\n{w.screen.text()}")
     w.pick("native").key("\x15").see("+ Add host", "╭─ native ─").whole().shot("list")
@@ -434,6 +434,22 @@ def a_key_instead_of_the_password_is_offered_from_the_list_too():
     w.quit()
     said = w.screen.history()
     equal(("The key works." in said, "'s password:" in said.split("The key works.")[-1]), (True, False), "a password after the key")
+
+
+@case
+def a_host_whose_key_is_in_a_vault():
+    """cli.md section 14: the list says where the key is, asks no vault, and keeps the reference."""
+    line = 'credential = "infisical://lab/p-1/prod/ssh/KEY_2"\n'
+    home = home_with(book=f'version = 1\n[host.web]\naddress = "127.0.0.1"\nport = {closed}\nuser = "anna"\nauth = "key"\n{line}')
+    vaults = home / ".config" / "bssh" / "vaults.toml"
+    # Nobody listens there, so asking it would be an error on the screen.
+    vaults.write_text(f'version = 1\n[vault.lab]\ntype = "infisical"\nurl = "https://127.0.0.1:{closed}"\nclient_id = "c"\nlogin = "prompt"\nproject_id = "p-1"\nenv = "prod"\npath = "/ssh"\n')
+    vaults.chmod(0o600)
+    w = Window(home).in_list().see("Vaults: 1").pick("web").see("Key       in the vault lab")
+    w.key("\x05").see("Change a host in hosts.toml").key(TAB * 5 + "prod\r").see("Changed web in hosts.toml.")
+    has(text_of(home / ".config" / "bssh" / "hosts.toml"), line, 'group = "prod"')
+    w.key("\x12").see("Its key stays in the vault lab").key("\r").see("Removed web from hosts.toml.")
+    w.quit()
 
 
 # --- sessions that go on without a client ---

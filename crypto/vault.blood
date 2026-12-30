@@ -1,0 +1,29 @@
+/// What vaults need besides: memory that stays out of the swap file and out of core dumps, keys from a password, and AES-256-CBC.
+namespace crypto
+
+/// The size of a page of memory.
+pub fn page() -> u64 needs { Sys } { Sys.page() }
+/// Keeps the whole pages in `b` out of the swap file and out of core dumps, and returns where the first one begins. `.None`: there is none,
+/// or the system does not want to. Then `b` can be used all the same.
+pub fn lock(mut b: [u8]) -> Option<u64> needs { Sys } {
+    let at = Sys.lock(mut b)
+    if at < 0 { .None } else { .Some(at.to_u64()) }
+}
+/// Undoes [[lock]] for the same `b`. Wipe it before.
+pub fn unlock(mut b: [u8]) needs { Sys } { Sys.unlock(mut b) }
+
+/// PBKDF2 with HMAC-SHA-256. The time grows with `rounds`, so limit it first.
+pub fn pbkdf2(pass: [u8], salt: [u8], rounds: u32, mut out: [u8]) needs { Sys } fails { Error } { check(Sys.pbkdf2(pass, salt, rounds, mut out))? }
+/// Argon2id 1.3 with `kib` KiB of memory. Limit all three numbers first.
+pub fn argon2id(pass: [u8], salt: [u8], kib: u32, rounds: u32, lanes: u32, mut out: [u8]) needs { Sys } fails { Error } {
+    let r = Sys.argon2id(pass, salt, kib, rounds, lanes, mut out)
+    // An OpenSSL before 3.2 does not have it.
+    if r == -3 { std.crypto.argon2id_into(pass, salt, kib, rounds, lanes, mut out) catch { _ => fail Error.Backend }; return }
+    check(r)?
+}
+
+/// Both return how many bytes they wrote to `out`, which has room for 16 more than `b`.
+pub fn cbc_seal(key: [u8], iv: [u8], b: [u8], mut out: [u8]) -> u64 needs { Sys } fails { Error } { length(Sys.cbc_seal(key, iv, b, mut out))? }
+/// Check the MAC first: this one tells from the padding whether the key was right.
+pub fn cbc_open(key: [u8], iv: [u8], b: [u8], mut out: [u8]) -> u64 needs { Sys } fails { Error } { length(Sys.cbc_open(key, iv, b, mut out))? }
+priv fn length(n: i64) -> u64 fails { Error } { if n < 0 { fail Error.Backend }; n.to_u64() }

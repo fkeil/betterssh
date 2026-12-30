@@ -1,0 +1,8 @@
+/// Vaultwarden as a vault, for accounts with Bitwarden's older encryption, V1 (docs/vaults.md sections 1 and 7.4). Everything is encrypted and
+/// decrypted here; the server sees only ciphertext.
+Package {
+    name: "vault.vaultwarden"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "vault.base", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+}

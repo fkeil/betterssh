@@ -97,6 +97,8 @@ pub struct State {
     pub book: Book = Book {}
     /// hosts.toml cannot be used. Then it is not written either.
     pub flaw: Option<Flaw> = .None
+    /// See [[count_vaults]].
+    pub vaults: Option<u64> = .Some(0)
     pub hosts: Vec<Host> = []
     /// The hosts that fit the filter, as places in `hosts`.
     pub shown: Vec<u64> = []
@@ -145,6 +147,7 @@ pub fn State.load(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let chosen = match s.chosen() { .Some(h) => h.name.clone(), .None => "" }
     s.flaw = .None
     s.book = load_book(s.paths.book) catch { e => { s.flaw = .Some(e); Book {} } }
+    s.vaults = count_vaults(s.paths.vaults)
     s.hosts = gather(s.book.hosts, read_recent(s.paths.recent), read_left(s.paths.left, Shelf.now()), s.me)
     s.refilter(chosen)
 }
@@ -360,7 +363,18 @@ priv fn State.write_book(mut s: State, hosts: Vec<Host>, choose: str, done: str)
     say(mut s, done, .Good)
 }
 
+/// Another bssh may have noted something there since the list was shown, such as which vault has a new key. That must not get lost.
+priv fn State.is_current(mut s: State) -> bool needs { Shelf } {
+    s.book = load_book(s.paths.book) catch { e => {
+        say(mut s, "hosts.toml cannot be changed here: ${flaw_text(e)}", .Bad)
+        s.flaw = .Some(e)
+        s.mode = .List
+        return false
+    } }
+    true
+}
 priv fn State.save_form(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
+    if !s.is_current() { return }
     let h = match move s.form.host(s.book.hosts) { .Ok(h) => h, .Err(why) => { s.form.error = why; return } }
     let hosts = s.book.hosts.clone()
     let name = h.name.clone()
@@ -381,6 +395,7 @@ priv fn State.ask_remove(mut s: State) {
 priv fn State.remove(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let .Some(h) = s.chosen() else { s.mode = .List; return }
     let name = h.name.clone()
+    if !s.is_current() { return }
     let hosts: Vec<Host> = [x.clone() for x in s.book.hosts if lower(x.name) != lower(name)]
     s.write_book(hosts, "", "Removed $name from hosts.toml.")
 }

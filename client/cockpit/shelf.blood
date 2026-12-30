@@ -56,6 +56,8 @@ pub layer Shelf.Live: Shelf needs { bssh.os.Os, std.sys.Fs, std.sys.Clock } {
 pub struct Paths {
     /// hosts.toml, next to vaults.toml (docs/vaults.md 7.1).
     pub book: str
+    /// vaults.toml, which the list only reads.
+    pub vaults: str = ""
     /// When a host was last chosen in the list.
     pub recent: str
     /// The servers that spoke bssh's own protocol; the client writes it.
@@ -79,7 +81,7 @@ pub fn paths(home: str) -> Paths needs { bssh.os.Os, std.sys.Env } {
         .MacOs => ("$home/Library/Application Support/bssh", "$home/.cache/bssh"),
         _ => ("${from_variable("XDG_CONFIG_HOME", "$home/.config")}/bssh", "${from_variable("XDG_CACHE_HOME", "$home/.cache")}/bssh"),
     }
-    Paths { book: "$settings/hosts.toml", recent: "$cache/recent_hosts", natives: "$cache/native_hosts", left: "$cache/left_sessions", note: "$cache/list_note" }
+    Paths { book: "$settings/hosts.toml", vaults: "$settings/${vault.base.VAULTS_FILE}", recent: "$cache/recent_hosts", natives: "$cache/native_hosts", left: "$cache/left_sessions", note: "$cache/list_note" }
 }
 
 /// When each name was last chosen. A line is the time and the name.
@@ -118,6 +120,15 @@ pub fn load_book(path: str) -> Book needs { Shelf } fails { Flaw } {
         .Missing => Book {},
         .Insecure => fail Flaw { line: 0, why: "it must be a plain file of yours, in a directory of yours, that nobody else can write to" },
         .Unreadable => fail Flaw { line: 0, why: "it cannot be read, or is larger than 1 MiB" },
+    }
+}
+
+/// How many vaults are registered. `.None`: the file cannot be used, and `bssh vault list` says why.
+pub fn count_vaults(path: str) -> Option<u64> needs { Shelf } {
+    match move Shelf.read(path) {
+        .Bytes(text) => match try vault.base.Vaults.read(text) { .Ok(v) => .Some(v.all.len()), .Err(_) => .None },
+        .Missing => .Some(0),
+        _ => .None,
     }
 }
 

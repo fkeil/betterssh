@@ -37,6 +37,21 @@ priv fn sh(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError
     out.stdout
 }
 
+/// `ssh-keygen` reads the same key from the file without its passphrase.
+priv fn check_unlocked(path: str, file: [u8], pass: [u8]) needs { crypto.Sys, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, ShellFailed, std.Malformed } {
+    let out = Vec.filled<u8>(MAX_KEY_FILE, 0)
+    let n = without_passphrase(file, pass, mut out) catch {
+        // The formats of OpenSSL stay as they are.
+        Error.Unsupported => { assert !std.text.from_utf8_lossy(file).contains("OPENSSH"); return }
+        e => fail e
+    }
+    std.sys.write_text("$path.plain", std.text.from_utf8_lossy(out.view_range(0, n)))?
+    let line = sh("chmod 600 '$path.plain' && ssh-keygen -y -P '' -f '$path.plain' && rm '$path.plain'")?
+    assert std.text.trim(line) == std.text.trim(std.sys.Fs.read_text("$path.pub")?)
+    let wrong: Option<Error> = match try without_passphrase(file, "wrong", mut out) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    assert wrong == .Some(.WrongPassphrase)
+}
+
 priv fn check_fixture(dir: str, name: str) needs { crypto.Sys, Files, std.sys.Fs, std.sys.Process } fails { Error, FileError, std.sys.IoError, ShellFailed, std.Malformed } {
     let path = "$dir/$name"
     let encrypted = name.contains("enc")
@@ -45,6 +60,7 @@ priv fn check_fixture(dir: str, name: str) needs { crypto.Sys, Files, std.sys.Fs
         let file = std.sys.Fs.read(path)?
         assert parse_error(file, .None) == .Some(.NeedPassphrase)
         assert parse_error(file, .Some("wrong")) == .Some(.WrongPassphrase)
+        check_unlocked(path, file, pass)?
     }
     let k = PrivateKey.load(path, if encrypted { .Some(pass) } else { .None })?
     defer k.close()

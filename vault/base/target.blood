@@ -1,0 +1,113 @@
+/// Which login a secret is for (docs/vaults.md section 8). Everything that bssh saves says so.
+namespace vault.base
+
+@derive(Eq, Show)
+pub enum Target {
+    Login { user: str, host: str, port: u16 },
+    /// An API key: the address of the service, and the name of the account there.
+    Service { url: str, account: str },
+}
+/// So many for one item.
+pub const MOST_TARGETS: u64 = 100
+priv const LONGEST_NAME: u64 = 255
+
+/// In the form in which targets are compared: the host in lower case, without a dot at the end. A name and an address are different targets even
+/// if they reach the same computer.
+pub fn login(user: str, host: str, port: u16) -> Target fails { Error } {
+    let u: [u8] = user
+    if u.len() == 0 || u.len() > LONGEST_NAME || !u.all({ c => c >= ' ' && c != 0x7f }) { fail bad_target("the user name is empty, too long, or has control characters in it") }
+    let h = host.clone()
+    if h.starts_with("[") && h.ends_with("]") { h = h[1..h.len() - 1].clone() }
+    if port == 0 { fail bad_target("0 is no port") }
+    if h.contains(":") {
+        // The interface of a link-local address means something on this computer only, and stays as it is.
+        let zone = std.bytes.find_byte(h, 0, h.len(), '%')
+        let ip = std.sys.IpAddr.parse(h[0..zone]) catch { _ => fail bad_target("\"${harmless(h, 80)}\" is no address") }
+        if zone < h.len() && !is_word(h[zone + 1..h.len()]) { fail bad_target("\"${harmless(h, 80)}\" is no address") }
+        return .Login { user: user.clone(), host: "${ip.text()}${h[zone..h.len()]}", port }
+    }
+    if h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    if !is_word(h) || h.starts_with("-") || h.len() > LONGEST_NAME { fail bad_target("\"${harmless(h, 80)}\" is no host name. International names have to be written as xn--...") }
+    .Login { user: user.clone(), host: std.text.ascii_lower_str(h), port }
+}
+pub fn service(url: str, account: str) -> Target fails { Error } {
+    let u: [u8] = url
+    if !(url.starts_with("https://") || url.starts_with("http://")) || u.len() > 900 || !u.all({ c => c > ' ' && c < 0x7f }) { fail bad_target("the address of the service has to begin with https:// and must not have spaces in it") }
+    let rest = url[(if url.starts_with("https://") { 8 } else { 7 })..url.len()]
+    let end = [std.bytes.find_byte(rest, 0, rest.len(), c) for c in std.bytes.of_str("/?#")].fold(rest.len(), { a, b => std.num.min(a, b) })
+    if end == 0 || rest[0..end].contains("@") { fail bad_target("the address of the service must not have a user name or a password in it") }
+    let a: [u8] = account
+    if a.len() > LONGEST_NAME || !a.all({ c => c >= ' ' && c != 0x7f }) { fail bad_target("the name of the account is too long or has control characters in it") }
+    .Service { url: url.clone(), account: account.clone() }
+}
+priv fn bad_target(text: str) -> Error { trouble(.TargetMissing, "This is not for a login that bssh knows how to name: $text.") }
+/// ASCII without anything that ends a host name somewhere.
+priv fn is_word(s: str) -> bool { s.len() > 0 && std.bytes.of_str(s).all({ c => is_letter(c) || c is '.' | '-' | '_' }) }
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+/// `user@host[:port]` as people type it, or `ssh://user@host[:port]`. An IPv6 address with a port needs brackets.
+pub fn Target.parse(text: str) -> Target fails { Error } {
+    let t = std.text.trim(text).clone()
+    let coded = t.starts_with("ssh://")
+    if coded { t = t[6..t.len()].clone() }
+    let .Ok(at) = try std.text.rfind(t, "@") else { fail bad_target("a login looks like user@host or user@host:2222") }
+    let user = if coded { percent_decode(t[0..at]) ?? "" } else { t[0..at].clone() }
+    let place = t[at + 1..t.len()].clone()
+    let port: u16 = 22
+    let host = place.clone()
+    let colon: Option<u64> = if place.starts_with("[") {
+        let end = std.bytes.find_byte(place, 0, place.len(), ']')
+        if end + 1 < place.len() && place[end + 1..end + 2] != ":" { fail bad_target("\"${harmless(place, 80)}\" is no host") }
+        if end + 1 < place.len() { .Some(end + 1) } else { .None }
+    } else if [c for c in std.bytes.of_str(place) if c == ':'].len() == 1 { .Some(std.text.rfind(place, ":") ?? 0) } else { .None }
+    if colon is .Some(c) {
+        port = small_number(place[c + 1..place.len()]) ?? 0
+        host = place[0..c].clone()
+    }
+    login(user, host, port)?
+}
+/// Digits only, up to 65535.
+priv fn small_number(s: str) -> Option<u16> {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 5 || !b.all({ c => c >= '0' && c <= '9' }) { return .None }
+    let n: u64 = 0
+    for c in b { n = n * 10 + (c - '0').to_u64() }
+    if n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+/// How it is written into a vault. The account of a service has a place of its own there.
+pub fn Target.uri(t: Target) -> str {
+    match t { .Login { user, .. } => "ssh://${percent_encode(user)}@${t.place()}", .Service { url, .. } => url.clone() }
+}
+/// Host and port, or the address of the service.
+priv fn Target.place(t: Target) -> str { match t { .Login { host, port, .. } => "${if host.contains(":") { "[$host]" } else { host.clone() }}:$port", .Service { url, .. } => url.clone() } }
+/// For people.
+pub fn Target.shown(t: Target) -> str { match t { .Login { user, .. } => "$user@${t.place()}", .Service { url, account } => if account.len() > 0 { "$account at $url" } else { url.clone() } } }
+
+priv const HEX: str = "0123456789ABCDEF"
+pub fn percent_encode(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        if is_letter(c) || c is '-' | '.' | '_' | '~' { out.push(c) } else { out.push('%'); out.push(std.bytes.of_str(HEX)[(c >> 4).to_u64()]); out.push(std.bytes.of_str(HEX)[(c & 15).to_u64()]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// `.None`: a `%` without two digits, control characters, or no UTF-8.
+pub fn percent_decode(s: str) -> Option<str> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '%' {
+            if i + 2 >= b.len() { return .None }
+            let (.Some(high), .Some(low)) = (hex_digit(b[i + 1]), hex_digit(b[i + 2])) else { return .None }
+            c = high << 4 | low
+            i += 2
+        }
+        if c < ' ' || c == 0x7f { return .None }
+        out.push(c)
+        i += 1
+    }
+    match try std.text.from_utf8(out) { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+}
+priv fn hex_digit(c: u8) -> Option<u8> { match std.text.ascii_lower(c) { d => if d >= '0' && d <= '9' { .Some(d - '0') } else if d >= 'a' && d <= 'f' { .Some(d - 'a' + 10) } else { .None } } }

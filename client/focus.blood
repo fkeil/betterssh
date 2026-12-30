@@ -1,4 +1,4 @@
-/// A session at a terminal, as bssh shows it (docs/cli.md section 14): the window's title, Ctrl+] with the keys after it, and two pages on the
+/// A session at a terminal, as bssh shows it (docs/cli.md section 15): the window's title, Ctrl+] with the keys after it, and two pages on the
 /// terminal's other screen. bssh has no terminal of its own between the server and the real one: what the programs there write goes on as it
 /// is, so copying, the mouse and scrolling back work as without bssh. While a page is open, their output waits.
 namespace bssh

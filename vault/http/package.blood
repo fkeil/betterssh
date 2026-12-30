@@ -1,0 +1,7 @@
+/// HTTPS for the servers of vaults: one request on one connection, with limits for size and time. No redirect is followed, no proxy is used, and
+/// plain http does not exist. TLS is that of `client/os/tls.c`. Blood's own `http` and `tls` say of themselves that they are not for production yet.
+Package {
+    name: "vault.http"
+    caps: []
+    deps: [Dep { name: "vault.base", allow_ffi: true }, Dep { name: "bssh.os", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }]
+}

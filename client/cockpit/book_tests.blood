@@ -62,3 +62,17 @@ test "hosts.toml: quotes and backslashes come back" {
     let again = read_book(b.text())?
     assert again.hosts[0].user == "do\\main\"x" && again.hosts[0].tags == ["a b"]
 }
+
+test "hosts.toml: what a key in a vault notes there, the list reads and keeps" {
+    let id = vault.base.ResourceId.parse("infisical://lab/p/prod/ssh/KEY_2")?
+    for (user, address) in [("deploy", "web1.example.lan"), ("deploy", "10.0.0.5"), ("DOMAIN\\anna b", "web1.example.lan"), ("o'neil", "::1"), ("root", "db.example")] {
+        // As bssh writes it after a login, into a file that the list has written, and the other way round.
+        let text = vault.base.with_key(read_book(BOOK)?.text(), user, address, 2222, id)?
+        let b = read_book(text)?
+        assert b.hosts.any({ h => h.user == user && h.address == address && h.port == .Some(2222) && h.vault() == .Some("lab") })
+        assert (match vault.base.key_for(b.text(), user, address, 2222)? { .Some(k) => k.text(), .None => "" }) == id.text()
+        assert b.hosts[0].tags == ["eu", "db"]
+    }
+    assert read_book(BOOK)?.hosts[0].vault() == .Some("lab") && read_book(BOOK)?.hosts[1].vault() == .None
+    for other in ["\"prompt\"", "\"file:///home/me/key\"", "7", "\"infisical://\""] { assert read_book("version = 1\n[host.a]\ncredential = $other\n")?.hosts[0].vault() == .None }
+}

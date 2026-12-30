@@ -1,4 +1,4 @@
-/// What bssh shows of its own during a session at a terminal (docs/cli.md section 14): the window's title, and two pages on the terminal's other
+/// What bssh shows of its own during a session at a terminal (docs/cli.md section 15): the window's title, and two pages on the terminal's other
 /// screen, one with the keys and one about the session. Only the text; the session decides when. The output of the programs on the server is never
 /// touched, so copying, the mouse and scrolling back stay the terminal's own.
 namespace bssh.plan

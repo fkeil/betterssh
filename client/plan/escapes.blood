@@ -1,4 +1,4 @@
-/// The keys after `~` at the start of a line, while a terminal is connected, and those after Ctrl+] anywhere (docs/cli.md section 14).
+/// The keys after `~` at the start of a line, while a terminal is connected, and those after Ctrl+] anywhere (docs/cli.md section 15).
 namespace bssh.plan
 
 @derive(Copy, Eq, Show)

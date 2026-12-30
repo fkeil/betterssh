@@ -1,0 +1,129 @@
+namespace vault.infisical
+
+/// A server that says what the test wants, one answer after the other, and notes what it was asked.
+struct Script { answers: Vec<(u32, str)>, at: u64 = 0, asked: Vec<str> = [] }
+priv fn answer(mut s: Script, a: vault.base.Ask, token: [u8], body: [u8]) -> Result<vault.base.Reply, vault.base.Error> needs { crypto.Sys } {
+    s.asked.push("${a.method} ${a.path} ${std.text.from_utf8_lossy(token)} ${std.text.from_utf8_lossy(body)}")
+    if s.at == s.answers.len() { return .Err(vault.base.trouble(.Network, "one request too many")) }
+    s.at += 1
+    .Ok(vault.base.Reply.new(s.answers[s.at - 1].0, vault.base.Secret.of(s.answers[s.at - 1].1), .None))
+}
+priv fn lab() -> vault.base.Profile fails { vault.base.Error } {
+    vault.base.Profile { name: "lab", kind: .Infisical, url: vault.base.Url.parse("https://i")?, shown: "https://i", client_id: "c-1", project: "p1", env: "prod", path: "/ssh/bssh", login: .Prompt }
+}
+priv const TOKEN: str = "{\"accessToken\":\"tok\",\"expiresIn\":7200}"
+priv const NO_ROUTE: str = "{\"message\":\"Route GET:/api/v4/secrets/K not found\",\"error\":\"Not Found\",\"statusCode\":404}"
+
+priv enum Do { Read(str), Find(str), Create(str, str), Delete(str), Probe }
+/// Logs in and does it: what came out, or why nothing did.
+priv fn run(mut s: Script, d: Do) -> str needs { crypto.Sys } {
+    let r = try go(mut s, d)
+    match r { .Ok(t) => t, .Err(e) => "${e.why}: ${e.text}" }
+}
+priv fn go(mut s: Script, d: Do) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let v = Vault.open(lab()?, "hunter2", { a, t, b => answer(mut s, a, t, b) })?
+    let r = try act(mut s, mut v, d)
+    v.close()
+    r?
+}
+priv fn act(mut s: Script, mut v: Vault, d: Do) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    match d {
+        .Read(id) => {
+            let f = v.read(vault.base.ResourceId.parse(id)?, { a, t, b => answer(mut s, a, t, b) })?
+            let text = "${std.text.from_utf8_lossy(f.secret.bytes())} for ${std.text.join(f.targets, ", ")}"
+            f.close()
+            text
+        }
+        .Find(name) => {
+            let seen = v.find(name, { a, t, b => answer(mut s, a, t, b) })?
+            std.text.join(["${x.id.text()} for ${std.text.join(x.targets, ", ")}" for x in seen], "; ")
+        }
+        .Create(name, value) => {
+            let n = vault.base.NewItem { what: .Password, secret: value, targets: [vault.base.Target.parse("anna@web1")?, vault.base.Target.parse("anna@[::1]:23")?] }
+            let id = v.create(name, n, { a, t, b => answer(mut s, a, t, b) })?
+            id.text()
+        }
+        .Delete(id) => { v.delete(vault.base.ResourceId.parse(id)?, { a, t, b => answer(mut s, a, t, b) })?; "gone" }
+        .Probe => v.probe({ a, t, b => answer(mut s, a, t, b) })?,
+    }
+}
+priv const K: str = "infisical://lab/p1/prod/ssh/bssh/K"
+priv const QUERY: str = "projectId=p1&environment=prod&secretPath=%2Fssh%2Fbssh&expandSecretReferences=false&includeImports=false"
+
+test "a secret is read" {
+    provide { crypto.Sys } {
+        let s = Script { answers: [(200, TOKEN), (200, "{\"secret\":{\"secretKey\":\"K\",\"secretValue\":\"line\\nMORE \\\"$${X}\\\"\",\"secretValueHidden\":false,\"secretMetadata\":[{\"key\":\"bssh.target.1\",\"value\":\"ssh://a@b:22\"},{\"key\":\"other\",\"value\":\"x\"}]}}")] }
+        assert run(mut s, .Read(K)) == "line\nMORE \"$${X}\" for ssh://a@b:22"
+        assert s.asked[0] == "POST /api/v1/auth/universal-auth/login  {\"clientId\":\"c-1\",\"clientSecret\":\"hunter2\"}"
+        assert s.asked[1] == "GET /api/v4/secrets/K?$QUERY&viewSecretValue=true&type=shared tok "
+        // An older server, which keeps no metadata.
+        let old = Script { answers: [(200, TOKEN), (404, NO_ROUTE), (200, "{\"secret\":{\"secretKey\":\"K\",\"secretValue\":\"v\",\"secretComment\":\"mine\\nbssh.target=ssh://a@b:22\\nbssh.target=ssh://c@d:22\"}}")] }
+        assert run(mut old, .Read(K)) == "v for ssh://a@b:22, ssh://c@d:22"
+        assert old.asked[2] == "GET /api/v3/secrets/raw/K?workspaceId=p1&environment=prod&secretPath=%2Fssh%2Fbssh&expandSecretReferences=false&include_imports=false&viewSecretValue=true&type=shared tok "
+    }
+}
+
+test "a secret is not read" {
+    provide { crypto.Sys } {
+        for (status, body, why) in [(200u32, "{\"secret\":{\"secretKey\":\"K\",\"secretValue\":\"<hidden>\",\"secretValueHidden\":true}}", "Why.AccessDenied"), (200u32, "{\"secret\":{\"secretKey\":\"L\",\"secretValue\":\"v\"}}", "Why.Protocol"),
+            (200u32, "{\"secret\":{\"secretKey\":\"K\"}}", "Why.Protocol"), (200u32, "{\"secret\":{\"secretKey\":\"K\",\"secretValue\":7}}", "Why.Protocol"), (200u32, "<html>", "Why.Protocol"), (200u32, "", "Why.Protocol"), (403u32, "{\"message\":\"no\"}", "Why.AccessDenied"),
+            (404u32, "{\"message\":\"Secret with name 'K' not found\"}", "Why.NotFound"), (500u32, "", "Why.ServerError"), (429u32, "", "Why.RateLimited")] {
+            let s = Script { answers: [(200, TOKEN), (status, body.clone())] }
+            assert run(mut s, .Read(K)).starts_with("$why: ") && s.asked.len() == 2
+        }
+        let s = Script { answers: [(200, TOKEN)] }
+        assert run(mut s, .Read("infisical://lab/p1/K")).starts_with("Why.InvalidResourceId") && s.asked.len() == 1
+    }
+}
+
+test "a login that does not work" {
+    provide { crypto.Sys } {
+        for (status, body, end) in [(401u32, "{\"message\":\"Invalid credentials\"}", "It says: Invalid credentials"), (401u32, "{\"message\":\"bad: hunter2\"}", "of \"lab\""), (404u32, "<html>nginx</html>", "does not look like Infisical"), (200u32, "{}", "there is no token in its answer")] {
+            let s = Script { answers: [(status, body.clone())] }
+            let said = run(mut s, .Probe)
+            assert said.ends_with(end) && !said.contains("hunter2")
+        }
+    }
+}
+
+test "a secret is saved" {
+    provide { crypto.Sys } {
+        let s = Script { answers: [(200, TOKEN), (200, "{\"secret\":{\"id\":\"1\"}}")] }
+        assert run(mut s, .Create("K", "pa\"ss\n")) == K
+        assert s.asked[1] == "POST /api/v4/secrets/K tok {\"projectId\":\"p1\",\"workspaceId\":\"p1\",\"environment\":\"prod\",\"secretPath\":\"/ssh/bssh\",\"type\":\"shared\",\"secretValue\":\"pa\\\"ss\\n\",\"secretComment\":\"bssh.target=ssh://anna@web1:22\\nbssh.target=ssh://anna@[::1]:23\",\"secretMetadata\":[{\"key\":\"bssh.target.1\",\"value\":\"ssh://anna@web1:22\",\"isEncrypted\":true},{\"key\":\"bssh.target.2\",\"value\":\"ssh://anna@[::1]:23\",\"isEncrypted\":true}]}"
+        // The folder is not there yet.
+        let f = Script { answers: [(200, TOKEN), (404, "{\"message\":\"Folder with path '/ssh/bssh' not found\"}"), (200, "{\"folder\":{}}"), (200, "{\"secret\":{}}")] }
+        assert run(mut f, .Create("K", "x")) == K
+        assert f.asked[2] == "POST /api/v2/folders tok {\"projectId\":\"p1\",\"workspaceId\":\"p1\",\"environment\":\"prod\",\"name\":\"bssh\",\"path\":\"/ssh\"}" && f.asked[3] == f.asked[1]
+    }
+}
+
+test "a secret is not saved" {
+    provide { crypto.Sys } {
+        for value in [" x", "x ", "x\n\n", "\n", "\tx", "x\r\n", "\u{a0}x", "x\u{2003}", "x\u{feff}", "x\u{3000}\n"] {
+            let s = Script { answers: [(200, TOKEN)] }
+            assert run(mut s, .Create("K", value.clone())).starts_with("Why.ValueNotStorable") && s.asked.len() == 1
+        }
+        for (status, body, why) in [(200u32, "{\"approval\":{\"id\":\"1\"}}", "Why.PendingApproval"), (400u32, "{\"message\":\"Secret 'K' already exists in path '/ssh'\"}", "Why.AlreadyExists"), (422u32, "{\"message\":\"bad value hunter3\"}", "Why.Protocol"),
+            (403u32, "{\"message\":\"hunter3\"}", "Why.AccessDenied"), (200u32, "ok", "Why.Protocol")] {
+            let s = Script { answers: [(200, TOKEN), (status, body.clone())] }
+            let said = run(mut s, .Create("K", "hunter3"))
+            assert said.starts_with("$why: ") && !said.contains("hunter3")
+        }
+        let s = Script { answers: [(200, TOKEN)] }
+        assert run(mut s, .Create("a/b", "x")).starts_with("Why.ValueNotStorable") && s.asked.len() == 1
+    }
+}
+
+test "finding, taking away and looking" {
+    provide { crypto.Sys } {
+        let s = Script { answers: [(200, TOKEN), (404, "{\"message\":\"Secret not found\"}")] }
+        assert run(mut s, .Find("K")) == ""
+        let f = Script { answers: [(200, TOKEN), (200, "{\"secret\":{\"secretKey\":\"K\",\"secretValue\":\"v\",\"secretComment\":\"bssh.target=ssh://a@b:22\"}}")] }
+        assert run(mut f, .Find("K")) == "$K for ssh://a@b:22"
+        let d = Script { answers: [(200, TOKEN), (200, "{\"secret\":{}}")] }
+        assert run(mut d, .Delete(K)) == "gone" && d.asked[1].starts_with("DELETE /api/v4/secrets/K tok {")
+        let p = Script { answers: [(200, TOKEN), (200, "{\"secrets\":[]}")] }
+        assert run(mut p, .Probe) == "" && p.asked[1] == "GET /api/v4/secrets?$QUERY&viewSecretValue=false tok "
+    }
+}

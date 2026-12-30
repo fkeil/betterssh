@@ -154,6 +154,21 @@ pub fn read_book(text: [u8]) -> Book fails { Flaw } {
     book
 }
 
+/// The vault that has the key of this host, as its entry says.
+pub fn Host.vault(h: Host) -> Option<str> {
+    for l in h.rest {
+        let b: [u8] = l
+        let at: u64 = 0
+        while at < b.len() && is_bare(b[at]) { at += 1 }
+        if l[0..at] != "credential" { continue }
+        while at < b.len() && b[at] != '=' { at += 1 }
+        at += 1
+        skip_blanks(b, mut at)
+        if string_value(b, at) is .Some(place) { if (try vault.base.ResourceId.parse(place)) is .Ok(id) { return .Some(id.profile.clone()) } }
+    }
+    .None
+}
+
 priv fn quoted(s: str) -> str { "\"${std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")}\"" }
 priv fn quoted_list(l: Vec<str>) -> str { "[${std.text.join([quoted(x) for x in l], ", ")}]" }
 

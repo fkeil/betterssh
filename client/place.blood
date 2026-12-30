@@ -46,8 +46,9 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
 priv fn here() -> bssh.plan.Local needs { bssh.os.Os, std.sys.Env } fails { bssh.plan.Wrong } {
     let (.Some(user), .Some(home)) = (account(0), account(1)) else { fail wrong("this system does not know the user ${bssh.os.Os.uid()}") }
     if has_test_home() { home = test_home()? }
+    let own = settings_dir(home)
     bssh.plan.Local {
-        user, home, uid: "${bssh.os.Os.uid()}", computer: std.sys.Env.hostname() ?? "localhost",
+        user, home, own, uid: "${bssh.os.Os.uid()}", computer: std.sys.Env.hostname() ?? "localhost",
         system: if std.os.windows() { "${account(2) ?? "C:/ProgramData"}/ssh" } else { "/etc/ssh" },
     }
 }

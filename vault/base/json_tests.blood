@@ -1,0 +1,52 @@
+namespace vault.base
+
+priv fn read_back(raw: str) -> Option<str> needs { crypto.Sys } {
+    let s = Secret.new(raw.len())
+    let ok = unescape(raw, mut s)
+    let t = std.text.from_utf8_lossy(s.bytes())
+    s.close()
+    if ok { .Some(t) } else { .None }
+}
+
+test "texts with escapes" {
+    provide { crypto.Sys } {
+        for (raw, text) in [("", ""), ("plain", "plain"), ("a\\nb\\\\\\\"\\/\\t\\r", "a\nb\\\"/\t\r"), ("\\u0041\\u00e9\\u4f60\\ud83d\\ude00", "A\u{e9}\u{4f60}\u{1f600}")] { assert read_back(raw) == .Some(text.clone()) }
+        for bad in ["\\", "\\x", "\\u12", "\\u12g4", "\\ud83d", "\\ud83d\\u0041", "\\ude00"] { assert read_back(bad) == .None }
+    }
+}
+
+test "what is written can be read" {
+    provide { crypto.Sys } {
+        let hard = "line\n\"quoted\" \\ \u{1}\u{1f}\u{7f} \u{e9}\u{1f600}\t\r"
+        let w = Writer.new(json_room([hard.len(), 1], 6))
+        w.begin("", "{")
+        w.text("a", hard)
+        w.raw("n", "17")
+        w.begin("list", "[")
+        w.begin("", "{"); w.text("k", "1"); w.end("}")
+        w.begin("", "{"); w.end("}")
+        w.end("]")
+        w.raw("z", "null")
+        w.end("}")
+        let s = w.finish()?
+        let c = s.bytes()
+        assert text_of(c, "A", 100) == .Some(hard.clone()) && number_of(c, "n") == .Some(17) && field(c, "z") is .None && field(c, "none") is .None
+        assert text_of(c, "a", 5) == .None && text_of(c, "n", 5) == .None
+        let (seen, n): (str, u64) = ("", 0)
+        if field(c, "list") is .Some(list) { for_each(list, { e => { n += 1; if text_of(e, "k", 9) is .Some(t) { seen.push(t) }; true } }) }
+        assert seen == "1" && n == 2
+        let .Some(got) = secret_of(c, "a") else { std.test.fail_msg("no secret"); s.close(); return }
+        assert std.bytes.eq(got.bytes(), hard)
+        got.close()
+        s.close()
+        let small = Writer.new(5)
+        small.text("a", "123456")
+        match move try small.finish() { .Ok(x) => { x.close(); std.test.fail_msg("too long") }, .Err(_) => {} }
+    }
+}
+
+test "what is no json" {
+    for bad in ["", "x", "[", "{", "{\"a\"", "{\"a\":", "[1]", "\"a\"", "{\"b\":1,,\"a\":2}", "{\"a\":nul}", "{\"a\":null}"] { assert field(bad, "a") is .None }
+    assert field("  {\"A\" : {\"b\":{\"C\": 3 }} } ", "a") is .Some(a) && std.text.from_utf8_lossy(a) == "{\"b\":{\"C\": 3 }}"
+    assert number_of("{\"a\":-1}", "a") == .None && number_of("{\"a\": 7 }", "a") == .Some(7) && is_true("{\"a\": true}", "A") && !is_true("{\"a\":\"true\"}", "a")
+}

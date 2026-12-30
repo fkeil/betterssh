@@ -1,0 +1,68 @@
+namespace vault.base
+
+priv fn login_of(text: str) -> str { match try Target.parse(text) { .Ok(t) => t.uri(), .Err(e) => "${e.why}" } }
+priv fn item_of(text: str) -> str { match try ResourceId.parse(text) { .Ok(r) => r.text(), .Err(e) => "${e.why}" } }
+
+test "logins in the form that is compared" {
+    for (typed, uri) in [
+        ("deploy@web1", "ssh://deploy@web1:22"), ("deploy@Web1.Example.LAN.:2222", "ssh://deploy@web1.example.lan:2222"), (" a@b ", "ssh://a@b:22"),
+        ("root@10.0.0.5:22", "ssh://root@10.0.0.5:22"), ("root@[2001:DB8::0:1]:2200", "ssh://root@[2001:db8::1]:2200"), ("root@2001:db8::1", "ssh://root@[2001:db8::1]:22"),
+        ("root@[fe80::1%eth0]", "ssh://root@[fe80::1%eth0]:22"), ("DOMAIN\\ana@pc", "ssh://DOMAIN%5Cana@pc:22"), ("a@b@c", "ssh://a%40b@c:22"),
+        ("jos\u{e9}@web1", "ssh://jos%C3%A9@web1:22"), ("ssh://a%40b@c:23", "ssh://a%40b@c:23"),
+    ] { assert login_of(typed) == uri; assert login_of(uri) == uri }
+    for bad in ["", "web1", "@web1", "a@", "a@b:0", "a@b:65536", "a@b:", "a@b:2x", "a@[::1", "a@[::1]x", "a@1:2:3", "a@we b", "a@-oProxyCommand", "a\n@b", "a@b/c", "a@b\u{e9}",
+        "ssh://a%0a@b", "ssh://a%4@b"] { assert login_of(bad) == "Why.TargetMissing" }
+    assert login("anna", "Web1", 22)?.shown() == "anna@web1:22"
+}
+
+test "services" {
+    let t = service("https://api.example.com/v1", "ci-bot")?
+    assert t.uri() == "https://api.example.com/v1" && t.shown() == "ci-bot at https://api.example.com/v1"
+    for bad in ["", "api.example.com", "ftp://x", "https://", "https:///x", "https://user:pw@x/", "https://a b", "https://a\u{1b}"] { assert (try service(bad, "x")) is .Err(_) }
+    assert (try service("https://x", "a\nb")) is .Err(_)
+}
+
+test "addresses of items" {
+    for same in ["infisical://lab/1234-ab/prod/ssh/SSH_KEY_1A", "vaultwarden://home/0b7c", "vaultwarden://home/0b7c?field=a%20b", "ksm://work/abc", "kdbx://personal/path/a%2Fb/c"] { assert item_of(same) == same }
+    let r = ResourceId.parse("infisical://lab/p%C3%A9/x")?
+    assert r.kind == .Infisical && r.profile == "lab" && r.path == ["p\u{e9}", "x"] && r.field == .None
+    for bad in ["infisical://", "infisical://lab", "infisical://lab/", "infisical://lab//x", "infisical://lab/../x", "infisical://lab/%2e%2e/x", "infisical://la b/x", "infisical://u:p@lab/x",
+        "infisical://lab/x?", "infisical://lab/x?a=b", "infisical://lab/x?field=", "infisical://lab/x?field=a&field=b", "infisical://lab/a%0ab", "infisical://lab/%zz", "infisical://lab/%ff", "/home/u/key"] {
+        assert item_of(bad) == "Why.InvalidResourceId"
+    }
+    assert item_of("op://a/b") == "Why.UnsupportedProvider"
+}
+
+test "files" {
+    for (text, path) in [("file:///home/u/.ssh/id", "/home/u/.ssh/id"), ("file:///C:/Users/u/id", "C:/Users/u/id"), ("/home/u/a%20b", "/home/u/a%20b"), ("C:/Users/u/id", "C:/Users/u/id"), ("file:///a%20b", "/a b")] {
+        assert Place.parse(text)? == .File(path.clone())
+    }
+    for bad in ["", "file://host/x", "file://"] { assert (try Place.parse(bad)) is .Err(_) }
+    assert is_resource_id("vaultwarden://x") && !is_resource_id("C://x") && !is_resource_id("/a/b") && !is_resource_id("file:///a")
+}
+
+test "what others wrote" {
+    assert harmless("a\u{1b}[2J\nb\u{202e}c\u{9b}d\u{e9}\u{4f60}", 100) == "a?[2J?b?c?d\u{e9}\u{4f60}"
+    assert harmless("abcdef", 3) == "abc..."
+    assert harmless([0xffu8, 'x'], 9) == "\u{fffd}x"
+}
+
+test "secrets" {
+    provide { crypto.Sys } {
+        let s = Secret.new(10)
+        assert s.is_locked() && s.push("abc") && s.push_byte('d') && std.bytes.eq(s.bytes(), "abcd") && s.left() == 6
+        assert !s.push("1234567") && s.len() == 4 && s.push("123456") && !s.push_byte('x')
+        s.drop_first(4)
+        assert std.bytes.eq(s.bytes(), "123456") && s.left() == 4
+        let _ = std.slice.copy_from(mut s.room(), "zz")
+        s.filled(2)
+        assert std.bytes.eq(s.bytes(), "123456zz")
+        s.close()
+        let empty = Secret.of("")
+        assert empty.len() == 0
+        empty.close()
+        let big = Secret.plain(100)
+        assert !big.is_locked() && big.push("x")
+        big.close()
+    }
+}

@@ -8,7 +8,7 @@ pub struct Detail {
     pub user: str = ""
     pub address: str = ""
     pub port: u16 = 22
-    /// The key files that are there, as the user wrote them.
+    /// The key that is in a vault, which is tried first, and the key files that are there, as the user wrote them.
     pub keys: Vec<str> = []
     /// The agent's socket.
     pub agent: str = ""
@@ -108,6 +108,7 @@ pub fn from_home(path: str, home: str) -> str {
 
 priv fn fill(s: bssh.plan.Settings, natives: str, home: str) -> Detail needs { bssh.plan.Place, Shelf, crypto.Sys } {
     let d = Detail { user: s.user.clone(), address: s.host.clone(), port: s.port, jumps: [stop_text(j) for j in s.jumps], warnings: s.warnings.clone() }
+    for i in s.identities { if (try vault.base.ResourceId.parse(i.path)) is .Ok(id) { d.keys.push("in the vault ${id.profile}") } }
     for i in s.identities {
         let shown = from_home(i.shown, home)
         if bssh.plan.Place.exists(i.path) && !d.keys.contains(shown) { d.keys.push(shown) }

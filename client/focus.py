@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What bssh shows of its own during a session at a terminal (docs/cli.md section 14): client/focus.py [PATTERN]
+"""What bssh shows of its own during a session at a terminal (docs/cli.md section 15): client/focus.py [PATTERN]
 
 The window's title, Ctrl+] with the keys after it, the two pages, and that everything else is as without them. PICTURES=DIR saves the
 screens. See rig.py and cockpit/window.py."""

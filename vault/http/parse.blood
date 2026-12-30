@@ -1,0 +1,210 @@
+/// HTTP/1.1 as bytes: what a request looks like, and what an answer means. The answer may come from anybody, so everything has a limit.
+namespace vault.http
+
+/// The lines at the top of an answer may be so long together.
+priv const MOST_HEAD: u64 = 32768
+
+/// A request with everything in it. `token`: for `Authorization: Bearer`, or nothing.
+pub fn request(u: vault.base.Url, a: vault.base.Ask, token: [u8], body: [u8]) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    let head = "${a.method} ${u.prefix}${a.path} HTTP/1.1\r\nHost: ${u.place()}\r\nUser-Agent: bssh\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+    for h in a.headers { head.push("${h.0}: ${h.1}\r\n") }
+    if body.len() > 0 || a.method != "GET" { head.push("Content-Type: ${if a.form { "application/x-www-form-urlencoded" } else { "application/json" }}\r\nContent-Length: ${body.len()}\r\n") }
+    // One of these in the wrong place would begin another line, or another request.
+    let lines = [c for c in std.bytes.of_str(head) if c == '\n'].len()
+    let wanted: u64 = 6 + a.headers.len() + (if body.len() > 0 || a.method != "GET" { 2 } else { 0 })
+    if lines != wanted || !std.bytes.of_str("${a.path}${u.prefix}").all({ c => c > ' ' && c < 0x7f }) { fail vault.base.trouble(.Protocol, "internal error (request)") }
+    if !token.all({ c => c > ' ' && c < 0x7f }) { fail vault.base.trouble(.Protocol, "the server gave a token at the login that cannot be sent back") }
+    let out = vault.base.Secret.new(head.len() + token.len() + body.len() + 40)
+    let ok = out.push(head) && (token.len() == 0 || (out.push("Authorization: Bearer ") && out.push(token) && out.push("\r\n"))) && out.push("\r\n") && out.push(body)
+    if !ok { out.close(); fail vault.base.trouble(.LimitExceeded, "internal error (request)") }
+    move out
+}
+
+@derive(Copy)
+priv enum Part { Head, Length(u64), ToTheEnd, ChunkSize, Chunk(u64), ChunkEnd, Trailer, Done }
+/// Reads an answer piece by piece.
+pub linear struct Answer {
+    priv head: Vec<u8>
+    priv part: Part
+    /// Of the trailer, for its limit.
+    priv more: u64
+    priv most: u64
+    priv sealed: bool
+    pub status: u32
+    pub retry: Option<u64>
+    /// Where the server sends us instead: only its name.
+    pub elsewhere: str
+    priv body: vault.base.Secret
+}
+/// `sealed`: there will be nothing readable in the body, but maybe a lot, so its memory is not locked.
+pub fn Answer.new(most: u64, sealed: bool) -> Answer needs { crypto.Sys } {
+    Answer { head: [], part: .Head, more: 0, most, sealed, status: 0, retry: .None, elsewhere: "", body: vault.base.Secret.plain(0) }
+}
+pub fn Answer.is_done(a: Answer) -> bool { a.part is .Done }
+pub fn Answer.close(move a: Answer) needs { crypto.Sys } { let Answer { body, .. } = move a; body.close() }
+pub fn Answer.finish(move a: Answer) -> vault.base.Reply { let Answer { status, retry, body, .. } = move a; vault.base.Reply.new(status, move body, retry) }
+
+priv fn bad(what: str) -> vault.base.Error { vault.base.trouble(.Protocol, "the server's answer is not HTTP as bssh knows it ($what)") }
+priv fn too_long(most: u64) -> vault.base.Error { vault.base.trouble(.LimitExceeded, "the server's answer is longer than ${most / 1024} KiB") }
+
+/// More of the answer. What comes after its end is ignored.
+pub fn Answer.feed(mut a: Answer, b: [u8]) needs { crypto.Sys } fails { vault.base.Error } {
+    let at: u64 = 0
+    while at < b.len() {
+        match a.part {
+            .Head => {
+                let end = a.read_line(b, mut at)?
+                if end is .Some(true) { a.read_head()? }
+            }
+            .Length(left) => {
+                let n = std.num.min(left, b.len() - at)
+                a.keep(b[at..at + n])?
+                at += n
+                a.part = if n == left { .Done } else { .Length(left - n) }
+            }
+            .ToTheEnd => { a.keep(b[at..b.len()])?; return }
+            .ChunkSize => {
+                if a.read_line(b, mut at)? is .Some(_) {
+                    let n = chunk_size(a.head)?
+                    a.head.clear()
+                    if n > a.most { fail too_long(a.most) }
+                    a.part = if n == 0 { .Trailer } else { .Chunk(n) }
+                }
+            }
+            .Chunk(left) => {
+                let n = std.num.min(left, b.len() - at)
+                a.keep(b[at..at + n])?
+                at += n
+                a.part = if n == left { .ChunkEnd } else { .Chunk(left - n) }
+            }
+            .ChunkEnd => {
+                if a.read_line(b, mut at)? is .Some(empty) {
+                    if !empty { fail bad("chunk") }
+                    a.head.clear()
+                    a.part = .ChunkSize
+                }
+            }
+            .Trailer => {
+                if a.read_line(b, mut at)? is .Some(empty) {
+                    a.more += a.head.len()
+                    if a.more > MOST_HEAD { fail bad("trailer") }
+                    a.head.clear()
+                    if empty { a.part = .Done }
+                }
+            }
+            .Done => { return }
+        }
+    }
+}
+/// The server has said that this was all.
+pub fn Answer.end(mut a: Answer) fails { vault.base.Error } {
+    match a.part { .Done => {}, .ToTheEnd => { a.part = .Done }, _ => fail vault.base.trouble(.Network, "the server ended the connection in the middle of its answer") }
+}
+/// Adds to `head` up to the end of a line. `.Some`: there it is, and whether the line is empty.
+priv fn Answer.read_line(mut a: Answer, b: [u8], mut at: u64) -> Option<bool> fails { vault.base.Error } {
+    let end = std.bytes.find_byte(b, at, b.len(), '\n')
+    let to = std.num.min(end + 1, b.len())
+    if a.head.len() + (to - at) > MOST_HEAD { fail bad("its lines are too long") }
+    a.head.push_bytes(b[at..to])
+    at = to
+    if end == b.len() { return .None }
+    let n = a.head.len()
+    if n < 2 || a.head[n - 2] != '\r' { fail bad("line end") }
+    .Some(n == 2 || (n > 3 && a.head[n - 3] == '\n'))
+}
+priv fn chunk_size(line: [u8]) -> u64 fails { vault.base.Error } {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for c in line {
+        let l = std.text.ascii_lower(c)
+        let d: u64 = if l >= '0' && l <= '9' { (l - '0').to_u64() } else if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 99 }
+        if d == 99 { if digits > 0 && (c is ';' | '\r' | ' ') { break }; fail bad("chunk") }
+        digits += 1
+        if digits > 12 { fail bad("chunk") }
+        n = n * 16 + d
+    }
+    n
+}
+priv fn Answer.keep(mut a: Answer, b: [u8]) needs { crypto.Sys } fails { vault.base.Error } {
+    if b.len() > a.body.left() {
+        let need = a.body.len() + b.len()
+        if need > a.most { fail too_long(a.most) }
+        a.grow(std.num.min(std.num.max(need, 2 * a.body.len() + 4096), a.most))
+    }
+    let _ = a.body.push(b)
+}
+/// Moves the body to a larger place and wipes the old one.
+priv fn Answer.grow(mut a: Answer, size: u64) needs { crypto.Sys } {
+    let next = if a.sealed { vault.base.Secret.plain(size) } else { vault.base.Secret.new(size) }
+    let _ = next.push(a.body.bytes())
+    let old = std.mem.replace(mut a.body, move next)
+    old.close()
+}
+priv fn number(s: str, most: u64) -> Option<u64> {
+    let n: u64 = 0
+    if s.len() == 0 || s.len() > 15 { return .None }
+    for c in std.bytes.of_str(s) { if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u64() }
+    if n > most { .None } else { .Some(n) }
+}
+/// All lines at the top are there.
+priv fn Answer.read_head(mut a: Answer) needs { crypto.Sys } fails { vault.base.Error } {
+    let lines = std.text.split(std.text.from_utf8_lossy(a.head), "\r\n")
+    a.head.clear()
+    let first: [u8] = lines[0]
+    if first.len() < 12 || !(lines[0].starts_with("HTTP/1.1 ") || lines[0].starts_with("HTTP/1.0 ")) || (first.len() > 12 && first[12] != ' ') { fail bad("first line") }
+    let .Some(status) = number(std.text.from_utf8_lossy(first[9..12]), 999) else { fail bad("first line") }
+    let length: Option<u64> = .None
+    let chunked = false
+    let to = ""
+    for i in 1..lines.len() {
+        if lines[i].len() == 0 { continue }
+        let .Ok(colon) = try std.text.find(lines[i], ":") else { fail bad("a line without a colon") }
+        let name = std.text.ascii_lower_str(lines[i][0..colon].clone())
+        let value = std.text.trim(lines[i][colon + 1..lines[i].len()].clone())
+        // A space there, or a line that begins with one, is read in different ways by different programs.
+        if name.len() == 0 || !std.bytes.of_str(name).all({ c => c > ' ' && c < 0x7f }) { fail bad("the name of a line") }
+        match name {
+            "content-length" => {
+                let .Some(n) = number(value, 1u64 << 48) else { fail bad("length") }
+                if length is .Some(o) { if o != n { fail bad("two lengths") } }
+                length = .Some(n)
+            }
+            "transfer-encoding" => {
+                if chunked || std.text.ascii_lower_str(value) != "chunked" { fail bad("transfer encoding") }
+                chunked = true
+            }
+            "content-encoding" => { if !(std.text.ascii_lower_str(value) is "identity" | "") { fail bad("it is compressed, which nobody asked for") } }
+            "retry-after" => { a.retry = number(value, 1000000) }
+            "location" => { to = value }
+            _ => {}
+        }
+    }
+    if chunked && length is .Some(_) { fail bad("two lengths") }
+    if status >= 100 && status < 200 {
+        // Something is still to come. Nothing here ever asks for another protocol.
+        if status == 101 { fail bad("another protocol") }
+        a.retry = .None
+        a.more += 1
+        if a.more > 10 { fail bad("no end of preliminary answers") }
+        return
+    }
+    a.more = 0
+    a.status = status.to_u32()
+    if status >= 300 && status < 400 { a.elsewhere = place_in(to) }
+    if status == 204 || status == 304 { a.part = .Done; return }
+    if chunked { a.part = .ChunkSize; return }
+    let .Some(n) = length else { a.part = .ToTheEnd; return }
+    if n > a.most { fail too_long(a.most) }
+    if n == 0 { a.part = .Done; return }
+    a.grow(n)
+    a.part = .Length(n)
+}
+/// Scheme and host of an address. The rest may have a secret in it, and is nobody's business.
+priv fn place_in(to: str) -> str {
+    let b: [u8] = to
+    let .Ok(from) = try std.text.find(to, "://") else { return "" }
+    let end = from + 3
+    while end < b.len() && !(b[end] is '/' | '?' | '#' | '\\') { end += 1 }
+    let place = to[0..end].clone()
+    if place.contains("@") { "" } else { vault.base.harmless(place, 100) }
+}

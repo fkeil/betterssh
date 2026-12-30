@@ -26,7 +26,9 @@ priv fn new_keyring(mut w: Way, s: bssh.plan.Settings) -> Keyring
     let r = Keyring { agent: -1, held: [], files: [], offers: [], last: .None, open: Vec.new_linear<keys.PrivateKey>() }
     if s.agent is .Some(path) { r.open_agent(mut w, path) catch { e => { r.close(); fail e } } }
     for i in s.identities {
-        if bssh.plan.Place.exists(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: i.asked, public: public_of(i.path) }) }
+        // Its public half is known when the vault has given the key, and that is asked only when it is this key's turn.
+        if vault.base.is_resource_id(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: true, public: .None }) }
+        else if bssh.plan.Place.exists(i.path) { r.files.push(KeyFile { path: i.path.clone(), asked: i.asked, public: public_of(i.path) }) }
         else if i.asked { info("no such identity: ${i.path}: No such file or directory") }
     }
     let all = bssh.plan.arrange([f.public.clone() for f in r.files], [k.blob.clone() for k in r.held], s.identities_only)
@@ -120,6 +122,7 @@ priv fn load(path: str, passphrase: Option<[u8]>) -> keys.PrivateKey needs { cry
 priv fn open_key(mut w: Way, s: bssh.plan.Settings, f: KeyFile) -> Option<keys.PrivateKey>
     needs { bssh.os.Os, crypto.Sys, keys.Files, std.sys.Dns, Say } fails { bssh.plan.Wrong }
 {
+    if vault.base.is_resource_id(f.path) { return key_from_vault(mut w, s, f.path)? }
     match try load(f.path, .None) {
         .Ok(k) => { return .Some(move k) }
         .Err(.Because(why)) => { tell(f, why); return .None }

@@ -1,0 +1,8 @@
+/// A vault of any kind (docs/vaults.md sections 7.5 and 7.8): one enum for all of them, because a trait of Blood has no room for services,
+/// and saving in the one way that every kind has to go: nothing counts as saved before it was read back and compared.
+Package {
+    name: "vault"
+    caps: []
+    deps: [Dep { name: "vault.base", allow_ffi: true }, Dep { name: "vault.infisical", allow_ffi: true }, Dep { name: "vault.vaultwarden", allow_ffi: true },
+        Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+}

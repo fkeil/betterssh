@@ -9,7 +9,7 @@ Package {
         symbols: ["bssh_*"]
         common: Link {
             c_sources: [
-                "c/core.c", "c/record.c", "c/kex.c", "c/sign.c", "c/keyfile.c",
+                "c/core.c", "c/record.c", "c/kex.c", "c/sign.c", "c/keyfile.c", "c/vault.c",
                 "vendor/openssh/bcrypt_pbkdf.c", "vendor/openssh/blowfish.c",
             ]
             include_dirs: ["c", "vendor/compat", "vendor/openssh"]

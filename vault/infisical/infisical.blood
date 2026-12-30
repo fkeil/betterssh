@@ -1,0 +1,234 @@
+/// Infisical's API: version 4 of its addresses for secrets, or version 3 on an older server. How it behaves was read from its public source.
+namespace vault.infisical
+
+pub linear struct Vault {
+    priv p: vault.base.Profile
+    priv token: vault.base.Secret
+    /// The server has only the older addresses.
+    priv old: bool
+}
+
+/// Logs in. The token is good for this one use of bssh and is kept nowhere.
+pub fn Vault.open(p: vault.base.Profile, client_secret: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault needs { crypto.Sys } fails { vault.base.Error } {
+    let w = vault.base.Writer.new(vault.base.json_room([p.client_id.len(), client_secret.len()], 2))
+    w.begin("", "{")
+    w.text("clientId", p.client_id)
+    w.text("clientSecret", client_secret)
+    w.end("}")
+    let body = w.finish()?
+    let got = net(.{ method: "POST", path: "/api/v1/auth/universal-auth/login" }, "", body.bytes())
+    body.close()
+    let r = got?
+    defer r.close()
+    if r.status is 400 | 401 | 403 | 404 {
+        // A server that is something else says 404.
+        if r.status == 404 && !no_route(r) && vault.base.words_of(r.body.bytes(), "").len() == 0 { fail vault.base.trouble(.Protocol, "${p.shown} does not look like Infisical") }
+        let said = vault.base.words_of(r.body.bytes(), client_secret)
+        fail vault.base.trouble(.AuthenticationFailed, "Infisical does not take the client ID and the client secret of \"${p.name}\"${if said.len() > 0 { ". It says: $said" } else { "" }}")
+    }
+    if r.status != 200 { fail vault.base.refused(r, "Logging in to \"${p.name}\"", client_secret, false) }
+    let .Some(token) = vault.base.secret_of(r.body.bytes(), "accessToken") else { fail vault.base.trouble(.Protocol, "${p.shown} does not look like Infisical: there is no token in its answer") }
+    Vault { p: p.clone(), token: move token, old: false }
+}
+pub fn Vault.close(move v: Vault) needs { crypto.Sys } { let Vault { token, .. } = move v; token.close() }
+
+/// The server knows no such address, which is something else than a secret that is not there.
+priv fn no_route(r: vault.base.Reply) -> bool { r.status == 404 && (vault.base.text_of(r.body.bytes(), "message", 2000) ?? "").starts_with("Route ") }
+
+/// A place for secrets.
+priv struct Folder { project: str, env: str, path: str }
+priv fn Vault.own_folder(v: Vault) -> Folder { Folder { project: v.p.project.clone(), env: v.p.env.clone(), path: v.p.path.clone() } }
+/// `infisical://<profile>/<project>/<env>/<folder...>/<NAME>`
+priv fn split_id(id: vault.base.ResourceId) -> (Folder, str) fails { vault.base.Error } {
+    let n = id.path.len()
+    if n < 3 || id.field is .Some(_) { fail vault.base.trouble(.InvalidResourceId, "\"${id.text()}\" has to look like infisical://vault/project/environment/folder/NAME") }
+    (Folder { project: id.path[0].clone(), env: id.path[1].clone(), path: "/${std.text.join(id.path[2..n - 1].to_vec(), "/")}" }, id.path[n - 1].clone())
+}
+priv fn Vault.id(v: Vault, f: Folder, name: str) -> vault.base.ResourceId {
+    let path: Vec<str> = [f.project.clone(), f.env.clone()]
+    for p in std.text.split(f.path, "/") { if p.len() > 0 { path.push(p.clone()) } }
+    path.push(name.clone())
+    vault.base.ResourceId { kind: .Infisical, profile: v.p.name.clone(), path }
+}
+
+/// Sends a request about a secret of that name, or without a name about the folder. A server without version 4 of the addresses gets it once more
+/// for version 3. `query`: behind the usual one.
+priv fn Vault.send(mut v: Vault, method: str, f: Folder, name: str, query: str, body: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Reply
+    needs { crypto.Sys } fails { vault.base.Error }
+{
+    while true {
+        let path = "${if v.old { "/api/v3/secrets/raw" } else { "/api/v4/secrets" }}${if name.len() > 0 { "/${vault.base.percent_encode(name)}" } else { "" }}"
+        if method == "GET" {
+            // By default the server puts other secrets into a value with ${"$"}{...} in it, and looks into other folders as well.
+            let (project, imports) = if v.old { ("workspaceId", "include_imports") } else { ("projectId", "includeImports") }
+            path.push("?$project=${vault.base.percent_encode(f.project)}&environment=${vault.base.percent_encode(f.env)}&secretPath=${vault.base.percent_encode(f.path)}")
+            path.push("&expandSecretReferences=false&$imports=false$query")
+        }
+        let r = net(.{ method: method.clone(), path }, v.token.bytes(), body)?
+        if v.old || !no_route(r) { return move r }
+        r.close()
+        // A body names the project for both versions, so it can go out again as it is.
+        v.old = true
+    }
+    fail vault.base.trouble(.Protocol, "unreachable")
+}
+/// The names of the folder in a body. Each version of the addresses takes its own name for the project and ignores the other.
+priv fn write_folder(mut w: vault.base.Writer, f: Folder) {
+    w.text("projectId", f.project)
+    w.text("workspaceId", f.project)
+    w.text("environment", f.env)
+    w.text("secretPath", f.path)
+}
+priv fn what_is(name: str) -> str { "Reading \"${vault.base.harmless(name, 200)}\"" }
+
+/// The secret `name`, or `.None` if there is none.
+priv fn Vault.fetch(mut v: Vault, f: Folder, name: str, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Option<vault.base.Found> needs { crypto.Sys } fails { vault.base.Error } {
+    let r = v.send("GET", f, name, "&viewSecretValue=true&type=shared", "", net)?
+    defer r.close()
+    if r.status == 404 { return .None }
+    if r.status != 200 { fail vault.base.refused(r, what_is(name), "", false) }
+    let .Some(s) = vault.base.field(r.body.bytes(), "secret") else { fail vault.base.trouble(.Protocol, "${what_is(name)}: the answer is not that of Infisical") }
+    if vault.base.text_of(s, "secretKey", 2000) != .Some(name.clone()) { fail vault.base.trouble(.Protocol, "${what_is(name)}: the server has sent another secret") }
+    if vault.base.is_true(s, "secretValueHidden") { fail vault.base.trouble(.AccessDenied, "${what_is(name)}: this login may see that it is there, but not what is in it") }
+    let targets = targets_in(s)
+    let .Some(value) = vault.base.secret_of(s, "secretValue") else { fail vault.base.trouble(.Protocol, "${what_is(name)}: the answer has no value in it") }
+    .Some(vault.base.Found.new(move value, "", targets))
+}
+priv const MARK: str = "bssh.target"
+/// Which logins it is for: from the metadata, or from the comment on a server that keeps none.
+priv fn targets_in(s: [u8]) -> Vec<str> {
+    let all: Vec<str> = []
+    if vault.base.field(s, "secretMetadata") is .Some(list) {
+        vault.base.for_each(list, { m =>
+            if (vault.base.text_of(m, "key", 255) ?? "").starts_with("$MARK.") { if vault.base.text_of(m, "value", 2000) is .Some(t) { all.push(t) } }
+            all.len() < vault.base.MOST_TARGETS
+        })
+    }
+    if all.len() > 0 { return all }
+    for l in std.text.split(vault.base.text_of(s, "secretComment", 100000) ?? "", "\n") {
+        if l.starts_with("$MARK=") && all.len() < vault.base.MOST_TARGETS { all.push(l[MARK.len() + 1..l.len()].clone()) }
+    }
+    all
+}
+
+pub fn Vault.read(mut v: Vault, id: vault.base.ResourceId, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
+    let (f, name) = split_id(id)?
+    let found = v.fetch(f, name, net)?
+    let .Some(x) = move found else { fail vault.base.trouble(.NotFound, "There is no \"${vault.base.harmless(name, 200)}\" in ${f.path} of \"${v.p.name}\" any more") }
+    move x
+}
+/// The secret of that name in the folder of the profile.
+pub fn Vault.find(mut v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vec<vault.base.Seen> needs { crypto.Sys } fails { vault.base.Error } {
+    let f = v.own_folder()
+    match move v.fetch(f, name, net)? {
+        .Some(x) => { let seen = vault.base.Seen { id: v.id(f, name), targets: x.targets.clone() }; x.close(); [seen] }
+        .None => [],
+    }
+}
+/// Whether the login may look into its folder, without reading a secret. Returns what else to tell the user, as a sentence with a blank in front.
+pub fn Vault.probe(mut v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    let r = v.send("GET", v.own_folder(), "", "&viewSecretValue=false", "", net)?
+    defer r.close()
+    if r.status == 404 { return " The folder ${v.p.path} is not there yet, and is made with the first secret." }
+    if r.status != 200 { fail vault.base.refused(r, "Looking into ${v.p.path} of the environment ${v.p.env}", "", false) }
+    if vault.base.field(r.body.bytes(), "secrets") is .None { fail vault.base.trouble(.Protocol, "the answer is not that of Infisical") }
+    if v.old { " It is an older server, which bssh talks to in the older way." } else { "" }
+}
+
+/// JavaScript's trim() takes these away at both ends, and the server applies it to every value.
+priv fn is_trimmed(b: [u8]) -> bool {
+    // One line end at the end stays.
+    let end = if b.len() > 0 && b[b.len() - 1] == '\n' { b.len() - 1 } else { b.len() }
+    if end == 0 { return false }
+    let wide: [[u8]; 9] = [b"\xc2\xa0", b"\xe1\x9a\x80", b"\xe2\x80\xa8", b"\xe2\x80\xa9", b"\xe2\x80\xaf", b"\xe2\x81\x9f", b"\xe3\x80\x80", b"\xef\xbb\xbf", b"\xe2\x80\x80"]
+    if is_blank(b[0]) || is_blank(b[end - 1]) { return false }
+    for w in wide { if std.bytes.starts_with(b[0..end], w) || std.bytes.ends_with(b[0..end], w) { return false } }
+    // U+2000 to U+200A
+    !(end >= 3 && b[end - 3] == 0xe2 && b[end - 2] == 0x80 && b[end - 1] <= 0x8a) && !(end >= 3 && b[0] == 0xe2 && b[1] == 0x80 && b[2] <= 0x8a)
+}
+priv fn is_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Saves something new. If the server already has something of that name, nothing changes there.
+pub fn Vault.create(mut v: Vault, name: str, n: vault.base.NewItem, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId needs { crypto.Sys } fails { vault.base.Error } {
+    n.check()?
+    vault.base.check_name(.Infisical, name)?
+    if !is_trimmed(n.secret) { fail vault.base.trouble(.ValueNotStorable, "This begins or ends with a space or an empty line, which Infisical would take away") }
+    let f = v.own_folder()
+    let about = "Saving \"$name\" in \"${v.p.name}\""
+    // Both places name the logins: the metadata, and for an older server and for people the comment.
+    let comment = ""
+    for t in n.targets { comment.push("$MARK=${t.uri()}\n") }
+    if n.targets[0] is .Service { account, .. } { if account.len() > 0 { comment.push("account: $account\n") } }
+    let w = vault.base.Writer.new(vault.base.json_room([n.secret.len(), 3 * comment.len(), f.project.len() * 2, f.env.len(), f.path.len()], 20 + 6 * n.targets.len()))
+    w.begin("", "{")
+    write_folder(mut w, f)
+    w.text("type", "shared")
+    w.text("secretValue", n.secret)
+    w.text("secretComment", std.text.trim(comment))
+    w.begin("secretMetadata", "[")
+    // Encrypted ones are hidden in the server's log.
+    for i in 0..n.targets.len() { write_mark(mut w, "$MARK.${i + 1}", n.targets[i].uri()) }
+    if n.targets[0] is .Service { account, .. } { if account.len() > 0 { write_mark(mut w, "bssh.account", account) } }
+    w.end("]")
+    w.end("}")
+    let body = w.finish()?
+    let r = try v.post(f, name, about, body.bytes(), net)
+    body.close()
+    r?
+    v.id(f, name)
+}
+priv fn write_mark(mut w: vault.base.Writer, key: str, value: str) {
+    w.begin("", "{")
+    w.text("key", key)
+    w.text("value", value)
+    w.raw("isEncrypted", "true")
+    w.end("}")
+}
+priv fn Vault.post(mut v: Vault, f: Folder, name: str, about: str, body: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } {
+    for again in [false, true] {
+        let r = v.send("POST", f, name, "", body, net)?
+        defer r.close()
+        if r.status == 404 && !again && f.path != "/" { v.make_folder(f, about, net)?; continue }
+        if r.status == 400 && vault.base.words_of(r.body.bytes(), "").contains("already exist") { fail vault.base.trouble(.AlreadyExists, "$about: there is something of this name already") }
+        // What the server says about a request with a secret in it stays between us.
+        if r.status != 200 && r.status != 201 { fail vault.base.refused(r, about, "", true) }
+        if vault.base.field(r.body.bytes(), "approval") is .Some(_) { fail vault.base.trouble(.PendingApproval, "$about: somebody has to approve this in Infisical first, so nothing is saved yet") }
+        if vault.base.field(r.body.bytes(), "secret") is .None { fail vault.base.trouble(.Protocol, "$about: the answer is not that of Infisical") }
+        return
+    }
+}
+/// With everything on the way to it.
+priv fn Vault.make_folder(mut v: Vault, f: Folder, about: str, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } {
+    let parts = std.text.split(f.path[1..f.path.len()].clone(), "/")
+    let w = vault.base.Writer.new(vault.base.json_room([f.project.len() * 2, f.env.len(), f.path.len() * 2], 8))
+    w.begin("", "{")
+    w.text("projectId", f.project)
+    w.text("workspaceId", f.project)
+    w.text("environment", f.env)
+    w.text("name", parts[parts.len() - 1])
+    w.text("path", "/${std.text.join(parts[0..parts.len() - 1].to_vec(), "/")}")
+    w.end("}")
+    let body = w.finish()?
+    let got = net(.{ method: "POST", path: if v.old { "/api/v1/folders" } else { "/api/v2/folders" } }, v.token.bytes(), body.bytes())
+    body.close()
+    let r = got?
+    defer r.close()
+    if r.status != 200 && r.status != 201 { fail vault.base.refused(r, "$about: the folder ${f.path} is not there and cannot be made", "", false) }
+}
+
+pub fn Vault.delete(mut v: Vault, id: vault.base.ResourceId, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } {
+    let (f, name) = split_id(id)?
+    let w = vault.base.Writer.new(vault.base.json_room([f.project.len() * 2, f.env.len(), f.path.len()], 8))
+    w.begin("", "{")
+    write_folder(mut w, f)
+    w.text("type", "shared")
+    w.end("}")
+    let body = w.finish()?
+    let got = try v.send("DELETE", f, name, "", body.bytes(), net)
+    body.close()
+    let r = got?
+    defer r.close()
+    if r.status == 404 { return }
+    if r.status != 200 { fail vault.base.refused(r, "Deleting \"${vault.base.harmless(name, 200)}\"", "", false) }
+    if vault.base.field(r.body.bytes(), "approval") is .Some(_) { fail vault.base.trouble(.PendingApproval, "Deleting \"${vault.base.harmless(name, 200)}\": somebody has to approve this in Infisical first") }
+}

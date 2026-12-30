@@ -195,8 +195,8 @@ priv fn header(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
                 field_text(mut v, k, s.filter, "type a name", s.filter.len() > 0)
             }
         } else { v.spacer(.Fill, .fixed(1)) }
-        // Vaults come later. Until then this says what is true, and nothing can be pressed.
-        if w >= 70 { v.text("Vault: none", foreground: k.dim, dim: k.faint, background: k.bar) }
+        // There is no view of them yet, so nothing can be pressed.
+        if w >= 70 { v.text(match s.vaults { .Some(0) => "Vaults: none", .Some(n) => "Vaults: $n", .None => "Vaults: error" }, foreground: k.dim, dim: k.faint, background: k.bar) }
     }
 }
 
@@ -313,7 +313,7 @@ priv fn reminder(mut v: tui.View<Msg>, k: Look, key: str, wide: bool, note: bool
     let column: u16 = if wide { 14 } else { 10 }
     v.text("Sessions on this server", foreground: k.dim, dim: k.faint)
     if key.len() > 0 {
-        // The session's own keys (section 14 of cli.md), unless Ctrl+] is the sign after Enter.
+        // The session's own keys (section 15 of cli.md), unless Ctrl+] is the sign after Enter.
         if key != "^]" {
             pressed(mut v, k, "Ctrl+]${gap}d", column, "leave it running", .Help)
             pressed(mut v, k, "Ctrl+]${gap}s", column, "how to come back", .Help)
@@ -576,6 +576,10 @@ priv fn remove(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
         if s.chosen() is .Some(host) { v.text_untrusted(host.name, bold: true, foreground: k.strong, width: .Fill) }
         v.spacer(.Fill, .fixed(1))
         v.text("Only bssh's own entry goes. ~/.ssh/config and known_hosts stay as they are.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint)
+        if s.chosen() is .Some(host) { if host.vault() is .Some(name) {
+            v.spacer(.Fill, .fixed(1))
+            v.text("Its key stays in the vault $name, but bssh does not find it there any more.", wrap: true, width: .Fill, foreground: k.amber)
+        } }
     }
 }
 

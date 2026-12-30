@@ -156,7 +156,7 @@ test "the picture at every size: fewer panes, never a lost choice" {
         s.load()
         let app: tui.TestApp<Msg> = tui.TestApp.new_mono<Msg>(120, 36)
         let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
-        assert app.contains("▸ web1") && app.contains("deploy@web1.example.lan port") && app.contains("╭─ Network ─") && app.contains("╭─ web1 ─") && app.contains("Vault: none") && app.contains("Ctrl+T Test")
+        assert app.contains("▸ web1") && app.contains("deploy@web1.example.lan port") && app.contains("╭─ Network ─") && app.contains("╭─ web1 ─") && app.contains("Vaults: none") && app.contains("Ctrl+T Test")
         assert app.contains("prod") && app.contains("+ Add host") && app.contains("From ~/.ssh/config: 4") && app.contains("From known_hosts: 2")
         app.resize(80, 24)
         let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
@@ -290,5 +290,39 @@ test "the colours: what the user sets, what the terminal says, and how many it h
         assert on_event(mut s, terminal.Event.Background { light: true, rgb: .Some(0xffffff) }, []) == .Redraw && s.look.accent == look_for(.Truecolor, true, 2).accent
         s.look_set = true
         assert on_event(mut s, terminal.Event.Background { light: false, rgb: .None }, []) == .None && s.look.accent == look_for(.Truecolor, true, 2).accent
+    }
+}
+
+test "a key in a vault: the list names it, and never writes over what another bssh has noted" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(me(), Paths { vaults: "/own/vaults.toml", ..places() })
+        s.load()
+        assert s.vaults == .Some(0)
+        // Another bssh, meanwhile.
+        let id = vault.base.ResourceId.parse("vaultwarden://home/0b7c1f3e-0000-4000-8000-000000000001")?
+        assert Shelf.write("/own/hosts.toml", vault.base.with_key(BOOK_TEXT, "deploy", "web1.example.lan", 2222, id)?)
+        assert Shelf.write("/own/vaults.toml", "version = 1\n[vault.home]\ntype = \"vaultwarden\"\nurl = \"https://vw.example\"\nclient_id = \"user.1\"\ndevice_id = \"2\"\nlogin = \"prompt\"\n")
+        // The first host is changed, and one is added, without the list having read the file again.
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        for _ in 0..5u32 { let _ = key(mut s, terminal.KEY_TAB, 0) }
+        typed(mut s, "x")
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert s.note.text == "Changed web1 in hosts.toml." && s.vaults == .Some(1)
+        let text = match Shelf.read("/own/hosts.toml") { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "" }
+        assert text.contains("credential = \"${id.text()}\"") && text.contains("group = \"prodx\"")
+        let _ = key(mut s, 'r', terminal.MOD_CTRL)
+        let app: tui.TestApp<Msg> = tui.TestApp.new_mono<Msg>(120, 36)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("Its key stays in the vault home") && app.contains("Vaults: 1")
+        // A file that is broken by then stays as it is.
+        assert Shelf.write("/own/hosts.toml", "version = 1\n[host.web1\n")
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert s.mode == .List && s.note.text.starts_with("hosts.toml cannot be changed here: line 2")
+        assert (match Shelf.read("/own/hosts.toml") { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "" }) == "version = 1\n[host.web1\n"
+        assert Shelf.write("/own/vaults.toml", "nonsense")
+        s.load()
+        assert s.vaults == .None
     }
 }

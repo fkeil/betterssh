@@ -43,6 +43,10 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
         }
         .Own(word) => {
             tell_namesake(word, me)?
+            if word == "vault" {
+                let .Some(c) = bssh.plan.read_vault_arguments([std.text.from_utf8_lossy(a) for a in args.view_of()[1..args.len()]]) else { std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.VAULT_USAGE)); return 255 }
+                return provide { Say.To(if c.verbose { .Debug } else { .Info }, 2, if bssh.os.Os.is_terminal(2) != 0 { "\r\n" } else { "\n" }) } { vault_command(c, me)? }
+            }
             std.sys.Stdio.eprintln("bssh: the command \"$word\" is not there yet")
             255
         }

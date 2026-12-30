@@ -3,7 +3,8 @@
 
 Its home directory is copied there and back. Pipes stay pipes, and a terminal becomes a pseudo console. The servers are here, and the VM
 reaches them at the same ports of its own loopback. SIGTERM is a closed window, or Ctrl-Break where there is none. See far.cs.
-FAR_PORT: where far.cs listens. FAR_DIR: this directory is another one there. FAR_LINE: this command line instead of bssh."""
+FAR_PORT: where far.cs listens. FAR_DIR: this directory is another one there. FAR_LINE: this command line instead of bssh. FAR_PORTS: ports of
+servers that are not in the arguments."""
 import base64, contextlib, fcntl, json, os, pathlib, re, select, signal, socket, struct, sys, termios, threading, time, tty
 
 THERE = os.environ.get("FAR_THERE", "C:/Users/bssh/AppData/Local/Temp")
@@ -44,6 +45,8 @@ def take(n):
 
 def split(args):
     """The arguments as they are there, and the files, the ports of servers and the ports of forwards in them."""
+    if args[:1] == ["vault"]:
+        return [a.replace(here, there) for a in args], [a for a in args if a.startswith(here + "/")], set(), []
     task = args[:2] if args[:2] == ["key", "add"] or args[:1] == ["mfa"] else args[:1] if args[:1] in (["attach"], ["sessions"]) else []
     out, files, ports, own, host, i = [*task], [], set(), [], False, len(task)
     while i < len(args):
@@ -128,7 +131,10 @@ def listener(port):
 
 def content(path, name):
     with contextlib.suppress(OSError):
-        return [{"path": name, "mode": os.stat(path).st_mode & 0o777, "data": base64.b64encode(pathlib.Path(path).read_bytes()).decode()}]
+        data = pathlib.Path(path).read_bytes()
+        if name.endswith(".toml"):
+            data = data.replace(here.encode(), there.encode())
+        return [{"path": name, "mode": os.stat(path).st_mode & 0o777, "data": base64.b64encode(data).decode()}]
     return []
 
 
@@ -136,6 +142,8 @@ def main():
     global s, lock
     lock = threading.Lock()
     args, extra, ports, own = split(sys.argv[1:])
+    ports |= set(map(int, os.environ.get("FAR_PORTS", "").split()))
+    extra += map(str, pathlib.Path(here).glob("certs/*.pem"))
     files = []
     for f in home.rglob("*"):
         rel = str(f.relative_to(home))
@@ -188,7 +196,7 @@ def main():
     def keys():
         with contextlib.suppress(OSError):
             while data := os.read(0, 65536):
-                give(b"i", data)
+                give(b"i", data.replace(here.encode(), there.encode()))
             give(b"q")
 
     threading.Thread(target=keys, daemon=True).start()
@@ -219,6 +227,8 @@ def main():
                         rel = rel.replace(b, a)
                     path = home / rel
                     data = base64.b64decode(f["data"])
+                    if rel.endswith(".toml"):
+                        data = data.replace(there.encode(), here.encode())
                     if f["data"] != sent.get(f["path"]):  # Another program may have changed the one here meanwhile.
                         for d in reversed(path.relative_to(home).parents):
                             (home / d).mkdir(mode=0o700, exist_ok=True)

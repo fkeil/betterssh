@@ -72,9 +72,11 @@ pub struct Settings {
     pub warnings: Vec<str>
     /// The same for things that make no difference; shown with `-v`.
     pub remarks: Vec<str>
+    /// Where bssh's own settings are: those about vaults.
+    pub own: str
 }
 
-/// `made`: bssh made it for this account, and it is tried first.
+/// `made`: bssh made it for this account, or saved it in a vault for it, and it is tried first. Then `path` can be a place in a vault.
 pub struct Identity { pub path: str, pub shown: str, pub asked: bool, pub made: bool = false }
 
 /// OpenSSH's order.
@@ -145,6 +147,11 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
             identities.push(Identity { path: path.clone(), shown: path.clone(), asked: true, made: true })
         }
     }
+    // With `-i` and IdentitiesOnly somebody wants to try exactly that key. In a file IdentitiesOnly is about the many keys that nobody named,
+    // and hosts.toml names this one.
+    let exactly = is_on(o, "identitiesonly", false) && o.all.any({ e => e.key == "identityfile" && e.at == LINE })
+    let kept: Option<str> = if exactly { .None } else { vault_key(local.own, user, host, port, mut warnings) }
+    if kept is .Some(id) { identities.push(Identity { path: id.clone(), shown: id, asked: true, made: true }) }
     let revoked: Option<str> = .None
     if word_of(o, "revokedhostkeys") is .Some(f) { if !same(f, "none") { revoked = .Some(expand(f, tokens, local)?) } }
 
@@ -191,7 +198,7 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
         alive_ms: number(o, "serveraliveinterval", 0) * 1000, alive_max: number(o, "serveralivecountmax", 3),
         rekey_bytes, rekey_ms: rekey_s * 1000,
         level: match word_of(o, "loglevel") ?? "INFO" { "SILENT" => .Quiet, "FATAL" | "ERROR" => .Error, "INFO" => .Info, "VERBOSE" => .Verbose, _ => .Debug },
-        jumps, warnings, remarks,
+        jumps, warnings, remarks, own: local.own.clone(),
     }
 }
 priv fn number(o: Options, key: str, default: u64) -> u64 { whole(word_of(o, key) ?? "", 2147483647) ?? default }

@@ -59,9 +59,13 @@ pub fn write_ed25519(passphrase: [u8], comment: [u8], mut out: [u8]) -> u64 need
     push_string(mut whole.bytes, blob)
     push_string(mut whole.bytes, secret.bytes)
 
-    let text = scratch(std.enc.base64_encoded_len(whole.bytes.len(), .Standard))
+    write_armour(whole.bytes, mut out)
+}
+/// The lines around the bytes. `out` has room for them.
+priv fn write_armour(whole: [u8], mut out: [u8]) -> u64 needs { crypto.Sys } {
+    let text = scratch(std.enc.base64_encoded_len(whole.len(), .Standard))
     defer wipe(move text)
-    let n = std.enc.base64_encode_into(whole.bytes, .Standard, mut text.bytes)
+    let n = std.enc.base64_encode_into(whole, .Standard, mut text.bytes)
     let at: u64 = 0
     put(mut out, mut at, "-----BEGIN OPENSSH PRIVATE KEY-----\n")
     let done: u64 = 0
@@ -87,4 +91,41 @@ priv fn encrypt(passphrase: [u8], salt: [u8], mut b: [u8]) needs { crypto.Sys } 
 priv fn put(mut out: [u8], mut at: u64, b: [u8]) {
     let _ = std.slice.copy_bytes(mut out[at..at + b.len()], b)
     at += b.len()
+}
+
+/// The same key as in an encrypted OpenSSH file, without its passphrase: for a vault that keeps no passphrases and encrypts by itself. It never
+/// goes into a file. `out` has room for [[MAX_KEY_FILE]] bytes, and the caller wipes it. Returns the length.
+pub fn without_passphrase(file: [u8], passphrase: [u8], mut out: [u8]) -> u64 needs { crypto.Sys } fails { Error } {
+    if out.len() < MAX_KEY_FILE { fail Error.Malformed }
+    // Whatever is wrong with the file or the passphrase shows here.
+    PrivateKey.parse(file, .Some(passphrase))?.close()
+    let pem = find_pem(file)?
+    if pem.form != .OpenSsh { fail Error.Unsupported }
+    let der = scratch(pem.body.len())
+    defer wipe(move der)
+    let n = decode_body(pem.body, mut der.bytes)?
+    let env = read_envelope(der.bytes.view_of()[0..n])?
+    let (start, len) = (env.secret_at, env.secret_len)
+    let (public, salt, rounds) = (env.public.to_vec(), env.salt.to_vec(), env.rounds)
+    if env.cipher is .Some(cipher) { crypto.decrypt_openssh(cipher, passphrase, salt, rounds, mut der.bytes.slice_mut(start, n)) catch { _ => fail Error.WrongPassphrase } }
+    let s = der.bytes.view_of()[start..start + len]
+    let at: u64 = 8
+    let .Some(name) = read_string(s, mut at) else { fail Error.Malformed }
+    let parts: u64 = match kind_from_name(name) { .Some(.Ed25519) => 2, .Some(.Rsa) => 6, .Some(_) => 3, .None => fail Error.Unsupported }
+    // The last one is the comment.
+    for _ in 0..parts + 1 { if read_string(s, mut at) is .None { fail Error.Malformed } }
+    let padding = (8 - at % 8) % 8
+    let whole = Scratch { bytes: Vec.with_capacity<u8>(at + public.len() + 256) }
+    defer wipe(move whole)
+    whole.bytes.push_bytes(b"openssh-key-v1\0")
+    push_string(mut whole.bytes, "none")
+    push_string(mut whole.bytes, "none")
+    push_string(mut whole.bytes, "")
+    whole.bytes.push_u32_be(1)
+    push_string(mut whole.bytes, public)
+    whole.bytes.push_u32_be((at + padding).to_u32())
+    whole.bytes.push_bytes(s[0..at])
+    for i in 0..padding { whole.bytes.push((i + 1).to_u8()) }
+    if whole.bytes.len() * 3 / 2 + 200 > out.len() { fail Error.Malformed }
+    write_armour(whole.bytes, mut out)
 }

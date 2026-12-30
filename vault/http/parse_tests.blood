@@ -1,0 +1,72 @@
+namespace vault.http
+
+/// The answer in pieces of `step` bytes, and then the end of the connection if `ends`: status and body, or why not.
+priv fn read_all(text: str, step: u64, ends: bool) -> str needs { crypto.Sys } {
+    let a = Answer.new(5000, false)
+    let r = try feed_all(mut a, text, step, ends)
+    match r {
+        .Ok(_) if a.is_done() => { let r = a.finish(); let s = "${r.status} ${std.text.from_utf8_lossy(r.body.bytes())}${match r.retry { .Some(n) => " retry $n", .None => "" }}"; r.close(); s }
+        .Ok(_) => { a.close(); "more" }
+        .Err(e) => { a.close(); "${e.why}" }
+    }
+}
+priv fn feed_all(mut a: Answer, text: str, step: u64, ends: bool) needs { crypto.Sys } fails { vault.base.Error } {
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() { let to = std.num.min(at + step, b.len()); a.feed(b[at..to])?; at = to }
+    if ends { a.end()? }
+}
+priv fn every_way(text: str, want: str) needs { crypto.Sys, std.test.Asserts } { for step in [1u64, 7, 100000] { std.test.assert_eq("${text.len()} by $step", read_all(text, step, true), want) } }
+priv const TOP: str = "HTTP/1.1 200 OK\r\n"
+
+test "good answers" {
+    provide { crypto.Sys } {
+        every_way("${TOP}Content-Length: 5\r\nX: y\r\n\r\nhello", "200 hello")
+        every_way("${TOP}content-length:5\r\nContent-Length: 5 \r\n\r\nhello and more", "200 hello")
+        every_way("${TOP}Transfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\nB;x=y\r\n, and more \r\n0\r\nTrailer: x\r\n\r\n", "200 hello, and more ")
+        every_way("${TOP}\r\nup to the end", "200 up to the end")
+        every_way("HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n", "404 ")
+        every_way("HTTP/1.1 429\r\nRetry-After: 30\r\nContent-Length: 2\r\n\r\n{}", "429 {} retry 30")
+        every_way("HTTP/1.1 503 x\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n\r\n", "503 ")
+        every_way("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Hints\r\nLink: x\r\n\r\n${TOP}Content-Length: 1\r\n\r\nx", "200 x")
+        every_way("HTTP/1.1 204 No Content\r\n\r\n", "204 ")
+        let long = std.text.repeat("x", 4900)
+        every_way("${TOP}\r\n$long", "200 $long")
+    }
+}
+
+test "answers that are not to be trusted" {
+    provide { crypto.Sys } {
+        for bad in ["\r\n\r\n", "HTTP/2 200 OK\r\n\r\n", "HTTP/1.1 2x0 OK\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n", "SSH-2.0-x\r\n\r\n", "HTTP/1.1 200 OK\n\n", "${TOP}Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello!",
+            "${TOP}Content-Length: -5\r\n\r\n", "${TOP}Content-Length: 5, 5\r\n\r\nhello", "${TOP}Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "${TOP}Transfer-Encoding: gzip, chunked\r\n\r\n",
+            "${TOP}Content-Encoding: gzip\r\n\r\nx", "${TOP}X : y\r\n\r\n", "${TOP}X: y\r\n z\r\n\r\n", "${TOP}nothing\r\n\r\n", "HTTP/1.1 101 Switch\r\n\r\n", "${TOP}Transfer-Encoding: chunked\r\n\r\nx\r\n",
+            "${TOP}Transfer-Encoding: chunked\r\n\r\n1\r\nab\r\n", "${TOP}Transfer-Encoding: chunked\r\n\r\n\r\n", "${TOP}Transfer-Encoding: chunked\r\n\r\n1111111111111\r\n"] { every_way(bad, "Why.Protocol") }
+        // The end came too early.
+        for cut in ["", "HTTP/1.1 200", "$TOP", "${TOP}Content-Length: 5\r\n\r\nhell", "${TOP}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", "${TOP}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n", "HTTP/1.1 100 Continue\r\n\r\n"] { every_way(cut, "Why.Network") }
+        // Too much.
+        let long = std.text.repeat("x", 6000)
+        for much in ["${TOP}\r\n$long", "${TOP}Content-Length: 5001\r\n\r\n", "${TOP}Transfer-Encoding: chunked\r\n\r\nffffffffffff\r\n", "${TOP}Transfer-Encoding: chunked\r\n\r\n1000\r\n${long[0..4096]}\r\n1000\r\n$long"] { every_way(much, "Why.LimitExceeded") }
+        every_way("${TOP}X: ${std.text.repeat("y", 40000)}\r\n\r\n", "Why.Protocol")
+        every_way(std.text.repeat("HTTP/1.1 100 Continue\r\n\r\n", 20), "Why.Protocol")
+        assert read_all("${TOP}Content-Length: 5\r\n\r\nhell", 3, false) == "more"
+    }
+}
+
+test "where a server sends us" {
+    for (to, place) in [("https://other.example:8443/x?token=secret", "https://other.example:8443"), ("http://h", "http://h"), ("/login?token=secret", ""), ("https://u:p@h/", ""), ("https://a\u{1b}[2J/", "https://a?[2J")] { assert place_in(to) == place }
+}
+
+priv fn sent(a: vault.base.Ask, token: str, body: str) -> str needs { crypto.Sys } {
+    let u = vault.base.Url { host: "::1", port: 8443, prefix: "/p" }
+    match move try request(u, a, token, body) { .Ok(s) => { let t = std.text.from_utf8_lossy(s.bytes()); s.close(); t }, .Err(e) => "${e.why}" }
+}
+test "requests" {
+    provide { crypto.Sys } {
+        let top = "Host: [::1]:8443\r\nUser-Agent: bssh\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+        assert sent(.{ method: "GET", path: "/a?b=c", headers: [("X", "y")] }, "tok", "") == "GET /p/a?b=c HTTP/1.1\r\n${top}X: y\r\nAuthorization: Bearer tok\r\n\r\n"
+        assert sent(.{ method: "POST", path: "/a", form: true }, "", "k=v") == "POST /p/a HTTP/1.1\r\n${top}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\nk=v"
+        // Nothing gets another line in.
+        assert sent(.{ method: "GET", path: "/a b" }, "", "") == "Why.Protocol" && sent(.{ method: "GET", path: "/a\r\nX: y" }, "", "") == "Why.Protocol"
+        assert sent(.{ method: "GET", path: "/a", headers: [("X", "y\r\nZ: 1")] }, "", "") == "Why.Protocol" && sent(.{ method: "GET", path: "/a" }, "tok\r\nX: y", "") == "Why.Protocol"
+    }
+}

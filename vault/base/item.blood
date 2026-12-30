@@ -1,0 +1,78 @@
+/// What is saved in a vault, what comes back, and what it is called there (docs/vaults.md sections 7.8 and 8.1).
+namespace vault.base
+
+@derive(Copy, Eq, Show)
+pub enum What { Key, Password, ApiKey }
+pub fn What.shown(w: What) -> str { match w { .Key => "SSH key", .Password => "password", .ApiKey => "API key" } }
+
+/// Something to be saved. It only looks at the secret, which stays with whoever has it.
+pub struct NewItem {
+    pub what: What
+    pub secret: [u8]
+    /// For a key: the public half as in a `.pub` file without a comment, and its fingerprint.
+    pub public: str = ""
+    pub fingerprint: str = ""
+    /// At least one: see [[NewItem.check]].
+    pub targets: Vec<Target>
+}
+pub fn NewItem.check(n: NewItem) fails { Error } {
+    if n.targets.len() == 0 { fail trouble(.TargetMissing, "bssh saves nothing without the login that it is for") }
+    if n.targets.len() > MOST_TARGETS { fail trouble(.LimitExceeded, "One saved ${n.what.shown()} can be for $MOST_TARGETS logins at most") }
+    if n.secret.len() == 0 { fail trouble(.ValueNotStorable, "There is nothing to save") }
+    if n.secret.len() > MOST_SECRET { fail trouble(.ValueNotStorable, "This is longer than ${MOST_SECRET / 1024} KiB") }
+    if !std.bytes.is_valid_utf8(n.secret) { fail trouble(.ValueNotStorable, "This has bytes in it that are no text (UTF-8), and vaults keep only text") }
+}
+/// Bitwarden's clients take 10000 letters of ciphertext in some fields. A key of 16384 bits has 12700 bytes.
+pub const MOST_SECRET: u64 = 65536
+
+/// What a vault gave.
+pub linear struct Found {
+    pub secret: Secret
+    /// For a key, if the vault keeps it: the public half as in a `.pub` file.
+    pub public: str
+    /// As they are written there. What other programs wrote may be anything.
+    pub targets: Vec<str>
+}
+pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, public: public.clone(), targets: targets.clone() } }
+pub fn Found.close(move f: Found) needs { crypto.Sys } { let Found { secret, .. } = move f; secret.close() }
+
+/// An item with the name that somebody looks for.
+pub struct Seen { pub id: ResourceId, pub targets: Vec<str> }
+
+/// The name of a new item. `label`: what the user calls it, or nothing. Infisical shows names, so user, host and port are in it, and a hash,
+/// so that `web-1` and `web_1` stay apart there.
+pub fn item_name(k: Kind, what: What, label: str, first: Target) -> str needs { crypto.Sys } fails { Error } {
+    if k == .Infisical {
+        let start = match what { .Key => "SSH_KEY", .Password => "SSH_PW", .ApiKey => "API" }
+        let (name, whole) = match first {
+            .Login { user, host, port } => ("${user}_${host}_$port", first.uri()),
+            .Service { url, account } => ("${service_host(url)}${if account.len() > 0 { "_$account" } else { "" }}", "$url $account"),
+        }
+        if label.len() > 0 { name = label.clone(); whole = label.clone() }
+        let plain = [if is_letter(c) { std.text.ascii_upper(c) } else { '_' } for c in std.bytes.of_str(name)]
+        plain.truncate(150)
+        return "${start}_${std.text.from_utf8_lossy(plain)}_${hash8(whole)?}"
+    }
+    match what {
+        .Key => if label.len() > 0 { label.clone() } else { "ssh key ${first.shown()}" }
+        .Password => if label.len() > 0 { label.clone() } else { "ssh ${first.shown()}" }
+        .ApiKey => "api ${if label.len() > 0 { label.clone() } else { first.shown() }}"
+    }
+}
+priv fn service_host(url: str) -> str {
+    let from: u64 = if url.starts_with("https://") { 8 } else { 7 }
+    let end = from
+    while end < url.len() && !(std.bytes.of_str(url)[end] is '/' | '?' | '#') { end += 1 }
+    url[from..end].clone()
+}
+priv fn hash8(s: str) -> str needs { crypto.Sys } fails { Error } {
+    let h: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, s, mut h) catch { e => fail trouble(.Io, "internal error ($e)") }
+    std.text.ascii_upper_str(std.enc.hex_str(h[0..4]))
+}
+/// Whether a name can be used in this kind of vault. There is always a next one: `name_2`.
+pub fn check_name(k: Kind, name: str) fails { Error } {
+    let ok = if k == .Infisical { std.bytes.of_str(name).all({ c => is_letter(c) || c is '_' | '-' | '.' }) } else { std.bytes.of_str(name).all({ c => c >= ' ' && c != 0x7f }) }
+    if name.len() == 0 || name.len() > 200 || !ok || name == "." || name == ".." { fail trouble(.ValueNotStorable, "\"${harmless(name, 60)}\" cannot be a name in this vault${if k == .Infisical { ": only letters, digits, _, - and ." } else { "" }}") }
+}
+pub fn next_name(k: Kind, name: str, n: u64) -> str { if n < 2 { name.clone() } else if k == .Infisical { "${name}_$n" } else { "$name ($n)" } }
