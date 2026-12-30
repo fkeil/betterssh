@@ -509,7 +509,8 @@ ownership inside the home directory can only affect the account itself.
 
 `KeyRemove` takes the same lock. The line goes by cutting the file if it is the last one. Any other is
 overwritten in place with a comment of the same length (`#` and blanks), because nothing behind it may
-move: a program that appends without the lock would lose what it writes.
+move: a program that appends without the lock would lose what it writes. First the `#` is written and
+synced, then the blanks: otherwise a crash could leave the key without its tag.
 
 **Proving the key.** The client then opens a **new** connection with a full handshake, offers only
 this key and no password, and requires `AuthSuccess` (as `docs/vaults.md` §10.5). Only after that does

@@ -198,14 +198,25 @@ priv fn remove_key(s: Shared, a: server.os.Account, key: keys.UserKey) -> (u8, s
     if files.len() == 0 { return (NOTHING_TO_DO, "") }
     match with_new_lines(files[0], a, key, .Remove) { .Ok(0) => (NOTHING_TO_DO, ""), .Ok(_) => (DONE, ""), .Err((_, why)) => (WRITE_FAILED, why.clone()) }
 }
+/// What a line becomes on its way to a comment of the same length, each written after the one before has reached the disk. First only
+/// the `#`: of a longer change a crash may leave any part, and without its mark the line would be a key like any other.
+priv fn as_comment(line: [u8]) -> Vec<Vec<u8>> {
+    let first = line.to_vec()
+    first[0] = '#'
+    let blank = Vec.filled<u8>(line.len(), ' ')
+    blank[0] = '#'
+    [first, blank]
+}
 /// The last line goes. In the place of any other comes a comment of the same length: nothing behind it may move, because whoever
 /// writes there without the lock would be lost.
 priv fn take_out(f: server.os.KeyFile, text: [u8], line: hostfiles.NewLine) -> bool needs { server.os.Os } {
     if line.next == text.len() { if f.cut(line.start, line.next) { return true } }
-    let old = text[line.start..line.end]
-    let blank = Vec.filled<u8>(old.len(), ' ')
-    blank[0] = '#'
-    f.change(line.start, old, blank)
+    let old: Vec<u8> = text[line.start..line.end].to_vec()
+    for now in as_comment(old) {
+        if !f.change(line.start, old, now) { return false }
+        old = now.clone()
+    }
+    true
 }
 /// After the first login with the key: from now on it closes the account to passwords (auth.md A6.4).
 priv fn prove_key(s: Shared, a: server.os.Account, key: keys.UserKey) -> (u8, str) needs { server.os.Os, std.sys.Clock } {

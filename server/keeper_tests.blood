@@ -34,3 +34,29 @@ test "an answer that comes just when the connection is lost does not end the ses
         }
     }
 }
+
+/// RFC 8032 section 7.1, test 1.
+priv const PUBLIC: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+/// Whether a crash while `old` becomes `now` can leave a line that closes the account to passwords: of what was written, each part may
+/// have reached the disk without the others.
+priv fn can_close(old: [u8], now: [u8]) -> bool needs { std.sys.Clock } {
+    for from in 0u64..old.len() {
+        for to in [from + 1, from + 9, old.len()] {
+            let b = old.to_vec()
+            for i in from..std.num.min(to, old.len()) { b[i] = now[i] }
+            if hostfiles.has_closing_key(b) != .Some(false) { return true }
+        }
+    }
+    false
+}
+test "a crash while a new key is taken back never leaves its line without the mark" {
+    provide { std.sys.Host } {
+        let line = "$PUBLIC bssh-new:me@here"
+        assert hostfiles.has_closing_key(PUBLIC) == .Some(true) && hostfiles.has_closing_key(line) == .Some(false)
+        let old: Vec<u8> = std.bytes.of_str(line)
+        let steps = as_comment(old)
+        for now in steps { assert !can_close(old, now); old = now.clone() }
+        assert old[0] == '#' && old.len() == line.len()
+        for i in 1u64..old.len() { assert old[i] == ' ' }
+    }
+}
