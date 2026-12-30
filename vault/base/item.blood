@@ -28,13 +28,16 @@ pub const MOST_SECRET: u64 = 65536
 /// What a vault gave.
 pub linear struct Found {
     pub secret: Secret
+    /// For a key, if the vault keeps it beside the key. Empty: there is none.
+    pub passphrase: Secret
     /// For a key, if the vault keeps it: the public half as in a `.pub` file.
     pub public: str
     /// As they are written there. What other programs wrote may be anything.
     pub targets: Vec<str>
 }
-pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, public: public.clone(), targets: targets.clone() } }
-pub fn Found.close(move f: Found) needs { crypto.Sys } { let Found { secret, .. } = move f; secret.close() }
+pub fn Found.new(move secret: Secret, public: str, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: Secret.plain(0), public: public.clone(), targets: targets.clone() } }
+pub fn Found.key(move secret: Secret, move passphrase: Secret, targets: Vec<str>) -> Found { Found { secret: move secret, passphrase: move passphrase, public: "", targets: targets.clone() } }
+pub fn Found.close(move f: Found) needs { crypto.Sys } { let Found { secret, passphrase, .. } = move f; secret.close(); passphrase.close() }
 
 /// An item with the name that somebody looks for.
 pub struct Seen { pub id: ResourceId, pub targets: Vec<str> }

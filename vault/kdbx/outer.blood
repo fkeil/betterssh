@@ -1,0 +1,253 @@
+/// What is around the entries of a KeePass file, KDBX 4: the header, the key from the password, the blocks with their checks, the cipher and gzip.
+/// Nothing is decrypted before its check was right, and every length and every price is limited before it is paid.
+namespace vault.kdbx
+
+/// Bigger files are refused.
+pub const MOST_FILE: u64 = 33554432
+priv const MOST_PLAIN: u64 = 67108864
+/// Argon2: 1 GiB at once, and 32 GiB altogether, which is some ten seconds. AES: about the same time.
+priv const MOST_KIB: u64 = 1048576
+priv const MOST_WORK: u64 = 33554432
+priv const MOST_AES_ROUNDS: u64 = 500000000
+
+priv const NAME: u32 = 0x9aa2d903
+priv const KDBX: u32 = 0xb54bfb67
+priv const KDB: u32 = 0xb54bfb65
+
+priv fn broken(what: str) -> vault.base.Error { vault.base.trouble(.IntegrityFailed, "This KeePass file is damaged ($what)") }
+priv fn unknown(what: str) -> vault.base.Error { vault.base.trouble(.UnsupportedFormat, what) }
+priv fn too_much(what: str) -> vault.base.Error { vault.base.trouble(.LimitExceeded, what) }
+priv fn inner(e: crypto.Error) -> vault.base.Error { vault.base.trouble(.Io, "internal error ($e)") }
+
+/// Reads one number or piece after the other, and never behind the end.
+@derive(Copy)
+struct Cursor { b: [u8], at: u64 = 0 }
+fn Cursor.take(mut c: Cursor, n: u64) -> Span fails { vault.base.Error } {
+    if n > c.b.len() - c.at { fail broken("it ends too early") }
+    c.at += n
+    Span { from: c.at - n, to: c.at }
+}
+fn Cursor.byte(mut c: Cursor) -> u8 fails { vault.base.Error } { let s = c.take(1)?; c.b[s.from] }
+fn Cursor.u32(mut c: Cursor) -> u32 fails { vault.base.Error } { let s = c.take(4)?; std.bytes.load_u32_le(c.b, s.from) }
+
+@derive(Copy)
+enum Cipher { Aes, ChaCha20 }
+@derive(Copy)
+enum Way { Argon2d, Argon2id, Aes }
+@derive(Copy)
+struct Kdf { way: Way, salt: [u8], rounds: u64, kib: u64 = 0, lanes: u64 = 0 }
+struct Header { cipher: Cipher, gzip: bool, seed: [u8], iv: [u8], kdf: Kdf, size: u64 }
+
+priv fn read_header(file: [u8]) -> Header from { file } fails { vault.base.Error } {
+    if file.len() > MOST_FILE { fail too_much("This KeePass file is larger than ${MOST_FILE / 1048576} MiB") }
+    if file.len() < 12 || std.bytes.load_u32_le(file, 0) != NAME { fail unknown("This is no KeePass file") }
+    let kind = std.bytes.load_u32_le(file, 4)
+    if kind == KDB { fail unknown("This is a file of KeePass 1. bssh reads the format KDBX 4: import it into a new database of KeePass 2 or KeePassXC") }
+    let major = std.bytes.load_u16_le(file, 10)
+    if kind != KDBX || major > 4 { fail unknown("This KeePass file has a newer format than bssh knows") }
+    if major < 4 { fail unknown("This KeePass file has the older format KDBX $major. bssh reads KDBX 4: choose it in the settings of the database (security, encryption), and save") }
+
+    let c = Cursor { b: file, at: 12 }
+    let seen: u32 = 0
+    let (cipher, gzip, seed, iv, kdf): (Option<Cipher>, Option<bool>, Option<[u8]>, Option<[u8]>, Option<Kdf>) = (.None, .None, .None, .None, .None)
+    while true {
+        let id = c.byte()?
+        let n = c.u32()?.to_u64()
+        let d = c.take(n)?.of(file)
+        if id == 0 { break }
+        if id > 12 { fail unknown("This KeePass file has something in its header that bssh does not know") }
+        if (seen >> id.to_u32()) & 1 == 1 { fail broken("a part of the header is there twice") }
+        seen |= 1u32 << id.to_u32()
+        match id {
+            2 => { cipher = .Some(cipher_of(std.enc.hex_str(d))?) }
+            3 => {
+                if d.len() != 4 || std.bytes.load_u32_le(d, 0) > 1 { fail unknown("This KeePass file is compressed in a way that bssh does not know") }
+                gzip = .Some(d[0] == 1)
+            }
+            4 => { if d.len() != 32 { fail broken("the seed") }; seed = .Some(d) }
+            7 => { iv = .Some(d) }
+            11 => { kdf = .Some(read_kdf(d)?) }
+            // 12: data of plugins. All others are of older formats, or comments.
+            _ => {}
+        }
+    }
+    let (.Some(cipher), .Some(gzip), .Some(seed), .Some(iv), .Some(kdf)) = (cipher, gzip, seed, iv, kdf) else { fail broken("a part of the header is missing") }
+    if iv.len() != (match cipher { .Aes => 16u64, .ChaCha20 => 12 }) { fail broken("the start of the cipher") }
+    Header { cipher, gzip, seed, iv, kdf, size: c.at }
+}
+priv fn cipher_of(id: str) -> Cipher fails { vault.base.Error } {
+    match id {
+        "31c1f2e6bf714350be5805216afc5aff" => .Aes,
+        "d6038a2b8b6f4cb5a524339a31dbb59a" => .ChaCha20,
+        "ad68f29f576f4bb9a36ad47af965346c" => fail vault.base.trouble(.UnsupportedEncryption, "This KeePass file is encrypted with Twofish. bssh knows AES-256 and ChaCha20: choose one in the settings of the database (security, encryption), and save"),
+        _ => fail vault.base.trouble(.UnsupportedEncryption, "This KeePass file is encrypted with a cipher that bssh does not know. It knows AES-256 and ChaCha20"),
+    }
+}
+/// The settings are a small dictionary of its own kind.
+priv fn read_kdf(d: [u8]) -> Kdf from { d } fails { vault.base.Error } {
+    let c = Cursor { b: d }
+    let (id, salt, r, i, m, p, v): (Option<[u8]>, Option<[u8]>, Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None, .None, .None, .None, .None)
+    if std.bytes.load_u16_le(d, c.take(2)?.from) >> 8 != 1 { fail unknown("This KeePass file makes its key in a way that bssh does not know") }
+    while true {
+        let kind = c.byte()?
+        if kind == 0 { break }
+        let n = c.u32()?.to_u64()
+        let key = std.text.from_utf8_lossy(c.take(n)?.of(d))
+        let size = c.u32()?.to_u64()
+        let x = c.take(size)?.of(d)
+        let number: Option<u64> = if kind == 4 && x.len() == 4 { .Some(std.bytes.load_u32_le(x, 0).to_u64()) } else if kind == 5 && x.len() == 8 { .Some(std.bytes.load_u64_le(x, 0)) } else { .None }
+        let bytes: Option<[u8]> = if kind == 0x42 { .Some(x) } else { .None }
+        match key {
+            "$$UUID" => { id = bytes }
+            "S" => { salt = bytes }
+            "R" => { r = number }
+            "I" => { i = number }
+            "M" => { m = number }
+            "P" => { p = number }
+            "V" => { v = number }
+            // A key or a text that only some other program knows.
+            "K" | "A" => fail unknown("This KeePass file makes its key in a way that bssh does not know")
+            _ => {}
+        }
+    }
+    let (.Some(id), .Some(salt)) = (id, salt) else { fail broken("the settings for the password") }
+    let way = match std.enc.hex_str(id) {
+        "ef636ddf8c29444b91f7a9a403e30a0c" => Way.Argon2d,
+        "9e298b1956db4773b23dfc3ec6f0a1e6" => Way.Argon2id,
+        "c9d9f39a628a4460bf740d08c18a4fea" | "7c02bb8279a74ac0927d114a00648238" => Way.Aes,
+        _ => fail unknown("This KeePass file makes its key in a way that bssh does not know. It knows Argon2 and AES"),
+    }
+    if way is .Aes {
+        let .Some(rounds) = r else { fail broken("the settings for the password") }
+        if salt.len() != 32 { fail broken("the settings for the password") }
+        if rounds > MOST_AES_ROUNDS { fail too_much("This KeePass file wants $rounds rounds for its password. bssh does $MOST_AES_ROUNDS at most") }
+        return Kdf { way, salt, rounds }
+    }
+    let (.Some(rounds), .Some(memory), .Some(lanes), .Some(version)) = (i, m, p, v) else { fail broken("the settings for the password") }
+    if version != 0x13 { fail unknown("This KeePass file uses an older version of Argon2 (1.0). Any change of the settings for the key makes a new one") }
+    let kib = memory / 1024
+    if salt.len() < 8 || salt.len() > 1024 || rounds == 0 || lanes == 0 || lanes > 255 || kib < 8 * lanes { fail broken("the settings for the password") }
+    if kib > MOST_KIB || rounds > MOST_WORK / kib { fail too_much("This KeePass file wants more memory or time for its password than bssh gives (${kib / 1024} MiB, $rounds rounds)") }
+    Kdf { way, salt, rounds, kib, lanes }
+}
+
+/// Two keys from the password: one for the cipher, and one for the checks.
+linear struct Keys { cipher: vault.base.Secret, check: vault.base.Secret }
+fn Keys.close(move k: Keys) needs { crypto.Sys } { let Keys { cipher, check } = move k; cipher.close(); check.close() }
+
+priv fn keys_of(h: Header, password: [u8]) -> Keys needs { crypto.Sys } fails { vault.base.Error } {
+    let k = Keys { cipher: vault.base.Secret.new(32), check: vault.base.Secret.new(64) }
+    // The one password goes through SHA-256 twice: KeePass can put a key file beside it between the two.
+    let (first, sum) = (vault.base.Secret.new(32), vault.base.Secret.new(32))
+    let (work, long) = (vault.base.Secret.new(32), vault.base.Secret.new(65))
+    let r = try work_out(h, password, mut first, mut sum, mut work, mut long, mut k)
+    first.close()
+    sum.close()
+    work.close()
+    long.close()
+    if r is .Err(e) { k.close(); fail inner(e) }
+    move k
+}
+priv fn work_out(h: Header, password: [u8], mut first: vault.base.Secret, mut sum: vault.base.Secret, mut work: vault.base.Secret, mut long: vault.base.Secret, mut k: Keys) needs { crypto.Sys } fails { crypto.Error } {
+    crypto.digest(.Sha256, password, mut first.room())?
+    first.filled(32)
+    crypto.digest(.Sha256, first.bytes(), mut sum.room())?
+    sum.filled(32)
+    match h.kdf.way {
+        .Argon2d => crypto.argon2d(sum.bytes(), h.kdf.salt, h.kdf.kib.to_u32(), h.kdf.rounds.to_u32(), h.kdf.lanes.to_u32(), mut work.room())?
+        .Argon2id => crypto.argon2id(sum.bytes(), h.kdf.salt, h.kdf.kib.to_u32(), h.kdf.rounds.to_u32(), h.kdf.lanes.to_u32(), mut work.room())?
+        .Aes => {
+            crypto.aes_rounds(h.kdf.salt, h.kdf.rounds, mut sum.change())?
+            crypto.digest(.Sha256, sum.bytes(), mut work.room())?
+        }
+    }
+    work.filled(32)
+    let _ = long.push(h.seed)
+    let _ = long.push(work.bytes())
+    crypto.digest(.Sha256, long.bytes(), mut k.cipher.room())?
+    k.cipher.filled(32)
+    let _ = long.push_byte(1)
+    crypto.digest(.Sha512, long.bytes(), mut k.check.room())?
+    k.check.filled(64)
+}
+/// The check of block `n`. The header is one with a number of its own.
+priv fn check_of(key: [u8], n: u64, head: [u8], d: [u8], mut out: [u8]) needs { crypto.Sys } fails { crypto.Error } {
+    let (seed, one): ([u8; 72], [u8; 64]) = ([0u8; 72], [0u8; 64])
+    std.bytes.store_u64_le_slice(mut seed, 0, n)
+    for i in 0..64 { seed[8 + i] = key[i] }
+    let r = try crypto.digest(.Sha512, seed, mut one)
+    crypto.cleanse(mut seed)
+    r?
+    let m = try crypto.Hmac.new(.Sha256, one)
+    crypto.cleanse(mut one)
+    match move m { .Ok(m) => { let r = try m.sign(head, d, mut out); m.close(); r? }, .Err(e) => fail e }
+}
+priv fn is_right(key: [u8], n: u64, head: [u8], d: [u8], mac: [u8]) -> bool needs { crypto.Sys } fails { vault.base.Error } {
+    let right: [u8; 32] = [0u8; 32]
+    check_of(key, n, head, d, mut right) catch { e => fail inner(e) }
+    crypto.ct_eq(right, mac)
+}
+
+/// The inside of the file: a small header with the attachments, and behind it the XML with the entries.
+priv fn open_outer(file: [u8], password: [u8]) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    let h = read_header(file)?
+    let c = Cursor { b: file, at: h.size }
+    let (sum, mac) = (c.take(32)?.of(file), c.take(32)?.of(file))
+    let right: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, file[0..h.size], mut right) catch { e => fail inner(e) }
+    // Before the work with the password, which would be for nothing.
+    if !crypto.ct_eq(right, sum) { fail broken("its header") }
+
+    let keys = keys_of(h, password)?
+    defer keys.close()
+    if !is_right(keys.check.bytes(), std.u64.MAX, "", file[0..h.size], mac)? {
+        fail vault.base.trouble(.UnlockFailed, "The password does not open this KeePass file. bssh can use only a password, no key file and no security key")
+    }
+    let sealed: Vec<u8> = []
+    sealed.reserve(file.len() - c.at)
+    let n: u64 = 0
+    while true {
+        let mac = c.take(32)?.of(file)
+        let from = c.at
+        let size = c.u32()?.to_u64()
+        let d = c.take(size)?.of(file)
+        let head: [u8; 12] = [0u8; 12]
+        std.bytes.store_u64_le_slice(mut head, 0, n)
+        for i in 0..4u64 { head[8 + i] = file[from + i] }
+        if !is_right(keys.check.bytes(), n, head, d, mac)? { fail broken("block $n") }
+        if size == 0 { break }
+        sealed.push_bytes(d)
+        n += 1
+    }
+    let plain = decrypt(h, keys.cipher.bytes(), sealed)?
+    if !h.gzip { return move plain }
+    let r = try unpack(plain.bytes())
+    plain.close()
+    r?
+}
+priv fn decrypt(h: Header, key: [u8], sealed: [u8]) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    if h.cipher is .Aes && (sealed.len() == 0 || sealed.len() % 16 != 0) { fail broken("the encrypted part") }
+    let out = vault.base.Secret.new(sealed.len() + 16)
+    let r: Result<u64, crypto.Error> = match h.cipher {
+        .Aes => try crypto.cbc_open(key, h.iv, sealed, mut out.room()),
+        .ChaCha20 => {
+            let _ = out.push(sealed)
+            match try crypto.chacha20(key, h.iv, 0, mut out.change()) { .Ok(_) => .Ok(0), .Err(e) => .Err(e) }
+        }
+    }
+    match r { .Ok(n) => { out.filled(n); move out }, .Err(_) => { out.close(); fail broken("the encrypted part") } }
+}
+/// gzip says at its end how much comes out. That much room is there from the start, so that growing leaves no copies behind.
+priv fn unpack(d: [u8]) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    if d.len() < 18 { fail broken("the compressed part") }
+    let size = std.bytes.load_u32_le(d, d.len() - 4).to_u64()
+    if size > MOST_PLAIN { fail too_much("There is more in this KeePass file than the ${MOST_PLAIN / 1048576} MiB that bssh reads") }
+    let out: Vec<u8> = []
+    // A little more than needed: with exactly enough, small ones would go over another piece of memory.
+    out.reserve(size + 8192)
+    let r = try std.compress.gzip.decompress_into(d, size + 4097, mut out)
+    if r is .Ok(n) { if n == size { return vault.base.Secret.taken(move out) } }
+    out.resize_u8(size + 8192, 0)
+    crypto.cleanse(mut out)
+    fail broken("the compressed part")
+}

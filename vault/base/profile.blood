@@ -11,17 +11,18 @@ pub fn Login.word(l: Login) -> str { match l { .Keychain => "keychain", .Prompt 
 pub struct Profile {
     pub name: str
     pub kind: Kind
-    pub url: Url
+    /// Where the server is. A KeePass file has none.
+    pub url: Url = Url { host: "", port: 0, prefix: "" }
     /// The address as it was typed.
-    pub shown: str
+    pub shown: str = ""
     /// Only this certificate authority counts then.
     pub ca_file: Option<str> = .None
-    pub client_id: str
+    pub client_id: str = ""
     /// Vaultwarden wants to know which device it talks to.
     pub device_id: str = ""
     pub project: str = ""
     pub env: str = ""
-    /// The folder, with a `/` in front.
+    /// The folder, with a `/` in front, or the KeePass file.
     pub path: str = ""
     pub login: Login
     /// The user knows that the server can read what is saved there.
