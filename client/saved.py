@@ -153,6 +153,24 @@ def ssh_dir(home):
     return texts
 
 
+def in_windows(line):
+    """What cmd says to this, in the VM where the files are."""
+    return Terminal(new_home(key=None), env={"FAR_LINE": f'cmd /c "{line}"'}).end(0)
+
+
+def change(f):
+    """Somebody else writes to the file while bssh waits for an answer."""
+    if WINDOWS:
+        in_windows(f"echo.>> {there(f)}".replace("/", "\\"))
+    else:
+        with f.open("a") as out:
+            out.write("\n")
+
+
+def is_there(f):
+    return "yes, it is" in in_windows("if exist " + there(f).replace("/", "\\") + " echo yes, it is") if WINDOWS else f.exists()
+
+
 WARNS = "Deleting it does not make sure that the key is gone from this computer: an SSD, a file system with snapshots, a cloud folder or a backup may keep copies."
 
 
@@ -190,13 +208,15 @@ def keys_go_from_files_into_a_vault():
             elif name == "id_ed25519":
                 t.send("\r").expect("stays as it is")
             else:
-                with (ssh / name).open("a") as f:
-                    f.write("\n")
+                change(ssh / name)
                 t.send("yes\r").expect("was not deleted: it was changed meanwhile")
         text = t.end(0)
+        if WINDOWS:
+            # The console breaks long lines itself and paints the last letter again, and moves its cursor as it likes.
+            text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", re.sub(r"(.)\n\x1b\[\d+;\d+H\1", r"\1", text))
         clean(text)
         equal(text.count(WARNS), 3)
-        equal(sorted(f.name for f in ssh.iterdir() if f.name in texts), [n for n in order if n != "work"])
+        equal([n for n in order if is_there(ssh / n)], [n for n in order if n != "work"])
         equal(((ssh / "work.pub").exists(), (ssh / "id_ed25519").read_text()), (True, texts["id_ed25519"]))
         equal(sorted(v for _, v, _ in kept(s)), sorted(texts.values()))
         equal({t for _, _, all in kept(s) for t in all}, {"ssh://me@box1:22", "ssh://anna@web1.example.com:2222", "ssh://ben@web7:2200"})
