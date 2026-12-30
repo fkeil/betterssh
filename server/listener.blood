@@ -2,8 +2,9 @@
 namespace server
 
 /// A net process. `id` is what the helper calls the connection. `over`: the helper is through with it, and it has been killed.
+/// `until`: the client is in, and by then the connection has moved to the session, or it never will.
 @derive(Copy)
-priv struct Net { pid: i32, id: u32, over: Option<server.rules.How> = .None }
+priv struct Net { pid: i32, id: u32, over: Option<server.rules.How> = .None, until: Option<u64> = .None }
 
 /// What the helper holds for each connection that is not logged in: the connection, two channels, and one to a process at work.
 priv const EACH: u32 = 4
@@ -85,7 +86,11 @@ priv fn Listener.run(mut l: Listener, sockets: Vec<i32>) -> i32 needs { server.o
         let now = server.os.Os.ms()
         ready.clear()
         for i in 0u64..fds.len() { ready.push(if i < 2 || now >= paused { 1 } else { 0 }) }
-        if server.os.Os.poll(fds, mut ready, if now < paused { (paused - now).to_i64() } else { -1 }) < 0 { return 1 }
+        let next = now + 3600000
+        if now < paused { next = paused }
+        for n in l.nets { if n.until is .Some(t) { next = std.num.min(next, t) } }
+        if server.os.Os.poll(fds, mut ready, next.saturating_sub(now).to_i64()) < 0 { return 1 }
+        l.end_late(server.os.Os.ms())
         let how: i32 = 0
         loop {
             let pid = server.os.Os.reap(-1, mut how)
@@ -141,15 +146,23 @@ priv fn Listener.start_net(mut l: Listener, client: i32, from: server.os.Place) 
 }
 /// The helper is through with a connection.
 priv fn Listener.over(mut l: Listener, id: u32, how: server.rules.How) needs { server.os.Os } {
-    // After a login the net process packs the connection and ends by itself. Any other has nothing more to do.
-    if how != .LoggedIn {
-        if l.nets.find_index({ n => n.id == id }) is .Some(i) {
+    let now = server.os.Os.ms()
+    if l.nets.find_index({ n => n.id == id }) is .Some(i) {
+        if how != .LoggedIn {
             server.os.Os.kill(l.nets[i].pid, KILL)
             l.nets[i].over = .Some(how)
             return
         }
+        // It packs the connection and ends by itself. The session waits for that as long as this process does.
+        l.nets[i].until = .Some(now + PATIENCE)
     }
-    l.gate.leave(id, how, false, server.os.Os.ms())
+    l.gate.leave(id, how, false, now)
+}
+/// A net process that is still there so long after the login holds a process, a connection and a place with the signer.
+priv fn Listener.end_late(mut l: Listener, now: u64) needs { server.os.Os } {
+    for i in 0u64..l.nets.len() {
+        if l.nets[i].until is .Some(t) { if now >= t { server.os.Os.kill(l.nets[i].pid, KILL); l.nets[i].until = .None } }
+    }
 }
 /// A net process has ended.
 priv fn Listener.ended(mut l: Listener, pid: i32, how: i32) needs { server.os.Os, std.sys.Stdio } {
