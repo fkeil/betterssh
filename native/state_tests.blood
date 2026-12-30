@@ -1353,3 +1353,28 @@ test "client: a handshake that fails while its last frames go out says nothing m
         assert n > 0 && d.link.output().len() == n && d.link.writer is .None
     }
 }
+
+test "the signer signs for a full handshake only, with a host key algorithm of the protocol and a key of that kind" {
+    provide { crypto.Sys } {
+        let random: [u8; 32] = [0xC5u8; 32]
+        let d = Duo.new(.Native)?
+        defer d.close()
+        assert d.serve() == .Some(.Sign { alg: 1 })
+        let (client, _) = d.s.hellos()
+        let host = d.host.public().blob().to_vec()
+        let share = [9u8; 32]
+        for (said, alg, index, good) in [
+            (1u8, 1u8, NO_INDEX, true),
+            // A resume: no host key signs there.
+            (0, 0, 0u8, false), (0, 0, 1, false), (0, 0, 0xFE, false),
+            // Algorithm 4 is none, and the key is not an ECDSA key.
+            (4, 4, NO_INDEX, false), (2, 2, NO_INDEX, false), (0xFF, 0xFF, NO_INDEX, false),
+        ] {
+            let b = ServerHello { random, alg: .ChaCha20Poly1305, hostkey_alg: said, group: .X25519, share, resume_index: index }.encode() ?? Vec.new<u8>()
+            let server = handshake_header(false, b.len()).to_vec()
+            server.push_bytes(b)
+            assert (signer_session_id(d.config.banner, client, server, random, alg, host) is .Some(_)) == good
+            if good { assert signer_session_id(d.config.banner, client, server, random, alg, "no key") is .None }
+        }
+    }
+}
