@@ -226,7 +226,7 @@ priv fn next_packet(mut r: Reader) -> Option<Span> needs { crypto.Sys } fails { 
         } else { be32(r.buf, at) }
         // Nothing vouches for the length yet, so only its bounds and its shape count.
         let n = len.to_u64()
-        if n < 5 || n > r.limit || (n + 4 - r.guard.apart) % r.guard.block != 0 { fail Error.Corrupt }
+        if !is_packet_len(r, n, r.limit) { fail Error.Corrupt }
         r.need = 4 + n + r.guard.tag
     }
     if have < r.need { return .None }
@@ -242,6 +242,9 @@ priv fn next_packet(mut r: Reader) -> Option<Span> needs { crypto.Sys } fails { 
     r.last = Span { from: at + 5, to: body - pad }
     .Some(r.last)
 }
+
+/// Whether a packet can have this length (RFC 4253 section 6).
+priv fn is_packet_len(r: Reader, n: u64, limit: u64) -> bool { n >= 5 && n <= limit && (n + 4 - r.guard.apart) % r.guard.block == 0 }
 
 priv linear struct Writer {
     buf: std.bytes.Bytes
