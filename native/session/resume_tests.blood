@@ -705,6 +705,36 @@ test "a changed network asks at once with half a second of patience, a lost addr
     }
 }
 
+test "a client that did not run for a while: with something unread it is not the server that was silent" {
+    provide { crypto.Sys } {
+        let w = open()?
+        defer w.close()
+        assert w.say("b")
+        w.run_client()
+        // The answer comes at once, and nobody reads it.
+        w.now += 4000
+        w.client.tick_unread(w.now)
+        w.run_client()
+        assert w.peers.len_linear() == 1 && !w.has(.Reconnecting { stolen: false })
+        w.settle()?
+        w.pass(3000)?
+        assert w.peers.len_linear() == 1
+        // No race, so the next stall is noticed as soon as the first one would have been.
+        w.peers[0].dead = true
+        assert w.say("c")
+        w.run_client()
+        w.now += 1499
+        w.client.tick(w.now)
+        w.run_client()
+        assert w.peers.len_linear() == 1
+        let from = w.now
+        let _ = w.redial()?
+        w.settle()?
+        check_stream(mut w, "abc", "A")?
+        assert w.now - from <= 5000
+    }
+}
+
 test "a client inside another connection that is stalled: no timer, no race, then a ping at once" {
     provide { crypto.Sys } {
         let w = open()?

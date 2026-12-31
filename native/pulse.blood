@@ -11,6 +11,7 @@ priv const MIN_IDLE_PING: u64 = 5000
 priv const MAX_IDLE_PING: u64 = 60_000
 pub const IDLE_TIMEOUT: u64 = 90_000
 priv const FIRST_RTO: u64 = 1000
+priv const MAX_RTO: u64 = 5000
 
 @derive(Copy, Eq, Show)
 pub enum Probe { Ping { token: u64 }, Data { rseq: u64 } }
@@ -54,12 +55,14 @@ pub fn Pulse.new(role: Role, now: u64, idle: u64, floor: u64) -> Pulse {
     Pulse { role, idle, heard: now, probe: .None, probed_at: now, sent_at: now, unsent: .None, calm_until: now, token: 0, srtt: 0, rttvar: 0, floor }
 }
 
-/// One round trip took `ms`. RFC 6298 section 2.
+/// One round trip took `ms`. RFC 6298 section 2, but an answer in less than half of the usual time is a new beginning. There, it counts as a
+/// deviation: after a slow handshake, which has the work of both sides in it, every quick answer would make the client more patient.
+/// That a line stalls again and again is for [[Calm]] to remember.
 pub fn Pulse.sample(mut p: Pulse, ms: u64) {
     p.last = ms
     p.samples += 1
     let r = std.num.max(ms * 1000, 1)
-    if p.srtt == 0 { p.srtt = r; p.rttvar = r / 2; return }
+    if p.srtt == 0 || r < p.srtt / 2 { p.srtt = r; p.rttvar = r / 2; return }
     let off = if r > p.srtt { r - p.srtt } else { p.srtt - r }
     p.rttvar = (3 * p.rttvar + off) / 4
     p.srtt = (7 * p.srtt + r) / 8
@@ -67,7 +70,7 @@ pub fn Pulse.sample(mut p: Pulse, ms: u64) {
 /// How long the last answer took, in milliseconds, and which one it was on this connection. `.None`: none yet.
 pub fn Pulse.last_trip(p: Pulse) -> Option<(u64, u64)> { if p.samples == 0 { .None } else { .Some((p.last, p.samples)) } }
 pub fn Pulse.rto(p: Pulse) -> u64 {
-    if p.srtt == 0 { FIRST_RTO } else { std.num.clamp((p.srtt + 4 * p.rttvar) / 1000, 100, 5000) }
+    if p.srtt == 0 { FIRST_RTO } else { std.num.clamp((p.srtt + 4 * p.rttvar) / 1000, 100, MAX_RTO) }
 }
 
 /// Any frame verified.
@@ -108,9 +111,10 @@ pub fn Pulse.ack(mut p: Pulse, now: u64, upto: u64) {
     if p.probe is .Some(.Data { rseq }) { if rseq < upto { p.answered(now) } }
 }
 
-/// How long a client bears silence behind a probe.
+/// How long a side bears silence behind a probe. For a client that is never more than the largest RTO, unless races did not help before: a race
+/// that was not needed costs a few KB, and somebody waits.
 priv fn Pulse.patience(p: Pulse) -> u64 {
-    match p.role { .Client => std.num.max(p.floor, 3 * p.rto()), .Server => std.num.max(SERVER_PATIENCE, 4 * p.rto()) }
+    match p.role { .Client => std.num.max(p.floor, std.num.min(3 * p.rto(), MAX_RTO)), .Server => std.num.max(SERVER_PATIENCE, 4 * p.rto()) }
 }
 
 /// When to call [[Pulse.check]] at the latest.

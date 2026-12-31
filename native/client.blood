@@ -825,7 +825,11 @@ priv fn Client.timers_at(c: Client) -> Option<u64> {
 priv fn Client.may_race(c: Client) -> bool { c.resumable && c.creds.len() > 0 && c.grant.resume_timeout > 0 && !c.no_race && c.detach != .Sent }
 priv fn Client.expires_at(c: Client) -> u64 { c.lost_at + c.grant.resume_timeout.to_u64() * 1000 }
 
-pub fn Client.tick(mut c: Client, now: u64) needs { crypto.Sys } {
+pub fn Client.tick(mut c: Client, now: u64) needs { crypto.Sys } { c.tick_with(now, false) }
+/// The same while bytes have arrived that this client was not given yet. A program that did not run for a while finds the answer there, and
+/// must not take its own pause for the silence of the server.
+pub fn Client.tick_unread(mut c: Client, now: u64) needs { crypto.Sys } { c.tick_with(now, true) }
+priv fn Client.tick_with(mut c: Client, now: u64, unread: bool) needs { crypto.Sys } {
     if c.ended || c.paused { return }
     if c.race.id != 0 && now >= c.race.since + DIAL_LIMIT { c.drop_race(now, true) }
     if c.is_live() {
@@ -835,6 +839,7 @@ pub fn Client.tick(mut c: Client, now: u64) needs { crypto.Sys } {
         match c.pulse.check(now) {
             .Nothing => (),
             .Ping => c.pulse.ping(now),
+            .Dead | .Race if unread => (),
             .Dead => c.main_lost(now, false),
             .Race => if c.race.id == 0 && c.may_race() && now >= (c.retry_at ?? now) { c.start_race(now) },
         }

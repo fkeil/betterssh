@@ -928,7 +928,10 @@ probe outstanding, except that ACKREQ may also be set because the replay buffer 
 `RTTVAR` are kept as in RFC 6298 §2, and `RTO = SRTT + 4 × RTTVAR`, limited to 100 ms .. 5 s (the
 1-second minimum of RFC 6298 is not applied; this value never causes a retransmission). The first
 sample is the time from `ClientHello` to `ServerHello` on the client and from `ServerFinished` to
-`ClientFinished` on the server. Delayed Acks are never used as samples.
+`ClientFinished` on the server. Delayed Acks are never used as samples. One rule is not from the RFC: a sample
+below half of `SRTT` starts anew, as if it were the first. The RFC would count it as a deviation, and `RTO`
+would *rise* with every quick answer after a slow one. The first sample often is a slow one, because it has
+the work of both sides for a new connection in it.
 
 **Client**
 
@@ -937,7 +940,7 @@ sample is the time from `ClientHello` to `ServerHello` on the client and from `S
 | It sends a Data frame and has no probe outstanding | Set ACKREQ on that frame. |
 | No frame received for `idle_ping` (default 15 s, allowed 5 s to 60 s, but never more than half of the server's `idle_timeout`, so that there is time for a second one) | Send a ping. |
 | The OS reports a network change or wake from sleep, or a timer fired more than 5 s late | Send a ping at once (§7.4). |
-| A probe is outstanding and **no frame at all** was received for `T_race = max(F, 3 × RTO)` since it was sent. `F` starts at 1.5 s. | Start a racing resume (§7.4). |
+| A probe is outstanding and **no frame at all** was received for `T_race = max(F, min(3 × RTO, 5 s))` since it was sent. `F` starts at 1.5 s. | Start a racing resume (§7.4). |
 | No frame received for 45 s | Drop the connection and reconnect. |
 | Connection failed or dropped | Resume with backoff 0.5 s, doubling to 30 s, ±25 % jitter (§8). The backoff returns to 0.5 s only after a connection has carried the session for 10 s (§4.1). |
 | Somebody presses a key while the client waits for that | The next attempt is made at once, but not before 2 s after the last one began. |
@@ -955,6 +958,13 @@ Why these rules:
 
 - **A frozen shell is noticed in about 1.5 s plus one round trip**, not 45 s: the first keystroke on a
   dead link is itself the probe.
+- **Nobody waits longer than 5 s for the first race.** Without that limit a login that took 1.4 s (a busy
+  computer, a radio that had to wake up) made the client wait 12 to 14 s on a dead link, although the answers
+  after it came within 0.1 s. A race that was not needed costs a few KB, and `F` doubles after it, so a line
+  that really needs longer soon gets the time.
+- **A pause of the program is not silence.** A program that did not run for some seconds (a busy computer, a
+  stopped process) finds the time passed and the answer unread in its socket. It MUST read what has arrived
+  before it takes the time for the peer's silence, or it starts a race that nobody needs and doubles `F`.
 - **The 500 ms Ack delay never matters**, because a probe is answered at once. A lone keystroke without
   echo (a password prompt) still gets its Ack within one round trip.
 - **A slow link is not a dead link.** The timers ask for *any* frame, not for the answer to the probe.
