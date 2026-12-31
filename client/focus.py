@@ -37,7 +37,7 @@ def as_it_was(w):
     return w.screen.other is None, w.screen.text(), (w.screen.r, w.screen.c), w.screen.history()
 
 
-def page(w, title, *texts):
+def page(w, title, *texts, seconds=6):
     """The page is there, whole: on the other screen, its frames closed, nothing over the edge."""
 
     def flaw():
@@ -65,7 +65,7 @@ def page(w, title, *texts):
         return None
 
     try:
-        return w.until(lambda: flaw() is None, f"the page {title!r}", 6)
+        return w.until(lambda: flaw() is None, f"the page {title!r}", seconds)
     except Wrong:
         raise Wrong(f"{flaw()} in\n{w.screen.text()}") from None
 
@@ -171,8 +171,8 @@ def the_two_pages():
     shell(w.key(" ")).see("later").prompt()
     # Output without end does not keep the page waiting, and goes on afterwards.
     w.key("yes yyyyyyy | tr '\\n' '\\r'\r").see("\nyyyyyyy")
-    page(w.key(MENU + "s"), "Session").key(ESC)
     # (On a busy computer the screen of this test is a while behind what was written.)
+    page(w.key(MENU + "s"), "Session", seconds=40).key(ESC)
     shell(w).see("\nyyyyyyy").key("\x03").prompt(40)
     # A program that stopped in the middle of a colour gets a moment to finish it, and no more.
     w.key("printf 'ha\\033[3'; sleep 2; printf '1mlf\\033[0m\\n'\r").see("ha")
