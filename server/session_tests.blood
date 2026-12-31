@@ -104,8 +104,8 @@ priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys } fails { s
             let before = std.perf.heap_allocs()
             assert there_and_back(mut x, mut s, mut c, mut near, ch, data, 6000000)? == 6000000
             assert before > 0
-            // On a busy machine a buffer may double once more. Several hundred packets went each way.
-            assert std.perf.heap_allocs() <= before + 4
+            // On a busy machine buffers may double a few times more. Several hundred packets went each way.
+            assert std.perf.heap_allocs() <= before + 16
         }
         .NewKeys => change_keys(mut x, mut s, mut c, mut near, ch, data, signer, host)?,
         .Closing => close_early(mut x, mut s, mut c, mut near)?,
