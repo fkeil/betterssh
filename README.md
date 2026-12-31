@@ -52,6 +52,9 @@ What this says, and what it does not:
 - **Coming back is the reason for bssh.** `ssh` waits for the old connection, whose tries come ever more seldom, and it has nothing if your address has changed.
   bssh opens a second connection as soon as the first one looks dead, and the session goes on in it.
 - **Fewer packets, a little less data.** The pictures of `htop` themselves are the same size, so most of the data is, too.
+- **Half the data, if you ask for it.** `bssh -C` compresses what programs write: 138 instead of 280 kB for a minute of `htop`, measured side by side in a
+  run of its own ([bench/results-compression.txt](bench/results-compression.txt)); `ssh -C` took 205 kB there. It is off by default, because somebody who watches
+  the line learns a little more from it: [docs/cli.md](docs/cli.md#31-compression) says what.
 - **Jitter is the same.** Both run over TCP, and the network decides it.
 - **The keys are a trade.** `ssh` hides when you type: it sends keys in a fixed rhythm, with false ones among them. That is where its packets and its extra
   milliseconds come from. bssh does not do that yet, so somebody who watches the line can see when you press a key, though not which. With that switched off in `ssh`
@@ -94,6 +97,7 @@ bssh user@server                      a shell
 bssh -p 2222 user@server uptime       one command, with its exit status
 bssh -J user@bastion user@inside      through a jump host
 bssh -L 8080:localhost:80 server      a forwarded port
+bssh -C user@server                   less traffic, on a slow line or one that you pay for
 bssh sessions user@server             what still runs there
 bssh attach user@server               back into it
 ```
