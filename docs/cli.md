@@ -904,11 +904,33 @@ script, also with `-tt`), with `TERM=dumb`, or in a session without a terminal. 
 write. With `-e none` the title and the lines stay, and every key goes to the server. With `-e ^]` the key is the escape key after Enter,
 as you said, and not bssh's.
 
-**Where `]` needs AltGr** (German, Portuguese, Spanish keyboards and others): `Ctrl+5` is the same key. The VT220 sent the code of
-`Ctrl+]` for it, and so do xterm and the terminals that follow it (kitty's documentation has the table). bssh.exe takes `Ctrl+5` from the
-console itself, so on Windows it does not depend on the window. `Ctrl+AltGr+9` on a German or Portuguese keyboard is `Ctrl+]` too, where
-the terminal makes one key of the three. The page with the keys names `Ctrl+5`. Checked: what bssh.exe does with the key as the console
-reports it. Not checked: real keyboards and real terminal windows.
+**Other keyboards than the American one, on Windows.** Windows gives Ctrl with the key of the `]` whatever the American keyboard has in
+that place: on a Brazilian ABNT2 keyboard that is `Ctrl+\`, which ends a program on the server, and on many others it is nothing at all.
+So bssh.exe looks at the key itself: Ctrl with the key that has the `]` is `Ctrl+]`, also where the `]` needs AltGr. Then AltGr is not
+pressed with it:
+
+| Keyboard | `Ctrl+]` on Windows |
+|---|---|
+| American, British, Brazilian ABNT and ABNT2 | `Ctrl` and the key of the `]` |
+| German, Portuguese, Danish, Norwegian, Swedish, Finnish, Turkish | `Ctrl+9`, where AltGr makes the `]` (German also `Ctrl` and the key of the `+`) |
+| French | `Ctrl` and the key of the `)` |
+| Spanish, Italian, Belgian, Swiss, Canadian French | `Ctrl` and the key that has the `]` with AltGr |
+| Czech, Hungarian, Slovak, Croatian and Slovenian, where `]` is AltGr with the G | `Ctrl` and the key of the `)`, `ú`, `ä`, `č`; `Ctrl+G` stays what it is |
+| Dutch, where Windows makes Esc of that key | `Ctrl+5` |
+| those without a `]`, as the Russian one | `Ctrl` and the key in the American place of the `]` |
+
+**`Ctrl+5` does it on every keyboard on Windows**, and the page with the keys names it. `Ctrl` with the key of the `\` still goes to the
+program. `Ctrl+AltGr+9` types a `]` on Windows, because AltGr alone is Ctrl and Alt there. On a Brazilian keyboard the console says which
+of the two keys it was only when the key comes up, so bssh.exe waits for that, for a second at most; a key that is held longer than that
+is taken for `Ctrl+]`. A terminal that sends bytes and not keys to the console (Windows Terminal sends keys) has the same byte for both,
+and there both are `Ctrl+]`.
+
+**On Linux** nothing of this is needed. The terminal makes the byte from the character of the key and not from its place, so on an ABNT2
+keyboard the key of the `]` gives `Ctrl+]` and the key of the `\` gives `Ctrl+\`. Where `]` needs AltGr, `Ctrl+AltGr` with that key is
+`Ctrl+]`. `Ctrl+5` is the same key since the VT220, in xterm and the terminals that follow it; not on a French or a Czech keyboard, whose
+5 needs Shift. Checked with libxkbcommon, which says the byte for a key of a layout (American, Brazilian, German, Portuguese, Spanish,
+Latin American, French, Italian, Czech, Russian). Not checked: xterm, GNOME Terminal and other windows themselves, which may have
+shortcuts of their own.
 
 **If the output stands still after Ctrl+S**, Ctrl+Q lets it go on: the terminal on the server holds it, as with `ssh`. bssh does not say
 that this has happened, because it cannot know: whether that terminal stops at Ctrl+S is set there and changes with the program (an

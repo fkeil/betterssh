@@ -298,8 +298,6 @@ def no_picture():
 @case
 def nothing_stays_in_memory():
     """Of an enrolment at the login, and of the codes after that."""
-    if WINDOWS:
-        return  # The search is a library for Linux.
     s = Server()
     home, ticket = s.home, s.ticket()
 

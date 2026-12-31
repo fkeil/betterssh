@@ -517,8 +517,6 @@ def a_key_after_the_password():
 def no_password_stays_in_memory():
     """While the session runs, the one that was typed and saved, and then the one that came out of the vault. Each kind of vault reads its answers
     with other functions, which leave other things behind. (A build for tests leaves more than one for users.)"""
-    if WINDOWS:
-        return
     for make in KINDS:
         s, long, find = make(), native_with(PASSWORD * 3), {"password": PASSWORD.encode() * 3}
         home = register(new_home([long], key=None), lab=s)

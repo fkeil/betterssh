@@ -2,9 +2,11 @@
 """The client with bssh's own protocol, against the native mode of client/testserver and a network that misbehaves: client/native.py [PATTERN]
 
 See rig.py."""
+import random
 from rig import *
 
 
+WINDOWS = "FAR_PORT" in os.environ
 numbers = itertools.count()
 
 
@@ -114,40 +116,41 @@ def the_list_of_native_hosts():
         return home, home / ".cache/bssh/native_hosts"
 
     def ask(home, notes=""):
-        out, err, code = run(home, "-v", "-p", good, "127.0.0.1", "echo in", timeout=5)
+        out, err, code = run(home, "-v", "-p", good, "127.0.0.1", "echo in", timeout=20 if WINDOWS else 5)  # The VM is busy when all cases begin.
         equal((out, code), ("in\n", 0), err)
         equal("is not used" in err, bool(notes), err)
 
     mine = line_for(good)
-    # Not a plain file: a pipe, a link, a link to nothing, something others may write to.
-    home, file = there()
-    os.mkfifo(file, 0o600)
-    ask(home, "pipe")
-    home, file = there()
-    (home / "target").write_text("mine\n")
-    file.symlink_to(home / "target")
-    ask(home, "link")
-    equal((home / "target").read_text(), "mine\n")
-    home, file = there()
-    file.symlink_to(home / "target")
-    ask(home, "link to nothing")
-    equal((home / "target").exists(), False)
+    # Not a plain file: something others may write to, a pipe, a link, a link to nothing.
     home, file = there()
     file.write_text("")
     file.chmod(0o666)
     ask(home, "open file")
     equal(file.read_text(), "")
-    home, file = there()
-    file.parent.chmod(0o777)
-    ask(home, "open directory")
-    equal(file.exists(), False)
-    # Somebody keeps the whole cache elsewhere.
-    home = home_for(good)
-    (home / "elsewhere").mkdir()
-    (home / ".cache").symlink_to(home / "elsewhere")
-    ask(home)
-    ask(home)
-    equal((home / "elsewhere/bssh/native_hosts").read_text(), mine)
+    if not WINDOWS:  # far.py carries plain files only.
+        home, file = there()
+        os.mkfifo(file, 0o600)
+        ask(home, "pipe")
+        home, file = there()
+        (home / "target").write_text("mine\n")
+        file.symlink_to(home / "target")
+        ask(home, "link")
+        equal((home / "target").read_text(), "mine\n")
+        home, file = there()
+        file.symlink_to(home / "target")
+        ask(home, "link to nothing")
+        equal((home / "target").exists(), False)
+        home, file = there()
+        file.parent.chmod(0o777)
+        ask(home, "open directory")
+        equal(file.exists(), False)
+        # Somebody keeps the whole cache elsewhere.
+        home = home_for(good)
+        (home / "elsewhere").mkdir()
+        (home / ".cache").symlink_to(home / "elsewhere")
+        ask(home)
+        ask(home)
+        equal((home / "elsewhere/bssh/native_hosts").read_text(), mine)
     # Too long: the later half of what is read stays, and it grows again from there.
     home, file = there()
     other = "".join(f"host{i} {mine.split(' ', 1)[1]}" for i in range(15000))
@@ -469,7 +472,7 @@ def a_stall_after_a_slow_login():
 @case
 def a_client_that_did_not_run():
     """The answer came while the client stood still. That is not the server's silence, and no reason for a second connection."""
-    if "FAR_PORT" in os.environ:  # Nothing stops a program there from here.
+    if WINDOWS:  # Nothing stops a program there from here.
         return
     net = Net(good, delay=0.15)
     t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ")
@@ -499,7 +502,11 @@ def a_long_pause():
     quick.expect("no answer").send("\r~.").expect("cannot be told").end(255)
     net.open()
     # The line says for a moment that the server is back, and then it is gone.
-    t.expect("127.0.0.1 answers again, after ", 20).expect("echo ty''ped\r\n").expect("typed\r\n").expect("$ ").expect("\x1b[2K\x1b8")
+    # The console of Windows may paint what the shell wrote over the start of it at once.
+    t.expect("answers again, after ", 20)
+    if not WINDOWS:
+        t.expect("echo ty''ped\r\n")
+    t.expect("typed\r\n").expect("$ ").expect("\x1b[H\x1b[K" if WINDOWS else "\x1b[2K\x1b8")
     equal(t.out.count(b"for 4 s"), 1, "how often one second is told")
     t.send("stty size\r").expect("30 100").expect("$ ").send("exit 8\r").end(8)
     equal(finish(p), ("".join(f"{i}\n" for i in range(1, 41)).encode(), "", 3))
@@ -622,6 +629,8 @@ def lines(n):
 @case
 def a_paste_during_a_pause():
     """What fits comes whole. Of what does not, the server gets whole lines from the start, and nothing after a hole."""
+    # The console of Windows passes on about 7 KB of a paste per second, whoever reads it, so there only what fits.
+    fits = 300 if WINDOWS else 30000
 
     def go(size, jump=False):
         net = Net(plain if jump else good)
@@ -647,12 +656,45 @@ def a_paste_during_a_pause():
         t.send("\r~.").end(255)
 
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
-        list(pool.map(go, (30000, 60000, 110000, 60000, 110000), (False, False, False, True, True)))
+        list(pool.map(go, *(((fits, fits), (False, True)) if WINDOWS else ((fits, 60000, 110000, 60000, 110000), (False, False, False, True, True)))))
+
+
+@case
+def a_paste_through_cuts():
+    """Nothing of it is lost, doubled or out of its place, wherever in it the connection is cut."""
+
+    def go(closed, jump):
+        net = Net(plain if jump else good)
+        home = home_for(net.port, good)
+        file = home / "got"
+        way = ("-J", f"127.0.0.1:{net.port}", "-p", good) if jump else ("-p", net.port)
+        t = Terminal(home, *way, "-tt", "127.0.0.1", f"stty raw -echo; echo go; exec cat >{file}").expect("go")
+        paste = lines(300 if WINDOWS else 20000)
+        pieces = 4 if WINDOWS else 6  # bssh waits longer after each connection that was lost at once.
+        for i in range(pieces):
+            t.paste(paste[len(paste) * i // pieces:len(paste) * (i + 1) // pieces])
+            time.sleep(random.random() / 2)
+            net.cut(closed)
+            if closed:
+                time.sleep(0.5)
+                net.open()
+            # Until something of the piece is there: the console of Windows needs a while.
+            wait_for(lambda: file.stat().st_size > len(paste) * i // pieces, f"piece {i}")
+        t.send("last\r")
+        wait_for(lambda: file.read_bytes().endswith(b"last\r"), "the last line")
+        equal(file.read_bytes() == paste + b"last\r", True, f"{file.stat().st_size} of {len(paste) + 5} bytes")
+        equal(len(net.count) > pieces // 2, True, "connections")
+        t.send("\r~.").end(255)
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(go, (False, True, False, True), (False, False, True, True)))
 
 
 @case
 def a_paste_that_goes_on():
     """The connection is good, but the program does not read for a while, and is there again in the middle of the paste."""
+    if WINDOWS:  # The console there would need half an hour for so much: 7 KB per second.
+        return
     home = home_for(good)
     file = home / "got"
     t = Terminal(home, "-p", good, "-tt", "127.0.0.1", f"stty raw -echo; echo go; until [ -e {home}/gate ]; do sleep 0.05; done; exec cat >{file}").expect("go")
@@ -695,21 +737,24 @@ def a_question_while_somebody_types():
         a, b = Net(jump), Net(good)
         home = home_for(a.port, b.port)
         t = Terminal(home, "-J", f"127.0.0.1:{a.port}", "-p", b.port, "127.0.0.1").expect(question).send(answer + "\r").expect("$ ")
+        first, *words = ("echo ", "typ", "ed$((1", "+1)", ")") * 2
+        # Somebody is typing already when it is cut.
+        t.send(first).expect(first)
         a.cut()
         # A question that is not typed at comes well within this time.
-        for word in ("echo ", "typ", "ed$((1", "+1)", ")") * 2:
+        for word in words:
             t.send(word)
             time.sleep(0.3)
         while t.more(0):
             pass
-        equal(question in t.out[t.at:].decode(), False, "a question in the middle of a word")
+        equal(question in t.out[t.at:].decode(), False, f"a question in the middle of a word:\n{t.out[t.at:]}")
         t.expect(f"({me}@127.0.0.1) {question}")
         time.sleep(0.2)
         t.send(answer + "\r")
         # The answer was right the first time, and the shell has every key.
-        t.send("\r").expect("typed2echo typed2\r\n").expect("$ ")
+        t.send("\r").expect("typed2echo typed2").expect("\r\n$")
         # A Windows console paints the usual page again when it comes back from the other one.
-        equal(t.out.decode().count(question) in ((2, 3) if "FAR_PORT" in os.environ else (2,)), True, t.out.decode())
+        equal(t.out.decode().count(question) in ((2, 3) if WINDOWS else (2,)), True, t.out.decode())
         t.send("exit 3\r").end(3)
 
     # It knows no keys.
@@ -726,7 +771,8 @@ def the_end_does_not_take_long():
     home = home_for(good, inner)
 
     def ended(_):
-        p = begin(home, "-p", good, "127.0.0.1", "yes")
+        notes = pathlib.Path(tempfile.mkdtemp(dir=dir)) / "notes"
+        p = begin(home, "-p", good, "127.0.0.1", "yes", env={"FAR_NOTES": str(notes)})
         p.stdout.read(100000)
         rest = threading.Thread(target=lambda: [None for _ in iter(lambda: p.stdout.read(65536), b"")])
         rest.start()
@@ -736,7 +782,8 @@ def the_end_does_not_take_long():
         p.wait(10)
         took = time.time() - begun
         rest.join()
-        return took
+        # The way to the VM and back takes its time, too. This is how long bssh.exe itself went on.
+        return int(notes.read_text()) / 1000 if WINDOWS else took
 
     def through_another(_):
         p = begin(home, "-J", f"127.0.0.1:{good}", "-p", inner, "127.0.0.1", "echo in")
@@ -796,6 +843,8 @@ def sleep_and_wake():
 @case
 def names_at_the_reconnect():
     """Nobody waits for the name server. The server's last address goes on being tried, and a new one gets its chance."""
+    if WINDOWS:  # The names come from a library that is loaded with LD_PRELOAD.
+        return
 
     def go(jump, what):
         net = Net(plain if jump else good)
@@ -851,7 +900,7 @@ def few_channels():
         except TimeoutError:
             return None
 
-    many = [socket.create_connection(("127.0.0.1", own)) for _ in range(6)]
+    many = [wait_for(lambda: connect(own), "the listener") for _ in range(6)]
     equal([talk(s, 5) for s in many[:3]] + [talk(s, 0.4) for s in many[3:]], [b"x"] * 3 + [None] * 3, "six at once")
     many[0].close()
     many[1].close()
@@ -865,7 +914,7 @@ def few_channels():
     p = begin(home, "-L", f"127.0.0.1:{own}:127.0.0.1:{echo}", "-p", one, "127.0.0.1", "echo go; sleep 30")
     equal(p.stdout.readline(), b"go\n")
     with contextlib.suppress(ConnectionResetError):
-        with socket.create_connection(("127.0.0.1", own)) as s:
+        with wait_for(lambda: connect(own), "the listener") as s:
             equal(talk(s, 5), b"")
     p.terminate()
     has(finish(p)[1], "the server allows only 1 at a time, and the session counts")
@@ -908,12 +957,14 @@ def detach():
     net, own = Net(good), free_port()
     home = home_for(net.port, plain)
     done = home / "done"
+    # far.py takes a path in what is typed for one there, but this one is for the server's shell.
+    typed = lambda path: str(path).replace("/", "/''", 1)
     t = Terminal(home, "-L", f"{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1").expect("$ ")
     t.send("~?").expect("~d   - detach").send("\r")
     with wait_for(lambda: connect(own), "the listener") as s:
         s.settimeout(10)
         has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
-        t.send(f"sleep 1.5; stty size > {done}\r~d").expect("for up to 60 minutes").expect("The forwarded connection ends").expect("press ~d again")
+        t.send(f"sleep 1.5; stty size > {typed(done)}\r~d").expect("for up to 60 minutes").expect("The forwarded connection ends").expect("press ~d again")
         equal(t.p.poll(), None)
         t.send("~d").expect("Detached. The session on 127.0.0.1 goes on").expect(f"bssh attach -p {net.port} ").end(0)
         equal(s.recv(100), b"")
@@ -924,7 +975,7 @@ def detach():
     t = Terminal(home, "-p", net.port, "127.0.0.1").expect("$ ")
     net.cut(closed=True)
     second = home / "second"
-    t.send(f"echo $((6*7)) > {second}\r~d").expect("press ~d again").send("~decho no > {second}\r").expect("detaches as soon as 127.0.0.1 answers")
+    t.send(f"echo $((6*7)) > {typed(second)}\r~d").expect("press ~d again").send(f"~decho no > {typed(second)}\r").expect("detaches as soon as 127.0.0.1 answers")
     time.sleep(0.5)
     net.open()
     t.expect("Detached.", 20).end(0)
@@ -961,18 +1012,21 @@ def no_room_for_the_login():
 @case
 def only_forwards_and_a_cut():
     """With -N there is a session only as long as something is open."""
+    echo, _ = raw_server(lambda c, n: ([c.sendall(data) for data in iter(lambda: c.recv(1000), b"")], c.close()))
 
     def start(*args):
         net, own = Net(good), free_port()
-        return begin(home_for(net.port), *args, "-N", "-L", f"127.0.0.1:{own}:127.0.0.1:{good}", "-p", net.port, "127.0.0.1"), net, own
+        return begin(home_for(net.port), *args, "-N", "-L", f"127.0.0.1:{own}:127.0.0.1:{echo}", "-p", net.port, "127.0.0.1"), net, own
 
     p, net, own = start()
     wait_for(lambda: listens(own), "the listener")
     with socket.create_connection(("127.0.0.1", own)) as s:
-        time.sleep(0.3)
+        s.settimeout(10)
+        s.sendall(b"one")
+        equal(s.recv(100), b"one")
         net.cut()
-        s.sendall(b"SSH-2.0-somebody\r\n")
-        has(s.recv(100).decode(errors="replace"), "SSH-2.0-")
+        s.sendall(b"two")
+        equal(s.recv(100), b"two")
     p.terminate()
     equal(finish(p), (b"", "", 255))
 

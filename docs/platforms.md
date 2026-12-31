@@ -49,12 +49,18 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
 
 `run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of
-`against_openssh.py` and `native.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
-shell, the exact text of a screen that the console paints again, `LD_PRELOAD`, `/dev/full`. "forward to a slow reader" fails there because the helper
+`against_openssh.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
+shell, the exact text of a screen that the console paints again, `LD_PRELOAD`, `/dev/full`. `native.py` runs whole; what it leaves out
+there says why: links, a pipe and modes of Unix for the list of native hosts, the name server that does not answer, and a paste of 11 MB. "forward to a slow reader" fails there because the helper
 stops passing bytes on when `bssh.exe` ends; with a reader inside the VM all 12 MB arrive.
 
 A large paste is slow there, and not because of bssh: the console of the VM gives a program about 7 KB per second, also one that only counts
-the keys. `attach.py` skips one case on Windows for that reason.
+the keys. `attach.py` and `native.py` skip one case each on Windows for that reason, and `native.py` pastes 30 KB in place of 3 MB while the
+connection is away or is cut.
+
+`far.cs` also searches the memory of `bssh.exe` for secrets, as `memtest/look.c` does on Linux: passwords, codes, keys and passphrases of a
+login, the second factor, and what goes to a vault. That found one thing, 2026-12-31: what a question shows while somebody types it (a code)
+stayed in the buffer for the screen. bssh.exe wipes that now.
 
 Microsoft's `ssh-keygen` and `ssh-add` 10.4 hang without a visible console, even for `ssh-keygen -?`. Microsoft's `ssh` and
 our program do not. The test that starts `ssh-keygen` is skipped on Windows for this reason.
@@ -157,8 +163,13 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   as it was typed (253 of 253 in a line with `ç`, `ã` and CJK signs); the console hands over one key at a time, and the shell there
   paints as they come.
   **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those keep titles and what they
-  draw for an empty one; how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
-  the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
+  draw for an empty one; bssh called by the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
+- **`Ctrl+]` on other keyboards** (cli.md section 15) on Windows x64, in a pseudo console of the VM, 2026-12-31: `own.py ctrl_with_the_bracket`
+  sends keys as Windows Terminal does. The VM has a Brazilian ABNT2 layout, so this one is the real case: the key of the `]` and that
+  of the `\`, with Ctrl coming up first, the next key early, a key that is held, a paste while Ctrl is down. For a German, a Czech and an
+  American layout the test tells bssh.exe what the layout has (`BSSH_TEST_KEYBOARD`, which only a test can set). What each of the 218
+  layouts of Windows has was read from its own files. **Not checked:** a real keyboard in a real window, another layout than the
+  Brazilian one in use, a change of the layout during a session, the console before Windows Terminal, Arm.
 - **Ctrl+S on Windows.** bssh.exe asks for a terminal on the server that does not hold its output at Ctrl+S (`IXON` off): a console
   has no such thing, and a shell that stands still until Ctrl+Q looks dead. Checked in the VM, 2026-12-30, with `client/windows/run.py
   own.py ctrl_s`, through sshd and through our server: `stty` there says `-ixon`, bash searches forward with the key, a program that

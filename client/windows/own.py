@@ -5,6 +5,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from rig import *
 import vault as vaults
 
+cases.clear()  # Those of vault.py have their own run, with their own setup.
+
 THERE = f"{os.environ['FAR_THERE']}/{dir.name}"
 EXE = os.environ.get("FAR_EXE", "C:/b/out/bssh-x64.exe")
 USER = ["-l", me]
@@ -85,26 +87,28 @@ def win32(vk, char, down=1, state=0):
     return f"\x1b[{vk};0;{char};{down};{state};1_"
 
 
+def typed(home, name, keys, want, env={}):
+    """What is wrong with the bytes that a program on the server gets for these keys. A number among them is a pause."""
+    n = len(want.encode())
+    t = Terminal(home, "-e", "none", "-p", plain, "127.0.0.1", "-t", f"stty raw -echo; printf 'go\\r\\n'; head -c {n} | od -An -v -tx1 | tr -d ' \\n'; echo =end; sleep 0.2; exit 3", env=env).expect("go\r\n")
+    for k in keys if isinstance(keys, list) else [keys]:
+        t.send(k) if isinstance(k, str) else time.sleep(k)
+    try:
+        t.expect("=end", 5)
+    except Wrong as e:
+        t.p.kill()
+        return f"{name}: {e}"
+    # The console says the title of the window when it paints next, which may be here.
+    got = re.sub("\x1b\\][^\x07]*(\x07|$)", "", t.out.decode(errors="replace").split("go\r\n")[1]).split("=end")[0]
+    t.end(3)
+    got = bytes.fromhex(re.sub("[^0-9a-f]", "", re.sub("\x1b\\[[0-9;?]*[A-Za-z]", "", got))).decode(errors="replace")
+    return "" if got == want else f"{name}: {got!r}, not {want!r}"
+
+
 @case
 def keys():
     """The bytes that a program on the server gets."""
     home = new_home([plain])
-
-    def typed(name, keys, want):
-        n = len(want.encode())
-        t = Terminal(home, "-e", "none", "-p", plain, "127.0.0.1", "-t", f"stty raw -echo; printf 'go\\r\\n'; head -c {n} | od -An -v -tx1 | tr -d ' \\n'; echo =end; sleep 0.2; exit 3").expect("go\r\n")
-        t.send(keys)
-        try:
-            t.expect("=end", 5)
-        except Wrong as e:
-            t.p.kill()
-            return f"{name}: {e}"
-        # The console says the title of the window when it paints next, which may be here.
-        got = re.sub("\x1b\\][^\x07]*(\x07|$)", "", t.out.decode(errors="replace").split("go\r\n")[1]).split("=end")[0]
-        t.end(3)
-        got = bytes.fromhex(re.sub("[^0-9a-f]", "", re.sub("\x1b\\[[0-9;?]*[A-Za-z]", "", got))).decode(errors="replace")
-        return "" if got == want else f"{name}: {got!r}, not {want!r}"
-
     plain_keys = [
         ("letters", "aZ1~\r\t", None), ("control", "\x01\x03\x04\x1a\x1b", None), ("arrows", "\x1b[A\x1b[B\x1b[C\x1b[D", None), ("home and the like", "\x1b[H\x1b[F\x1b[3~\x1b[5~\x1b[6~", None),
         ("function keys", "\x1bOP\x1b[15~\x1b[24~", None), ("with Ctrl", "\x1b[1;5C\x1b[1;5A", None), ("Backspace", "\x7f", None), ("Alt", "\x1bx\x1bb", None),
@@ -118,8 +122,48 @@ def keys():
         ("an arrow", win32(38, 0, 1, 256) + win32(38, 0, 0, 256), "\x1b[A"), ("Backspace", win32(8, 8, 1) + win32(8, 8, 0), "\x7f"), ("Shift", win32(16, 0, 1, 16) + win32(65, 65, 1, 16) + win32(65, 65, 0, 16) + win32(16, 0, 0), "A"),
     ]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        wrong = [x for x in pool.map(lambda k: typed(k[0], k[1], k[2] or k[1]), plain_keys + down) if x]
+        wrong = [x for x in pool.map(lambda k: typed(home, k[0], k[1], k[2] or k[1]), plain_keys + down) if x]
     equal(wrong, [])
+
+
+@case
+def ctrl_with_the_bracket():
+    """Ctrl and the key with the ] is Ctrl-] on every keyboard. The VM has a Brazilian one, where Windows says Ctrl-\\ for it, as for the key with
+    the \\. BSSH_TEST_KEYBOARD (client/os/windows.c) says what other keyboards have: the key of the ], and its character with Ctrl, its character
+    alone, and that of the 5."""
+    home = new_home([plain])
+    hold, let_go = win32(17, 0, 1, 8), win32(17, 0, 0)
+    down, up = lambda vk, char, state=8: win32(vk, char, 1, state), lambda vk, char, state=8: win32(vk, char, 0, state)
+    press = lambda vk, char, state=8: down(vk, char, state) + up(vk, char, state)
+    BRACKET, BACKSLASH, NINE = (0xDC, 0x1C), (0xE2, 0x1C), (0x39, 0)
+    brazilian = [
+        ("]", hold + press(*BRACKET) + let_go + "x", "\x1dx"), ("\\", hold + press(*BACKSLASH) + let_go + "x", "\x1cx"),
+        ("] and \\", hold + press(*BRACKET) + press(*BACKSLASH) + press(*BRACKET) + let_go, "\x1d\x1c\x1d"),
+        ("Ctrl comes up first", hold + down(*BRACKET) + let_go + up(0xDC, 93, 0), "\x1d"), ("the same with \\", hold + down(*BACKSLASH) + let_go + up(0xE2, 92, 0), "\x1c"),
+        ("the next key comes early", hold + down(*BRACKET) + let_go + down(68, 100, 0) + up(0xDC, 93, 0) + up(68, 100, 0), "\x1dd"),
+        ("the last key goes late", down(65, 97, 0) + hold + down(*BACKSLASH) + up(65, 1) + up(*BACKSLASH) + let_go, "a\x1c"),
+        ("] repeated", hold + down(*BRACKET) * 3 + up(*BRACKET) + let_go, "\x1d" * 3), ("\\ repeated", hold + down(*BACKSLASH) * 3 + up(*BACKSLASH) + let_go, "\x1c" * 3),
+        ("] held", hold + down(*BRACKET), "\x1d"), ("\\ after a while", [hold + down(*BACKSLASH), 0.4, up(*BACKSLASH) + let_go], "\x1c"),
+        ("Ctrl-4", hold + press(0x34, 0x1C) + let_go, "\x1c"), ("Ctrl-5", hold + press(0x35, 0) + let_go, "\x1d"), ("without Ctrl", press(0xDC, 93, 0) + press(0xE2, 92, 0), "]\\"),
+        ("a paste while Ctrl is down", hold + "]5a" + let_go, "]5a"), ("a marked paste", hold + "\x1b[200~]5\x1b[201~" + let_go, "\x1b[200~]5\x1b[201~"),
+        ("Ctrl with an arrow", hold + press(39, 0, 0x108) + let_go, "\x1b[1;5C"),
+    ]
+    german = [
+        ("Ctrl-9", hold + press(*NINE) + let_go + "9", "\x1d9"), ("Ctrl comes up first", hold + down(*NINE) + let_go + up(0x39, 57, 0), "\x1d"), ("Ctrl-9 held", hold + down(*NINE) * 3, "\x1d" * 3),
+        ("AltGr-9", win32(17, 0, 1, 8) + win32(18, 0, 1, 9) + press(0x39, 93, 9) + win32(18, 0, 0, 8) + let_go, "]"), ("Ctrl-8", hold + press(0x38, 0) + let_go, "\x7f"),
+        ("a paste while Ctrl is down", hold + "9]5" + let_go, "9]5"), ("Ctrl with F9", hold + press(0x78, 0) + let_go, "\x1b[20;5~"), ("Ctrl-5", hold + press(0x35, 0) + let_go, "\x1d"),
+    ]
+    czech = [("Ctrl-G", hold + press(71, 7) + let_go, "\x07"), ("Ctrl-5", hold + press(0x35, 0) + let_go, "\x1d")]
+    american = [("Ctrl-]", hold + press(0xDD, 0x1D) + let_go, "\x1d"), ("Ctrl-\\", hold + press(0xDC, 0x1C) + let_go, "\x1c")]
+    all = [(f"{which}, {name}", keys, want, {"BSSH_TEST_KEYBOARD": what} if what else {}) for which, what, list in (("Brazilian", "", brazilian), ("German", "39,0,39,35", german),
+        ("Czech", "0,0,0,0", czech), ("American", "dd,1d,5d,35", american)) for name, keys, want in list]
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        equal([x for x in pool.map(lambda k: typed(home, *k), all) if x], [])
+    # And that is the key that bssh takes for itself.
+    t = Terminal(home, "-p", plain, "127.0.0.1", "-t", "stty raw -echo; echo go; head -c 1 | od -An -tx1; exit 3").expect("go")
+    t.send(hold + press(*BRACKET) + let_go + "?").expect("also Ctrl+5").send("q").expect("\x1b[?1049l")
+    time.sleep(0.2)
+    t.send(hold + press(*BACKSLASH) + let_go).expect("1c").end(3)
 
 
 @case

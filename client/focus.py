@@ -1116,7 +1116,8 @@ def broken(text, cols):
 
 
 NO_KEY = "/no/such/key"
-NO_DISPLAY = "X11 is off: DISPLAY is not set here, so there is no display for programs of the server."
+NO_DISPLAY = "X11 is off: " + ("bssh needs an X server on this computer to show graphical programs of the server, and Windows has none of its own. Install one and start it, then set "
+    "DISPLAY to where it takes connections, for example 127.0.0.1:0.0." if WINDOWS else "DISPLAY is not set here, so there is no display for programs of the server.")
 
 
 @case
@@ -1126,6 +1127,9 @@ def what_bssh_says_at_the_start_stands_beside_the_panel():
     port, _ = real_server()
     home = home_for(port, more="  DynamicForward 1080\n")
     said = [f"Warning: Identity file {NO_KEY} not accessible.", f"bssh: {home}/.ssh/config line 6: bssh does not support dynamicforward; the connection is made without it", NO_DISPLAY]
+    if WINDOWS:  # far.py puts our name of the directory in place of the one there, which has another length and moves the rest of the row.
+        home = home_for(port)
+        del said[1]
     start = ("-X", "-i", NO_KEY, "box")
     shown = lambda cols: [row for line in said for row in broken(line, cols)]
     # With the panel from the start: the first lines of the shell's part, in the order in which they were said, broken at its width.
@@ -1205,11 +1209,11 @@ def what_stood_before_a_question_is_not_said_again_beside_the_panel():
     w.see("Identity file", "Are you sure you want to continue connecting").key("yes\r")
     beside(w, "X11        off")
     # The question was answered with what stood before it in sight. What came after it is the start of the shell's part.
-    rows = lines_of(left(w))
-    equal((rows[0].startswith("Warning: Permanently added"), rows[-2:], "Identity file" in left(w), "Are you sure" in left(w)), (True, [NO_DISPLAY, "$"], False, False), f"the shell's part after a question:\n{left(w)}")
+    rows, last = lines_of(left(w)), [*broken(NO_DISPLAY, 93), "$"]
+    equal((rows[0].startswith("Warning: Permanently added"), rows[-len(last) :], "Identity file" in left(w), "Are you sure" in left(w)), (True, last, False, False), f"the shell's part after a question:\n{left(w)}")
     # The terminal itself has all of it, once.
     alone(w.key(MENU + "p"))
-    equal([w.screen.history().count(x) for x in ("Identity file", "Are you sure", "Permanently added", NO_DISPLAY)], [1, 1, 1, 1], "in the terminal")
+    equal([w.screen.history().count(x) for x in ("Identity file", "Are you sure", "Permanently added", "X11 is off")], [1, 1, 1, 1], "in the terminal")
     w.key("exit\r").end(0)
 
 
@@ -1250,7 +1254,7 @@ def what_bssh_says_about_x11_in_the_panel_off_and_why():
     why = NO_DISPLAY.removeprefix("X11 is off: ")
     # Asked for and not there: one word in the panel, in a window of every size that has one, and the sentence on the page.
     w = beside(Window(home_for(port), "--panel", "-X", "box", size=(30, 123)), "X11        off")
-    equal(lines_of(left(w)), [NO_DISPLAY, "$"])
+    equal(lines_of(left(w)), [*broken(NO_DISPLAY, 93), "$"])
     has(session_page(w), f"X11 off: {why} Beside the shell")
     beside(w.key(ESC), "X11        off")
     for rows, cols in ((8, 90), (12, 100), (50, 200)):
