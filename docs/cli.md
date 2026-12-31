@@ -60,7 +60,8 @@ shell or for the list says one line, `bssh is now 0.2.0`, before the server has 
 ## 3. Options
 
 Short options have OpenSSH's meaning or none. bssh's own options are always long (`--password`, `--as-ssh`).
-`--panel` and `--no-panel`, for the panel beside the shell of a session (section 15.1), are the first word after `bssh`.
+`--panel` and `--no-panel`, for the panel beside the shell of a session (section 15.1), and `--x11-clipboard` and `--no-x11-clipboard`, for the clipboard of
+Windows (section 17), are the first words after `bssh`, in any order.
 Options can be joined and can carry their value as in OpenSSH (`-tt`, `-p2222`, `-oPort=2222`), and are also
 read after the host name, up to the command.
 
@@ -90,6 +91,8 @@ bssh can have what programs write compressed on its way from the server. **It is
 | `compression = true` or `false` in the entry of the host in `hosts.toml` | for that host: the entry with the name that was called, or else the first one with its address and port |
 | `compression = true` or `false` in `hosts.toml` in front of the first entry | for all hosts |
 | `Compression yes` or `no` in ssh_config | as there |
+
+A line in `hosts.toml` that says neither, such as `compression = "no"`, counts as `false`, and bssh says so: what stands behind it is not asked then.
 
 **What you get:** less traffic. With `htop` about half of it, with plain text about a quarter. That pays on a slow line, or one where you pay for
 volume. On a fast network it changes nothing that you would notice, and bssh stops it there by itself.
@@ -576,7 +579,7 @@ the panes.
 | Enter, double click | connect |
 | Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
 | Ctrl+G | ask the chosen server for the sessions it keeps (section 10), and go into one |
-| Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
+| Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml. In the form Tab goes from field to field; `X11` has a few words to choose from, with Left and Right or a click (section 17), and on Windows there is `Clipboard` below it. Everything else that is in the entry stays |
 | Tab | the vaults, and back to the hosts |
 | Ctrl+Y | the colour themes: Up and Down show each on the list at once, Enter keeps one, Esc goes back (section 16) |
 | Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
@@ -1224,13 +1227,16 @@ both sides: the server's administrator has to write `X11Forwarding yes` (server.
 | In ssh_config | `ForwardX11 yes` | that, and `ForwardX11Trusted yes` | `ForwardX11 no` |
 
 The command line comes first, then hosts.toml, then ssh_config, separately for the two questions *whether* and *how much*. So `-X` is
-trusted where hosts.toml says `"trusted"`, or ssh_config says `ForwardX11Trusted yes`, as with `ssh`; some systems ship that line for all hosts. `x11 = true` in hosts.toml overrules it. `bssh -G` shows what ssh_config and the command line give, and the page
+trusted where hosts.toml says `"trusted"`, or ssh_config says `ForwardX11Trusted yes`, as with `ssh`; some systems ship that line for all hosts. bssh says so in one line then:
+`-X gives full access here, because ...`. `x11 = true` in hosts.toml overrules ssh_config, and so does `x11 = false`, with which `-X` is always the untrusted one. A word there that bssh
+does not know, or a hosts.toml that it cannot read, counts as `false` and is said; ssh_config is not asked in its place. `bssh -G` shows what ssh_config and the command line give, and the page
 of `Ctrl+]` `s` what the session has.
 
 **What the two mean.**
 
-- **Untrusted** (`-X`): the programs can show windows and take what you type into them. The X server keeps them away from the windows
-  of your own programs. Some programs do not run that way, or run badly: they ask for something that an untrusted one does not get.
+- **Untrusted** (`-X`): the programs can show windows and take what you type into them. The X server keeps them away from what is in the windows
+  of your own programs, from your keys there, and from their clipboard. It does not hide everything: they still see which windows there are, and can read what your programs have
+  written at the root window, such as the settings of the desktop, and the old cut buffers, into which a few programs copy what you mark. Some programs do not run that way, or run badly: they ask for something that an untrusted one does not get.
 - **Trusted** (`-Y`): the programs can do everything on your display that your own programs can. **They can read every key that you type and
   everything on your screen, in all windows, and type for you.** So can the administrator of that server, and whoever has broken into it or into your account there. Use it only for a
   server that you trust as much as this computer.
@@ -1242,10 +1248,17 @@ Not every X server can tell the two apart: it needs the extension SECURITY, and 
 **What bssh does.** It reads `DISPLAY` as `ssh` does (`:0`, `unix:0.0`, `host:10.0`, or the path of a socket, as macOS has it) and asks `xauth` (`XAuthLocation`) for the
 cookie, the secret that opens this display. For `-X` it has `xauth` make a second one that opens it only for untrusted programs. Neither ever leaves this
 computer: the server gets a random number in its place. Each connection of a program has to bring that number, and bssh puts the real cookie
-in only then. Whoever comes without it is turned away before a byte reaches your display, and bssh says so once.
+in only then. Whoever comes without it is turned away before a byte reaches your display, and bssh says so once. Everybody with an account on the server can connect there, so who
+says nothing has little time (10 seconds at a bssh server, 20 at an ordinary one), and when all places are taken, the one that waits longest without the number goes.
+
+For `-X` bssh also makes a connection of its own to the display, at the start: it asks for something that only trusted programs get, and goes on only if the display refuses that.
+This connection stays as long as the session has X11. If it ends, the display has ended or begun anew and may not know the untrusted cookie any more. Many desktops let every program of their own
+user in without a cookie, and with full access; so bssh lets no program in from then on and says `X11 is off now`. A new session asks the display again.
+
+A socket of a display in the file system has to belong to root or to you. bssh does not talk to anybody else's: who was quicker than the X server could wait there for the cookie.
 
 **For how long.** After `ForwardX11Timeout` (20 minutes if nothing is set) an untrusted display takes no new programs. The windows that are open stay, and a new session begins from the start. With
-`0` bssh sets no end, but the X server forgets the untrusted cookie when no program has used it for a minute. Trusted ones have no end.
+`0` there is no end, neither at bssh nor at the X server (`ssh` leaves the usual minute without a program at the X server then). Trusted ones have no end.
 
 **When the connection is lost** (section 8), the windows stand still and go on when it is back, on a bssh server. Nothing is lost or doubled.
 An ordinary server has no such thing: they are gone, as with `ssh`.
@@ -1274,6 +1287,10 @@ that are fine in the same house can be slow across a country, whatever carries t
 `127.0.0.1:0.0`, and `XAuthLocation` if it has an `xauth`. Without `DISPLAY` and with `-X` or `-Y` bssh says that X11 is off, and goes on. `-X` needs an `xauth`; `-Y` does without if the X
 server takes programs of this computer without a cookie. Not tried with a real one yet.
 
+**The clipboard on Windows.** A bssh for Windows that brings its own X server is being prepared. There programs of the server will not get to the clipboard of Windows, neither to read nor to set it,
+unless you say so: `x11_clipboard = true` in hosts.toml, for a host or in front of the first one for all, or for one call `bssh --x11-clipboard -X server`; `--no-x11-clipboard` is the opposite.
+Anything but `true` or `false` counts as `false`. Until then, and with a display that is not bssh's own, as always on Linux, this changes nothing: that display decides by itself who uses its clipboard. `-v` says so.
+
 **What stops it.** bssh says one sentence that begins with `X11 is off:`, and the session goes on without:
 the server's settings, the line of your key in `authorized_keys` (`restrict`, `no-X11-forwarding`), no `xauth` there or here, no `DISPLAY` here (only said
-with `-X` or `-Y`), no untrusted access. An ordinary server gives no reason, so bssh names the usual ones. At most 32 connections of programs are open at a time.
+with `-X` or `-Y`), no untrusted access, a display that is somebody else's. An ordinary server gives no reason, so bssh names the usual ones. At most 32 connections of programs are open at a time.

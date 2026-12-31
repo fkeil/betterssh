@@ -90,7 +90,7 @@ test "the version of X11 is the program's own, and nothing else of its first mes
     }
 }
 /// What a display says to the first message, `words` words of it, and then `answer`.
-priv fn reply(words: u64, answer: Vec<u8>) -> Vec<u8> {
+priv fn reply(words: u64, answer: [u8]) -> Vec<u8> {
     let b: Vec<u8> = [1, 0, 11, 0, 0, 0, (words & 255).to_u8(), (words >> 8).to_u8()]
     for _ in 0..4 * words { b.push(7) }
     b.push_bytes(answer)
@@ -100,15 +100,15 @@ priv fn reply(words: u64, answer: Vec<u8>) -> Vec<u8> {
 test "only a display that refuses a trusted program's question limits the others" {
     let ask = proof_question(REAL)
     assert ask.len() == 52 && std.bytes.eq(ask[0..48], hello(true, "MIT-MAGIC-COOKIE-1", REAL)) && std.bytes.eq(ask[48..52], [110u8, 0, 1, 0])
-    let refused: Vec<u8> = [0, 10, 1, 0, 0, 0, 0, 0, 0, 0, 110]
+    let refused: [u8; 11] = [0, 10, 1, 0, 0, 0, 0, 0, 0, 0, 110]
     for words in [0u64, 1, 300, 65535] {
-        let b = reply(words, refused.clone())
+        let b = reply(words, refused)
         assert b.len() <= PROOF_MOST && proof(b) == .Limited && proof(b[0..b.len() - 1]) == .Wait
         // The list itself: this program has full access.
-        assert proof(reply(words, [1])) == .Full
+        assert proof(reply(words, [1u8])) == .Full
     }
     // Another error, one about something else, an event: that proves nothing.
-    for other in [[0u8, 2, 1, 0, 0, 0, 0, 0, 0, 0, 110], [0u8, 10, 1, 0, 0, 0, 0, 0, 0, 0, 111], [34u8, 10, 1, 0, 0, 0, 0, 0, 0, 0, 110]] { assert proof(reply(3, other.to_vec())) == .None }
+    for other in [[0u8, 2, 1, 0, 0, 0, 0, 0, 0, 0, 110], [0u8, 10, 1, 0, 0, 0, 0, 0, 0, 0, 111], [34u8, 10, 1, 0, 0, 0, 0, 0, 0, 0, 110]] { assert proof(reply(3, other)) == .None }
     // It does not take the cookie, or wants more.
     assert proof([0u8]) == .None && proof([2u8, 0]) == .None && proof([]) == .Wait && proof([1u8, 0, 11]) == .Wait
 }

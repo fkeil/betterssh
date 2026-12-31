@@ -541,7 +541,7 @@ def the_vaults_and_what_bssh_vault_does_from_there():
     w.key(TAB).in_list().see("Tab Vaults: 1").click("Vaults: 1")
     in_vaults(w).click("Esc Hosts").in_list()
     # The form of a host names its key and the vault, and has no field for it.
-    w.pick("web").key("\x05").see("Change a host in hosts.toml", "Key        in the vault lab", "Shown only.").whole().shot("form-key").key(ESC).gone("Change a host")
+    w.pick("web").key("\x05").see("Change a host in hosts.toml", "Key        in the vault lab", "Shown only.", "X11        as for all hosts").whole().shot("form-key").key(ESC).gone("Change a host")
     w.key("\x15").quit()
 
     # Without a vault: what they are good for, and how one is added.

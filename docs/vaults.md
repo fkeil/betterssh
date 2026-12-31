@@ -1404,8 +1404,9 @@ this host. It writes `address`, `port`, `user`, `jump`, `group`, `tags` and `ali
 too. `panel = true` or `false` in an entry, or in front of the first entry for all hosts, says whether a session there begins with the
 panel beside its shell ([cli.md](cli.md) section 15.1); `theme = "name"` in the same two places names the colour theme
 ([cli.md](cli.md) section 16), and `compression = true` or `false` there says whether output comes compressed ([cli.md](cli.md) section 3.1).
-`x11 = true`, `false` or `"trusted"` in the same two places says whether graphical programs show their windows here ([cli.md](cli.md) section 17);
-the list keeps these lines. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
+`x11 = true`, `false` or `"trusted"` in the same two places says whether graphical programs show their windows here ([cli.md](cli.md) section 17), and
+`x11_clipboard = true` or `false` whether they get to the clipboard of Windows (the same section). A value of `compression`, `x11` or `x11_clipboard` that is none of these counts as `false`, and bssh says so.
+The form of the list sets `x11` and, on Windows, `x11_clipboard` for a host; it keeps all the other lines. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
 `%APPDATA%\bssh`. A file that cannot be understood is not used and never written over: the list names the line.
 
 `secret_host_keys` is written when a password or code seed is saved after a login, with the key that server showed. At most the last eight stay.

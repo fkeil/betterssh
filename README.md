@@ -161,7 +161,8 @@ A theme colours only what is `bssh`'s own. Your shell keeps the colours of your 
 
 `bssh -X server` shows the windows of programs that run on the server, on Linux with an X display. The server has to allow it (`X11Forwarding yes`). A short
 loss of the connection does not close them. With `-X` these programs are kept away from your own; if your display cannot do that, as on many Wayland
-desktops, bssh says so and leaves it off. `-Y` gives them everything: they can read your keys and your screen.
+desktops, bssh says so and leaves it off. `-Y` gives them everything: they can read your keys and your screen. `-X` does the same where your ssh_config has
+`ForwardX11Trusted yes`, as with `ssh`; bssh says so in one line then.
 [More](docs/cli.md#17-graphical-programs-x11)
 
 ## Jump hosts (bastions)

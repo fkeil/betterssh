@@ -101,7 +101,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `PermitUserEnvironment` | `no` | Whether `environment=` in `authorized_keys` counts. |
 | `AllowTcpForwarding` | `yes` | `yes`, `all` and `local` mean the same, as there is no remote forwarding yet; or `no`. |
 | `PermitTTY` | `yes` | |
-| `X11Forwarding` | `no` | Whether graphical programs may show their windows at the client (`bssh -X`, `ssh -X`). The server listens at a port of 127.0.0.1 and ::1 for each session that asks, and every account of this machine can connect there; the client turns away whoever does not know the session's cookie. |
+| `X11Forwarding` | `no` | Whether graphical programs may show their windows at the client (`bssh -X`, `ssh -X`). The server listens at a port of 127.0.0.1 and ::1 for each session that asks, and every account of this machine can connect there; whoever does not know the session's cookie is turned away there, and by the client once more. |
 | `X11DisplayOffset` | `10` | The first display number, 0 to 58000. The port is 6000 more. |
 | `X11UseLocalhost` | `yes` | Always. `no` is an error: a display that the whole network can reach is not offered. |
 | `XAuthLocation` | `/usr/bin/xauth` | The program that writes the cookie into the user's file, as the user. Without it there is no X11; `none` too. |

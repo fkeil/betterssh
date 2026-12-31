@@ -1018,9 +1018,16 @@ to the client, so the rules are narrow:
 
 The client makes the sentence for the person itself. A status that it does not know counts as a refusal without a reason.
 
+A second CH_X11 may come later on a channel with status 0, once, and only with **status 5**: somebody without the cookie was at a display of this session and was turned away. The server sends it once in a
+session, and the client tells the person. Every other CH_X11 is a protocol error.
+
 **What the server does**, all of it as the user, after the login: it listens on 127.0.0.1 and ::1, on port 6000 + N for the first N from `X11DisplayOffset` up where
 both are free. The program gets `DISPLAY=localhost:N.S`, and before it starts, `xauth` writes the false cookie into the user's file, as `sshd` does it. With
-`command=` the forced command gets all this in place of the requested one. For each connection that comes in there, the server sends:
+`command=` the forced command gets all this in place of the requested one.
+
+**Who comes in there** has to show the false cookie first. Every account of the server can connect to 127.0.0.1, and would otherwise only have to hold 32 silent connections to keep the session's own programs out.
+The server reads the first message, up to 48 bytes, by the rules under *The cookie* below, and closes the connection as soon as it cannot be right any more, and after 10 s. At most 64 wait like this in a session;
+when one more comes, the one that has waited longest is closed. The client hears of all of them only by status 5. When the cookie is right, the server sends:
 
 CH_OPEN, kind 3:
 
@@ -1029,7 +1036,7 @@ CH_OPEN, kind 3:
 | kind, window | u8, u32 | §6.3 |
 | session | u32 | The session channel that it belongs to |
 
-The client answers with CH_OPEN_OK, or with CH_OPEN_FAIL reason 1 if it does not want this one, as after the time of an untrusted display. After that both sides send CH_DATA, stream 0,
+What the server has read comes first in the data of the channel. The client answers with CH_OPEN_OK, or with CH_OPEN_FAIL reason 1 if it does not want this one, as after the time of an untrusted display. After that both sides send CH_DATA, stream 0,
 CH_EOF and CH_CLOSE as for a direct TCP channel.
 
 **The cookie.** The real cookie of the client's display never leaves the client's computer. An X11 connection begins with a message of at most 12 bytes and two
@@ -1039,13 +1046,20 @@ fields that are filled up to a multiple of 4: name and data of the authorisation
 - The name's length is exactly that of `MIT-MAGIC-COOKIE-1`, the data's exactly 16. This is checked as soon as the first 12 bytes are there, so never more than 48 bytes are held.
 - The name is that, and the data are the false cookie of the channel that `session` names. The data are compared in constant time.
 
-Only then does it connect to the display, and sends the same message with the real cookie in it. Without a real one (a display that needs none) both fields are
-empty; the false one never goes to the display. Anything else: CH_CLOSE, nothing reaches the display, and the person is told once.
+The client checks this for every server, also for one that says that it has done so. Only then does it connect to the display, and sends the same message with the real cookie in it; of what the program said, only the version of X11 goes along. Without a real one (a display that needs none) both fields are
+empty; the false one never goes to the display. Anything else: CH_CLOSE, nothing reaches the display, and the person is told once. The same after 20 s without the whole message, and for the one that has waited longest
+when all 32 places are taken and another one comes, which only a server without the check above can bring about. Such connections do not count as programs that are connected, and nobody waits for them at the end.
 This is what keeps other accounts of the server out, because everybody there can connect to 127.0.0.1.
 
 **Untrusted and trusted.** The server does not learn which it is. For `-X` the client asks its X server for an untrusted cookie (`xauth generate ... untrusted`), and
 if it gets none, X11 stays **off** with a sentence that says so; it never goes on with the trusted one. An untrusted cookie has an end: after `ForwardX11Timeout` the client
-refuses new connections. For `-Y` it takes the cookie of the user's own programs (§2.3).
+refuses new connections. The X server gets that time and a minute more as `timeout`, and `timeout 0`, never, if there is no end: without the word it would forget the cookie after a minute without a program.
+
+A cookie that the X server does not know is no refusal everywhere: a display that takes programs of its own user without one (`xhost +si:localuser:NAME`, which desktops set) lets the program in as a **trusted** one,
+because it is the client that connects. That happens when the X server has begun anew, or has forgotten the cookie. So the client has the display show what the cookie is worth. Before it asks the server for X11, it makes a connection of its own with
+the untrusted cookie and sends `ListHosts` (opcode 110) behind the first message, which the extension SECURITY refuses with `BadAccess` to untrusted programs alone, and which changes nothing. Any other answer: X11 stays off.
+The client keeps this connection. While it lives, the X server is the same one and does not forget the cookie. For each program it first connects to the display, then looks whether its own connection is still there, and only then sends
+the first message; if it is not, it closes the new one and X11 is off for this session. For `-Y` it takes the cookie of the user's own programs (§2.3).
 
 **The shell goes first.** A window that draws must not make typing slow. Four rules, for both directions:
 
@@ -2173,7 +2187,7 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | Wrong one-time codes per account | See auth.md §A8.2 |
 | `KeyRegister` and `KeyRemove` requests | 4 per connection, and 4 more after an attach; then NOT_ALLOWED. One at a time (auth.md §A6.1) |
 | Channels per session | 64, of which pty channels 8. A channel counts from its CH_OPEN until both sides have sent CH_CLOSE. |
-| X11 connections per session (§6.8) | 32, besides those 64 |
+| X11 connections per session (§6.8) | 32, besides those 64. At the server's displays 64 more that have not shown the cookie, for 10 s each |
 | Sessions per user (attached and detached) | 32, of which at most 16 created by restricted keys (§8.8.5) and at most 8 by any one of these. A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
 | Detached sessions | §8.6, with the rule who gives way |
 | Resume handshakes in progress per session | 1. A newer accepted one aborts the older (§8.3). |
@@ -2407,6 +2421,8 @@ OpenSSH uses the reply as its liveness check.
 
 - `x11-req` comes before `shell`, `exec` or `subsystem`, once for a channel; a second one is refused. `single connection` is honoured by the server and never asked for by the client. The server takes
   only `MIT-MAGIC-COOKIE-1` with a cookie of 16 bytes.
+- Who has not shown the cookie at the bssh server's display gets no channel, as in §6.8; that somebody was turned away goes in an `SSH_MSG_DEBUG`, once. Of an ordinary server the client takes up to 64 channels `x11` at a time,
+  32 of them for programs: the others are those that it has closed to make room and that the server has not closed yet.
 - A refusal has no reason on the wire. The bssh server sends one beside it in an `SSH_MSG_DEBUG`, which `ssh -v` shows; the bssh client says what the usual ones are.
 - The client takes a CHANNEL_OPEN `x11` only after its own `x11-req` was granted, and refuses it otherwise with reason 1, as every other channel that a server wants to open. OpenSSH does the same.
 - There is no field that says to which session channel a connection belongs. The false cookie does.
