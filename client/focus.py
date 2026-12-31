@@ -417,7 +417,7 @@ def panel_flaw(w, *texts):
     return None
 
 
-def stands(w, *texts, seconds=10):
+def stands(w, *texts, seconds=PATIENCE):
     """The panel is there, whole."""
     try:
         return w.until(lambda: panel_flaw(w, *texts) is None, "the panel", seconds)
@@ -425,13 +425,13 @@ def stands(w, *texts, seconds=10):
         raise Wrong(f"{panel_flaw(w, *texts)} in\n{w.screen.text()}") from None
 
 
-def beside(w, *texts, seconds=10):
+def beside(w, *texts, seconds=PATIENCE):
     """The shell waits beside the panel."""
     stands(w, *texts, seconds=seconds)
     return w.until(lambda: panel_flaw(w) is None and w.screen.c > 1 and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the prompt beside the panel", seconds)
 
 
-def alone(w, seconds=10):
+def alone(w, seconds=PATIENCE):
     """No panel: the terminal is the program's, on its usual screen, and the mouse is the terminal's own. `seconds`: more when it gets a long
     history back, which bssh writes in a tenth of a second and this rig may need ten to read."""
     return w.until(lambda: w.screen.other is None and not (w.screen.modes & {1049, 1000, 1002, 1003, 1006}) and "╭─ Link ─" not in w.screen.text(), "the shell without the panel", seconds).prompt(seconds)
@@ -802,6 +802,8 @@ def with_the_panel_the_wheel_scrolls_back_and_a_drag_copies():
         beside(w.key("\r").until(lambda: "\nright-button\n" in left(w), "the pasted line, run"))
     # A program that asks for the mouse gets it, with the shell's own columns and rows, and only from the shell's part.
     w.key("printf '\\033[?1000h\\033[?1006h'; echo rea''dy; cat -v\r").until(lambda: "\nready" in left(w), "the program that wants the mouse")
+    # `cat` repeats the line, so it is there: a Ctrl+C before that would only reach the shell, and `cat` would stay.
+    w.key("go\r").until(lambda: "\ngo\ngo\n" in left(w), "the program itself")
     mouse(w, 0, 110, 5)
     mouse(w, 0, 7, 3)
     mouse(w, 0, 7, 3, down=False)

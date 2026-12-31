@@ -80,7 +80,11 @@ def free_port():
     return s.getsockname()[1]
 
 
-def wait_for(f, what, seconds=10):
+# How long to wait for what must come. A login shell alone can take many seconds on a computer that has much else to do; nobody waits longer than it takes.
+PATIENCE = 30
+
+
+def wait_for(f, what, seconds=PATIENCE):
     end = time.time() + seconds
     while time.time() < end:
         if x := f():
@@ -359,7 +363,7 @@ class Terminal:
         self.out += got
         return bool(got)
 
-    def expect(self, text, seconds=10):
+    def expect(self, text, seconds=PATIENCE):
         """Waits for the text behind the last one that was found."""
         end = time.time() + seconds
         while (i := self.out.find(text.encode(), self.at)) < 0:

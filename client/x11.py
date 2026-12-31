@@ -232,8 +232,11 @@ def off():
         stopped = dir / "stopped-xauth"
         stopped.write_text('#!/bin/sh\ntouch "$2" "$2-c" "$2-l"\nexit 1\n')
         stopped.chmod(0o755)
-        out, err, code = ask("-X", f"-oXAuthLocation={stopped}", env=d.env())
-        equal((out, code, list((dir / "tmp").glob("bssh-x11-*"))), ("d=\n", 3, []), err)
+        # (In a place of its own, as the other cases have such directories at the same time.)
+        own = dir / f"tmp-{port}"
+        own.mkdir(exist_ok=True)
+        out, err, code = ask("-X", f"-oXAuthLocation={stopped}", env=d.env() | {"TMPDIR": str(own)})
+        equal((out, code, list(own.iterdir())), ("d=\n", 3, []), err)
         has(err, "xauth failed")
         # Nobody is at the display.
         out, err, code = run(home, "-Y", "-p", port, AT, program("stay"), env={"DISPLAY": f"{AT}:{free_port() - 6000}"})
@@ -450,7 +453,8 @@ def after_the_end_of_the_shell():
         # Somebody who only holds connections is not waited for, and is no program that is connected.
         t = Terminal(new_home([port]), "-Y", "-p", port, AT, env=TERM | d.env(), size=(30, 110)).expect("$ ")
         t.send(f"trap '' HUP; {program('hold', 5, 60)} >{dir}/held-{port} 2>&1 & \r").expect("$ ")
-        wait_for(lambda: "held" in (dir / f"held-{port}").read_text(), "who holds them")
+        held = dir / f"held-{port}"
+        wait_for(lambda: held.exists() and "held" in held.read_text(), "who holds them")
         t.send("echo se''en\r").expect("seen")
         t.send("\x1ds").expect("X11").expect("trusted")
         t.send("q").expect("\x1b[?1049l")

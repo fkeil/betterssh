@@ -134,7 +134,7 @@ class Window(Terminal):
                 self.screen.answers = b""
         return got
 
-    def until(self, f, what, seconds=10):
+    def until(self, f, what, seconds=PATIENCE):
         """Reads until `f` holds for the screen."""
         end = time.time() + seconds
         while not f():
@@ -142,10 +142,10 @@ class Window(Terminal):
                 raise Wrong(f"{what} did not come ({'ended' if self.p.poll() is not None else 'running'}, modes {sorted(self.screen.modes)}):\n{self.screen.text()}")
         return self
 
-    def see(self, *texts, seconds=10):
+    def see(self, *texts, seconds=PATIENCE):
         return self.until(lambda: all(t in self.screen.text() for t in texts), f"{texts!r}", seconds)
 
-    def prompt(self, seconds=10):
+    def prompt(self, seconds=PATIENCE):
         """The shell of the far side waits."""
         return self.until(lambda: self.screen.line(self.screen.r).endswith("$") and self.screen.c > 1, "the prompt of the shell", seconds)
 
