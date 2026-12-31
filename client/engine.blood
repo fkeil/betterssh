@@ -203,6 +203,8 @@ fn Engine.last_trip(e: Engine) -> Option<(u64, u64)> { if e.is_native() { e.nati
 fn Engine.probe(mut e: Engine) needs { crypto.Sys, bssh.os.Os } { if !e.is_native() { e.ordinary[0].probe() } }
 /// Since when the server is silent although it should answer.
 fn Engine.silent_since(e: Engine) -> Option<u64> needs { bssh.os.Os } { if e.is_native() { e.native[0].client.silent_since(now()) } else { .None } }
+/// Since when an ordinary server owes an answer to a question of bssh's own, and sends nothing else either.
+fn Engine.unanswered_since(e: Engine) -> Option<u64> { if e.is_native() { .None } else { e.ordinary[0].unanswered_since() } }
 /// When its silence starts to count.
 fn Engine.stalls_at(e: Engine) -> Option<u64> { if e.is_native() { e.native[0].client.stalls_at() } else { .None } }
 /// Whether the session lives on without a connection.

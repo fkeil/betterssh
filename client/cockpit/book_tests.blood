@@ -104,4 +104,10 @@ test "hosts.toml: the panel beside the shell, for all hosts and for one, stays w
     assert read_book(after)?.text() == after
     // Only a yes or a no.
     assert flaw("version = 1\npanel = 1\n").line == 2 && flaw("version = 1\npanel = \"true\"\n").line == 2
+    // A note behind the line is the user's, and stays.
+    let noted = "version = 1 # one\npanel = true # always\n\n[host.web1]\nport = 22 # as ever\npanel = false # not here\n"
+    let b = read_book(noted)?
+    assert b.header == ["panel = true # always"] && b.hosts[0].rest == ["panel = false # not here"]
+    assert vault.base.panel_for(b.text(), "web1", "", 22)? == .Some(false) && vault.base.panel_for(b.text(), "other", "", 22)? == .Some(true)
+    assert flaw("version = 1\npanel = truely\n").line == 2 && flaw("version = 1\npanel = true false\n").line == 2
 }

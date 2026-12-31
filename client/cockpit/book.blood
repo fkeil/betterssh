@@ -70,6 +70,11 @@ priv fn list_value(b: [u8], at: u64) -> Option<Vec<str>> {
     }
     if ends(b, i) { .Some(out) } else { .None }
 }
+/// `true` or `false`, with nothing but a note behind it.
+priv fn truth_value(b: [u8], at: u64) -> bool {
+    for word in ["true", "false"] { if std.bytes.starts_with(b[at..], word) { return ends(b, at + word.len()) } }
+    false
+}
 priv fn number_value(b: [u8], at: u64) -> Option<u64> {
     let i = at
     let n: u64 = 0
@@ -125,7 +130,7 @@ pub fn read_book(text: [u8]) -> Book fails { Flaw } {
         skip_blanks(b, mut v)
         if last == 0 {
             // For all hosts: the panel beside the shell of a session (docs/cli.md section 15). The line stays as it is.
-            if key == "panel" && line[v..line.len()] is "true" | "false" { book.header.push(line.clone()); continue }
+            if key == "panel" && truth_value(b, v) { book.header.push(line.clone()); continue }
             if key != "version" { fail Flaw { line: n, why: "\"$key\" stands in front of the first [host.NAME]" } }
             if number_value(b, v) != .Some(1) { fail Flaw { line: n, why: "this bssh reads version 1 of hosts.toml only" } }
             versioned = true

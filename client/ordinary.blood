@@ -15,7 +15,15 @@ linear struct Ordinary {
 /// those to the questions of `ServerAliveInterval`. `opened` and `asked`: when the one went out that is not answered yet. `took`: how long
 /// the last answer took in ms, and `count` which one it was.
 @derive(Copy)
-struct Timed { opened: Option<u64> = .None, asked: Option<u64> = .None, took: u64 = 0, count: u64 = 0 }
+struct Timed {
+    opened: Option<u64> = .None
+    asked: Option<u64> = .None
+    took: u64 = 0
+    count: u64 = 0
+    /// Something has come from the server, and when that was last seen.
+    fresh: bool = false
+    heard: u64 = 0
+}
 priv fn Timed.answered(mut t: Timed, since: u64, time: u64) {
     t.took = time.saturating_sub(since)
     t.count += 1
@@ -40,7 +48,7 @@ fn Ordinary.close(move e: Ordinary) needs { crypto.Sys } {
 }
 
 fn Ordinary.feed(mut e: Ordinary, bytes: [u8]) -> u64 needs { crypto.Sys } {
-    if bytes.len() > 0 { e.alive.heard = true }
+    if bytes.len() > 0 { e.alive.heard = true; e.timed.fresh = true }
     e.conn.feed(bytes)
 }
 fn Ordinary.output(e: Ordinary) -> [u8] from { e } { e.conn.output() }
@@ -57,6 +65,7 @@ fn Ordinary.deadline(e: Ordinary) -> Option<u64> {
 fn Ordinary.tick(mut e: Ordinary, name: str) needs { crypto.Sys, bssh.os.Os } fails { bssh.plan.Wrong } {
     let time = now()
     e.conn.tick(time) catch { x => fail e.broken(x, name) }
+    if e.timed.fresh { e.timed.fresh = false; e.timed.heard = time }
     if !e.alive.on || e.alive.paused || e.alive.every == 0 { return }
     if e.alive.heard { e.alive.heard = false; e.alive.since = time; e.alive.asked = 0 }
     if time < e.alive.since + e.alive.every { return }
@@ -73,6 +82,9 @@ fn Ordinary.probe(mut e: Ordinary) needs { crypto.Sys, bssh.os.Os } {
     if !e.alive.on || e.alive.paused || e.timed.asked is .Some(_) || e.timed.opened is .Some(_) { return }
     if (try e.conn.keepalive()) is .Ok(_) { e.timed.asked = .Some(now()) }
 }
+/// Since when a question waits for its answer while nothing at all comes from the server. A server that is busy sending answers late
+/// and is not silent.
+fn Ordinary.unanswered_since(e: Ordinary) -> Option<u64> { match e.timed.asked { .Some(t) => .Some(std.num.max(t, e.timed.heard)), .None => .None } }
 /// How long the last answer took that could be timed, in ms, and which one it was. `.None`: none yet.
 fn Ordinary.last_trip(e: Ordinary) -> Option<(u64, u64)> { if e.timed.count == 0 { .None } else { .Some((e.timed.took, e.timed.count)) } }
 /// The way to the server does not answer, so its silence means nothing.

@@ -11,12 +11,17 @@ priv fn entry_for(tables: Vec<Table>, user: str, host: str, port: u16) -> Option
         (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }) })
 }
 /// Whether the panel beside the shell of a session is wanted (docs/cli.md section 15): `panel = true` or `false` in the entry of this host,
-/// found by its name or by its address and port, or else in front of the first entry, for all hosts. `.None`: the file does not say.
+/// or else in front of the first entry, for all hosts. `.None`: the file does not say. The entry is the one with this name, as for
+/// everything else that `bssh NAME` takes from the file; only for a host that was not called by a name of the file it is the first one
+/// with its address and port.
 pub fn panel_for(file: [u8], name: str, host: str, port: u16) -> Option<bool> fails { Error } {
     let tables = read_toml(HOSTS_FILE, file)?
     let (called, at) = (std.text.ascii_lower_str(name), std.text.ascii_lower_str(host))
-    let own = tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && (std.text.ascii_lower_str(t.name[1]) == called || (std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == at &&
-        (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }))) })
+    let own = tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && std.text.ascii_lower_str(t.name[1]) == called })
+    let own = if own is .Some(_) { own } else {
+        tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == at &&
+            (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }) })
+    }
     if own is .Some(i) { if tables[i].get("panel") is .Some(.Bool(wanted)) { return .Some(wanted) } }
     if tables[0].name.len() == 0 { if tables[0].get("panel") is .Some(.Bool(wanted)) { return .Some(wanted) } }
     .None

@@ -160,6 +160,12 @@ fn Way.silent_since(w: Way) -> Option<u64> needs { bssh.os.Os } {
     for i in 0..w.hops.len_linear() { since = sooner(since, w.hops[i].engine.silent_since()) }
     since
 }
+/// The same for a question of bssh's own to an ordinary server, which is asked while the panel or a page shows the time of its answers.
+fn Way.unanswered_since(w: Way) -> Option<u64> {
+    let since: Option<u64> = .None
+    for i in 0..w.hops.len_linear() { since = sooner(since, w.hops[i].engine.unanswered_since()) }
+    since
+}
 
 // Bytes.
 

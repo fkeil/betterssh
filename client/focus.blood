@@ -44,6 +44,8 @@ struct Focus {
     /// put its words behind.
     titled: bool = false
     silent: bool = false
+    /// An ordinary server owes an answer for too long, which the panel and the page say.
+    quiet: bool = false
     named: u64 = 0
     /// The server as the user named it, and the account there.
     name: str = ""
@@ -133,7 +135,7 @@ fn Session.about(x: Session, w: Way) -> bssh.plan.About needs { bssh.os.Os } {
     let (way_name, way_keeps): (str, u32) = if kept.len() > 0 && kept[0] < x.focus.through.len() { (x.focus.through[kept[0]].clone(), w.hops[kept[0]].engine.keeps()) } else { ("", 0) }
     bssh.plan.About {
         host: x.focus.name.clone(), account: x.focus.account.clone(), through: x.focus.through.clone(), native: w.hops[i].engine.is_native(), keeps,
-        silent: match w.silent_since() { .Some(t) if time >= t + NOTICED => .Some((time - t) / 1000), _ => .None },
+        silent: match sooner(w.silent_since(), w.unanswered_since()) { .Some(t) if time >= t + NOTICED => .Some((time - t) / 1000), _ => .None },
         here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, factor: x.focus.factor, sessions: x.focus.sessions,
         key: w.hops[i].vault.clone(), trips: x.focus.trips.clone(), trip_age: (time - std.num.min(x.focus.trip_at, time)) / 1000,
         name: if keeps > 0 { bssh.plan.session_name(w.hops[i].engine.handle()) } else { "" },
@@ -237,6 +239,11 @@ fn Session.attend(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os,
     x.note_way(w)
     let next: Option<u64> = sooner(x.probe(mut w), x.marks_due())
     if x.side.opening > 0 { next = sooner(next, .Some((x.side.opening + HALF_OPEN).saturating_sub(time) + 1)) }
+    // An ordinary server that owes the answer to that question for too long is said to be silent, from then on and until it answers.
+    let owed = w.unanswered_since()
+    let quiet = owed is .Some(t) && time >= t + NOTICED
+    if quiet != x.focus.quiet { x.focus.quiet = quiet; x.focus.stale = true }
+    if owed is .Some(t) { if !quiet { next = sooner(next, .Some(t + NOTICED - time + 1)) } }
     x.focus.menu_at = if x.me.escapes.in_menu() { .Some(x.focus.menu_at ?? time) } else { .None }
     if x.focus.menu_at is .Some(t) {
         if time >= t + MENU_WAIT { x.me.escapes.leave_menu(); x.focus.menu_at = .None; x.open_page(mut w, .Keys) } else { next = .Some(t + MENU_WAIT - time) }

@@ -859,6 +859,20 @@ def with_the_panel_the_connection_is_lost_and_back():
     equal([x for x in w.screen.text().split("\n") if re.match(r"debug: |The connection ", x) and "│" not in x], [], "a line of bssh across the panel")
     w.key("exit\r").end(0)
     in_order(w, "after the end")
+    # An ordinary server says nothing by itself, and nothing is typed. What is overdue then is the answer to bssh's own question, which
+    # it puts while the panel shows the time of an answer: the panel says so, and not "Connected" in green with a time of before.
+    net = Net(plain)
+    w = beside(Window(home_for(net.port), "--panel", "box", size=(30, 123)), "● Connected", "Latency")
+    net.stall("up", "down")
+    stands(w, "● No answer, ", seconds=20)
+    equal((cell(w, "No answer, ")[0], "Latency" in panel(w), "Connected" in panel(w)), ("#efbd63", False, False), "the panel of a silent ordinary server")
+    page(w.key(MENU + "s"), "Session", "Protocol   SSH", "● No answer for ")
+    equal("Latency" in w.screen.text(), False, "a time of before on the page of a silent server")
+    stands(w.key(ESC), "● No answer, ")
+    net.flow()
+    beside(w, "● Connected", "Latency", seconds=15)
+    w.key("exit\r").end(0)
+    in_order(w, "after the end")
 
 
 @case
