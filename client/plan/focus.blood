@@ -4,7 +4,6 @@
 namespace bssh.plan
 
 /// How much the terminal is known to show.
-@derive(Copy)
 pub struct Ink {
     /// 0: none. 1: the 16 of the terminal's scheme. 2: 256. 3: any.
     pub colours: u8 = 0
@@ -60,6 +59,13 @@ priv fn off(k: Ink) -> str {
     if k.colours < 2 { return "\x1b[0m" }
     let s = shades_of(k)
     "\x1b[0m${match s.ground { .Some(g) => back(k, g), .None => "" }}${match s.text { .Some(t) => fore(k, t), .None => "" }}"
+}
+/// A few signs that show a theme where its name is listed: its text on its ground, and its four colours. Empty where the terminal shows
+/// none of it.
+pub fn theme_sample(k: Ink) -> str {
+    if k.colours < 2 { return "" }
+    let dot = sign(k, "●", "●", "*")
+    "${off(k)} Aa ${tone(k, .Accent)}$dot${tone(k, .Good)}$dot${tone(k, .Amber)}$dot${fore(k, shades_of(k).bad)}$dot \x1b[0m"
 }
 /// So many columns of the theme's ground. Written as blanks: not every terminal erases in the colour that is set.
 priv fn ground_run(k: Ink, n: u64) -> str { "${off(k)}${std.text.repeat(" ", n)}\x1b[0m" }

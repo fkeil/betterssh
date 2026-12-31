@@ -4,12 +4,24 @@
 namespace bssh
 
 @derive(Copy, Eq, Show)
-enum Page { None, Keys, About }
+enum Page { None, Keys, About, Themes }
 
 struct Focus {
     /// A terminal on both sides, and the program was not called as `ssh`.
     on: bool = false
     ink: bssh.plan.Ink = bssh.plan.Ink {}
+    /// What the terminal shows, whatever the theme is: the ink of a theme is made from this.
+    base: bssh.plan.Ink = bssh.plan.Ink {}
+    /// The name of the theme (docs/cli.md section 16), and where it is read and kept.
+    theme: str = ""
+    place: ThemePlace = ThemePlace {}
+    /// While a theme is chosen (Ctrl+] t): which there are, the one that is tried, the ink of before, and what else there is to say.
+    /// `choosing`: in the panel beside the shell, and not on a page.
+    themes: Vec<bssh.plan.Scheme> = []
+    theme_at: u64 = 0
+    theme_was: bssh.plan.Ink = bssh.plan.Ink {}
+    theme_note: str = ""
+    choosing: bool = false
     page: Page = .None
     /// A page that waits until the terminal has everything that came before it, since when, and how much of that is still to be written.
     /// What comes later waits behind the page: output without end would keep it away for ever.
@@ -64,14 +76,14 @@ priv const BACK_SHOWN: u64 = 4000
 priv const FRESH: u64 = 10000
 
 /// `wanted`: the program was called as bssh, and there is a terminal for the session.
-priv fn new_focus(s: bssh.plan.Settings, trip: Trip, wanted: bool) -> Focus needs { bssh.os.Os, std.sys.Env } {
+priv fn new_focus(s: bssh.plan.Settings, trip: Trip, wanted: bool) -> Focus needs { bssh.os.Os, std.sys.Env, Say } {
     // What bssh shows goes where the keys come from. With stdout or stdin somewhere else there is nobody to show it to.
     if !wanted || bssh.os.Os.sits_here() == 0 { return Focus {} }
-    let ink = bssh.plan.Ink {
-        colours: match terminal.caps_from_env().color { .Mono => 0, .C16 => 1, .C256 => 2, _ => 3 },
-        light: bssh.cockpit.theme_named(std.sys.Env.var("BSSH_THEME") ?? "") ?? (bssh.cockpit.light_by_colorfgbg(std.sys.Env.var("COLORFGBG") ?? "") ?? false),
-        signs: bssh.cockpit.signs_here(),
-    }
+    // The theme, and its side: a session asks the terminal nothing, so the ground is what was said, or what `COLORFGBG` says.
+    let place = ThemePlace { own: s.own.clone(), home: trip.home.clone(), typed: s.typed.clone(), host: s.host.clone(), port: s.port }
+    let chosen = theme_now(place)
+    let base = bssh.plan.Ink { colours: colours_here(), light: light_here(chosen.light), signs: bssh.cockpit.signs_here() }
+    let ink = bssh.plan.ink_for(base.colours, base.light, base.signs, chosen.scheme)
     let through: Vec<str> = []
     // Each with its account, as it would be written behind -J.
     for i in 0..trip.route.len().saturating_sub(1) {
@@ -80,7 +92,10 @@ priv fn new_focus(s: bssh.plan.Settings, trip: Trip, wanted: bool) -> Focus need
     }
     // On the server itself there is no name that was typed, and no port.
     let (name, account) = if s.host == HERE { (HERE.clone(), "${s.user}, without the network") } else { (s.typed.clone(), "${s.user}@${s.host} port ${s.port}") }
-    Focus { on: true, ink, began: now(), name, account, through, list: bssh.plan.again("sessions", trip.way) }
+    Focus {
+        on: true, ink, base, theme: chosen.scheme.name.clone(), place,
+        began: now(), name, account, through, list: bssh.plan.again("sessions", trip.way),
+    }
 }
 
 /// The window says where it is. The title that was there comes back at the end, where the terminal keeps it.
@@ -159,6 +174,8 @@ fn Session.open_page(mut x: Session, mut w: Way, page: Page) needs { bssh.os.Os,
         x.focus.covered = !x.side.stands && !x.out.traces.is_elsewhere()
         let own = if x.focus.covered && bssh.os.Os.cover(1) == 0 { "\x1b[?1049h" } else { "" }
         put(x.out_fd, "${if half { "\x18" } else { "" }}$own\x1b[0m\x1b[H\x1b[2J")
+        // The first row has the theme's ground, too.
+        x.focus.wipe = true
         x.ask_about(mut w)
     }
     x.focus.wanted = .None
@@ -174,11 +191,16 @@ priv fn Session.ask_about(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto
     // A question that could not be put is a line less on the page, and is put again the next time.
     x.focus.asked = if put { now() } else { 0 }
 }
-priv fn Session.paint(mut x: Session, w: Way) needs { bssh.os.Os } {
+fn Session.paint(mut x: Session, w: Way) needs { bssh.os.Os } {
     let .Some(size) = window() else { return }
     let about = x.about(w)
-    let text = if x.focus.page == .Keys { bssh.plan.keys_page(about, size.cols.to_u64(), size.rows.to_u64(), x.focus.ink) } else { bssh.plan.about_page(about, size.cols.to_u64(), size.rows.to_u64(), x.focus.ink) }
-    put(x.out_fd, if x.focus.wipe { "\x1b[0m\x1b[H\x1b[2J$text" } else { text })
+    let (cols, rows) = (size.cols.to_u64(), size.rows.to_u64())
+    let text = match x.focus.page {
+        .Keys => bssh.plan.keys_page(about, cols, rows, x.focus.ink),
+        .Themes => bssh.plan.themes_page(about, x.focus.themes, x.focus.theme_at, x.focus.theme_note, cols, rows, x.focus.ink),
+        _ => bssh.plan.about_page(about, cols, rows, x.focus.ink),
+    }
+    put(x.out_fd, if x.focus.wipe { "\x1b[0m\x1b[H\x1b[2J${bssh.plan.page_top(cols, x.focus.ink)}$text" } else { text })
     x.focus.wipe = false
     x.focus.stale = false
     x.focus.painted = now()
@@ -199,7 +221,8 @@ fn Session.close_page(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys
 
 /// What is typed while a page is open is for the page. Nothing of it goes to the server but a Ctrl+], and what the mouse says is not heard.
 /// True if the session is to be left running.
-fn Session.read_page(mut x: Session, mut w: Way, typed: [u8]) -> bool needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.read_page(mut x: Session, mut w: Way, typed: [u8]) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+    if x.focus.page == .Themes { x.themes_typed(mut w, typed)?; return false }
     let at: u64 = 0
     while at < typed.len() && x.focus.page != .None {
         let c = typed[at]
@@ -223,6 +246,8 @@ fn Session.read_page(mut x: Session, mut w: Way, typed: [u8]) -> bool needs { bs
             0x1d => { x.close_page(mut w)?; x.me.typed.push([c]) }
             's' => { x.focus.page = .About; x.paint(w) }
             '?' => { x.focus.page = .Keys; x.paint(w) }
+            // In the panel, where it stands; so the page goes first.
+            't' => { x.close_page(mut w)?; x.open_themes(mut w); break }
             'd' => { x.close_page(mut w)?; return true }
             _ => {}
         }
@@ -307,6 +332,8 @@ fn Session.tell_back(mut x: Session, mut w: Way, busy: bool) -> Option<u64> need
 fn Session.clear_first_line(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     // Beside the panel bssh has the row as the program left it.
     if x.side.stands { x.side.shell[0].damage_top(); x.focus.stale = true; x.refresh(w); return }
+    // A page gives the row the ground of its theme again.
+    if x.focus.page != .None { x.focus.wipe = true; x.focus.stale = true }
     put(x.me.err_fd, "\x1b7\x1b[1;1H\x1b[0m\x1b[2K\x1b8")
     x.repaint(mut w)?
 }

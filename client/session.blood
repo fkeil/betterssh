@@ -443,6 +443,12 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
         x.pass_on(mut w)?
         return true
     }
+    // While a theme is chosen in the panel, every key is for that.
+    if x.focus.choosing && x.side.stands {
+        x.themes_typed(mut w, got.bytes())?
+        x.pass_on(mut w)?
+        return true
+    }
     // The mouse is bssh's beside the panel, and so are the keys that move what is scrolled back.
     if x.side.stands {
         let rest = x.beside_keys(got.bytes())
@@ -467,6 +473,7 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
             .Some(.About) => { x.open_page(mut w, .About); break }
             .Some(.Keys) => { x.open_page(mut w, .Keys); break }
             .Some(.Panel) => x.toggle_panel(mut w)?,
+            .Some(.Themes) => { x.open_themes(mut w); break }
             .Some(.Back) => x.scroll_back(w),
             .Some(k) => x.me.serve(k),
             .None => {}

@@ -168,6 +168,8 @@ fn Session.leave_panel(mut x: Session) needs { bssh.os.Os } {
     x.give_up_marks()
     x.side.pasting = false
     x.side.stands = false
+    // A theme that was being chosen in it is not chosen.
+    if x.focus.choosing { x.focus.choosing = false; x.focus.ink = x.focus.theme_was.clone() }
     x.side.lines = []
     bssh.os.Os.canvas(0)
     x.me.beside = 0
@@ -256,7 +258,9 @@ fn Session.refresh(mut x: Session, w: Way) needs { bssh.os.Os } {
     x.side.owed = false
     if x.focus.stale || time >= x.side.due || x.side.lines.len() == 0 {
         let about = x.about(w)
-        x.side.lines = bssh.plan.side_panel(about, x.side.shell[0].rows, x.focus.ink)
+        // While a theme is chosen, the panel has the themes, and is painted with the one that is tried.
+        x.side.lines = if x.focus.choosing { bssh.plan.theme_panel(x.focus.themes, x.focus.theme_at, x.focus.theme_note, x.side.shell[0].rows, x.focus.ink) }
+            else { bssh.plan.side_panel(about, x.side.shell[0].rows, x.focus.ink) }
         // The time counts seconds in its first minute and while the server is silent, and minutes after that.
         x.side.due = time + (if about.here < 60 || about.silent is .Some(_) { 1000 - time % 1000 } else { 60000 - (time - x.focus.began) % 60000 })
         x.focus.stale = false

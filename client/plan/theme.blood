@@ -45,13 +45,15 @@ pub struct Scheme {
 /// The side for a terminal whose ground is light, or dark.
 pub fn Scheme.side(s: Scheme, light: bool) -> Shades { if light { s.light ?? s.dark } else { s.dark } }
 
-/// The look that bssh came with, on the terminal's own ground and with its own text. Each colour has 4.5 to 1 against black, or white.
+/// The look that bssh came with, on the terminal's own ground and with its own text. Each colour has 4.5 to 1 against black, or white,
+/// and on the bar and the chosen line where it stands there: for that the amber and the grey of the light side are a shade darker
+/// than they were (8a5a00, 5f6673), which no eye sees.
 priv const OLD_DARK: Shades = Shades {
     strong: 0xffffff, dim: 0x8b93a3, accent: 0xff7b86, good: 0x9ed47a, amber: 0xefbd63, bad: 0xff5f5f, edge: 0x4a5160, bar: 0x1c202a,
     chosen_ground: 0x3a1d24, chosen_text: 0xffffff, button_ground: 0xff7b86, button_text: 0x16080a,
 }
 priv const OLD_LIGHT: Shades = Shades {
-    strong: 0x000000, dim: 0x5f6673, accent: 0xb8233a, good: 0x2a7218, amber: 0x895900, bad: 0xb00020, edge: 0xa3a9b5, bar: 0xe6e8ee,
+    strong: 0x000000, dim: 0x5d6370, accent: 0xb8233a, good: 0x2a7218, amber: 0x895900, bad: 0xb00020, edge: 0xa3a9b5, bar: 0xe6e8ee,
     chosen_ground: 0xf9d7dc, chosen_text: 0x000000, button_ground: 0xb8233a, button_text: 0xffffff,
 }
 /// The colours of that look, for a light ground or a dark one.
