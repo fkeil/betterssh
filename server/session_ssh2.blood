@@ -37,7 +37,8 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
     soon = x.watch_displays(now, soon)
     if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return false }
     x.reap()
-    x.open_windows(mut c, now)?
+    // The wait may have been a long one, so its end counts for whoever has come now.
+    x.open_windows(mut c, server.os.Os.ms())?
     if x.ready[1] != 0 {
         match move hear(x.signer, mut none) {
             .Msg(.Signature { bytes }) if c.is_deciding() => c.host_signature(bytes)?,

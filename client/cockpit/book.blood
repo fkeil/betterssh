@@ -184,7 +184,12 @@ priv fn parts_of(l: str) -> Option<(u64, u64, u64)> {
     from += 1
     skip_blanks(b, mut from)
     let to = from
-    if to < b.len() && (b[to] == '"' || b[to] == '\'') { let _ = read_string(b, mut to) } else { while to < b.len() && !(b[to] is ' ' | '\t' | '#') { to += 1 } }
+    // Up to the note, whatever it is: a list may have blanks in it, and a string this sign.
+    let i = from
+    while i < b.len() && b[i] != '#' {
+        if b[i] == '"' || b[i] == '\'' { let _ = read_string(b, mut i) } else { i += 1 }
+        if b[i - 1] != ' ' && b[i - 1] != '\t' { to = i }
+    }
     .Some((k, from, to))
 }
 /// What the kept line for `key` says, as it stands there. Empty: there is none.

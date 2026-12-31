@@ -121,8 +121,8 @@ pub extern service Os {
     fn accept(fd: i32) -> i32 = "bssh_os_accept"
     /// The ssh-agent at this path. [[INSECURE]]: it belongs to somebody else, and was told nothing.
     fn agent(path: [u8]) -> i32 = "bssh_os_agent"
-    /// The X server at this socket. Never waits. [[INSECURE]]: neither root nor this user listens there. Only where displays have sockets in the file system.
-    fn display(path: [u8]) -> i32 = "bssh_os_display"
+    /// The X server at this socket, or with `abstract` 1 at the name of Linux that is the same text and no file. Never waits. [[INSECURE]]: neither root nor this user listens there. Only where displays have sockets in the file system.
+    fn display(path: [u8], abstract: i32) -> i32 = "bssh_os_display"
     /// The bssh server of this machine behind this socket, and all of what it says first, which has as many bytes as `greeting`. It is told
     /// nothing. [[MISSING]]: nobody is there. [[INSECURE]]: it is neither root nor this user. [[FAILED]]: it says too little. Only on Linux.
     fn local_server(path: [u8], mut greeting: [u8]) -> i32 = "bssh_os_local_server"

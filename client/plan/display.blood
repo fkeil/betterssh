@@ -112,6 +112,8 @@ pub fn swallowed(hello: [u8]) -> u64 { native.X11_HELLO - hello.len() }
 /// What bssh asks an untrusted display on a connection of its own: the first message with the untrusted cookie, and behind it for the list of the hosts that need no cookie.
 /// Only programs with full access get that list (`Xext/security.c` of the X server), and nothing changes by it.
 pub fn proof_question(real: [u8]) -> Vec<u8> { let b = hello_with(real, true); b.push_bytes([LIST_HOSTS, 0, 1, 0]); b }
+/// The same question on a connection that is there already.
+pub fn proof_again() -> [u8; 4] { [LIST_HOSTS, 0, 1, 0] }
 priv const LIST_HOSTS: u8 = 110
 priv const BAD_ACCESS: u8 = 10
 
@@ -135,6 +137,23 @@ pub fn proof(b: [u8]) -> Proof {
     if b.len() < at + 32 { return .Wait }
     // An error, about the one request. Anything else is no proof.
     if b[at] == 0 && b[at + 1] == BAD_ACCESS && b[at + 10] == LIST_HOSTS { .Limited } else if b[at] == 1 { .Full } else { .None }
+}
+/// Where that answer ends in what was said.
+pub fn proof_size(b: [u8]) -> u64 { if b.len() < 8 { b.len() } else { std.num.min(8 + 4 * (b[6].to_u64() | b[7].to_u64() << 8) + 32, b.len()) } }
+/// The answer to question number `asked` on that connection, in what the display has said there since the first one. What is dealt with goes out of `b`. Errors and
+/// events have 32 bytes. Only the list itself, and events that bssh never asks for, are longer, and neither is the answer that bssh needs.
+pub fn proof_among(mut b: Vec<u8>, asked: u16) -> Proof {
+    let at: u64 = 0
+    let found = Proof.Wait
+    while found == .Wait && b.len() >= at + 32 {
+        let m: [u8] = b.view_of()[at..at + 32]
+        let is_this = (m[2].to_u16() | m[3].to_u16() << 8) == asked
+        // A reply, and an event that a program has to ask for, may go on behind the 32 bytes.
+        if m[0] == 1 { found = .Full } else if m[0] & 0x7f == 35 { found = .None } else if m[0] == 0 && is_this { found = if m[1] == BAD_ACCESS && m[10] == LIST_HOSTS { .Limited } else { .None } }
+        at += 32
+    }
+    b = b.view_of()[at..].to_vec()
+    found
 }
 /// No answer of a display is longer than that.
 pub const PROOF_MOST: u64 = 8 + 4 * 65535 + 32

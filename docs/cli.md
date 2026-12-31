@@ -92,7 +92,8 @@ bssh can have what programs write compressed on its way from the server. **It is
 | `compression = true` or `false` in `hosts.toml` in front of the first entry | for all hosts |
 | `Compression yes` or `no` in ssh_config | as there |
 
-A line in `hosts.toml` that says neither, such as `compression = "no"`, counts as `false`, and bssh says so: what stands behind it is not asked then.
+A line in `hosts.toml` that says neither, such as `compression = "no"`, counts as `false`, and bssh says so: what stands behind it is not asked then. The same goes for a
+`hosts.toml` that is there but cannot be used, because it cannot be read or others may write to it or its directory. Without a `hosts.toml` ssh_config decides.
 
 **What you get:** less traffic. With `htop` about half of it, with plain text about a quarter. That pays on a slow line, or one where you pay for
 volume. On a fast network it changes nothing that you would notice, and bssh stops it there by itself.
@@ -1229,7 +1230,7 @@ both sides: the server's administrator has to write `X11Forwarding yes` (server.
 The command line comes first, then hosts.toml, then ssh_config, separately for the two questions *whether* and *how much*. So `-X` is
 trusted where hosts.toml says `"trusted"`, or ssh_config says `ForwardX11Trusted yes`, as with `ssh`; some systems ship that line for all hosts. bssh says so in one line then:
 `-X gives full access here, because ...`. `x11 = true` in hosts.toml overrules ssh_config, and so does `x11 = false`, with which `-X` is always the untrusted one. A word there that bssh
-does not know, or a hosts.toml that it cannot read, counts as `false` and is said; ssh_config is not asked in its place. `bssh -G` shows what ssh_config and the command line give, and the page
+does not know, or a hosts.toml that is there but cannot be used, because it cannot be read or others may write to it or its directory, counts as `false` and is said; ssh_config is not asked in its place. `bssh -G` shows what ssh_config and the command line give, and the page
 of `Ctrl+]` `s` what the session has.
 
 **What the two mean.**
@@ -1249,16 +1250,18 @@ Not every X server can tell the two apart: it needs the extension SECURITY, and 
 cookie, the secret that opens this display. For `-X` it has `xauth` make a second one that opens it only for untrusted programs. Neither ever leaves this
 computer: the server gets a random number in its place. Each connection of a program has to bring that number, and bssh puts the real cookie
 in only then. Whoever comes without it is turned away before a byte reaches your display, and bssh says so once. Everybody with an account on the server can connect there, so who
-says nothing has little time (10 seconds at a bssh server, 20 at an ordinary one), and when all places are taken, the one that waits longest without the number goes.
+says nothing has little time (10 seconds at a bssh server, 20 at an ordinary one), and when all places for those who wait are taken, the one that waits longest goes. Somebody who connects there without a pause can still
+keep a program of yours out now and then, as with `ssh`.
 
 For `-X` bssh also makes a connection of its own to the display, at the start: it asks for something that only trusted programs get, and goes on only if the display refuses that.
-This connection stays as long as the session has X11. If it ends, the display has ended or begun anew and may not know the untrusted cookie any more. Many desktops let every program of their own
+This connection stays as long as the session has X11, and bssh asks the same again on it before each program. If it has ended, or no answer comes within 3 seconds, the display may have begun anew and not know the untrusted cookie any more. Many desktops let every program of their own
 user in without a cookie, and with full access; so bssh lets no program in from then on and says `X11 is off now`. A new session asks the display again.
 
-A socket of a display in the file system has to belong to root or to you. bssh does not talk to anybody else's: who was quicker than the X server could wait there for the cookie.
+A display of this computer has to belong to root or to you: who was quicker than the X server could wait at its socket for the cookie. When the session begins, bssh looks at the socket in the file system and, on Linux, at who answers at
+its abstract name (`@/tmp/.X11-unix/X0`), where `xauth` and other programs go first. If one of them is somebody else's, X11 stays off. A display with an address (`host:10.0`, `127.0.0.1:0`) has no such check.
 
 **For how long.** After `ForwardX11Timeout` (20 minutes if nothing is set) an untrusted display takes no new programs. The windows that are open stay, and a new session begins from the start. With
-`0` there is no end, neither at bssh nor at the X server (`ssh` leaves the usual minute without a program at the X server then). Trusted ones have no end.
+`0` bssh sets no end. The X server forgets the untrusted cookie a minute after the session and its last window have ended. Trusted ones have no end.
 
 **When the connection is lost** (section 8), the windows stand still and go on when it is back, on a bssh server. Nothing is lost or doubled.
 An ordinary server has no such thing: they are gone, as with `ssh`.

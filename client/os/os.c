@@ -292,7 +292,9 @@ int64_t bssh_os_read_file(const uint8_t *path, size_t pn, int32_t checked, uint8
 int64_t bssh_os_own_directory(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
     char p[PATH_MAX], real[PATH_MAX];
     struct stat st;
-    if (!c_path(p, path, pn) || !realpath(p, real) || lstat(real, &st) != 0) return MISSING;
+    if (!c_path(p, path, pn)) return MISSING;
+    /* One that is there and cannot be looked at is not a missing one. */
+    if (!realpath(p, real) || lstat(real, &st) != 0) return errno == ENOENT || errno == ENOTDIR ? MISSING : FAILED;
     if (!S_ISDIR(st.st_mode)) return FAILED;
     if (st.st_uid != getuid() || (st.st_mode & 022) != 0) return INSECURE;
     size_t len = strlen(real);
@@ -702,17 +704,28 @@ int32_t bssh_os_agent(const uint8_t *path, size_t n) {
     fcntl(fd, F_SETFL, O_NONBLOCK);
     return fd;
 }
-int32_t bssh_os_display(const uint8_t *path, size_t n) {
+int32_t bssh_os_display(const uint8_t *path, size_t n, int32_t abstract) {
     struct sockaddr_un a = {.sun_family = AF_UNIX};
+    socklen_t length = sizeof a;
     uid_t uid;
-    if (n == 0 || n >= sizeof a.sun_path || memchr(path, 0, n)) return MISSING;
-    memcpy(a.sun_path, path, n);
+    if (n == 0 || n + 1 >= sizeof a.sun_path || memchr(path, 0, n)) return MISSING;
+#ifdef __linux__
+    if (abstract) length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+#else
+    if (abstract) return MISSING;
+#endif
+    memcpy(a.sun_path + (abstract ? 1 : 0), path, n);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return FAILED;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     /* One that hangs takes nobody more after a while, and nobody waits for that. */
     fcntl(fd, F_SETFL, O_NONBLOCK);
-    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return MISSING; }
+    if (connect(fd, (struct sockaddr *)&a, length) != 0) {
+        /* A full queue has an owner too, who cannot be asked. */
+        int full = abstract && errno == EAGAIN;
+        close(fd);
+        return full ? INSECURE : MISSING;
+    }
 #ifdef __linux__
     struct ucred who;
     socklen_t size = sizeof who;

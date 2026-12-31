@@ -82,6 +82,39 @@ def a_display_that_begins_anew():
 
 
 @case
+def the_cookie_of_a_session_ends_with_it():
+    """The display keeps an untrusted cookie while somebody is there with it, which is bssh, and forgets it soon after that. Here after one second, not sixty."""
+    if without("Xvfb", "xdpyinfo"):
+        return
+    n, p, file, real = xvfb()
+    fake, made = dir / "xauth-with-a-second", dir / "made-cookie"
+    fake.write_text(f'#!/bin/sh\ncase "$3" in generate) [ "$7 $8" = "timeout 60" ] || exit 1; {XAUTH} -q "$1" "$2" "$3" "$4" "$5" "$6" "$7" 1; r=$?; cp "$2" {made}; exit $r;; esac\nexec {XAUTH} "$@"\n')
+    fake.chmod(0o755)
+    ask = "xdpyinfo | grep -c dimensions"
+    out, err, code = run(new_home([x.good]), "-X", "-oForwardX11Timeout=0", f"-oXAuthLocation={fake}", "-p", x.good, AT, f"{ask}; sleep 4; {ask}", env={"DISPLAY": f":{n}", "XAUTHORITY": str(file)})
+    equal((out, code), ("1\n1\n", 0), err)
+    at_display = lambda: subprocess.run(["xdpyinfo"], env=home_env(dir, DISPLAY=f":{n}", XAUTHORITY=str(made)), capture_output=True).returncode
+    # This one asks too seldom to keep it alive.
+    time.sleep(3)
+    equal(at_display(), 1, "somebody with the cookie of a session that is over")
+
+
+@case
+def a_program_that_takes_its_time():
+    """The time for the first message begins when the program comes, also when nothing has happened for longer than that."""
+    ask = f"{program('slow', 0.3)}; sleep 11; {program('slow', 0.3)}; {program('slow', 0.3)}"
+    def one(kind, port, options):
+        home, d = new_home([port]), Display()
+        more = [] if options is None else [*options, "-o", f"UserKnownHostsFile={home}/.ssh/known_hosts", "-i", home / ".ssh/id_ed25519"]
+        out, err, code = run(home, *more, "-Y", "-p", port, AT, ask, env=d.env(), timeout=40, program=None if options is None else "ssh")
+        equal((out, code), ("b'slow'\n" * 3, 0), f"{kind}\n{err}")
+        equal("wrong authentication" in err or "turned away" in err, False, f"{kind}\n{err}")
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        list(pool.map(lambda a: one(*a), (("bssh", x.good, None), ("bssh and sshd", x.plain, None), ("ssh", x.good, ["-F", "none", "-v"]))))
+
+
+@case
 def the_real_cookie_stays_here():
     for kind, port in servers():
         d = Display()
@@ -110,15 +143,24 @@ def who_does_not_have_the_cookie():
 @case
 def who_only_holds_the_places():
     """Another account of the server needs no more than the number of the port to connect as often as it likes."""
-    # Also 200 within one time there and back, when most of those that made room are not closed yet.
-    for (kind, port), n in itertools.product(servers(), (70, 200)):
+    # Also 400 within one time there and back, when most of those that made room are not closed yet.
+    for (kind, port), n in itertools.product(servers(), (70, 400)):
         d = Display()
         port = port if n == 70 else Net(port, delay=0.05).port
         hold = f"python3 {dir}/program.py hold {n} 60 >{dir}/held-{port}-{n} & until grep -q held {dir}/held-{port}-{n}; do sleep 0.05; done; {program('talk')}; {program('many', 32)}; kill $!"
         out, err, code = run(new_home([port]), "-Y", "-p", port, AT, hold, env=d.env(), timeout=40)
         equal((out, code), ("ping b''\n" * 2 + "32 32\n", 0), f"{kind} {n}\n{err}")
-        equal(err.count("wrong authentication"), 1, f"{kind}\n{err}")
+        # At an ordinary server 70 have room.
+        equal(err.count("wrong authentication"), 0 if (kind, n) == ("sshd", 70) else 1, f"{kind}\n{err}")
         equal(len(d.hellos), 34, f"{kind}: what the display saw")
+
+
+@case
+def many_strangers_come_before_a_program_has_said_who_it_is():
+    """At an ordinary server, where everybody gets to bssh's own gate."""
+    d = Display()
+    out, err, code = run(new_home([x.plain]), "-Y", "-p", x.plain, AT, program("among", 100), env=d.env(), timeout=40)
+    equal((out, code), ("b'here'\n", 0), err)
 
 
 @case
@@ -268,6 +310,21 @@ def where_it_is_written():
         out, err, code = run(home, "-p", port, AT, "echo d=$DISPLAY", env=d.env())
         equal((out, code), ("d=\n", 0), f"{line}\n{err}")
         has(err, "hosts.toml")
+    # The same for a file that is there and is not used. The command line counts all the same.
+    for mode, at, there, options, want in ((0o660, 0o700, True, [], "d=\n"), (0o000, 0o700, True, [], "d=\n"), (0o600, 0o777, True, [], "d=\n"), (0o660, 0o700, True, ["-Y", "-C"], "d=localhost:"), (0o600, 0o777, False, [], "d=localhost:")):
+        home = new_home([port], config="ForwardX11 yes\nForwardX11Trusted yes\nCompression yes\n")
+        (home / ".config/bssh").mkdir(mode=0o700, parents=True)
+        (home / ".config").chmod(0o700)
+        if there:
+            (home / ".config/bssh/hosts.toml").write_text("version = 1\nx11 = false\ncompression = false\n")
+            (home / ".config/bssh/hosts.toml").chmod(mode)
+        (home / ".config/bssh").chmod(at)
+        out, err, code = run(home, *options, "-p", port, AT, "echo d=$DISPLAY", env=d.env())
+        if there:
+            (home / ".config/bssh/hosts.toml").chmod(0o600)  # For who looks for secrets at the end.
+        equal((out.startswith(want), code), (True, 0), f"{mode:o} {at:o} {options}\n{out}{err}")
+        for word in ("X11", "compression"):
+            equal(f"{word} is off: " in err, want == "d=\n", f"{mode:o} {at:o} {options}\n{err}")
     # -X that is not what it says.
     for config, file, options, said in (("ForwardX11Trusted yes\n", "", ["-X"], "ForwardX11Trusted is yes in ssh_config"), ("", 'x11 = "trusted"\n', ["-X"], 'hosts.toml says x11 = "trusted"'),
                                         ("ForwardX11Trusted yes\n", "", ["-Y"], None), ("", "", ["-X", "-oForwardX11Trusted=yes"], "after -o"), ("ForwardX11Trusted yes\n", "", ["-oForwardX11=yes"], None)):
@@ -304,12 +361,18 @@ def an_untrusted_display_closes():
         equal((out, code), ("b'ping'\nb''\n", 0), f"{kind}\n{err}")
         equal(err.count("ForwardX11Timeout"), 1, err)
     said = (dir / "xauth-asked").read_text().split("\n")
-    has(said[0], f"generate {d.name}.0 MIT-MAGIC-COOKIE-1 untrusted timeout 62")
-    # Without an end, the display must not have one either: from the word that is missing it would take a minute, and then let programs in as its own user's.
-    (dir / "xauth-asked").unlink()
-    ask = lambda d: run(new_home([x.good]), "-X", "-oForwardX11Timeout=0", f"-oXAuthLocation={fake}", "-p", x.good, AT, program("talk"), env=d.env())
+    has(said[0], f"generate {d.name}.0 MIT-MAGIC-COOKIE-1 untrusted timeout 60")
+    ask = lambda d, *words: run(new_home([x.good]), "-X", "-oForwardX11Timeout=0", f"-oXAuthLocation={fake}", "-p", x.good, AT, " ".join(words) or program("talk"), env=d.env(), timeout=40)
     equal(ask(d)[0], "ping b''\n" * 2)
-    has((dir / "xauth-asked").read_text().split("\n")[0], "untrusted timeout 0")
+    # The display begins anew and lets everybody in, and nobody tells bssh that its connection is over, as over a network. It gets no answer there then.
+    d = Display(limited=True)
+    fake.write_text(f'#!/bin/sh\ncase "$3" in list) echo "x:0  MIT-MAGIC-COOKIE-1  {d.real.hex()}";; esac\n')
+    port = x.good
+    t = Terminal(new_home([port]), "-X", f"-oXAuthLocation={fake}", "-p", port, AT, env=TERM | d.env()).expect("$ ")
+    t.send(program("slow", 0) + "\r").expect("b'slow'").expect("$ ")
+    d.deaf = True
+    t.send(program("slow", 0) + "\r").expect("X11 is off now").expect("b''").send("exit\r").end(0)
+    equal(len(d.hellos), 1, "what the display saw of the programs")
     # A display that takes the cookie and does not say that it limits anything.
     d = Display()
     fake.write_text(f'#!/bin/sh\ncase "$3" in list) echo "x:0  MIT-MAGIC-COOKIE-1  {d.real.hex()}";; esac\n')

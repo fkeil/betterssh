@@ -1047,19 +1047,20 @@ fields that are filled up to a multiple of 4: name and data of the authorisation
 - The name is that, and the data are the false cookie of the channel that `session` names. The data are compared in constant time.
 
 The client checks this for every server, also for one that says that it has done so. Only then does it connect to the display, and sends the same message with the real cookie in it; of what the program said, only the version of X11 goes along. Without a real one (a display that needs none) both fields are
-empty; the false one never goes to the display. Anything else: CH_CLOSE, nothing reaches the display, and the person is told once. The same after 20 s without the whole message, and for the one that has waited longest
-when all 32 places are taken and another one comes, which only a server without the check above can bring about. Such connections do not count as programs that are connected, and nobody waits for them at the end.
+empty; the false one never goes to the display. Anything else: CH_CLOSE, nothing reaches the display, and the person is told once. The same after 20 s without the whole message.
+At an ordinary SSH server, which does not look at the cookie, 256 may wait there beside the 32 programs, and when another one comes, the one that has waited longest goes: fewer would let strangers who come
+fast push out programs whose first bytes are still on their way. Connections that wait there do not count as programs that are connected, and nobody waits for them at the end.
 This is what keeps other accounts of the server out, because everybody there can connect to 127.0.0.1.
 
 **Untrusted and trusted.** The server does not learn which it is. For `-X` the client asks its X server for an untrusted cookie (`xauth generate ... untrusted`), and
 if it gets none, X11 stays **off** with a sentence that says so; it never goes on with the trusted one. An untrusted cookie has an end: after `ForwardX11Timeout` the client
-refuses new connections. The X server gets that time and a minute more as `timeout`, and `timeout 0`, never, if there is no end: without the word it would forget the cookie after a minute without a program.
+refuses new connections. The X server gets `timeout 60`: a minute after the last connection with this cookie has ended it forgets the cookie. The client's own connection (below) keeps it for as long as the session has X11.
 
 A cookie that the X server does not know is no refusal everywhere: a display that takes programs of its own user without one (`xhost +si:localuser:NAME`, which desktops set) lets the program in as a **trusted** one,
 because it is the client that connects. That happens when the X server has begun anew, or has forgotten the cookie. So the client has the display show what the cookie is worth. Before it asks the server for X11, it makes a connection of its own with
 the untrusted cookie and sends `ListHosts` (opcode 110) behind the first message, which the extension SECURITY refuses with `BadAccess` to untrusted programs alone, and which changes nothing. Any other answer: X11 stays off.
-The client keeps this connection. While it lives, the X server is the same one and does not forget the cookie. For each program it first connects to the display, then looks whether its own connection is still there, and only then sends
-the first message; if it is not, it closes the new one and X11 is off for this session. For `-Y` it takes the cookie of the user's own programs (§2.3).
+The client keeps this connection. While the X server has it, it does not forget the cookie. But over TCP the client may never hear that the other end is gone. So for each program it first connects to the display, then sends `ListHosts` again on its own connection,
+and only when the same refusal has come, with the number of this request, it sends the first message. If the connection is not there any more, or the refusal has not come after 3 s, it closes the new one, and X11 is off for this session. For `-Y` it takes the cookie of the user's own programs (§2.3).
 
 **The shell goes first.** A window that draws must not make typing slow. Four rules, for both directions:
 
@@ -2187,7 +2188,7 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | Wrong one-time codes per account | See auth.md §A8.2 |
 | `KeyRegister` and `KeyRemove` requests | 4 per connection, and 4 more after an attach; then NOT_ALLOWED. One at a time (auth.md §A6.1) |
 | Channels per session | 64, of which pty channels 8. A channel counts from its CH_OPEN until both sides have sent CH_CLOSE. |
-| X11 connections per session (§6.8) | 32, besides those 64. At the server's displays 64 more that have not shown the cookie, for 10 s each |
+| X11 connections per session (§6.8) | 32, besides those 64. At the server's displays 64 more that have not shown the cookie, for 10 s each. At an ordinary SSH server 256 more at the client, for 20 s each |
 | Sessions per user (attached and detached) | 32, of which at most 16 created by restricted keys (§8.8.5) and at most 8 by any one of these. A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
 | Detached sessions | §8.6, with the rule who gives way |
 | Resume handshakes in progress per session | 1. A newer accepted one aborts the older (§8.3). |

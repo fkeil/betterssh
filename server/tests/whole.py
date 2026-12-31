@@ -245,6 +245,28 @@ def displays(s):
         check("displays: the socket of a display that is of " + user, (r[1] == b"d=\n", words in r[2]) == (user == "eve", True), r)
         os.kill(pid, 9)
         os.waitpid(pid, 0)
+    # Linux has a second name for it that is no file. xauth goes there first, with the cookie that opens everything.
+    write("/usr/bin/xauth-of-eve", "#!/bin/sh\necho $@ >> /srv/xauth-asked\n", mode=0o755)
+    for user in ("eve", "root"):
+        at = "/tmp/second-of-%s:0" % user
+        door = socket.socket(socket.AF_UNIX)
+        door.bind(at)
+        door.listen(5)
+        pid = os.fork()
+        if pid == 0:
+            os.setuid(pwd.getpwnam(user).pw_uid)
+            other = socket.socket(socket.AF_UNIX)
+            other.bind("\0" + at)
+            other.listen(5)
+            time.sleep(60)
+            os._exit(0)
+        eventually(lambda: "@" + at in open("/proc/net/unix").read())
+        r = x.ssh("echo d=$DISPLAY", user="eve", options=["-Y", "-oXAuthLocation=/usr/bin/xauth-of-eve"], env={**os.environ, "DISPLAY": at, "BSSH_TEST_HOME": "/srv"})
+        foreign = b"abstract socket" in r[2] and b"belongs to another account" in r[2]
+        check("displays: the abstract socket of a display that is of " + user, foreign == (user == "eve") and os.path.exists("/srv/xauth-asked") == (user == "root"), r)
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        door.close()
     x.stop()
 
 

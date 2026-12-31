@@ -57,6 +57,12 @@ elif what == "attack":
 elif what == "stay":
     s = dial(); s.sendall(hello() + b"here"); print(whole(s, 4).decode(), flush=True)
     print("ended" if end(s) != "nothing" else "still there", flush=True)
+elif what == "slow":
+    # Time between connecting and the first message, as programs have that read the file of cookies then.
+    good = cookie(); s = dial(); time.sleep(float(args[0]))
+    try: s.sendall(hello(data=good) + b"slow")
+    except OSError: pass
+    print(whole(s, 4))
 elif what == "late":
     for wait in (0, float(args[0])):
         time.sleep(wait); s = dial(); s.sendall(hello() + b"ping"); print(end(s) if wait else whole(s, 4))
@@ -72,6 +78,13 @@ elif what == "hold":
     for s in held[::2]: s.sendall(hello(data=bytes(16))[:47])
     print("held", flush=True)
     time.sleep(float(args[1]))
+elif what == "among":
+    # One connects, then the others who have no cookie, and only then it says who it is.
+    s = dial(); held = [dial() for _ in range(int(args[0]))]
+    time.sleep(0.5)
+    try: s.sendall(hello() + b"here")
+    except OSError: pass
+    print(whole(s, 4))
 elif what == "many":
     all = [dial() for _ in range(int(args[0]))]
     for s in all:
@@ -86,6 +99,7 @@ class Display:
 
     def __init__(self, cookie=True, closed=False, limited=False):
         self.real, self.hellos, self.closed, self.limited = os.urandom(16), [], closed, limited
+        self.deaf = False
         self.port, self.count = raw_server(self.serve)
         self.name, self.file = f"{AT}:{self.port - 6000}", tempfile.mktemp(dir=dir, prefix="xauth-")
         if cookie:
@@ -112,11 +126,17 @@ class Display:
             c.close()
             return
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        asked = 0
         while got := c.recv(65536):
             if got == b"\x6e\0\1\0" and self.limited:
-                # bssh itself, which asks for the list of hosts: a welcome without anything in it, and BadAccess.
-                self.hellos.pop()
-                got = b"\1\0" + struct.pack("<HHH", 11, 0, 0) + b"\0\x0a" + bytes(8) + b"\x6e" + bytes(21)
+                # bssh itself, which asks for the list of hosts, at the start and again for each program: BadAccess, the first time behind a welcome without anything in it.
+                asked += 1
+                if asked == 1:
+                    self.hellos.pop()
+                elif self.deaf:
+                    continue
+                # In between it says something to everybody.
+                got = (b"\1\0" + struct.pack("<HHH", 11, 0, 0) if asked == 1 else bytes([34]) + bytes(31)) + b"\0\x0a" + struct.pack("<H", asked) + bytes(6) + b"\x6e" + bytes(21)
             c.sendall(got)
         c.close()
 

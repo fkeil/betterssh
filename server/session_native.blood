@@ -126,7 +126,8 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     if server.os.Os.poll(x.fds, mut x.ready, soon.to_i64()) < 0 { return false }
 
     x.reap()
-    x.offer_windows(mut c, now)
+    // The wait may have been a long one, so its end counts for whoever has come now.
+    x.offer_windows(mut c, server.os.Os.ms())
     if x.ready[0] & 1 != 0 { pull(mut c, h.wire) }
     if x.ready[3] != 0 { x.on_guest(mut c, mut h) }
     if x.ready[2] != 0 { if !x.on_net(mut c, mut h) { h.drop_coming() } }

@@ -72,15 +72,30 @@ priv fn wish_in_file(s: bssh.plan.Settings, key: str) -> Option<bool> needs { bs
     let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
     vault.base.wish_for(file, key, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); .None } }
 }
-/// The same for a wish of which `false` is the safer half: what bssh does not understand there means that, and never that ssh_config decides.
+/// hosts.toml for a wish of which `false` is the safer half: what stands there and cannot be used may have been a `false`, so it never leaves the word to ssh_config.
+/// `.None`: there is no such file. Fails with why it is not used.
+priv fn careful_file(s: bssh.plan.Settings) -> Option<Vec<u8>> needs { bssh.os.Os } fails { vault.base.Error } {
+    let text = read_own(s.own, vault.base.HOSTS_FILE) catch { e => {
+        // A directory that others may write to, and no such file in it: nobody has said anything.
+        let some: [u8; 1] = [0]
+        if bssh.os.Os.read_file("${s.own}/${vault.base.HOSTS_FILE}", 2, mut some) == bssh.os.MISSING { return .None }
+        fail e
+    } }
+    if text.len() == 0 { .None } else { .Some(text) }
+}
+/// Such a wish. What bssh does not understand there means `false` as well.
 priv fn careful_wish(s: bssh.plan.Settings, key: str, else_on: bool) -> Option<bool> needs { bssh.os.Os, Say } {
-    let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
-    vault.base.wish_for(file, key, s.typed, s.host, s.port) catch { e => { if else_on { info("$key is off: ${e.text}.") } else { debug(e.text) }; .Some(false) } }
+    try {
+        let .Some(file) = careful_file(s)? else { return .None }
+        vault.base.wish_for(file, key, s.typed, s.host, s.port)?
+    } catch { e => { if else_on { info("$key is off: ${e.text}.") } else { debug(e.text) }; .Some(false) } }
 }
 /// The same for the line `x11 = ...`.
 priv fn x11_in_file(s: bssh.plan.Settings) -> Option<bssh.plan.Graphical> needs { bssh.os.Os, Say } {
-    let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
-    let word = vault.base.x11_for(file, s.typed, s.host, s.port) catch { e => {
+    let word = try {
+        let .Some(file) = careful_file(s)? else { return .None }
+        vault.base.x11_for(file, s.typed, s.host, s.port)?
+    } catch { e => {
         // Whatever it was to say, it may have been `false`.
         if s.x11.on is .Some(a) && a.yes { info("X11 is ${if a.typed { "untrusted, unless -Y says otherwise" } else { "off" }}: ${e.text}.") }
         return .Some(.Off)

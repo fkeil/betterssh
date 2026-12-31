@@ -112,6 +112,28 @@ test "only a display that refuses a trusted program's question limits the others
     // It does not take the cookie, or wants more.
     assert proof([0u8]) == .None && proof([2u8, 0]) == .None && proof([]) == .Wait && proof([1u8, 0, 11]) == .Wait
 }
+priv fn refused(n: u8) -> Vec<u8> { let b: Vec<u8> = [0, 10, n, 0, 0, 0, 0, 0, 0, 0, 110]; while b.len() < 32 { b.push(0) }; b }
+test "each program needs an answer of its own from the display" {
+    // Something for everybody, and the answer to a question before.
+    let b: Vec<u8> = [34, 0]
+    for _ in 0..30u32 { b.push(0) }
+    b.push_bytes(refused(2))
+    assert proof_among(mut b, 3) == .Wait && b.len() == 0
+    // In pieces, with more behind it that stays.
+    let whole = refused(3)
+    b.push_bytes(whole[0..31])
+    assert proof_among(mut b, 3) == .Wait && b.len() == 31
+    b.push_bytes(whole[31..32])
+    b.push_bytes([34u8, 1])
+    assert proof_among(mut b, 3) == .Limited && b == [34u8, 1].to_vec()
+    // The list, another error for this question, an event of any length.
+    for (at, v, want) in [(0u64, 1u8, Proof.Full), (1, 2, .None), (10, 111, .None), (0, 35, .None), (0, 0x80 | 35, .None)] {
+        let other = refused(4)
+        other[at] = v
+        assert proof_among(mut other, 4) == want
+    }
+    assert proof_size([1u8, 0, 11, 0, 0, 0, 2, 0]) == 8 && proof_size(reply(2, [0u8, 10])) == 48
+}
 test "everything else stays outside, as soon as it can be known" {
     provide { crypto.Sys } {
         for i in 0..16u64 {

@@ -125,6 +125,11 @@ test "hosts.toml: one kept line is changed, and every other stays" {
     assert joined(b.hosts[1].rest_with("x11", "true")) == "x11 = true" && b.hosts[1].rest_with("x11", "").len() == 0
     // A new line does not come between a comment and the host behind it.
     assert joined(h.rest_with("theme", "\"nord\"")) == "theme = \"nord\"|${h.rest[0]}|$REST"
+    // Whatever the value is, it goes as a whole, and the note behind it stays.
+    for (l, value, note) in [("x11 = [\"a b\", 'c # d']  # why", "[\"a b\", 'c # d']", "  # why"), ("x11 = [ 1, 2 ]", "[ 1, 2 ]", ""), ("x11 = 2026-01-01 10:00 # when", "2026-01-01 10:00", "  # when"), ("x11 = \"a \\\" # b\"# c", "\"a \\\" # b\"", "  # c"), ("x11 = \"open", "\"open", "")] {
+        let odd = Host { name: "a", source: .Own, rest: [l.clone()] }
+        assert odd.kept("x11") == value && joined(odd.rest_with("x11", "true")) == "x11 = true$note"
+    }
     // What is not on or off there is not taken.
     assert flaw("version = 1\nx11_clipboard = \"no\"\n").line == 2
 }

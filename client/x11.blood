@@ -18,6 +18,9 @@ struct Display {
     until: Option<u64> = .None
     /// Of an untrusted one: bssh's own connection, on which the display has shown that it keeps programs with this cookie to their own windows.
     own: i32 = -1
+    /// How many questions it was asked there, and what it has said after the last answer.
+    asked: u16 = 0
+    said: Vec<u8> = []
     /// The server has granted it.
     on: bool = false
 }
@@ -54,9 +57,12 @@ priv fn open_display(name: str, trusted: bool, s: bssh.plan.Settings) -> Display
     let d = Display { trusted, door: place.door.clone(), screen: place.screen }
     // Before xauth shows anything to whoever is there.
     if place.door is .Socket(path) {
-        let fd = bssh.os.Os.display(path)
-        if fd.to_i64() == bssh.os.INSECURE { fail wrong("the display at ${bssh.plan.harmless_line(path, 200)} belongs to another account of this computer.") }
-        bssh.os.Os.close(fd)
+        // Linux has a second name for it that is no file, and programs of X11, xauth among them, go there first.
+        for abstract in [0i32, 1] {
+            let fd = bssh.os.Os.display(path, abstract)
+            if fd.to_i64() == bssh.os.INSECURE { fail wrong("the display at ${if abstract == 1 { "the abstract socket " } else { "" }}${bssh.plan.harmless_line(path, 200)} belongs to another account of this computer, or nobody answers there.") }
+            bssh.os.Os.close(fd)
+        }
     }
     if place.door is .Net { host, port } { d.places = addresses(host, port, .Any) catch { e => { fail wrong("${e.text}.") } } }
     let ours: [u8; 16] = [0u8; 16]
@@ -85,9 +91,9 @@ priv fn untrusted_cookie(name: str, s: bssh.plan.Settings) -> Vec<u8> needs { bs
     // An xauth that had to be stopped leaves its locks.
     defer { for more in ["", "-c", "-l", "-n"] { let _ = bssh.os.Os.remove("$file$more") }; let _ = bssh.os.Os.remove(dir) }
     let make: Vec<str> = ["-f", file.clone(), "generate", name.clone(), "MIT-MAGIC-COOKIE-1", "untrusted"]
-    // A minute more than bssh takes programs, as ssh does it. Without this word the display forgets the cookie after a minute without programs; 0 is never.
+    // The display forgets the cookie so many seconds after the last connection with it has ended. bssh keeps one as long as the cookie is needed.
     make.push("timeout")
-    make.push("${if s.x11.timeout > 0 { s.x11.timeout / 1000 + 60 } else { 0 }}")
+    make.push("60")
     let _ = ask_xauth(s, make) catch { e => fail not_untrusted(e.text, s.host) }
     let said = ask_xauth(s, ["-f", file.clone(), "list", name.clone()]) catch { e => fail not_untrusted(e.text, s.host) }
     bssh.plan.cookie_in(said) ?? fail not_untrusted("xauth has no cookie", s.host)
@@ -97,7 +103,7 @@ priv fn not_untrusted(why: str, host: str) -> bssh.plan.Wrong {
 }
 /// A display that does not know the cookie may let programs in all the same, and then with full access: many desktops take every program of their own user, and a
 /// program of the server comes from bssh. The display forgets the cookie when it begins anew, and when its time is over. So bssh makes the first connection
-/// with it, has the display show that this one is limited, and keeps it: while it lives, the display and its cookie are the same ([[Display.holds]]).
+/// with it, has the display show that this one is limited, and keeps it: while the display answers there, it and its cookie are the same ([[Display.holds]]).
 priv fn Display.prove(mut d: Display, host: str) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     let end = now() + PROOF_TIME
     let (fd, at) = d.dial(0)
@@ -110,6 +116,7 @@ priv fn Display.prove(mut d: Display, host: str) needs { bssh.os.Os, crypto.Sys 
     }
     if fd < 0 { fail wrong("the display here does not answer.") }
     d.own = fd
+    d.asked = 1
     // The programs go to where this was found out.
     if d.places.len() > 0 { d.places = [d.places[at]] }
     let question = bssh.plan.proof_question(d.real)
@@ -127,6 +134,7 @@ priv fn Display.prove(mut d: Display, host: str) needs { bssh.os.Os, crypto.Sys 
         said.push_bytes(part.view_of()[0..n.to_u64()])
         proof = bssh.plan.proof(said)
     }
+    d.said = said[bssh.plan.proof_size(said)..].to_vec()
     if proof != .Limited {
         d.end()
         fail not_untrusted(match proof { .Full => "it does not limit programs that have an untrusted cookie", .None => "it does not take the untrusted cookie that it gave", _ => "it does not answer" }, host)
@@ -144,18 +152,31 @@ priv fn wait_for(fd: i32, what: i32, end: u64) -> bool needs { bssh.os.Os } {
     }
     false
 }
-/// Whether a program that gets to the display is still kept to its own windows, if it should be. To be asked with the program's connection already there: a display
-/// that has gone since then has taken that connection with it.
-fn Display.holds(d: Display) -> bool needs { bssh.os.Os } {
+/// Whether a program that gets to the display is still kept to its own windows, if it should be. To be asked with the program's connection already there: the display
+/// answers the same question once more on bssh's own one, so it is still the display that made the cookie. That the connection is still open would not be enough:
+/// over a network nobody may have told of its end.
+fn Display.holds(mut d: Display) -> bool needs { bssh.os.Os } {
     if d.trusted { return true }
-    // The display says a few things to every program, such as that the keyboard is another one now.
-    let some: [u8; 1024] = [0u8; 1024]
-    loop {
-        let n = bssh.os.Os.read(d.own, mut some)
-        if n == bssh.os.AGAIN { return true }
+    let end = now() + ANSWER_TIME
+    let part: [u8; 4096] = [0u8; 4096]
+    d.asked = d.asked.wrapping_add(1)
+    let question = bssh.plan.proof_again()
+    if bssh.os.Os.write(d.own, question) != question.len().to_i64() { return false }
+    let all: u64 = 0
+    while all < bssh.plan.PROOF_MOST {
+        // The display says a few things to every program, such as that the keyboard is another one now.
+        match bssh.plan.proof_among(mut d.said, d.asked) { .Wait => {}, p => { return p == .Limited } }
+        if !wait_for(d.own, bssh.os.READ, end) { return false }
+        let n = bssh.os.Os.read(d.own, mut part)
+        if n == bssh.os.AGAIN { continue }
         if n <= 0 { return false }
+        d.said.push_bytes(part[0..n.to_u64()])
+        all += n.to_u64()
     }
+    false
 }
+/// The session stands still for that long at most. A display on this computer answers in less than a millisecond.
+priv const ANSWER_TIME: u64 = 3000
 /// What `xauth` prints. Fails with why it did not work.
 priv fn ask_xauth(s: bssh.plan.Settings, args: Vec<str>) -> str needs { std.sys.Process } fails { bssh.plan.Wrong } {
     if s.x11.xauth.len() == 0 { fail wrong("there is no program xauth here, and XAuthLocation names none") }
@@ -173,7 +194,7 @@ priv fn ask_xauth(s: bssh.plan.Settings, args: Vec<str>) -> str needs { std.sys.
 /// Begins to connect to the display, at its address number `at` or one after that: the socket, and the number. It can be written to when that is over.
 /// Below zero: there is none.
 fn Display.dial(d: Display, at: u64) -> (i32, u64) needs { bssh.os.Os } {
-    if d.door is .Socket(path) { return (if at == 0 { bssh.os.Os.display(path) } else { -1 }, 0) }
+    if d.door is .Socket(path) { return (if at == 0 { bssh.os.Os.display(path, 0) } else { -1 }, 0) }
     for i in at..d.places.len() {
         let fd = begin(Spot { to: d.places[i], from: .None })
         if fd >= 0 { return (fd, i) }
@@ -217,17 +238,16 @@ fn Forwards.let_in(mut f: Forwards, mut w: Way, ch: u32) needs { bssh.os.Os, cry
         return
     }
     // Somebody on the server who connects and says nothing must not keep the programs out, so the one who waits longest makes room.
-    if f.pipes.count({ p => p.gate is .Some(_) || (p.graphical && p.fd >= 0) }) >= bssh.plan.X11_MOST {
-        let .Some(i) = f.pipes.find_index({ p => p.gate is .Some(_) }) else {
-            debug("a graphical program was turned away: there are ${bssh.plan.X11_MOST} already")
-            return w.hops[e].engine.refuse_x11(ch)?
-        }
+    if f.pipes.count({ p => p.gate is .Some(_) }) >= WAITING_MOST && f.pipes.find_index({ p => p.gate is .Some(_) }) is .Some(i) {
         f.meet_stranger()
         f.turn_away(mut w, i)?
     }
     w.hops[e].engine.accept_x11(ch)?
     f.pipes.push(Pipe { fd: -1, ch, open: true, gone: false, since: now(), out: new_queue(), their_end: false, our_end: false, told: false, graphical: true, gate: .Some(bssh.plan.Gate.new()) })
 }
+/// So many may wait at the gate of an ordinary server. It is more than programs may be there, as a program is among them until its first bytes have come,
+/// and strangers who come one after the other must not push it out in that time. (A bssh server looks at the cookies itself.)
+priv const WAITING_MOST: u64 = 256
 /// So long somebody may take to show the cookie. Programs do that at once.
 priv const GATE_TIME: u64 = 20000
 /// Said once, as somebody may try all day.
@@ -255,6 +275,10 @@ fn Forwards.at_gate(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, cry
         .Right { hello, used } => {
             w.hops[w.last()].engine.consumed(f.pipes[i].ch, bssh.plan.swallowed(hello))?
             f.pipes[i].hello = hello
+            if f.pipes.count({ p => p.graphical && p.fd >= 0 }) >= bssh.plan.X11_MOST {
+                debug("a graphical program was turned away: there are ${bssh.plan.X11_MOST} already")
+                return f.turn_away(mut w, i)?
+            }
             f.pipes[i].out.push(bytes[used..])
             f.dial(mut w, i, 0)?
         }
@@ -283,8 +307,10 @@ fn Forwards.dialed(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, cryp
         f.pipes[i].fd = -1
         return f.dial(mut w, i, which + 1)?
     }
-    if f.display is .Some(d) && !d.holds() {
-        info("X11 is off now: the display here has ended or begun anew, and does not keep programs of the server to their own windows any more. A new session asks it again.")
+    let holds = true
+    if std.mem.replace(mut f.display, .None) is .Some(d) { holds = d.holds(); f.display = .Some(move d) }
+    if !holds {
+        info("X11 is off now: the display here has ended or begun anew, or does not answer, so nothing says that it still keeps programs of the server to their own windows. A new session asks it again.")
         bssh.os.Os.close(fd)
         f.pipes[i].fd = -1
         f.end_display()
