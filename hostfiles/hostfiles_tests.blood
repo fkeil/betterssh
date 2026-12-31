@@ -125,6 +125,10 @@ test "a grant says what the key may do" {
         // Each of the four on its own.
         for o in ["command=\"\"", "no-pty", "no-port-forwarding", "permitopen=\"*:*\""] { assert !grant(o, from)?.is_unrestricted() }
         for o in ["from=\"*\"", "expiry-time=\"20990101\"", "environment=\"A=b\"", "no-user-rc", "restrict,pty,port-forwarding"] { assert grant(o, from)?.is_unrestricted() }
+        // Graphical programs: `restrict` takes them too, and they say nothing about what else the key may do.
+        assert free.x11_forwarding && !g.x11_forwarding && grant("restrict,X11-Forwarding", from)?.x11_forwarding && grant("no-pty", from)?.x11_forwarding
+        assert !grant("no-X11-forwarding", from)?.x11_forwarding && !grant("x11-forwarding,restrict", from)?.x11_forwarding
+        assert grant("no-x11-forwarding", from)?.is_unrestricted()
         // The last word counts.
         assert !grant("pty,restrict", from)?.pty && grant("no-pty,pty", from)?.pty
 

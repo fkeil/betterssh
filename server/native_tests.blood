@@ -16,10 +16,14 @@ fn Mate.turn(mut m: Mate, mut c: native.Client) needs { server.os.Os, crypto.Sys
                 .HostKey => c.host_answer(now, .Known),
                 .Ready { .. } => { assert c.send_auth(now, .Password { user: "ann", password: "x" }) }
                 .Auth => { m.logged_in = native.AuthMsg.decode(c.body()) is .Some(.Success { .. }) }
-                .Channel => if native.ChannelMsg.decode(.Server, c.body()) is .Some((id, .Data { bytes, .. })) {
-                    let n = bytes.len()
-                    m.back += n
-                    assert c.send(id, .Window { add: n.to_u32() })
+                .Channel => match native.ChannelMsg.decode(.Server, c.body()) {
+                    .Some((id, .Data { bytes, .. })) => {
+                        let n = bytes.len()
+                        m.back += n
+                        assert c.send(id, .Window { add: n.to_u32() })
+                    }
+                    .Some((id, .OpenX11 { .. })) => { assert c.send(id, .OpenOk { window: 65536 }) }
+                    _ => {}
                 }
                 .Session => {}
                 _ => { assert false }
@@ -95,8 +99,25 @@ test "a native session's data allocates nothing: to a program and back" {
         assert before > 0
         // On a busy machine a buffer may double once more. Several hundred packets went each way.
         assert std.perf.heap_allocs() <= before + 4
+        // The same for a graphical program: what it draws comes to the client, and nothing is lost.
+        let (program, display) = wires()
+        s.last_x11 += 1
+        x.add_window(s.last_x11, display.fd)
+        s.offer_x11(s.last_x11, 1)
+        let start = m.back
+        sent = 0
+        for total in [3000000u64, 9000000] {
+            before = std.perf.heap_allocs()
+            while m.back < start + total {
+                if sent < total { let n = server.os.Os.write(program.fd, data[0..std.num.min(total - sent, 32768)]); if n > 0 { sent += n.to_u64() } }
+                m.turn(mut c)
+                assert x.round(mut s, mut h, 0)
+            }
+        }
+        assert sent == 9000000 && m.back == start + sent
+        assert std.perf.heap_allocs() <= before + 4
         for t in x.tasks { t.stop() }
-        server.os.close_all([near.fd, far.fd, helper, its])
+        server.os.close_all([near.fd, far.fd, helper, its, program.fd])
     }
 }
 

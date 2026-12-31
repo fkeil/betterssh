@@ -68,11 +68,12 @@ read after the host name, up to the command.
 | --- | --- |
 | `-p` `-l` `-i` `-F` `-o` `-L` `-N` `-n` `-t` `-tt` `-T` `-s` `-e` `-E` `-q` `-v` `-4` `-6` `-b` `-G` `-V` | As in OpenSSH. `-V` prints bssh's own version. |
 | `ssh://user@host:port` | Accepted |
-| `-a` `-x` `-k` | Accepted. They switch off things bssh does not have. |
+| `-a` `-k` | Accepted. They switch off things bssh does not have. |
+| `-X` `-Y` `-x` | Windows of graphical programs of the server on this computer: with limited rights, with full rights, not at all. See section 17 |
 | `-C` | Compression of what programs write, see section 3.1 |
 | `-J [user@]host[:port][,...]` | As in OpenSSH, see section 6 |
 | `-W host:port` | As in OpenSSH: stdin and stdout go to that place, as the server reaches it, and no program is started. Implies `-N`, `-T`, `ExitOnForwardFailure` and `ClearAllForwardings`. Good for a `ProxyCommand` of another program. A socket file instead of `host:port` is refused. |
-| `-A` `-X` `-Y` `-R` `-D` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
+| `-A` `-R` `-D` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
 
 Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` sends one `~`. On a bssh server
 `~d` detaches: the session goes on without bssh for as long as the server keeps it (section 10). Without a terminal, or where the
@@ -123,7 +124,7 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 
 | Option that applies to the host | bssh |
 | --- | --- |
-| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `Compression` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` `NumberOfPasswordPrompts` `ConnectionAttempts` `ExitOnForwardFailure` `SessionType` `StdinNull` `RekeyLimit` `RefuseConnection` `RequiredRSASize` `ServerAliveInterval` `ServerAliveCountMax` | Honoured. The two `ServerAlive` options have no effect on the native protocol, which has probes of its own (protocol.md 7.3). `RequiredRSASize` below 2048 counts as 2048. |
+| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `Compression` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` `NumberOfPasswordPrompts` `ConnectionAttempts` `ExitOnForwardFailure` `SessionType` `StdinNull` `RekeyLimit` `RefuseConnection` `RequiredRSASize` `ServerAliveInterval` `ServerAliveCountMax` `ForwardX11` `ForwardX11Trusted` `ForwardX11Timeout` `XAuthLocation` | Honoured. The four about X11 are in section 17. The two `ServerAlive` options have no effect on the native protocol, which has probes of its own (protocol.md 7.3). `RequiredRSASize` below 2048 counts as 2048. |
 | `RevokedHostKeys` | Honoured for a file with public keys, for both protocols. A binary revocation list (KRL), or a file that cannot be read: stop. |
 | `Match` with `all`, `host`, `originalhost`, `user`, `localuser` | Evaluated |
 | `Match` with anything else | Stop, name the line: bssh cannot know whether it applies |
@@ -132,8 +133,8 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 | `StrictHostKeyChecking no` or `off` | An unknown key is accepted as in OpenSSH. A **changed** key still stops, and so does an unknown key of a host covered by a `@cert-authority` line (protocol.md 4.9); both are stricter. |
 | Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Honoured, see below |
 | `CanonicalizeHostname` other than `no`, `KnownHostsCommand` other than `none`, `BindInterface`, `ForkAfterAuthentication yes` | Stop: they decide which host is meant, which key is right or which way the connection goes |
-| Options for something bssh lacks: `ForwardAgent` `ForwardX11` `ForwardX11Trusted` `RemoteForward` `DynamicForward` `Tunnel` `LocalCommand` with `PermitLocalCommand yes` `CertificateFile` `PKCS11Provider` `SecurityKeyProvider` `CheckHostIP yes` `ObscureKeystrokeTiming` other than `no` | The connection is made without it, with one line on stderr |
-| `GSSAPI*` `Control*` `TCPKeepAlive` `IPQoS` `AddKeysToAgent` `UpdateHostKeys` `VisualHostKey` `VerifyHostKeyDNS` `FingerprintHash` `NoHostAuthenticationForLocalhost` `Hostbased*` `EnableSSHKeysign` `KbdInteractiveDevices` `CASignatureAlgorithms` `SyslogFacility` `LogVerbose` `WarnWeakCrypto` `VersionAddendum` `ChannelTimeout` `EnableEscapeCommandline` `ProxyUseFdpass` `StreamLocalBind*` `TunnelDevice` `GatewayPorts` `PermitRemoteOpen` `XAuthLocation` `ForwardX11Timeout` `Tag`, the other `Canonical*` options, and everything OpenSSH itself ignores as deprecated or unsupported | No effect on where or how safely the connection goes: ignored, one line with `-v` |
+| Options for something bssh lacks: `ForwardAgent` `RemoteForward` `DynamicForward` `Tunnel` `LocalCommand` with `PermitLocalCommand yes` `CertificateFile` `PKCS11Provider` `SecurityKeyProvider` `CheckHostIP yes` `ObscureKeystrokeTiming` other than `no` | The connection is made without it, with one line on stderr |
+| `GSSAPI*` `Control*` `TCPKeepAlive` `IPQoS` `AddKeysToAgent` `UpdateHostKeys` `VisualHostKey` `VerifyHostKeyDNS` `FingerprintHash` `NoHostAuthenticationForLocalhost` `Hostbased*` `EnableSSHKeysign` `KbdInteractiveDevices` `CASignatureAlgorithms` `SyslogFacility` `LogVerbose` `WarnWeakCrypto` `VersionAddendum` `ChannelTimeout` `EnableEscapeCommandline` `ProxyUseFdpass` `StreamLocalBind*` `TunnelDevice` `GatewayPorts` `PermitRemoteOpen` `Tag`, the other `Canonical*` options, and everything OpenSSH itself ignores as deprecated or unsupported | No effect on where or how safely the connection goes: ignored, one line with `-v` |
 | An option OpenSSH knows that is in no row of this table | Stop and name it. A new OpenSSH option is never taken for harmless. |
 | An option OpenSSH does not know | Error with file and line, unless `IgnoreUnknown` covers it |
 
@@ -243,13 +244,15 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
   for codes and secrets in the client's memory. What passwords have to do with it is in `client/passwords.py`.
+- Graphical programs (section 17): `client/x11.py`, against bssh-server and `sshd`, and `ssh` against bssh-server, with a display of its own (Xvfb where it is
+  installed, else a small one in Python) and servers that break the rules. `bench/x11.py` measures how long a key takes while a window draws.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
 
 ## 8. When the connection is lost
 
 With a bssh server the session outlives its connection. bssh connects again by itself, and nothing is lost or comes twice:
-output, input, forwarded connections (`-L`, `-W`) and the exit status.
+output, input, forwarded connections (`-L`, `-W`), graphical programs (section 17) and the exit status.
 
 - **In a terminal** nothing is shown for a pause of less than three seconds. After that the top row says for how long the server
   has not answered. What you type is kept and sent later. When the connection is back the row says so for four seconds and then
@@ -326,7 +329,8 @@ $ bssh attach server 03be5a
 
 **The commands.** `bssh sessions [option ...] HOST` and `bssh attach [option ...] HOST [SESSION]`. The options are those that lead to the
 server (`-p`, `-l`, `-i`, `-J`, `-o`, `-F` and so on), and ssh_config counts as always. `-G -N -T -W -n -s -t` are refused, because nothing new is
-started there; `sessions` refuses `-L` and `-e` too. `attach -L` opens new forwards. With an ordinary SSH server both say in one sentence that it
+started there; `sessions` refuses `-L` and `-e` too. `attach -L` opens new forwards. `-X` and `-Y` mean nothing to either: graphical programs show their windows
+only in the session that was begun with them (section 17). With an ordinary SSH server both say in one sentence that it
 cannot do this, and end with 255.
 
 **Names.** A session is called by the first six digits of its handle, more if two begin alike. Any beginning that fits only one session
@@ -340,7 +344,7 @@ bssh does not guess.
 
 | What happens | What bssh does |
 | --- | --- |
-| Another client is in the session | Asks whether to take it over. Without a terminal, with `BatchMode=yes` and for every answer but yes, it leaves the session alone: 255 |
+| Another client is in the session | Asks whether to take it over; graphical programs of the session lose their windows then. Without a terminal, with `BatchMode=yes` and for every answer but yes, it leaves the session alone: 255 |
 | A third client was faster | Says so, waits a second and asks again |
 | The session has ended | Says so: 255 |
 | The connection is lost before the server has answered | The server knows whether the attach has counted. If so, bssh is in the session. If not, bssh says that the session was not touched, logs in and tries again, never by force without a new question |
@@ -801,7 +805,7 @@ that it answers again. After `Ctrl+]` `d` bssh says that the session goes on, an
 
 | Keys | What they do |
 | --- | --- |
-| `Ctrl+]` `d` | leave the session running (section 10). At once; bssh asks first only if a forwarded connection would end with it |
+| `Ctrl+]` `d` | leave the session running (section 10). At once; bssh asks first only if a forwarded connection would end with it, or a graphical program lose its window |
 | `Ctrl+]` `s` | the page about the session |
 | `Ctrl+]` `p` | the link in a panel beside the shell, and away again (15.1). It stays as you left it, in later sessions too |
 | `Ctrl+]` `PgUp` or `Up` | with the panel open: a page back in what scrolled away (15.1). Without the panel both keys go to the program |
@@ -840,7 +844,8 @@ Every value is one that bssh has: the names and the port it connected to, the ju
 about the link), the protocol, the time and the bytes since this
 bssh came into the session, and what the server answers when the page asks it about the second factor (section 12) and the sessions of the
 account. If the key that the server took at this login came out of a vault (section 14), a line `Key` says `from the vault` and its name;
-for a key from a file or the agent, and for a password, there is no such line. What is not known is not shown: no line about the second
+for a key from a file or the agent, and for a password, there is no such line. With graphical programs (section 17) a line `X11` says `untrusted` or
+`trusted`, and below it `Programs` how many connections of such programs there are; the panel has both too. What is not known is not shown: no line about the second
 factor from a server that does not say, and no time of an answer before one was taken. Both pages begin with how to leave the session running and how to come back, with the name
 of this session. Where the session cannot be left running, the page says why, and both it and the frame about the link say what happens
 when the network drops: `shell kept for 24 hours` on a bssh server; `the way through user@jump comes back by itself, for up to 24 hours`
@@ -1200,3 +1205,75 @@ colour for it.
 
 **Not there.** A theme does not reach the questions that bssh asks as plain lines (a password, a host key, a code), nor `bssh vault`
 and the other commands that print: they are text in the terminal's colours, like `ssh`. Themes of other programs cannot be read in.
+
+## 17. Graphical programs (X11)
+
+```
+$ bssh -X me@server.example
+me@server:~$ xclock
+```
+
+A program that runs on the server shows its window on this computer. It works with a bssh server and with an ordinary one. It is off by default, on
+both sides: the server's administrator has to write `X11Forwarding yes` (server.md section 3; `sshd` has the same line), and the program
+`xauth` has to be installed there.
+
+| To switch it | Untrusted | Trusted | Off |
+| --- | --- | --- | --- |
+| On the command line | `-X` | `-Y` | `-x` |
+| In hosts.toml, for a host or in front of the first one for all | `x11 = true` | `x11 = "trusted"` | `x11 = false` |
+| In ssh_config | `ForwardX11 yes` | that, and `ForwardX11Trusted yes` | `ForwardX11 no` |
+
+The command line comes first, then hosts.toml, then ssh_config, separately for the two questions *whether* and *how much*. So `-X` is
+trusted where hosts.toml says `"trusted"`, or ssh_config says `ForwardX11Trusted yes`, as with `ssh`; some systems ship that line for all hosts. `x11 = true` in hosts.toml overrules it. `bssh -G` shows what ssh_config and the command line give, and the page
+of `Ctrl+]` `s` what the session has.
+
+**What the two mean.**
+
+- **Untrusted** (`-X`): the programs can show windows and take what you type into them. The X server keeps them away from the windows
+  of your own programs. Some programs do not run that way, or run badly: they ask for something that an untrusted one does not get.
+- **Trusted** (`-Y`): the programs can do everything on your display that your own programs can. **They can read every key that you type and
+  everything on your screen, in all windows, and type for you.** So can the administrator of that server, and whoever has broken into it or into your account there. Use it only for a
+  server that you trust as much as this computer.
+
+**If there is no untrusted access, X11 stays off** and bssh says why. It never takes the trusted one in its place; old versions of `ssh` did that.
+Not every X server can tell the two apart: it needs the extension SECURITY, and the Xwayland of many desktops with Wayland is built without it. There
+`-X` says that it is not possible, and the choice is between `-Y`, with all that it means, and nothing. The session goes on without X11 in any case.
+
+**What bssh does.** It reads `DISPLAY` as `ssh` does (`:0`, `unix:0.0`, `host:10.0`, or the path of a socket, as macOS has it) and asks `xauth` (`XAuthLocation`) for the
+cookie, the secret that opens this display. For `-X` it has `xauth` make a second one that opens it only for untrusted programs. Neither ever leaves this
+computer: the server gets a random number in its place. Each connection of a program has to bring that number, and bssh puts the real cookie
+in only then. Whoever comes without it is turned away before a byte reaches your display, and bssh says so once.
+
+**For how long.** After `ForwardX11Timeout` (20 minutes if nothing is set) an untrusted display takes no new programs. The windows that are open stay, and a new session begins from the start. With
+`0` bssh sets no end, but the X server forgets the untrusted cookie when no program has used it for a minute. Trusted ones have no end.
+
+**When the connection is lost** (section 8), the windows stand still and go on when it is back, on a bssh server. Nothing is lost or doubled.
+An ordinary server has no such thing: they are gone, as with `ssh`.
+
+**When you leave the session or another client takes it over** (section 10), graphical programs lose their windows for good, and most of them end. bssh says so
+before, if there are any. Also after a new login that a lost connection made necessary. `DISPLAY` stays set in the shell that goes on, but leads nowhere from then on, also after `bssh attach`: a program that is started there
+says that it cannot open the display. Begin a new session for graphical programs.
+
+**After `exit`** bssh waits while windows of the session are still open, says so, and ends with the last one. Ctrl-C ends it at once.
+
+**Your typing goes first.** What windows draw is sent only when nothing else waits, and only a little of it is under way at a time. So a window
+that draws all the time is slower than with other programs, and the shell beside it stays usable. Measured with a line of 20 Mbit/s and 20 ms there and
+back, the time until a typed key is back while a window draws as fast as it can, and how much the window gets:
+
+| | Quiet | While the window draws | The window gets |
+| --- | --- | --- | --- |
+| bssh, bssh server | 22 ms | 24 ms | 10 Mbit/s |
+| bssh, `sshd` | 22 ms | 31 ms | 15 Mbit/s |
+| `ssh`, bssh server | 31 ms | 85 ms | 18 Mbit/s |
+| `ssh`, `sshd` | 29 ms | 851 ms | 18 Mbit/s |
+
+One window gets at most 64 KiB for each time there and back, as with `ssh`: at most 5 Mbit/s with 100 ms. X11 needs many answers for one picture, so programs
+that are fine in the same house can be slow across a country, whatever carries them. What windows draw is never compressed.
+
+**On Windows** there is no X server unless you installed one, and bssh brings none. If one runs, set `DISPLAY` to where it takes connections, for example
+`127.0.0.1:0.0`, and `XAuthLocation` if it has an `xauth`. Without `DISPLAY` and with `-X` or `-Y` bssh says that X11 is off, and goes on. `-X` needs an `xauth`; `-Y` does without if the X
+server takes programs of this computer without a cookie. Not tried with a real one yet.
+
+**What stops it.** bssh says one sentence that begins with `X11 is off:`, and the session goes on without:
+the server's settings, the line of your key in `authorized_keys` (`restrict`, `no-X11-forwarding`), no `xauth` there or here, no `DISPLAY` here (only said
+with `-X` or `-Y`), no untrusted access. An ordinary server gives no reason, so bssh names the usual ones. At most 32 connections of programs are open at a time.

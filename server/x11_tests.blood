@@ -1,0 +1,26 @@
+/// Who may open which channel, as the server sees it (protocol.md 6.8).
+namespace server
+
+priv const OFFERED: u32 = 0x8000_0001
+/// The server has opened one for a graphical program.
+priv fn offered() -> Vec<Channel> { [Channel { id: 1, program: true, credit: 100, open: true }, Channel { id: OFFERED, program: false, credit: 0, grant: X11_WINDOW, window: X11_WINDOW }] }
+
+test "the client answers a channel that the server opened, once, and only then it is one" {
+    let last: u32 = 1
+    // Nothing goes before the answer.
+    for m in [native.ChannelMsg.Data { stderr: false, bytes: "x" }, .Eof, .Close, .Window { add: 1 }] { let all = offered(); assert take(mut all, mut last, OFFERED, m) == .Foul }
+    let all = offered()
+    assert take(mut all, mut last, OFFERED, .OpenOk { window: 65536 }) == .Known && all[1].open && all[1].credit == 65536
+    assert take(mut all, mut last, OFFERED, .OpenOk { window: 65536 }) == .Foul
+    assert take(mut all, mut last, OFFERED, .OpenFail { reason: 1, text: "" }) == .Foul
+    // Its window is a small one.
+    let data = Vec.filled<u8>(32768, 'x')
+    for _ in 0..2u32 { assert take(mut all, mut last, OFFERED, .Data { stderr: false, bytes: data }) == .Known }
+    assert take(mut all, mut last, OFFERED, .Data { stderr: false, bytes: "x" }) == .Foul
+    assert last == 1
+    let all = offered()
+    assert take(mut all, mut last, OFFERED, .OpenFail { reason: 1, text: "" }) == .Known && all.len() == 1
+    assert take(mut all, mut last, OFFERED, .OpenFail { reason: 1, text: "" }) == .Foul
+    // Nobody can answer for a channel that the server has not opened.
+    assert take(mut all, mut last, OFFERED + 1, .OpenOk { window: 1 }) == .Foul
+}

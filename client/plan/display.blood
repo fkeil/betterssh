@@ -1,4 +1,4 @@
-/// X11 at this end (docs/protocol.md section 6.8, docs/cli.md section 18): where the user's display is, which cookie opens it, and the gate that
+/// X11 at this end (docs/protocol.md section 6.8, docs/cli.md section 17): where the user's display is, which cookie opens it, and the gate that
 /// lets in only the programs of this client's own session.
 namespace bssh.plan
 

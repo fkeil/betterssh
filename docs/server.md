@@ -101,6 +101,10 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `PermitUserEnvironment` | `no` | Whether `environment=` in `authorized_keys` counts. |
 | `AllowTcpForwarding` | `yes` | `yes`, `all` and `local` mean the same, as there is no remote forwarding yet; or `no`. |
 | `PermitTTY` | `yes` | |
+| `X11Forwarding` | `no` | Whether graphical programs may show their windows at the client (`bssh -X`, `ssh -X`). The server listens at a port of 127.0.0.1 and ::1 for each session that asks, and every account of this machine can connect there; the client turns away whoever does not know the session's cookie. |
+| `X11DisplayOffset` | `10` | The first display number, 0 to 58000. The port is 6000 more. |
+| `X11UseLocalhost` | `yes` | Always. `no` is an error: a display that the whole network can reach is not offered. |
+| `XAuthLocation` | `/usr/bin/xauth` | The program that writes the cookie into the user's file, as the user. Without it there is no X11; `none` too. |
 | `Mfa` | `off` | A second factor at the login: `off`, `available` (for whoever has set one up), `required`. With `user=NAME` and `group=NAME` behind it only for those; may be repeated (auth.md A7, and section 3.1). |
 | `MfaAfter` | `any` | `password`: only after a password, not after a key. `user=` and `group=` as above. |
 | `MfaSkVerified` | `yes` | Whether a FIDO key that has asked for a PIN or a finger is enough alone. |
@@ -114,7 +118,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `Subsystem` | `sftp /usr/lib/openssh/sftp-server` | Only `sftp`, and no `internal-sftp`. The user's shell runs the program. |
 | `HomeDirectory` | | Only without root: a home directory instead of the account's own, for tests. |
 
-In `authorized_keys` these options count: `command=`, `restrict`, `pty`, `no-pty`, `port-forwarding`, `no-port-forwarding`,
+In `authorized_keys` these options count: `command=`, `restrict`, `pty`, `no-pty`, `port-forwarding`, `no-port-forwarding`, `X11-forwarding`, `no-X11-forwarding`,
 `permitopen=`, `from=` (addresses, no host names), `expiry-time=`, `environment=`, `no-touch-required`, `verify-required`. A
 line with an option that the server does not know lets nobody in (protocol.md 5.7).
 
@@ -246,7 +250,7 @@ Without root all of them run as the one account, and are confined just the same.
 - Sessions that outlive a restart of the server.
 - How often somebody else has failed to log in, in the greeting of bssh's own protocol.
 - `Match`, `AllowUsers`, `AllowGroups`, `DenyUsers`, `Include`; PAM can restrict accounts (`pam_access`, `pam_succeed_if`).
-- Remote forwarding (`-R`), forwarding of Unix sockets, the agent and X11.
+- Remote forwarding (`-R`), forwarding of Unix sockets and the agent.
 - Host names in `from=`, certificates, GSSAPI, host-based login, compression over SSH-2 (bssh's own protocol has it).
 - A server for sftp of its own: for now OpenSSH's `sftp-server` has to be installed.
 - Reloading the settings, a log level, syslog.

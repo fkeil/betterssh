@@ -186,11 +186,18 @@ test "settings: the defaults, every keyword, and mistakes" {
         PermitTTY no
         Subsystem sftp "/bin/x y" -l 'IN"FO' a\\ b
         Subsystem sftp /bin/second
+        X11Forwarding yes
+        X11Forwarding no
+        X11DisplayOffset 20
+        X11UseLocalhost yes
+        XAuthLocation /opt/x/xauth
         """)?
     assert s.listen == [Listen { address: "127.0.0.1", port: 2222 }, Listen { address: "127.0.0.1", port: 2223 }, Listen { address: "::1", port: 2224 }]
     assert s.host_keys == ["/a", "/b c"] && s.root_login == .ForcedCommands && s.password_login == .Never && s.password_login_privileged
     assert !s.password_change && !s.use_pam && s.pam_service == "sshd" && s.net_user == "sshd" && s.home == "/tmp/home" && d.home == "" && s.login_ms == 90000 && s.attempts == 3
     assert s.startups == Startups { begin: 5, rate: 50, full: 20 } && !s.penalties && s.key_environment && !s.tcp_forwarding && !s.terminals
+    assert s.x11_forwarding && s.x11_offset == 20 && s.xauth == "/opt/x/xauth" && !d.x11_forwarding && d.x11_offset == 10 && d.xauth == "/usr/bin/xauth"
+    assert Settings.parse("XAuthLocation none")?.xauth == ""
     assert s.sftp == """
         "/bin/x y" -l IN\\"FO "a b"
         """.trim()
@@ -212,6 +219,8 @@ test "settings: the defaults, every keyword, and mistakes" {
         (1, "AuthorizedKeysFile ~/keys"), (1, "AuthorizedKeysFile /k/%i"), (1, "AuthorizedKeysFile /k/%"), (1, "AuthorizedKeysFile a \"\""), (1, "AuthorizedKeysFile /k/*"),
         (1, "Port = = 22"), (1, "AuthorizedKeysFile 'a"), (1, "AuthorizedKeysFile # a"), (1, "= a"), (1, "Subsystem sftp"), (1, "Subsystem sftp \"\""), (1, "Subsystem sftp internal-sftp"),
         (1, "AcceptEnv A=1"), (1, "AcceptEnv A \"\""), (1, "AcceptEnv A?"), (1, "PermitUserEnvironment YES"), (1, "HostKey none"), (1, "PermitRootLogin Yes"), (1, "UsePAM \"\""),
+        // Displays are for this machine only.
+        (1, "X11UseLocalhost no"), (1, "X11Forwarding maybe"), (1, "X11DisplayOffset 58001"), (1, "X11DisplayOffset -1"), (1, "XAuthLocation xauth"),
     ] {
         match try Settings.parse(bad) {
             .Ok(_) => { let _ = dbg(bad.clone()); assert false }

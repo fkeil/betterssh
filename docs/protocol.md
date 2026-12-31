@@ -1029,7 +1029,7 @@ CH_OPEN, kind 3:
 | kind, window | u8, u32 | §6.3 |
 | session | u32 | The session channel that it belongs to |
 
-The client answers with CH_OPEN_OK, or with CH_OPEN_FAIL reason 1 if the time of an untrusted display is over. After that both sides send CH_DATA, stream 0,
+The client answers with CH_OPEN_OK, or with CH_OPEN_FAIL reason 1 if it does not want this one, as after the time of an untrusted display. After that both sides send CH_DATA, stream 0,
 CH_EOF and CH_CLOSE as for a direct TCP channel.
 
 **The cookie.** The real cookie of the client's display never leaves the client's computer. An X11 connection begins with a message of at most 12 bytes and two

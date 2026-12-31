@@ -1,4 +1,4 @@
-/// X11 at this end (docs/cli.md section 18): graphical programs of the server show their windows on this computer's display. The rules are those of
+/// X11 at this end (docs/cli.md section 17): graphical programs of the server show their windows on this computer's display. The rules are those of
 /// docs/protocol.md section 6.8: the real cookie stays here, and whoever comes without the false one never gets to the display.
 namespace bssh
 

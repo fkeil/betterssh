@@ -21,7 +21,7 @@ pub fn wish_for(file: [u8], key: str, name: str, host: str, port: u16) -> Option
     if tables[0].name.len() == 0 { if tables[0].get(key) is .Some(.Bool(wanted)) { return .Some(wanted) } }
     .None
 }
-/// The word of the line `x11 = ...` (docs/cli.md section 18), found as for [[wish_for]]: `true`, `false`, or what stands there in quotes. Empty: the
+/// The word of the line `x11 = ...` (docs/cli.md section 17), found as for [[wish_for]]: `true`, `false`, or what stands there in quotes. Empty: the
 /// file does not say.
 pub fn x11_for(file: [u8], name: str, host: str, port: u16) -> str fails { Error } {
     let tables = read_toml(HOSTS_FILE, file)?

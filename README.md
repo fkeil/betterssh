@@ -152,6 +152,13 @@ the list, or `Ctrl+]` `t` in a session, shows each one at once while you choose.
 A theme colours only what is `bssh`'s own. Your shell keeps the colours of your terminal.
 [How to make your own](docs/cli.md#16-themes).
 
+### Graphical programs
+
+`bssh -X server` shows the windows of programs that run on the server, on Linux with an X display. The server has to allow it (`X11Forwarding yes`). A short
+loss of the connection does not close them. With `-X` these programs are kept away from your own; if your display cannot do that, as on many Wayland
+desktops, bssh says so and leaves it off. `-Y` gives them everything: they can read your keys and your screen.
+[More](docs/cli.md#17-graphical-programs-x11)
+
 ## Jump hosts (bastions)
 
 A server that can only be reached through another one:
@@ -268,7 +275,7 @@ BetterSSH is young, and its code has not been checked by an independent auditor.
 | Server on Linux | works |
 | macOS, and a server for Windows | not yet |
 | Keeper | built with Keeper's own SDK, not yet tried with the real service |
-| Agent forwarding, X11, `-R`, `-D`, compression, an own sftp server | not there: bssh says so if you ask for one |
+| Agent forwarding, `-R`, `-D`, an own sftp server | not there: bssh says so if you ask for one |
 
 ## Documentation
 
