@@ -401,8 +401,10 @@ def helper(r):
     check("an unknown account", l.ask(r.key(user="nobody-here")) == A_NO)
     check("another account", l.ask(r.key(user="root")) == A_NO)
     m = r.request(l.session)
+    good = r.sign(m)
     for name, what in {
-        "somebody else's signature": r.key(m, r.sign(m)[:-1] + b"x"), "a message without a signature": r.key(m),
+        # Always another last byte: one signature in 256 ends with any given one.
+        "somebody else's signature": r.key(m, good[:-1] + bytes([good[-1] ^ 1])), "a message without a signature": r.key(m),
     }.items():
         check(name, l.ask(what) == A_NO)
     l.net.close()
