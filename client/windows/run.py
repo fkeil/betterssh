@@ -7,7 +7,7 @@ import contextlib, os, pathlib, socket, subprocess, sys
 
 here = pathlib.Path(__file__).resolve().parent
 VM = "/srv/vm/bin"
-PARTS = "System.Net.Sockets System.Net.Primitives System.Collections System.Collections.Concurrent System.Linq System.Text.Json System.Text.Encoding.Extensions System.Threading System.Threading.Thread " \
+PARTS = "System.Net.Sockets System.Net.Primitives System.Net.NetworkInformation System.Collections System.Collections.Concurrent System.Linq System.Text.Json System.Text.Encoding.Extensions System.Threading System.Threading.Thread " \
     "System.Console System.IO.FileSystem.AccessControl System.Security.AccessControl System.Security.Principal.Windows Microsoft.Win32.Primitives System.Memory System.IO.Pipes System.Runtime System.Runtime.InteropServices"
 
 with socket.socket() as s:

@@ -245,7 +245,7 @@ class Vaultwarden(Https):
     def __init__(self, certificate, version="1.37.5", v2=False, salt=True, rounds=100000, argon=None, **more):
         super().__init__(certificate, **more)
         self.version, self.v2, self.salt, self.argon = version, v2, salt, argon
-        self.user, self.email, self.secret, self.password = str(uuid.uuid4()), "Anna@Example.com", "0123456789abcdefghijklmnopqrst", "correct horse battery staple"
+        self.user, self.email, self.secret, self.password = str(uuid.uuid4()), "Anna@Example.com", "9f3kd72mxq0wz5tb1hv8pr6yc4nlsg", "correct horse battery staple"
         self.client, self.rounds, self.key = f"user.{self.user}", rounds, os.urandom(64)
         self.kdf = {"KdfType": 1 if argon else 0, "Iterations": rounds, "Memory": argon[0] if argon else None, "Parallelism": argon[1] if argon else None}
         self.akey = seal(self.key, halves(self.master()))

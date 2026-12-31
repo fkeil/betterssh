@@ -31,6 +31,22 @@ public static class Far {
     [DllImport("kernel32")] static extern bool GetConsoleMode(IntPtr h, out int mode);
     static int Mode(string name) { var h = CreateFileW(name, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); GetConsoleMode(h, out int m); CloseHandle(h); return m; }
 
+    [StructLayout(LayoutKind.Sequential)] struct Region { public IntPtr at, whole; public int first; public short part; public long size; public int state, protect, type; }
+    [DllImport("kernel32")] static extern IntPtr VirtualQueryEx(IntPtr h, IntPtr at, out Region r, IntPtr n);
+    [DllImport("kernel32")] static extern bool ReadProcessMemory(IntPtr h, IntPtr at, byte[] b, IntPtr n, out IntPtr got);
+    // Which of these pieces are anywhere in the memory of a program: lines of `label hex`, each byte inverted, as for memtest/look.c.
+    static byte[] Search(IntPtr process, string pieces) {
+        var all = pieces.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ')).Select(l => (label: l[0], piece: Convert.FromHexString(l[1]).Select(x => (byte)~x).ToArray())).ToList();
+        var found = new SortedSet<string>(); var b = new byte[1 << 20]; const int over = 64;
+        for (long at = 0; VirtualQueryEx(process, (IntPtr)at, out var r, (IntPtr)Marshal.SizeOf<Region>()) != 0; at = (long)r.at + r.size) {
+            if (r.state != 0x1000 || (r.protect & 0x101) != 0) continue; // Not there, or nobody may read it.
+            for (long i = 0; i < r.size; i += b.Length - over)
+                if (ReadProcessMemory(process, (IntPtr)((long)r.at + i), b, (IntPtr)Math.Min(b.Length, r.size - i), out var got))
+                    foreach (var (label, piece) in all) if (b.AsSpan(0, (int)got).IndexOf(piece) >= 0) found.Add(label);
+        }
+        return Encoding.ASCII.GetBytes(string.Concat(found.Select(l => l + "\n")) + "done\n");
+    }
+
     static readonly object consoles = new object();
     static readonly ConcurrentDictionary<int, bool> ways = new();
     static readonly ConcurrentDictionary<string, object> homes = new();
@@ -62,6 +78,7 @@ public static class Far {
         var s = c.GetStream();
         var ask = JsonDocument.Parse(Take(s, BitConverter.ToInt32(Take(s, 4)))).RootElement;
         if (ask.TryGetProperty("dial", out var to)) { using var d = new TcpClient(); d.Connect(IPAddress.Loopback, to.GetInt32()); s.WriteByte(1); Both(c, d); return; }
+        if (ask.TryGetProperty("listens", out var at)) { if (System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(e => e.Port == at.GetInt32())) s.WriteByte(1); return; }
         foreach (var p in ask.GetProperty("ports").EnumerateArray()) Way(p.GetInt32());
         Run(s, ask);
     }
@@ -172,6 +189,7 @@ public static class Far {
                     case 'k': TerminateProcess(p.process, 137); break;
                     case 'c': case 'b': stopped = Environment.TickCount64; lock (consoles) { FreeConsole(); if (AttachConsole(p.pid)) { SetConsoleCtrlHandler(stay, true); GenerateConsoleCtrlEvent(h[0] == 'c' ? 0 : 1, 0); Thread.Sleep(100); SetConsoleCtrlHandler(stay, false); FreeConsole(); } } break;
                     case 'm': string m; lock (consoles) { FreeConsole(); AttachConsole(p.pid); m = $"{Mode("CONIN$"):x} {Mode("CONOUT$"):x}"; FreeConsole(); } Give(s, 'm', Encoding.ASCII.GetBytes(m), m.Length); break;
+                    case 's': var labels = Search(p.process, Encoding.ASCII.GetString(b)); Give(s, 's', labels, labels.Length); break;
                     case 'x': stopped = Environment.TickCount64; new Thread(Close) { IsBackground = true }.Start(); break;
                 }
             } } catch (Exception) { if (WaitForSingleObject(p.process, 0) != 0) TerminateProcess(p.process, 137); todo.CompleteAdding(); }

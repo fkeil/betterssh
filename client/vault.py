@@ -10,7 +10,7 @@ cases.clear()  # Those of register.py have their own run.
 WINDOWS = "FAR_PORT" in os.environ
 OWN = ".config/bssh"
 MASTER, CLIENT = "correct horse battery staple", "the client secret of a machine"
-API = "0123456789abcdefghijklmnopqrst"
+API = "9f3kd72mxq0wz5tb1hv8pr6yc4nlsg"  # Nothing with the alphabet in it: Windows has that in its own libraries.
 DB = "p\"a\\ss wörd"
 SECRETS += [MASTER, CLIENT, API, DB, "a token that nobody may see"]
 HOST = "127.0.0.1"
@@ -770,8 +770,6 @@ def a_key_from_a_vault_and_a_second_factor():
 @case
 def nothing_secret_is_left_behind():
     """In the memory of the client after the login, and in what -v says."""
-    if WINDOWS:
-        return
     for s in (infisical(), vaultwarden(), vaultwarden(rounds=2, argon=(16, 2))):
         port, _ = native("flags=6")
         home = register(new_home([port], key=None), lab=s)

@@ -88,8 +88,8 @@ static size_t take_out(struct flow *f, uint8_t *to, size_t n) {
     if (n > f->len) n = f->len;
     size_t first = n < ROOM - f->at ? n : ROOM - f->at;
     if (to) { memcpy(to, f->b + f->at, first); memcpy(to + first, f->b, n - first); }
-    /* It may be a password. */
-    if (f == &typed) { SecureZeroMemory(f->b + f->at, first); SecureZeroMemory(f->b, n - first); }
+    /* It may be a password, or a code that was shown while somebody typed it. */
+    if (f == &typed || f->screen) { SecureZeroMemory(f->b + f->at, first); SecureZeroMemory(f->b, n - first); }
     f->at = (f->at + n) % ROOM;
     f->len -= n;
     return n;
@@ -167,14 +167,16 @@ static size_t whole(const uint8_t *b, size_t n) {
 static BOOL show(HANDLE file, const uint8_t *b, size_t n) {
     static WCHAR w[PIECE + 8]; /* Only the screen's one thread comes here. */
     int all = MultiByteToWideChar(CP_UTF8, 0, (const char *)b, (int)n, w, PIECE + 8);
-    for (int at = 0; at < all;) {
+    int at = 0;
+    while (at < all) {
         DWORD done = 0;
         int most = all - at < 8192 ? all - at : 8192;
         if (at + most < all && IS_HIGH_SURROGATE(w[at + most - 1])) most--;
-        if (!WriteConsoleW(file, w + at, (DWORD)most, &done, NULL) || done == 0) return FALSE;
+        if (!WriteConsoleW(file, w + at, (DWORD)most, &done, NULL) || done == 0) break;
         at += (int)done;
     }
-    return TRUE;
+    SecureZeroMemory(w, (size_t)all * sizeof *w);
+    return at == all;
 }
 static DWORD WINAPI write_all(void *arg) {
     struct flow *f = arg;
@@ -196,6 +198,7 @@ static DWORD WINAPI write_all(void *arg) {
             good = now == 0 || show(f->file, b, now);
             kept = all - now;
             memmove(b, b + now, kept);
+            SecureZeroMemory(b + kept, now);
         } else {
             for (size_t at = 0; good && at < all;) {
                 DWORD done;

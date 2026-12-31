@@ -5,6 +5,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from rig import *
 import vault as vaults
 
+cases.clear()  # Those of vault.py have their own run, with their own setup.
+
 THERE = f"{os.environ['FAR_THERE']}/{dir.name}"
 EXE = os.environ.get("FAR_EXE", "C:/b/out/bssh-x64.exe")
 USER = ["-l", me]

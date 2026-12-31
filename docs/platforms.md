@@ -49,12 +49,18 @@ with Windows 11 for Arm may lack. The script stops if a program in the zip is fo
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
 
 `run.py` starts a small helper in the VM (`far.cs`), which runs `bssh.exe` in a console and passes bytes and keys. Some cases of
-`against_openssh.py` and `native.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
-shell, the exact text of a screen that the console paints again, `LD_PRELOAD`, `/dev/full`. "forward to a slow reader" fails there because the helper
+`against_openssh.py` need Linux at the client's side, and fail there: comparisons with `stty`, redirections of a Linux
+shell, the exact text of a screen that the console paints again, `LD_PRELOAD`, `/dev/full`. `native.py` runs whole; what it leaves out
+there says why: links, a pipe and modes of Unix for the list of native hosts, the name server that does not answer, and a paste of 11 MB. "forward to a slow reader" fails there because the helper
 stops passing bytes on when `bssh.exe` ends; with a reader inside the VM all 12 MB arrive.
 
 A large paste is slow there, and not because of bssh: the console of the VM gives a program about 7 KB per second, also one that only counts
-the keys. `attach.py` skips one case on Windows for that reason.
+the keys. `attach.py` and `native.py` skip one case each on Windows for that reason, and `native.py` pastes 30 KB in place of 3 MB while the
+connection is away or is cut.
+
+`far.cs` also searches the memory of `bssh.exe` for secrets, as `memtest/look.c` does on Linux: passwords, codes, keys and passphrases of a
+login, the second factor, and what goes to a vault. That found one thing, 2026-12-31: what a question shows while somebody types it (a code)
+stayed in the buffer for the screen. bssh.exe wipes that now.
 
 Microsoft's `ssh-keygen` and `ssh-add` 10.4 hang without a visible console, even for `ssh-keygen -?`. Microsoft's `ssh` and
 our program do not. The test that starts `ssh-keygen` is skipped on Windows for this reason.

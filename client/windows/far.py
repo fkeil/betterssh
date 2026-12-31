@@ -3,6 +3,7 @@
 
 Its home directory is copied there and back. Pipes stay pipes, and a terminal becomes a pseudo console. The servers are here, and the VM
 reaches them at the same ports of its own loopback. SIGTERM is a closed window, or Ctrl-Break where there is none. See far.cs.
+LOOK: SIGUSR1 searches the memory of bssh.exe, as memtest/look.c does it here.
 FAR_PORT: where far.cs listens. FAR_DIR: this directory is another one there. FAR_LINE: this command line instead of bssh. FAR_PORTS: ports of
 servers that are not in the arguments."""
 import base64, contextlib, fcntl, json, os, pathlib, re, select, signal, socket, struct, sys, termios, threading, time, tty
@@ -105,19 +106,20 @@ def bridge(path):
 
 
 def forward(port):
-    """A port that bssh.exe listens at there can be reached here."""
-    def dial():
+    """A port that bssh.exe listens at there can be reached here, once it does."""
+    def far(what):
         c = connect()
-        ask(c, {"dial": port})
+        ask(c, {what: port})
         return c if c.recv(1) else None
 
-    while not (c := dial()):
+    # No connection is made to see that: bssh would carry it.
+    while not (c := far("listens")):
         time.sleep(0.05)
     c.close()
     for l in listener(port):
         while True:
             a, _ = l.accept()
-            if b := dial():
+            if b := far("dial"):
                 for x in ((a, b), (b, a)):
                     threading.Thread(target=carry, args=x, daemon=True).start()
             else:
@@ -150,7 +152,7 @@ def main():
     files = []
     for f in home.rglob("*"):
         rel = str(f.relative_to(home))
-        if f.is_file() and f.stat().st_size < 1_000_000 and (rel.startswith((".ssh/", ".cache/", ".config/", "keys/")) or "/" not in rel):
+        if f.is_file() and f.stat().st_size < 2_000_000 and (rel.startswith((".ssh/", ".cache/", ".config/", "keys/")) or "/" not in rel):
             for a, b in OWN_FILES:
                 rel = rel.replace(a, b)
             files += content(f, f"{there}/{home.name}/{rel}")
@@ -191,7 +193,8 @@ def main():
 
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, stop)
-    signal.signal(signal.SIGUSR1, lambda *_: give(b"m"))
+    look = os.environ.get("LOOK")
+    signal.signal(signal.SIGUSR1, lambda *_: give(b"s", pathlib.Path(look).read_bytes()) if look else give(b"m"))
     if is_tty:
         tty.setraw(0)
         signal.signal(signal.SIGWINCH, lambda *_: give(b"r", struct.pack("<hh", *reversed(size()))))
@@ -239,6 +242,8 @@ def main():
                         path.chmod(0o600)
             if kind == b"m":  # The settings of the console, in answer to SIGUSR1.
                 pathlib.Path(os.environ["FAR_NOTES"]).write_text(data.decode())
+            if kind == b"s":
+                pathlib.Path(f"{look}.found").write_bytes(data)
             if kind == b"x":
                 code, took = struct.unpack("<II", data)
                 if "FAR_NOTES" in os.environ:  # How many ms the program went on after a signal.
