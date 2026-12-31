@@ -357,7 +357,7 @@ def an_untrusted_display_closes():
     fake.chmod(0o755)
     for kind, port in servers():
         t0 = time.time()
-        out, err, code = run(new_home([port]), "-X", "-oForwardX11Timeout=2", f"-oXAuthLocation={fake}", "-p", port, AT, program("late", "2.5"), env=d.env(), timeout=40)
+        out, err, code = run(new_home([port]), "-X", "-oForwardX11Timeout=5", f"-oXAuthLocation={fake}", "-p", port, AT, program("late", "5.5"), env=d.env(), timeout=40)
         equal((out, code), ("b'ping'\nb''\n", 0), f"{kind}\n{err}")
         equal(err.count("ForwardX11Timeout"), 1, err)
     said = (dir / "xauth-asked").read_text().split("\n")
