@@ -9,6 +9,9 @@ priv const EXT_PACK: u16 = 2
 priv const PRESS: u8 = 1
 /// The answer.
 priv const PACK_ANSWER: [u8; 5] = [0, 2, 0, 1, PRESS]
+/// This side knows the messages of section 6.8. The answer is the same bytes.
+priv const EXT_X11: u16 = 3
+priv const X11_KNOWN: [u8; 5] = [0, 3, 0, 1, 1]
 priv const IDENTITY_LEN: u64 = 20
 pub const NO_INDEX: u8 = 0xFF
 
@@ -56,6 +59,8 @@ pub struct ClientHello {
     pub resume: Option<ResumeOffer>,
     /// The client can undo the packing of section 6.6 and wants it.
     pub packs: bool,
+    /// The client knows the X11 messages of section 6.8.
+    pub x11: bool,
 }
 
 pub fn ClientHello.decode(b: [u8]) -> Option<ClientHello> {
@@ -85,6 +90,7 @@ pub fn ClientHello.decode(b: [u8]) -> Option<ClientHello> {
     if ext_len.to_u64() != b.len() - at { return .None }
     let resume: Option<ResumeOffer> = .None
     let packs: Option<[u8]> = .None
+    let x11: Option<[u8]> = .None
     while at < b.len() {
         // The resume extension has to be the last one (section 4.7).
         if resume is .Some(_) { return .None }
@@ -92,9 +98,11 @@ pub fn ClientHello.decode(b: [u8]) -> Option<ClientHello> {
         let data = read16(b, mut at)?
         if kind == EXT_RESUME { resume = .Some(read_offer(data, at - data.len())?) }
         if kind == EXT_PACK { if data.len() == 0 || packs is .Some(_) { return .None }; packs = .Some(data) }
+        if kind == EXT_X11 { if data.len() == 0 || x11 is .Some(_) { return .None }; x11 = .Some(data) }
     }
-    .Some(ClientHello { versions, random, suites, hostkey_algs, x25519, hybrid, resume, packs: std.bytes.find_byte_opt(packs ?? "", PRESS) is .Some(_) })
+    .Some(ClientHello { versions, random, suites, hostkey_algs, x25519, hybrid, resume, packs: offers(packs, PRESS), x11: offers(x11, 1) })
 }
+priv fn offers(list: Option<[u8]>, x: u8) -> bool { std.bytes.find_byte_opt(list ?? "", x) is .Some(_) }
 priv fn read_u16s(b: [u8], mut at: u64) -> Option<[u8]> from { b } {
     let n = u8_at(b, mut at)?
     if n == 0 { return .None }
@@ -128,6 +136,8 @@ pub struct ServerHello {
     pub resume_index: u8,
     /// The server may pack output. Never in the answer to a resume: that goes on as the login began.
     pub packs: bool = false,
+    /// The server knows the X11 messages. Not in the answer to a resume either.
+    pub x11: bool = false,
 }
 
 /// What does not follow version 1 to the letter, extensions included, is refused.
@@ -141,11 +151,13 @@ pub fn ServerHello.decode(b: [u8]) -> Option<ServerHello> {
     let share = read16(b, mut at)?
     let resume_index = u8_at(b, mut at)?
     let ext = read16(b, mut at)?
-    let packs = ext.len() > 0
-    if packs && (resume_index != NO_INDEX || !std.bytes.eq(ext, PACK_ANSWER)) { return .None }
+    let packs = std.bytes.starts_with(ext, PACK_ANSWER)
+    let rest = if packs { ext[PACK_ANSWER.len()..] } else { ext }
+    let x11 = rest.len() > 0
+    if x11 && !std.bytes.eq(rest, X11_KNOWN) || ext.len() > 0 && resume_index != NO_INDEX { return .None }
     if at != b.len() || share.len() != group.server_share_len() { return .None }
     if (resume_index == NO_INDEX) == (hostkey_alg == 0) { return .None }
-    .Some(ServerHello { random, alg, hostkey_alg, group, share, resume_index, packs })
+    .Some(ServerHello { random, alg, hostkey_alg, group, share, resume_index, packs, x11 })
 }
 pub fn ServerHello.encode(h: ServerHello) -> Option<Vec<u8>> {
     let out: Vec<u8> = Vec.with_capacity<u8>(48 + h.share.len())
@@ -157,7 +169,9 @@ pub fn ServerHello.encode(h: ServerHello) -> Option<Vec<u8>> {
     out.push_u16_be(group_id(h.group)?)
     let _ = push16(mut out, h.share)
     out.push(h.resume_index)
-    let _ = if h.packs { push16(mut out, PACK_ANSWER) } else { push16(mut out, "") }
+    out.push_u16_be(((if h.packs { PACK_ANSWER.len() } else { 0 }) + (if h.x11 { X11_KNOWN.len() } else { 0 })).to_u16())
+    if h.packs { out.push_bytes(PACK_ANSWER) }
+    if h.x11 { out.push_bytes(X11_KNOWN) }
     .Some(move out)
 }
 

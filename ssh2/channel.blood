@@ -22,6 +22,10 @@ pub const MAX_DATA: u64 = 32768
 /// `env` requests of one channel. OpenSSH has the same bound (session_env_req), but counts only those it accepts.
 priv const MAX_ENVS: u32 = 128
 
+/// Of X11 channels: how many there may be besides the others, and what may come on one ahead of [[Conn.consumed]] (section 6.8).
+pub const X11_MOST: u64 = 32
+priv const X11_WINDOW: u32 = 65536
+
 /// RFC 4254 section 5.1.
 priv const PROHIBITED: u32 = 1
 priv const UNKNOWN_TYPE: u32 = 3
@@ -40,6 +44,8 @@ priv enum Life {
 priv struct Channel {
     life: Life = .Free
     session: bool = false
+    /// Opened by the server.
+    x11: bool = false
     /// The peer's number for it.
     peer: u32 = 0
     /// What may still be sent, and how much in one message.
@@ -104,6 +110,8 @@ priv fn on_connection(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys 
             if c.channels[ch].asked.len() == 0 { fail Error.Protocol }
             let to = c.channels[ch].asked[0]
             c.channels[ch].asked.drop_front(1)
+            // From now on the server may open such channels.
+            if to == .X11 && p[0] == CHANNEL_SUCCESS { c.x11 = true }
             if c.channels[ch].close_sent { .None } else { .Some(Event.Reply { ch: ch.to_u32(), to, ok: p[0] == CHANNEL_SUCCESS }) }
         }
         _ => fail Error.Protocol
@@ -118,6 +126,9 @@ priv fn take_channel(c: Conn, p: [u8], mut at: u64) -> u64 fails { Error } {
 }
 priv fn is_open(c: Conn, ch: u64) -> bool { ch < c.channels.len() && c.channels[ch].life == .Open }
 
+/// What may come on this channel ahead of [[Conn.consumed]].
+priv fn window(c: Conn, x: Channel) -> u32 { if x.x11 { X11_WINDOW } else { c.limits.window } }
+
 /// A message that is only a channel number.
 priv fn send_number(mut c: Conn, number: u8, ch: u64) needs { crypto.Sys } fails { Error } {
     let m: [u8; 5] = [0u8; 5]
@@ -126,10 +137,11 @@ priv fn send_number(mut c: Conn, number: u8, ch: u64) needs { crypto.Sys } fails
     send(mut c, m, "", 0)?
 }
 
-/// A free number, or `.None` if the limit is reached.
-priv fn free_slot(mut c: Conn) -> Option<u64> {
+/// A free number, or `.None` if the limit for channels of this kind is reached.
+priv fn free_slot(mut c: Conn, x11: bool) -> Option<u64> {
+    let used = c.channels.count { x => x.life != .Free && x.x11 == x11 }
+    if used >= if x11 { X11_MOST } else { c.limits.channels } { return .None }
     if c.channels.find_index({ x => x.life == .Free }) is .Some(i) { return .Some(i) }
-    if c.channels.len() >= c.limits.channels { return .None }
     c.channels.push(Channel {})
     .Some(c.channels.len() - 1)
 }
@@ -140,8 +152,17 @@ priv fn on_open(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } fail
     let peer = take_u32(p, mut at)?
     let credit = take_u32(p, mut at)?
     let most = take_u32(p, mut at)?
-    // A client offers nothing: no forwarding back to it (section 13).
-    if !c.server { refuse_open(mut c, peer, PROHIBITED)?; return .None }
+    // Nothing leads back to a client but X11, and that only if it was asked for and granted (section 13).
+    if !c.server {
+        if !c.x11 || !std.bytes.eq(kind, "x11") { refuse_open(mut c, peer, PROHIBITED)?; return .None }
+        // Who has connected there. It means nothing: the cookie decides.
+        let _ = take_string(p, mut at)?
+        let _ = take_u32(p, mut at)?
+        finish(p, at)?
+        let .Some(i) = free_slot(mut c, true) else { refuse_open(mut c, peer, SHORTAGE)?; return .None }
+        c.channels[i] = Channel { life: .Offered, x11: true, peer, credit, most, room: X11_WINDOW }
+        return .Some(Event.OpenX11 { ch: i.to_u32() })
+    }
     let session = std.bytes.eq(kind, "session")
     if !session && !std.bytes.eq(kind, "direct-tcpip") { refuse_open(mut c, peer, UNKNOWN_TYPE)?; return .None }
     let host = if session { "" } else { take_text(p, mut at, 255)? }
@@ -149,7 +170,7 @@ priv fn on_open(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto.Sys } fail
     let from = if session { "" } else { take_text(p, mut at, 255)? }
     let from_port = if session { 0 } else { take_port(p, mut at)? }
     finish(p, at)?
-    let .Some(i) = free_slot(mut c) else { refuse_open(mut c, peer, SHORTAGE)?; return .None }
+    let .Some(i) = free_slot(mut c, false) else { refuse_open(mut c, peer, SHORTAGE)?; return .None }
     c.channels[i] = Channel { life: .Offered, session, peer, credit, most, room: c.limits.window }
     let ch = i.to_u32()
     .Some(if session { Event.OpenSession { ch } } else { Event.OpenTcp { ch, host, port, from, from_port } })
@@ -167,11 +188,11 @@ priv fn refuse_open(mut c: Conn, peer: u32, reason: u32) needs { crypto.Sys } fa
     keys.push_string(mut m, "")
     send(mut c, m, "", 0)?
 }
-/// Server: the answer to [[Event.OpenSession]] and [[Event.OpenTcp]].
+/// Server: the answer to [[Event.OpenSession]] and [[Event.OpenTcp]]. Client: to [[Event.OpenX11]].
 pub fn Conn.accept_channel(mut c: Conn, ch: u32) needs { crypto.Sys } fails { Error } {
     let i = offered(c, ch)?
     let m = message(OPEN_CONFIRMATION, 16)
-    for n in [c.channels[i].peer, ch, c.limits.window, MAX_DATA.to_u32()] { m.push_u32_be(n) }
+    for n in [c.channels[i].peer, ch, window(c, c.channels[i]), MAX_DATA.to_u32()] { m.push_u32_be(n) }
     c.channels[i].life = .Open
     send(mut c, m, "", 0) catch { e => fail stopped(mut c, e) }
 }
@@ -200,14 +221,23 @@ pub fn Conn.open_tcp(mut c: Conn, host: str, port: u16, from: str, from_port: u1
     rest.push_u32_be(from_port.to_u32())
     open(mut c, "direct-tcpip", rest)?
 }
+/// Server: a program has connected to the display of a client whose `x11-req` was granted.
+pub fn Conn.open_x11(mut c: Conn, from: str, from_port: u16) -> u32 needs { crypto.Sys } fails { Error } {
+    let rest: Vec<u8> = []
+    keys.push_string(mut rest, from)
+    rest.push_u32_be(from_port.to_u32())
+    open(mut c, "x11", rest)?
+}
 priv fn open(mut c: Conn, kind: str, rest: [u8]) -> u32 needs { crypto.Sys } fails { Error } {
-    if c.over is .Some(_) || c.server || !c.login.done { fail Error.Misuse }
-    let .Some(i) = free_slot(mut c) else { fail Error.Misuse }
+    let x11 = kind == "x11"
+    if c.over is .Some(_) || c.server != x11 || !c.login.done { fail Error.Misuse }
+    let .Some(i) = free_slot(mut c, x11) else { fail Error.Misuse }
+    let window = if x11 { X11_WINDOW } else { c.limits.window }
     let m = message(CHANNEL_OPEN, rest.len() + 32)
     keys.push_string(mut m, kind)
-    for n in [i.to_u32(), c.limits.window, MAX_DATA.to_u32()] { m.push_u32_be(n) }
+    for n in [i.to_u32(), window, MAX_DATA.to_u32()] { m.push_u32_be(n) }
     send(mut c, m, rest, 0) catch { e => fail stopped(mut c, e) }
-    c.channels[i] = Channel { life: .Asked, session: kind == "session", room: c.limits.window }
+    c.channels[i] = Channel { life: .Asked, session: kind == "session", x11, room: window }
     i.to_u32()
 }
 priv fn on_open_answer(mut c: Conn, p: [u8]) -> Event fails { Error } {
@@ -262,11 +292,11 @@ pub fn Conn.consumed(mut c: Conn, ch: u32, n: u64) needs { crypto.Sys } fails { 
     give_back(mut c, ch.to_u64(), n) catch { e => fail stopped(mut c, e) }
 }
 priv fn give_back(mut c: Conn, ch: u64, n: u64) needs { crypto.Sys } fails { Error } {
-    let owed = c.limits.window - c.channels[ch].room - c.channels[ch].used
+    let owed = window(c, c.channels[ch]) - c.channels[ch].room - c.channels[ch].used
     if n > owed.to_u64() { fail Error.Misuse }
     c.channels[ch].used += n.to_u32()
     // Not for every keystroke, but long before the peer runs dry.
-    if c.channels[ch].used < c.limits.window / 8 || c.channels[ch].eof_got { return }
+    if c.channels[ch].used < window(c, c.channels[ch]) / 8 || c.channels[ch].eof_got { return }
     let m: [u8; 9] = [0u8; 9]
     m[0] = WINDOW_ADJUST
     put32(mut m, 1, c.channels[ch].peer)
@@ -341,7 +371,7 @@ priv fn on_channel_request(mut c: Conn, p: [u8]) -> Option<Event> needs { crypto
     }
     let allowed = match e {
         .None => false,
-        .Some(.Shell { .. }) | .Some(.Exec { .. }) | .Some(.Subsystem { .. }) | .Some(.Pty { .. }) | .Some(.Env { .. }) => {
+        .Some(.Shell { .. }) | .Some(.Exec { .. }) | .Some(.Subsystem { .. }) | .Some(.Pty { .. }) | .Some(.Env { .. }) | .Some(.X11 { .. }) => {
             c.due = .Some(Due { ch: ch.to_u32(), wants, starts: e is .Some(.Shell { .. }) || e is .Some(.Exec { .. }) || e is .Some(.Subsystem { .. }) })
             if started { c.due = .None }
             !started
@@ -363,6 +393,12 @@ priv fn read_request(p: [u8], start: u64, ch: u32, kind: [u8]) -> Option<Event> 
             let term = take_text(p, mut at, 255)?
             let size = take_size(p, mut at)?
             Event.Pty { ch, term, size, modes: take_string(p, mut at)?.to_vec() }
+        }
+        else if std.bytes.eq(kind, "x11-req") {
+            let single = take_bool(p, mut at)?
+            let protocol = take_text(p, mut at, 64)?
+            let cookie = take_string(p, mut at)?.to_vec()
+            Event.X11 { ch, single, protocol, cookie, screen: take_u32(p, mut at)? }
         }
         else if std.bytes.eq(kind, "window-change") { Event.Resize { ch, size: take_size(p, mut at)? } }
         else if std.bytes.eq(kind, "signal") { Event.Signal { ch, name: take_text(p, mut at, 64)? } }
@@ -428,6 +464,26 @@ pub fn Conn.request_pty(mut c: Conn, ch: u32, term: str, size: Size, modes: [u8]
     push_size(mut rest, size)
     keys.push_string(mut rest, modes)
     request(mut c, i, .Pty, "pty-req", rest)?
+}
+/// Client: asks for X11. `cookie` is as many bytes as programs will have to show; they go as hexadecimal digits. Once this is granted, the server
+/// may open channels: [[Event.OpenX11]].
+pub fn Conn.request_x11(mut c: Conn, ch: u32, protocol: str, cookie: [u8], screen: u32) needs { crypto.Sys } fails { Error } {
+    let i = client_session(c, ch)?
+    let rest: Vec<u8> = []
+    push_bool(mut rest, false)
+    keys.push_string(mut rest, protocol)
+    keys.push_string(mut rest, std.bytes.of_str(std.enc.hex_str(cookie)))
+    rest.push_u32_be(screen)
+    request(mut c, i, .X11, "x11-req", rest)?
+}
+/// Server: a text for people who look for the reason of something. OpenSSH shows it with `-v`.
+pub fn Conn.remark(mut c: Conn, text: str) needs { crypto.Sys } fails { Error } {
+    if c.over is .Some(_) || !c.login.done { fail Error.Misuse }
+    let m = message(DEBUG, text.len() + 16)
+    push_bool(mut m, false)
+    keys.push_string(mut m, text)
+    keys.push_string(mut m, "")
+    send(mut c, m, "", 0) catch { e => fail stopped(mut c, e) }
 }
 /// Client: many servers take only a few names, so nobody asks for an answer.
 pub fn Conn.set_env(mut c: Conn, ch: u32, name: str, value: [u8]) needs { crypto.Sys } fails { Error } {

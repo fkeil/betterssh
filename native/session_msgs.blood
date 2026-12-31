@@ -89,6 +89,7 @@ priv fn SessionMsg.read(kind: u8, b: [u8], mut at: u64) -> Option<SessionMsg> {
         }
         0x04 => {
             let next_channel = u32_at(b, mut at)?
+            if next_channel >= FROM_SERVER { return .None }
             let n = span_at(b, mut at, 1, MAX_PTYS)?
             let raw = b[at..]
             for _ in 0..n {

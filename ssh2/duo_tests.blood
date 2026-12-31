@@ -93,6 +93,8 @@ priv fn event_name(e: Event) -> str {
         .Shell { ch } => "Shell $ch",
         .Exec { ch, command } => "Exec $ch ${std.text.from_utf8_lossy(command)}",
         .Subsystem { ch, name } => "Subsystem $ch $name",
+        .X11 { ch, single, protocol, cookie, screen } => "X11 $ch $single $protocol ${std.text.from_utf8_lossy(cookie)} $screen",
+        .OpenX11 { ch } => "OpenX11 $ch",
         .Resize { ch, size } => "Resize $ch ${size.cols}x${size.rows}",
         .Signal { ch, name } => "Signal $ch $name",
         .Reply { ch, to, ok } => "Reply $ch $to $ok",

@@ -326,7 +326,7 @@ test "channels: refusals, many at once, forwarding, and the end" {
         talk(mut d)?
         expect(mut d, "c Opened 1; c OpenRefused 2 2; c Opened 0")
         // Requests the server's caller never sees, and one it does not answer.
-        for (kind, rest) in [("x11-req", "abc"), ("auth-agent-req@openssh.com", ""), ("nonsense", "")] {
+        for (kind, rest) in [("x12-req", "abc"), ("auth-agent-req@openssh.com", ""), ("nonsense", "")] {
             d.c.channels[0].asked.push(.Shell)
             inject(mut d.c, msg(CHANNEL_REQUEST, [n32(0), st(kind), b"\x01", std.bytes.of_str(rest)]))?
             talk(mut d)?
@@ -370,6 +370,75 @@ test "channels: refusals, many at once, forwarding, and the end" {
         talk(mut d)?
         assert d.c_error == .Some(.Disconnected { reason: 11 }) && std.bytes.eq(d.c.farewell(), "see you")
         assert (try d.c.open_session()) is .Err(.Misuse)
+    }
+}
+
+test "X11: the server may open such a channel only after a request that was granted, and not more than 32" {
+    provide { crypto.Sys, std.sys.SystemFs } {
+        let d = new_duo(standard())?
+        defer close_duo(move d)
+        login(mut d)?
+        let ch = d.c.open_session()?
+        talk(mut d)?
+        d.s.accept_channel(ch)?
+        talk(mut d)?
+        let _ = heard(mut d)
+        // Without a request, before the answer to one, and after a refused one.
+        let _ = d.s.open_x11("127.0.0.1", 5000)?
+        talk(mut d)?
+        expect(mut d, "s OpenRefused 1 1")
+        d.c.request_x11(ch, "MIT-MAGIC-COOKIE-1", "0123456789abcdef", 2)?
+        let _ = d.s.open_x11("127.0.0.1", 5000)?
+        talk(mut d)?
+        expect(mut d, "s X11 0 false MIT-MAGIC-COOKIE-1 30313233343536373839616263646566 2")
+        d.s.reply(false)?
+        talk(mut d)?
+        expect(mut d, "s OpenRefused 1 1; c Reply 0 Request.X11 false")
+        let _ = d.s.open_x11("127.0.0.1", 5000)?
+        talk(mut d)?
+        expect(mut d, "s OpenRefused 1 1")
+        d.c.request_x11(ch, "MIT-MAGIC-COOKIE-1", "0123456789abcdef", 2)?
+        talk(mut d)?
+        d.s.reply(true)?
+        d.s.remark("only for people who ask why")?
+        talk(mut d)?
+        let _ = heard(mut d)
+        // Any other kind is refused as before.
+        for kind in ["forwarded-tcpip", "session", "auth-agent@openssh.com", "x11 "] {
+            inject(mut d.s, msg(CHANNEL_OPEN, [st(kind), n32(1), n32(1), n32(1), st("127.0.0.1"), n32(5)]))?
+            while d.s.channels.len() < 2 { d.s.channels.push(Channel {}) }
+            d.s.channels[1].life = .Asked
+            talk(mut d)?
+            expect(mut d, "s OpenRefused 1 1")
+        }
+        for i in 0..X11_MOST {
+            let theirs = d.s.open_x11("127.0.0.1", 5000)?
+            talk(mut d)?
+            let mine = d.c.channels.find_index({ x => x.life == .Offered }) ?? 0
+            expect(mut d, "c OpenX11 $mine")
+            assert (try d.s.send_data(theirs, false, "x")) is .Ok(0)
+            d.c.accept_channel(mine.to_u32())?
+            talk(mut d)?
+            expect(mut d, "s Opened $theirs")
+            // Its window is small.
+            assert d.s.room(theirs) == 65536 && d.c.room(mine.to_u32()) == 65536 && i < 32
+        }
+        assert (try d.s.open_x11("127.0.0.1", 5000)) is .Err(.Misuse)
+        inject(mut d.s, msg(CHANNEL_OPEN, [st("x11"), n32(40), n32(1), n32(1), st("127.0.0.1"), n32(5)]))?
+        while d.s.channels.len() < 41 { d.s.channels.push(Channel {}) }
+        d.s.channels[40].life = .Asked
+        talk(mut d)?
+        expect(mut d, "s OpenRefused 40 4")
+        // And they take no place of the others.
+        let _ = d.c.open_session()?
+        // Data in both directions, more than a window.
+        let last = d.s.channels.find_index({ x => x.x11 && x.life == .Open }) ?? 0
+        let sent: u64 = 0
+        for _ in 0..5u32 {
+            sent += d.s.send_data(last.to_u32(), false, counting(sent % 251, 60000))?
+            talk(mut d)?
+        }
+        assert sent == 300000 && d.c_data.len() == 300000 && is_counting(d.c_data)
     }
 }
 

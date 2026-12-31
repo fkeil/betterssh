@@ -1,0 +1,20 @@
+/// Who knows the messages of section 6.8, over whole connections.
+namespace native.session
+
+test "the client learns whether the server knows X11, and keeps that through a resume" {
+    provide { crypto.Sys } {
+        for knows in [true, false] {
+            let w = World.new(client_config(.ChaCha20Poly1305, .X25519))?
+            defer w.close()
+            w.config.x11 = knows
+            w.settle()?
+            assert w.client.knows_x11() == knows
+            // Whatever the server's settings are by then: a resume answers nothing.
+            w.config.x11 = !knows
+            w.cut(0)
+            let _ = w.redial()?
+            w.settle()?
+            assert w.has(.Resumed) && w.client.knows_x11() == knows
+        }
+    }
+}

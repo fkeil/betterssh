@@ -141,6 +141,7 @@ pub linear struct Client {
     priv creds: Credentials,
     priv stream: Stream,
     priv unpackers: Unpackers,
+    priv knows_x11: bool,
     priv pulse: Pulse,
     priv calm: Calm,
     priv backoff: Backoff,
@@ -190,7 +191,7 @@ pub fn Client.new(move config: ClientConfig, now: u64) -> Client {
     let seed = config.seed
     let c = Client {
         config: move config, main: Dial.new(1, now), race: Dial.none(), going: Dial.none(), ids: 1, creds: Credentials.none(),
-        stream: Stream.new(.Client, replay), unpackers: Unpackers.new(false), pulse: Pulse.new(.Client, now, IDLE_PING, MIN_FLOOR), calm: Calm.new(now),
+        stream: Stream.new(.Client, replay), unpackers: Unpackers.new(false), knows_x11: false, pulse: Pulse.new(.Client, now, IDLE_PING, MIN_FLOOR), calm: Calm.new(now),
         backoff: Backoff.new(seed), events: std.VecDeque.new<ClientEvent>(), seen: .None, seen_from: 0, unpacked: .None, greeting: (0, 0), answer: .None,
         host: Vec.new<u8>(), asked: .Nothing, methods_asked: false, rounds: 0, early: false, early_frames: 0, early_bytes: 0, attach: .None, detach: .None,
         unopened: false, grant, resumable: false, no_race: false, carried_since: 0, lost_at: 0, retry_at: .None, tried_at: now, last_words: Vec.new<u8>(), paused: false, ended: false,
@@ -218,6 +219,8 @@ pub fn Client.body(c: Client) -> [u8] from { c } {
 }
 /// If the server may pack output: how many bytes of it came, and how many that was unpacked.
 pub fn Client.packed(c: Client) -> Option<(u64, u64)> { if c.unpackers.on { .Some((c.unpackers.came, c.unpackers.shown)) } else { .None } }
+/// The server of this session knows the messages of section 6.8. Valid from the verified handshake on.
+pub fn Client.knows_x11(c: Client) -> bool { c.knows_x11 }
 pub fn Client.host_key(c: Client) -> [u8] from { c } { c.main.host_key }
 /// The host's signature over [[Client.session_id]]. An ssh-agent may want it before it signs (section 5.4).
 pub fn Client.host_signature(c: Client) -> [u8] from { c } { c.main.host_signature }
@@ -472,6 +475,7 @@ priv fn Client.verified(mut c: Client, now: u64) needs { crypto.Sys } {
         gone.close()
     }
     c.unpackers.on = c.main.packs
+    c.knows_x11 = c.main.x11
     c.host = c.main.host_key.clone()
     c.main.step = .Login
     c.asked = .Nothing
@@ -770,6 +774,8 @@ pub fn Client.send(mut c: Client, channel: u32, m: ChannelMsg) -> bool {
 }
 /// The most channel data [[Client.send]] takes at once now.
 pub fn Client.send_room(c: Client) -> u64 { c.stream.room() }
+/// The same for an X11 channel.
+pub fn Client.x11_room(c: Client) -> u64 { c.stream.room_x11() }
 
 /// Whether another frame of any size may go out behind the login.
 priv fn Client.early_room(c: Client) -> bool { c.early_frames < EARLY_FRAMES && c.early_bytes + MAX_LOGIN_FRAME <= EARLY_BYTES }

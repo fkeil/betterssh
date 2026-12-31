@@ -43,7 +43,9 @@ pub enum Event {
     /// Server: the client wants a channel. Call [[Conn.accept_channel]] or [[Conn.refuse_channel]], now or later.
     OpenSession { ch: u32 },
     OpenTcp { ch: u32, host: str, port: u16, from: str, from_port: u16 },
-    /// Client: the server's answer to [[Conn.open_session]] or [[Conn.open_tcp]]. A refused channel is gone.
+    /// Client: a program on the server wants to show a window. Only after a granted [[Conn.request_x11]]; the answers are the same.
+    OpenX11 { ch: u32 },
+    /// The answer to [[Conn.open_session]], [[Conn.open_tcp]] or, on the server, [[Conn.open_x11]]. A refused channel is gone.
     Opened { ch: u32 },
     OpenRefused { ch: u32, reason: u32, text: Vec<u8> },
 
@@ -55,6 +57,8 @@ pub enum Event {
     Env { ch: u32, name: str, value: Vec<u8> },
     Shell { ch: u32 },
     Exec { ch: u32, command: Vec<u8> },
+    /// `single`: only the first program that connects. `cookie` is as it came, hexadecimal digits if all is right.
+    X11 { ch: u32, single: bool, protocol: str, cookie: Vec<u8>, screen: u32 },
     Subsystem { ch: u32, name: str },
     /// Server: these two need no answer. The signal's name has no `SIG` in front.
     Resize { ch: u32, size: Size },
@@ -102,4 +106,4 @@ pub enum Passed { Key(keys.UserKey), Password, Dialog }
 pub struct Size { pub cols: u32, pub rows: u32, pub width: u32 = 0, pub height: u32 = 0 }
 
 @derive(Copy, Eq, Show)
-pub enum Request { Pty, Shell, Exec, Subsystem }
+pub enum Request { Pty, Shell, Exec, Subsystem, X11 }

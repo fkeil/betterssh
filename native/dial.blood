@@ -91,6 +91,8 @@ pub linear struct Dial {
     priv index: u8,
     /// The server may pack output.
     priv packs: bool,
+    /// The server knows the X11 messages.
+    priv x11: bool,
     priv host_key: Vec<u8>,
     priv host_signature: Vec<u8>,
     priv session_id: [u8; 40],
@@ -101,7 +103,7 @@ pub linear struct Dial {
 priv fn Dial.build(id: u32, move link: Link, step: Step, now: u64) -> Dial {
     Dial {
         id, link: move link, step, since: now, hello: Vec.new<u8>(), hello_at: 0, offered: 0, x25519: .None, hybrid: .None,
-        transcript: Transcript.new(""), secrets: .None, alg: .ChaCha20Poly1305, hostkey_alg: 0, index: NO_INDEX, packs: false, host_key: Vec.new<u8>(), host_signature: Vec.new<u8>(),
+        transcript: Transcript.new(""), secrets: .None, alg: .ChaCha20Poly1305, hostkey_alg: 0, index: NO_INDEX, packs: false, x11: false, host_key: Vec.new<u8>(), host_signature: Vec.new<u8>(),
         session_id: [0u8; 40], peer_next: 0, round_trip: 0,
     }
 }
@@ -167,9 +169,10 @@ priv fn Dial.build_hello(mut d: Dial, offers: Offers, creds: Credentials) needs 
     }
     let n = creds.len()
     let data = if n == 0 { 0 } else { 1 + n.to_u64() * (IDENTITY_LEN + HASH_LEN) }
-    b.push_u16_be(((if offers.packs { PACK_ANSWER.len() } else { 0 }) + (if n == 0 { 0 } else { 4 + data })).to_u16())
-    // Also beside a resume: if the server declines that, a new login follows.
+    b.push_u16_be(((if offers.packs { PACK_ANSWER.len() } else { 0 }) + X11_KNOWN.len() + (if n == 0 { 0 } else { 4 + data })).to_u16())
+    // Both also beside a resume: if the server declines that, a new login follows.
     if offers.packs { b.push_bytes(PACK_ANSWER) }
+    b.push_bytes(X11_KNOWN)
     if n > 0 {
         b.push_u16_be(EXT_RESUME)
         b.push_u16_be(data.to_u16())
@@ -251,6 +254,7 @@ priv fn Dial.server_hello(mut d: Dial, f: Frame, creds: Credentials) -> Went nee
     else if h.resume_index >= d.offered { fail .Refused }
     if h.packs && !mine.packs { fail .Refused }
     d.packs = h.packs
+    d.x11 = h.x11
     let psk: Option<[u8]> = if h.resume_index == NO_INDEX { .Some(NO_PSK) } else { creds.psk(h.resume_index) }
     let .Some(psk) = psk else { fail .Refused }
     let shared = Secret.zeros(h.group.secret_len())

@@ -69,6 +69,8 @@ pub linear struct Conn {
     priv kex: Exchange
     priv login: Login
     priv channels: Vec<Channel>
+    /// Client: the server may open X11 channels.
+    priv x11: bool
     /// The channel request that waits for [[Conn.reply]].
     priv due: Option<Due> = .None
     /// Own global requests without an answer.
@@ -110,7 +112,7 @@ priv fn fresh(server: bool, version: str, move algs: Algorithms, limits: Limits,
     Conn {
         server, rx: new_reader(), tx: new_writer(), held: std.bytes.Bytes.new(), now, algs: move algs, limits,
         line: std.bytes.of_str(version), peer_line: [], refuse_native: false, kex: Exchange { started: now },
-        login: Login { since: now }, channels: [],
+        login: Login { since: now }, channels: [], x11: false,
     }
 }
 /// Wipes and frees everything. What [[Conn.output]] still held is lost.

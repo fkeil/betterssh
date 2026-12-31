@@ -14,11 +14,24 @@ pub struct Pty {
     pub modes: [u8],
 }
 
+/// Set in the ids of the channels that the server opens (section 6.1).
+pub const FROM_SERVER: u32 = 0x8000_0000
+
+/// The wish for X11 in a CH_OPEN: section 6.8.
+@derive(Copy)
+pub struct WantX11 {
+    pub screen: u16,
+    pub cookie: [u8],
+}
+pub const COOKIE_LEN: u64 = 16
+
 @derive(Copy)
 pub enum ChannelMsg {
     /// `mode` 1: login shell. 2: command. 3: subsystem. `env`: see [[List.env]].
-    OpenSession { window: u32, mode: u8, command: [u8], pty: Option<Pty>, env: List },
+    OpenSession { window: u32, mode: u8, command: [u8], pty: Option<Pty>, env: List, x11: Option<WantX11> = .None },
     OpenTcp { window: u32, host: [u8], port: u16, origin_host: [u8], origin_port: u16 },
+    /// `session`: the channel whose program has the display.
+    OpenX11 { window: u32, session: u32 },
     OpenOk { window: u32 },
     /// 1: prohibited. 2: connect failed. 3: unknown kind. 4: resource shortage.
     OpenFail { reason: u16, text: [u8] },
@@ -30,25 +43,38 @@ pub enum ChannelMsg {
     Signal { name: [u8] },
     Exit { signalled: bool, status: u32, signal: [u8], core: bool, text: [u8] },
     Gap { lost: u64 },
+    /// The answer to [[WantX11]]; 0: X11 is on. The others: section 6.8.
+    X11 { status: u8 },
 }
 
 /// Who may send it, `.None` for both. Only a server has a stderr to send.
 priv fn ChannelMsg.sender(m: ChannelMsg) -> Option<Role> {
     match m {
         .OpenSession { .. } | .OpenTcp { .. } | .Resize { .. } | .Signal { .. } => .Some(.Client),
-        .OpenOk { .. } | .OpenFail { .. } | .Exit { .. } | .Gap { .. } | .Data { stderr: true, .. } => .Some(.Server),
-        .Data { .. } | .Window { .. } | .Eof | .Close => .None,
+        .OpenX11 { .. } | .Exit { .. } | .Gap { .. } | .X11 { .. } | .Data { stderr: true, .. } => .Some(.Server),
+        .OpenOk { .. } | .OpenFail { .. } | .Data { .. } | .Window { .. } | .Eof | .Close => .None,
+    }
+}
+/// Whether `from` may say this on a channel with this id: section 6.1.
+priv fn ChannelMsg.fits(m: ChannelMsg, from: Role, channel: u32) -> bool {
+    let theirs = channel >= FROM_SERVER
+    match m {
+        .OpenX11 { .. } => theirs && channel != 0xFFFF_FFFF,
+        .OpenSession { .. } | .OpenTcp { .. } => channel < FROM_SERVER - 1,
+        .OpenOk { .. } | .OpenFail { .. } => theirs == (from == .Client),
+        .Data { stderr: false, .. } | .Window { .. } | .Eof | .Close => true,
+        _ => !theirs,
     }
 }
 
-/// `b` is `msg`, `channel` and body, as `from` sent it. The first value is the channel, never 0.
+/// `b` is `msg`, `channel` and body, as `from` sent it. The first value is the channel, never 0 nor [[FROM_SERVER]].
 pub fn ChannelMsg.decode(from: Role, b: [u8]) -> Option<(u32, ChannelMsg)> {
     let at: u64 = 0
     let kind = u8_at(b, mut at)?
     let channel = u32_at(b, mut at)?
-    if channel == 0 { return .None }
+    if channel & (FROM_SERVER - 1) == 0 { return .None }
     let m = ChannelMsg.read(kind, b, mut at)?
-    if at != b.len() || (m.sender() ?? from) != from { return .None }
+    if at != b.len() || (m.sender() ?? from) != from || !m.fits(from, channel) { return .None }
     .Some((channel, m))
 }
 
@@ -83,6 +109,7 @@ priv fn ChannelMsg.read(kind: u8, b: [u8], mut at: u64) -> Option<ChannelMsg> {
             .Some(ChannelMsg.Exit { signalled, status, signal, core, text: read8(b, mut at)? })
         }
         11 => .Some(ChannelMsg.Gap { lost: u64_at(b, mut at)? }),
+        12 => .Some(ChannelMsg.X11 { status: u8_at(b, mut at)? }),
         _ => .None,
     }
 }
@@ -95,7 +122,7 @@ priv fn read_size(b: [u8], mut at: u64) -> Option<(u16, u16, u16, u16)> {
 }
 
 priv fn read_open(b: [u8], mut at: u64) -> Option<ChannelMsg> {
-    let kind = span_at(b, mut at, 1, 2)?
+    let kind = span_at(b, mut at, 1, 3)?
     let window = u32_at(b, mut at)?
     if kind == 2 {
         let host = read8(b, mut at)?
@@ -103,6 +130,7 @@ priv fn read_open(b: [u8], mut at: u64) -> Option<ChannelMsg> {
         let origin_host = read8(b, mut at)?
         return .Some(ChannelMsg.OpenTcp { window, host, port, origin_host, origin_port: u16_at(b, mut at)? })
     }
+    if kind == 3 { return .Some(ChannelMsg.OpenX11 { window, session: u32_at(b, mut at)? }) }
     let mode = span_at(b, mut at, 1, 3)?
     let command = read16(b, mut at)?
     if mode == 1 && command.len() > 0 { return .None }
@@ -114,11 +142,17 @@ priv fn read_open(b: [u8], mut at: u64) -> Option<ChannelMsg> {
     let pty: Option<Pty> = if has_pty { .Some(Pty { term, cols, rows, xpixel, ypixel, modes }) } else { .None }
     let n = u8_at(b, mut at)?
     let raw = b[at..]
+    let from = at
     for _ in 0..n {
         read8(b, mut at)?
         read16(b, mut at)?
     }
-    .Some(ChannelMsg.OpenSession { window, mode, command, pty, env: List { n, raw } })
+    let env = List { n, raw: raw[0..at - from] }
+    if at == b.len() { return .Some(ChannelMsg.OpenSession { window, mode, command, pty, env, x11: .None }) }
+    let screen = u16_at(b, mut at)?
+    if screen > 400 { return .None }
+    let x11 = WantX11 { screen, cookie: take(b, mut at, COOKIE_LEN)? }
+    .Some(ChannelMsg.OpenSession { window, mode, command, pty, env, x11: .Some(x11) })
 }
 
 /// The next variable of a CH_OPEN's `env` as name and value. Start with `at` 0.
@@ -144,7 +178,7 @@ priv fn ChannelMsg.bulk(m: ChannelMsg) -> u64 {
         .Data { bytes, .. } => bytes.len(),
         .Signal { name } => name.len(),
         .Exit { signal, text, .. } => signal.len() + text.len(),
-        .OpenOk { .. } | .Window { .. } | .Eof | .Close | .Resize { .. } | .Gap { .. } => 0,
+        .OpenX11 { .. } | .OpenOk { .. } | .Window { .. } | .Eof | .Close | .Resize { .. } | .Gap { .. } | .X11 { .. } => 0,
     }
 }
 /// Appends `msg`, `channel` and body. For how far `out` grows see [[AuthMsg.encode]]. False, with `out` as it was, if a field breaks a limit or `from` may not
@@ -168,7 +202,7 @@ priv fn push_size(mut out: Vec<u8>, cols: u16, rows: u16, xpixel: u16, ypixel: u
 
 priv fn ChannelMsg.write(m: ChannelMsg, channel: u32, mut out: Vec<u8>) -> bool {
     match m {
-        .OpenSession { window, mode, command, pty, env } => {
+        .OpenSession { window, mode, command, pty, env, x11 } => {
             head(mut out, 1, channel)
             out.push(1)
             out.push_u32_be(window)
@@ -181,6 +215,10 @@ priv fn ChannelMsg.write(m: ChannelMsg, channel: u32, mut out: Vec<u8>) -> bool 
             if !push16(mut out, p.modes) { return false }
             out.push(env.n)
             out.push_bytes(env.raw)
+            if x11 is .Some(x) {
+                out.push_u16_be(x.screen)
+                out.push_bytes(x.cookie)
+            }
         }
         .OpenTcp { window, host, port, origin_host, origin_port } => {
             head(mut out, 1, channel)
@@ -190,6 +228,12 @@ priv fn ChannelMsg.write(m: ChannelMsg, channel: u32, mut out: Vec<u8>) -> bool 
             out.push_u16_be(port)
             if !push8(mut out, origin_host) { return false }
             out.push_u16_be(origin_port)
+        }
+        .OpenX11 { window, session } => {
+            head(mut out, 1, channel)
+            out.push(3)
+            out.push_u32_be(window)
+            out.push_u32_be(session)
         }
         .OpenOk { window } => { head(mut out, 2, channel); out.push_u32_be(window) }
         .OpenFail { reason, text } => {
@@ -216,6 +260,7 @@ priv fn ChannelMsg.write(m: ChannelMsg, channel: u32, mut out: Vec<u8>) -> bool 
             return push8(mut out, text)
         }
         .Gap { lost } => { head(mut out, 11, channel); out.push_u64_be(lost) }
+        .X11 { status } => { head(mut out, 12, channel); out.push(status) }
     }
     true
 }

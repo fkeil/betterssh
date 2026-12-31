@@ -107,6 +107,37 @@ priv fn frame(rseq: u64) -> Vec<u8> {
     b.push(6)
     move b
 }
+test "data for X11 channels: a limited amount without an acknowledgement, counted right through a wrap, a resume and an attach" {
+    provide { crypto.Sys } {
+        let s = Stream.new(.Server, MIN_REPLAY)
+        defer s.close()
+        let data = Vec.filled<u8>(16384, 7)
+        let own: std.VecDeque<u64> = std.VecDeque.new<u64>()
+        let rng = std.rand.seeded(5)
+        for round in 0..3000u64 {
+            let held: u64 = 0
+            for i in 0..own.len() { if own.get(i) is .Some(x) { held += x } }
+            assert s.room_x11() == std.num.min(s.room(), X11_AHEAD.saturating_sub(held))
+            let n = 1 + rng.below(data.len())
+            match rng.below(4) {
+                0 => if s.room() >= n { assert s.push(1, .Data { stderr: false, bytes: data[0..n] }); own.push_back(0) },
+                1 => if s.push(0x8000_0001, .Window { add: 5 }) { own.push_back(0) },
+                _ => if s.room_x11() >= n { assert s.push(0x8000_0002, .Data { stderr: false, bytes: data[0..n] }); own.push_back(n + 6) },
+            }
+            // As if all had gone out, and the peer had some of it.
+            s.sent = s.next
+            s.sent_at = s.next_at
+            s.high = s.next
+            let some = rng.below(3)
+            for _ in 0..some { let _ = own.pop_front() }
+            s.acked(std.num.min(s.kept + some, s.next))?
+            if round % 100 == 0 { s.resumed(s.kept)? }
+        }
+        s.restart()
+        assert s.x11 == 0 && s.room_x11() == MAX_DATA
+    }
+}
+
 test "what an accepted frame is: the next one, or a marked repetition" {
     let s = Stream.new(.Server, 0)
     provide { crypto.Sys } {

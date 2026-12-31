@@ -16,6 +16,8 @@ priv const MAX_RECORD: u64 = 32808
 priv const ACK_BYTES: u64 = 0x1_0000
 priv const ACK_FRAMES: u64 = 32
 priv const ACK_DELAY: u64 = 500
+/// This many bytes for X11 channels may be without an acknowledgement (section 6.8): no more than that stands before the echo of a key.
+pub const X11_AHEAD: u64 = 0x2_0000
 
 pub linear struct Stream {
     priv role: Role,
@@ -40,6 +42,8 @@ pub linear struct Stream {
     priv ack_now: bool,
     /// An Ack was asked for because the ring is filling up.
     priv pressed: bool,
+    /// How much of what is kept are data for X11 channels.
+    priv x11: u64,
 }
 
 /// The session cannot go on: the peer asks for frames that are gone or were never sent.
@@ -51,7 +55,7 @@ pub fn Stream.new(role: Role, replay: u64) -> Stream {
     let size = std.num.clamp(replay, MIN_REPLAY, MAX_REPLAY)
     Stream {
         role, ring: Vec.filled<u8>(size, 0), scratch: Vec.with_capacity<u8>(MAX_RECORD + 64), kept: 0, kept_at: 0, sent: 0, sent_at: 0, next: 0,
-        next_at: 0, high: 0, recv_next: 0, got_bytes: 0, got_frames: 0, got_since: .None, ack_now: false, pressed: false,
+        next_at: 0, high: 0, recv_next: 0, got_bytes: 0, got_frames: 0, got_since: .None, ack_now: false, pressed: false, x11: 0,
     }
 }
 pub fn Stream.close(move s: Stream) needs { crypto.Sys } {
@@ -69,6 +73,9 @@ pub fn Stream.room(s: Stream) -> u64 {
     std.num.min(s.free().saturating_sub(4 + 6), MAX_DATA)
 }
 
+/// The same for the data of an X11 channel.
+pub fn Stream.room_x11(s: Stream) -> u64 { std.num.min(s.room(), X11_AHEAD.saturating_sub(s.x11)) }
+
 priv fn Stream.put(mut s: Stream, b: [u8]) {
     let at = s.next_at % s.ring.len()
     let first = std.num.min(b.len(), s.ring.len() - at)
@@ -81,6 +88,12 @@ priv fn Stream.record_at(s: Stream, at: u64) -> (u64, bool) {
     let n: u32 = 0
     for i in 0..4u64 { n = (n << 8) | s.ring[(at + i) % s.ring.len()].to_u32() }
     ((n & (PACKED - 1)).to_u64(), n >= PACKED)
+}
+
+/// Whether the record at `at` has data for a channel that the server opened, and all of those are for X11.
+priv fn Stream.is_x11(s: Stream, at: u64) -> bool {
+    let n = s.ring.len()
+    s.ring[(at + 4) % n] == 4 && s.ring[(at + 5) % n] >= 0x80
 }
 
 /// Queues a message. False if the replay buffer has no room now or a field breaks a limit; nothing was queued
@@ -111,7 +124,9 @@ priv fn Stream.commit(mut s: Stream, flag: u32) {
     let n = s.scratch.len() - 4
     s.scratch.put_u32_be(0, n.to_u32() | flag)
     let record = std.mem.take(mut s.scratch)
+    let at = s.next_at
     s.put(record)
+    if s.is_x11(at) { s.x11 += n }
     s.scratch = move record
     s.next += 1
 }
@@ -193,7 +208,9 @@ pub fn Stream.acked(mut s: Stream, upto: u64) fails { Fault } {
 priv fn Stream.forget(mut s: Stream, upto: u64) {
     if upto > s.kept { s.pressed = false }
     while s.kept < upto {
-        s.kept_at += 4 + s.record_at(s.kept_at).0
+        let n = s.record_at(s.kept_at).0
+        if s.is_x11(s.kept_at) { s.x11 -= n }
+        s.kept_at += 4 + n
         s.kept += 1
     }
     // After a resume the peer may know more than it said in its ResumeState (section 7.4).
@@ -228,6 +245,7 @@ pub fn Stream.restart(mut s: Stream) needs { crypto.Sys } {
     s.got_since = .None
     s.ack_now = false
     s.pressed = false
+    s.x11 = 0
 }
 
 /// The login that the frames so far were sent behind did not succeed: they were never sent (section 5.2).

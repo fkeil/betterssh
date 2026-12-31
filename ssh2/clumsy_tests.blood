@@ -55,7 +55,7 @@ priv fn server_looks(mut d: Duo, mut m: Model, r: u64) needs { crypto.Sys, std.t
         .Dialog { .. } => { m.proven = true }
         .Answers { count } => { assert count == m.replies.len(); m.answers = m.replies.clone(); m.proven = true }
         .OpenSession { ch } | .OpenTcp { ch, .. } => { if r % 5 < 3 { let _ = try d.s.accept_channel(ch) } else if r % 5 == 3 { let _ = try d.s.refuse_channel(ch, 2) } }
-        .Pty { .. } | .Env { .. } | .Shell { .. } | .Exec { .. } | .Subsystem { .. } => { if r % 5 < 3 { let _ = try d.s.reply(r % 5 != 0) } }
+        .Pty { .. } | .Env { .. } | .Shell { .. } | .Exec { .. } | .Subsystem { .. } | .X11 { .. } => { if r % 5 < 3 { let _ = try d.s.reply(r % 5 != 0) } }
         .Data { ch, .. } => {
             assert is_counting(m.s_shown)
             if r % 5 < 4 { let _ = try d.s.consumed(ch, m.s_shown.len() + (if r % 5 == 3 { 1 } else { 0 })) }
@@ -78,8 +78,10 @@ priv fn client_looks(mut d: Duo, mut m: Model, r: u64) needs { crypto.Sys, std.t
         .Opened { ch } => {
             if r % 5 == 0 { let _ = try d.c.start_shell(ch) }
             if r % 5 == 1 { let _ = try d.c.start_exec(ch, "run") }
+            if r % 5 == 3 { let _ = try d.c.request_x11(ch, "MIT-MAGIC-COOKIE-1", counting(r, 16), 0) }
             if r % 5 == 2 { let _ = try d.c.request_pty(ch, "xterm", Size { cols: 80, rows: 24 }, "") }
         }
+        .OpenX11 { ch } => { if r % 5 < 3 { let _ = try d.c.accept_channel(ch) } else if r % 5 == 3 { let _ = try d.c.refuse_channel(ch, 1) } }
         .Data { ch, .. } => {
             assert is_counting(m.c_shown)
             if r % 5 < 4 { let _ = try d.c.consumed(ch, m.c_shown.len() + (if r % 5 == 3 { 7 } else { 0 })) }
@@ -139,6 +141,7 @@ priv fn use_channels(mut d: Duo, r: u64) needs { crypto.Sys, std.test.Asserts } 
     let size = Size { cols: 1, rows: 1 }
     match r % 16 {
         0 => { let _ = try d.c.open_session() }
+        1 if n % 2 == 0 => { let _ = try d.s.open_x11("from", 1) }
         1 => { let _ = try d.c.open_tcp("host", 80, "from", 1) }
         2 | 3 => { let room = d.c.room(ch); assert (try d.c.send_data(ch, false, counting(r % 251, n))) == .Ok(std.num.min(room, n)) }
         4 | 5 => { let room = d.s.room(ch); assert (try d.s.send_data(ch, r & 1 == 0, counting(r % 251, 10 * n))) == .Ok(std.num.min(room, 10 * n)) }
@@ -161,8 +164,8 @@ priv fn odd_message(r: u64) -> Vec<u8> {
     let small = n32(((r >> 16) % 5).to_u32())
     let big = n32(if (r >> 20) & 1 == 0 { 0xffffffff } else { ((r >> 24) % 70000).to_u32() })
     let text = st(counting(r % 251, (r >> 32) % 300))
-    let kinds: [str; 10] = ["session", "direct-tcpip", "shell", "exec", "env", "pty-req", "window-change", "signal", "exit-status", "subsystem"]
-    let kind = st(kinds[(r >> 40) % 10])
+    let kinds: [str; 11] = ["x11-req", "session", "direct-tcpip", "shell", "exec", "env", "pty-req", "window-change", "signal", "exit-status", "subsystem"]
+    let kind = st(kinds[(r >> 40) % 11])
     match r % 16 {
         0 | 1 => msg(CHANNEL_OPEN, [st("session"), ch, big, small]),
         2 => msg(OPEN_CONFIRMATION, [ch.clone(), ch, big, small]),
@@ -192,9 +195,13 @@ priv fn check(d: Duo, mut m: Model) needs { std.test.Asserts } {
     for x in [d.c.rx.buf.cap(), d.s.rx.buf.cap()] { assert x < 4 * MAX_PACKET }
     for x in [d.c.held.len(), d.s.held.len()] { assert x <= FULL + 16 }
     for x in [queued(d.c.tx), queued(d.s.tx)] { assert x <= STALL + 2 * MAX_DATA }
-    assert d.c.channels.len() <= 4 && d.s.channels.len() <= 4
-    for x in d.c.channels { assert x.room.to_u64() + x.used.to_u64() <= 6000 }
-    for x in d.s.channels { assert x.room.to_u64() + x.used.to_u64() <= 6000 }
+    kept_small(d.c.channels)
+    kept_small(d.s.channels)
+}
+
+priv fn kept_small(all: Vec<Channel>) needs { std.test.Asserts } {
+    assert all.count({ x => x.life != .Free && !x.x11 }) <= 4 && all.count({ x => x.life != .Free && x.x11 }) <= X11_MOST
+    for x in all { assert x.room.to_u64() + x.used.to_u64() <= if x.x11 { 65536 } else { 6000 } }
 }
 
 /// One connection. With `odd` a peer that is logged in sends strange messages, too.

@@ -275,9 +275,10 @@ priv fn add_auth(mut v: Vec<Sample>, m: AuthMsg) {
     assert m.encode(mut bytes)
     v.push(Sample { codec: .Auth, bytes: move bytes })
 }
-priv fn add_channel(mut v: Vec<Sample>, from: Role, m: ChannelMsg) {
+priv fn add_channel(mut v: Vec<Sample>, from: Role, m: ChannelMsg) { add_channel_at(mut v, from, 7, m) }
+priv fn add_channel_at(mut v: Vec<Sample>, from: Role, id: u32, m: ChannelMsg) {
     let bytes: Vec<u8> = Vec.new<u8>()
-    assert m.encode(from, 7, mut bytes)
+    assert m.encode(from, id, mut bytes)
     v.push(Sample { codec: if from == .Client { .FromClient } else { .FromServer }, bytes: move bytes })
 }
 priv fn add_session(mut v: Vec<Sample>, m: SessionMsg) {
@@ -325,6 +326,11 @@ priv fn samples() -> Vec<Sample> {
     add_channel(mut v, .Client, .Signal { name: "INT" })
     add_channel(mut v, .Server, .Exit { signalled: true, status: 0, signal: "TERM", core: true, text: "bye" })
     add_channel(mut v, .Server, .Gap { lost: 0xFFFF_FFFF_FF })
+    add_channel(mut v, .Client, .OpenSession { window: 9, mode: 1, command: "", pty: .Some(pty), env: List { n: 2, raw: env }, x11: .Some(WantX11 { screen: 400, cookie: "0123456789abcdef" }) })
+    add_channel(mut v, .Server, .X11 { status: 3 })
+    add_channel_at(mut v, .Server, 0x8000_0001, .OpenX11 { window: 9, session: 7 })
+    add_channel_at(mut v, .Client, 0x8000_0001, .OpenOk { window: 9 })
+    add_channel_at(mut v, .Client, 0x8000_0001, .OpenFail { reason: 1, text: "no" })
 
     let entries: Vec<u8> = Vec.new<u8>()
     for state in 0..3u8 { push_entry(mut entries, SessionEntry { handle: ID, state, age: 1, detached: 2, ptys: 1, cols: 80, rows: 24 }) }
@@ -367,7 +373,7 @@ priv fn samples() -> Vec<Sample> {
     v.push(Sample { codec: .State, bytes: encode_state(5).to_vec() })
     v.push(Sample { codec: .Finished, bytes: encode_finished(MSG_CLIENT_FINISHED, NO_PSK).to_vec() })
     v.push(Sample { codec: .Blob, bytes: encode_blob(MSG_HOST_KEY, "blob") ?? Vec.new<u8>() })
-    for packs in [false, true] { v.push(Sample { codec: .ServerHello, bytes: ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX, packs }.encode() ?? Vec.new<u8>() }) }
+    for (packs, x11) in [(false, false), (true, false), (false, true), (true, true)] { v.push(Sample { codec: .ServerHello, bytes: ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX, packs, x11 }.encode() ?? Vec.new<u8>() }) }
     v.push(Sample { codec: .ClientHello, bytes: hello_bytes() })
     move v
 }
@@ -392,7 +398,9 @@ test "every message survives a round trip, and no shorter or longer form is one"
         for n in 0..b.len() {
             // Channel data has no length of its own.
             let is_data = s.codec is .FromClient | .FromServer && b[0] == 4
-            assert recode(s.codec, b[0..n]) is .None || is_data
+            // A CH_OPEN of an older client has no wish for X11 at its end.
+            let no_wish = s.codec == .FromClient && b[0] == 1 && n + 18 == b.len()
+            assert recode(s.codec, b[0..n]) is .None || is_data || no_wish
         }
         let longer = b.clone()
         longer.push(0)
@@ -485,7 +493,7 @@ test "the limits of single fields" {
     assert !SessionMsg.AttachOk { next_channel: 1, ptys: List.empty() }.encode(mut out)
     let ptys: Vec<u8> = Vec.new<u8>()
     for channel in [7u32, 2] { assert push_pty(mut ptys, PtyEntry { channel, window: 5, term: "vt100", history: 100 }) }
-    for (next_channel, good) in [(0u32, false), (2, false), (3, false), (7, false), (8, true), (0xFFFF_FFFF, true)] {
+    for (next_channel, good) in [(0u32, false), (2, false), (3, false), (7, false), (8, true), (0x7FFF_FFFF, true), (0x8000_0000, false)] {
         assert SessionMsg.AttachOk { next_channel, ptys: List { n: 2, raw: ptys } }.encode(mut out) == good
         out.truncate(6)
     }
@@ -559,5 +567,57 @@ test "the codes of a Close" {
         (0x0202, .SessionEnded), (0x0301, .Resume), (0x0302, .SessionEnded), (0x0303, .Resume), (0x0304, .SessionLeft), (0x0401, .SessionEnded),
         (0x0402, .SessionEnded), (0x0501, .SessionEnded), (0x7777, .SessionEnded)] {
         assert Code.from_u16(x).after() == want
+    }
+}
+
+test "the server opens only X11, with ids of its own, and the client never does" {
+    let x11 = ChannelMsg.OpenX11 { window: 1, session: 1 }
+    let tcp = ChannelMsg.OpenTcp { window: 1, host: "h", port: 1, origin_host: "", origin_port: 0 }
+    let shell = ChannelMsg.OpenSession { window: 1, mode: 1, command: "", pty: .None, env: List.empty() }
+    let out: Vec<u8> = Vec.new<u8>()
+    for (m, from, id, good) in [
+        (x11, Role.Server, 0x8000_0001u32, true), (x11, .Server, 0xFFFF_FFFE, true), (x11, .Server, 0xFFFF_FFFF, false), (x11, .Server, 0x8000_0000, false), (x11, .Server, 5, false),
+        (x11, .Client, 0x8000_0001, false), (x11, .Client, 5, false), (tcp, .Server, 5, false), (tcp, .Server, 0x8000_0001, false), (shell, .Server, 0x8000_0001, false),
+        (tcp, .Client, 0x7FFF_FFFE, true), (tcp, .Client, 0x7FFF_FFFF, false), (tcp, .Client, 0x8000_0001, false), (shell, .Client, 0x8000_0001, false), (shell, .Client, 0x7FFF_FFFE, true),
+        (.OpenOk { window: 1 }, .Client, 5, false), (.OpenOk { window: 1 }, .Server, 0x8000_0001, false), (.OpenFail { reason: 1, text: "" }, .Client, 5, false),
+        (.Data { stderr: true, bytes: "x" }, .Server, 0x8000_0001, false), (.Data { stderr: false, bytes: "x" }, .Server, 0x8000_0001, true),
+        (.Exit { signalled: false, status: 0, signal: "", core: false, text: "" }, .Server, 0x8000_0001, false), (.Gap { lost: 1 }, .Server, 0x8000_0001, false),
+        (.X11 { status: 0 }, .Server, 0x8000_0001, false), (.X11 { status: 0 }, .Client, 5, false), (.Resize { cols: 1, rows: 1, xpixel: 0, ypixel: 0 }, .Client, 0x8000_0001, false),
+        (.Signal { name: "INT" }, .Client, 0x8000_0001, false),
+    ] { assert m.encode(from, id, mut out) == good }
+}
+
+test "a wish for X11 is whole or not there" {
+    let out: Vec<u8> = Vec.new<u8>()
+    assert ChannelMsg.OpenSession { window: 1, mode: 1, command: "", pty: .None, env: List.empty() }.encode(.Client, 1, mut out)
+    let without = out.len()
+    for (screen, length, good) in [(0u16, 16u64, true), (400, 16, true), (401, 16, false), (0, 15, false), (0, 17, false), (0, 0, false)] {
+        out.truncate(without)
+        out.push_u16_be(screen)
+        out.push_bytes(NO_PSK[0..length])
+        if ChannelMsg.decode(.Client, out) is .Some((1, .OpenSession { x11: .Some(x), .. })) { assert good && x.screen == screen && x.cookie.len() == COOKIE_LEN } else { assert !good }
+    }
+}
+
+test "the answers in a ServerHello: only known ones, in order, once, and none beside a resume" {
+    let out = ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX }.encode() ?? Vec.new<u8>()
+    let bare = out.len() - 2
+    let pack: [u8] = PACK_ANSWER
+    let x11: [u8] = X11_KNOWN
+    let cases: Vec<(Vec<[u8]>, bool)> = [
+        ([], true), ([pack], true), ([x11], true), ([pack, x11], true), ([x11, pack], false), ([x11, x11], false), ([pack, pack], false), ([[0, 3, 0, 1, 2]], false),
+        ([[0, 3, 0, 0]], false), ([[0, 4, 0, 1, 1]], false), ([pack, x11, "\0"], false),
+    ]
+    for (parts, good) in cases {
+        out.truncate(bare)
+        let ext: Vec<u8> = Vec.new<u8>()
+        for p in parts { ext.push_bytes(p) }
+        assert push16(mut out, ext)
+        assert (ServerHello.decode(out) is .Some(_)) == good
+        // As the answer to a resume.
+        let resumed = out.clone()
+        resumed[37] = 0
+        resumed[bare - 1] = 0
+        assert (ServerHello.decode(resumed) is .Some(_)) == (ext.len() == 0)
     }
 }

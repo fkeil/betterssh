@@ -377,6 +377,8 @@ pub fn ServerSession.mark_program(mut s: ServerSession, channel: u32) { s.packer
 pub fn ServerSession.packs(s: ServerSession, channel: u32) -> bool { s.packers.works(channel) }
 /// The most channel data [[ServerSession.send]] takes at once now.
 pub fn ServerSession.send_room(s: ServerSession) -> u64 { s.stream.room() }
+/// The same for an X11 channel.
+pub fn ServerSession.x11_room(s: ServerSession) -> u64 { s.stream.room_x11() }
 /// Asks for new keys in both directions, or changes only ours. Nothing happens while SessionOpened or SessionAttachOk,
 /// which come first (section 8.8.1), have no room yet: the keys are as good as new then.
 pub fn ServerSession.rekey(mut s: ServerSession, now: u64, both: bool) needs { crypto.Sys } {
