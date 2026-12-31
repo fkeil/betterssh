@@ -30,15 +30,15 @@ test "the same entries out of every kind of file" {
         for name in ["argon2d_aes", "argon2id_chacha20", "aes_kdf"] {
             let v = Vault.open(profile(), PASSWORD, file(name)?, { a, t, b => at_once(a, t, b) })?
             defer v.close()
-            assert v.count() == 12
+            assert v.count() == 13
             // The first one has an older version, whose password comes before all others in the stream.
             assert shown(v, 1, .Password, .None) == "pass & <word> é||ssh://deploy@web1.example.com:22 ssh://deploy@10.0.0.5:2222"
             assert shown(v, 1, .Password, .Some("KP2A_URL")) == "ssh://10.0.0.5:2222||ssh://deploy@web1.example.com:22 ssh://deploy@10.0.0.5:2222"
             assert shown(v, 13, .Password, .None) == "secret 13||ssh://deploy@web13.example.com:22"
             assert shown(v, 2, .Key, .None) == "${keys[0]}||ssh://anna@web2.example.com:2200"
             // The settings name the second one.
-            assert shown(v, 3, .Key, .None) == "${keys[1]}||ssh://ops@[2001:db8::1]:22"
-            assert shown(v, 3, .Key, .Some("one")) == "${keys[0]}||ssh://ops@[2001:db8::1]:22"
+            assert shown(v, 3, .Key, .None) == "${keys[1]}|words 3|ssh://ops@[2001:db8::1]:22"
+            assert shown(v, 3, .Key, .Some("one")) == "${keys[0]}|words 3|ssh://ops@[2001:db8::1]:22"
             assert shown(v, 4, .Password, .None) == "secret 4||"
         }
     }
@@ -49,7 +49,10 @@ test "entries that cannot be used, and why" {
         defer v.close()
         assert shown(v, 1, .Key, .None) == "Why.NotFound: The entry has no private key attached"
         assert shown(v, 2, .Key, .Some("x")) == "Why.NotFound: The entry has no attachment \"x\""
-        assert shown(v, 2, .Password, .None) == "Why.NotFound: The entry has no password"
+        assert shown(v, 12, .Password, .None) == "Why.NotFound: The entry has no password"
+        // The password of an entry with a key is the passphrase of that, whether bssh can read the key or not. It must not go to a server.
+        for n in [2u64, 3, 6, 7, 8, 14] { for field in [Option<str>.None, .Some("Password")] { assert shown(v, n, .Password, field).starts_with("Why.WrongItemType: The entry has an SSH key") } }
+        assert shown(v, 14, .Key, .None) == "Why.NotFound: The entry has no attachment \"lost\"" && shown(v, 3, .Password, .Some("Title")) == "a key with settings||ssh://ops@[2001:db8::1]:22"
         assert shown(v, 5, .Password, .None) == "Why.HostEntryInvalid: The address names the user \"you\", and the entry \"me\""
         assert shown(v, 6, .Key, .None).starts_with("Why.WrongItemType: ")
         assert shown(v, 7, .Key, .None).starts_with("Why.Ambiguous: ")
@@ -64,7 +67,7 @@ test "entries that cannot be used, and why" {
         assert [("${l.title}:${l.what}:${std.text.join([t.shown() for t in l.targets], ",")}:${l.trouble.len() > 0}") for l in v.logins()?] == [
             "web <1> & more:What.Password:deploy@web1.example.com:22,deploy@10.0.0.5:2222:false", "a key:What.Key:anna@web2.example.com:2200:false",
             "a key with settings:What.Key:ops@[2001:db8::1]:22:false", "two users:What.Password::true", "outside:What.Key:me@web6.example.com:22:true", "two keys:What.Key:me@web7.example.com:22:true",
-            "putty:What.Key:me@web8.example.com:22:true", "refers:What.Password:me@web9.example.com:22:true", "nobody:What.Password::true", "after the bin:What.Password:deploy@web13.example.com:22:false"]
+            "putty:What.Key:me@web8.example.com:22:true", "refers:What.Password:me@web9.example.com:22:true", "nobody:What.Password::true", "a key that is gone:What.Key:me@web14.example.com:22:true", "after the bin:What.Password:deploy@web13.example.com:22:false"]
         assert v.find("no login")?.len() == 1 && v.find("thrown away")?.len() == 0 && v.find("web <1> & more")?[0].id.text() == "kdbx://mine/uuid/01010101010101010101010101010101"
     }
 }

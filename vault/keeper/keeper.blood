@@ -23,21 +23,28 @@ priv fn send(move w: vault.base.Writer, what: str, doing: str, ms: u64, net: (va
     let body = w.finish()?
     let got = net(.{ method: "ASK", path: what.clone(), helper: true, most: MOST, ms }, "", body.bytes())
     body.close()
-    let r = got?
+    let r = match move got {
+        .Ok(r) => move r,
+        // The program is gone, and with it what it knew about the token.
+        .Err(e) => fail if what == "bind" { vault.base.trouble(e.why, "${e.text}$PERHAPS") } else { e },
+    }
     if vault.base.is_true(r.body.bytes(), "ok") { return move r }
     let e = meaning(r.body.bytes(), what, doing)
     r.close()
     fail e
 }
+priv const PERHAPS: str = ". The token may be used up now"
+priv const USED: str = ". The token is used up now. In Keeper, add a device to the application again, for a new one"
 /// Why it did not work. What the server said is shown: it cannot read anything that bssh sends to be saved.
 priv fn meaning(json: [u8], what: str, doing: str) -> vault.base.Error {
     let said = vault.base.harmless(vault.base.text_of(json, "said", 2000) ?? "", 200)
     let end = if said.len() > 0 { ". It says: $said" } else { "" }
     let wait = match vault.base.number_of(json, "wait") { .Some(s) => ". It wants $s seconds without any", .None => "" }
-    let perhaps = if what == "bind" { ". The token may be used up now" } else { "" }
+    // Unless the program knows better, nobody should count on the token any more.
+    let token = if what != "bind" { "" } else { match vault.base.text_of(json, "token", 20) ?? "" { "good" => "", "used" => USED, _ => PERHAPS } }
     let (why, text): (vault.base.Why, str) = match vault.base.text_of(json, "why", 100) ?? "" {
-        "timeout" => (.Timeout, "Keeper takes too long$perhaps"),
-        "network" => (.Network, "there is no connection to Keeper, or it broke$perhaps"),
+        "timeout" => (.Timeout, "Keeper takes too long"),
+        "network" => (.Network, "there is no connection to Keeper, or it broke"),
         "tls" => (.Tls, "the certificate of Keeper's server is not to be trusted, so bssh has sent it nothing"),
         "long" => (.LimitExceeded, "the answer is longer than bssh takes"),
         "throttled" => (.RateLimited, "Keeper has had too many requests$wait"),
@@ -59,8 +66,8 @@ priv fn meaning(json: [u8], what: str, doing: str) -> vault.base.Error {
         "damaged" => (.AuthenticationFailed, "This configuration has something in it that cannot be right"),
         _ => (.HelperFailed, "bssh-ksm, the program that talks to Keeper, could not do it"),
     }
-    // These are about what somebody typed, and not about what is tried with it.
-    vault.base.trouble(why, if why == .AuthenticationFailed { text } else { "$doing: $text" })
+    // Those of the first kind are about what somebody typed, and not about what is tried with it. The second one has said it already.
+    vault.base.trouble(why, if why == .AuthenticationFailed { text } else if why == .AccessDenied { "$doing: $text" } else { "$doing: $text$token" })
 }
 
 // Before there is a vault: a one-time token becomes a configuration.
@@ -87,7 +94,7 @@ pub fn bind(token: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.
     let r = send(move w, "bind", "Using the one-time token", TIME, net)?
     let config = vault.base.secret_of(r.body.bytes(), "config")
     r.close()
-    let .Some(c) = move config else { fail vault.base.trouble(.HelperFailed, "bssh-ksm has given no configuration for the token") }
+    let .Some(c) = move config else { fail vault.base.trouble(.HelperFailed, "bssh-ksm has given no configuration for the token$USED") }
     move c
 }
 
@@ -119,14 +126,31 @@ priv const MARK: str = "bssh.target"
 priv fn is_a(f: [u8], kind: str) -> bool { vault.base.text_of(f, "type", 100) == .Some(kind.clone()) }
 /// Every field has a list of values, and the first one counts.
 priv fn first(f: [u8]) -> Option<[u8]> from { f } { vault.base.find_in(vault.base.field(f, "value") ?? "", { _ => true }) }
-priv fn has_something(f: [u8]) -> bool { match first(f) { .Some(v) => !(std.bytes.eq(v, "\"\"") || std.bytes.eq(v, "null") || std.bytes.eq(v, "{}")), .None => false } }
-/// The value of the only field of this type among the usual ones of a record.
-priv fn the(item: [u8], kind: str) -> Option<[u8]> from { item } fails { vault.base.Error } {
-    let all = vault.base.field(item, "fields") ?? ""
+priv fn is_empty(v: [u8]) -> bool { std.bytes.eq(v, "\"\"") || std.bytes.eq(v, "null") || std.bytes.eq(v, "{}") }
+priv fn has_something(f: [u8]) -> bool { match first(f) { .Some(v) => !is_empty(v), .None => false } }
+/// Whether any of its values has something in it.
+priv fn holds(f: [u8]) -> bool { vault.base.find_in(vault.base.field(f, "value") ?? "", { v => !is_empty(v) }) is .Some(_) }
+/// The fields that come with the type of a record, and those that somebody has added. A field for a key or a password means the same in both.
+priv const LISTS: [str; 2] = ["fields", "custom"]
+/// Whether it is about a key. Then its password is the passphrase of that key, also if the key itself lies somewhere else, as in an attached file.
+priv fn is_ssh_key(item: [u8]) -> bool {
+    is_a(item, "sshKeys") || LISTS.any({ l => vault.base.find_in(vault.base.field(item, l) ?? "", { f => is_a(f, "keyPair") && holds(f) }) is .Some(_) })
+}
+/// The value of the only field of this type in a list.
+priv fn one_of(list: [u8], kind: str) -> Option<[u8]> from { list } fails { vault.base.Error } {
     let n: u64 = 0
-    vault.base.for_each(all, { f => if is_a(f, kind) && has_something(f) { n += 1 }; true })
-    if n > 1 { fail vault.base.trouble(.Ambiguous, "The record has more than one field of the type $kind") }
-    match vault.base.find_in(all, { f => is_a(f, kind) && has_something(f) }) { .Some(f) => first(f), .None => .None }
+    vault.base.for_each(list, { f => if is_a(f, kind) && has_something(f) { n += 1 }; true })
+    if n > 1 { fail many(kind) }
+    match vault.base.find_in(list, { f => is_a(f, kind) && has_something(f) }) { .Some(f) => first(f), .None => .None }
+}
+priv fn many(kind: str) -> vault.base.Error { vault.base.trouble(.Ambiguous, "The record has more than one field of the type $kind, and nothing says which one is meant") }
+/// Among those that come with the type of the record.
+priv fn the(item: [u8], kind: str) -> Option<[u8]> from { item } fails { vault.base.Error } { one_of(vault.base.field(item, "fields") ?? "", kind)? }
+/// In the whole record.
+priv fn only(item: [u8], kind: str) -> Option<[u8]> from { item } fails { vault.base.Error } {
+    let (usual, own) = (the(item, kind)?, one_of(vault.base.field(item, "custom") ?? "", kind)?)
+    if usual is .Some(_) && own is .Some(_) { fail many(kind) }
+    if usual is .Some(_) { usual } else { own }
 }
 priv fn text_in(item: [u8], kind: str, most: u64) -> str {
     let .Ok(.Some(v)) = try the(item, kind) else { return "" }
@@ -176,21 +200,20 @@ pub fn Vault.read(v: Vault, id: vault.base.ResourceId, what: vault.base.What, ne
     open_record(item, id, what)?
 }
 priv fn open_record(item: [u8], id: vault.base.ResourceId, what: vault.base.What) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
-    let pair = the(item, "keyPair")?
     // There the field for a password has the passphrase of the key.
-    if what != .Key && pair is .Some(_) { fail vault.base.trouble(.WrongItemType, "The record is an SSH key, and no ${what.shown()}") }
+    if what != .Key && is_ssh_key(item) { fail vault.base.trouble(.WrongItemType, "The record is an SSH key, and no ${what.shown()}") }
     let public = ""
     let got: Option<vault.base.Secret> = if id.field is .Some(name) { own_field(item, name)? } else if what == .Key {
-        let .Some(p) = pair else { fail vault.base.trouble(.WrongItemType, "The record has no key in a field for key pairs. In notes and in attached files bssh does not look for one") }
+        let .Some(p) = only(item, "keyPair")? else { fail vault.base.trouble(.WrongItemType, "The record has no key in a field for key pairs. In notes and in attached files bssh does not look for one") }
         public = public_in(p)
         vault.base.secret_of(p, "privateKey")
-    } else { match the(item, "password")? { .Some(p) => vault.base.secret_in(p), .None => .None } }
+    } else { match only(item, "password")? { .Some(p) => vault.base.secret_in(p), .None => .None } }
     let .Some(s) = move got else { fail vault.base.trouble(.NotFound, "The record has nothing in the place where the ${what.shown()} should be") }
     if s.len() == 0 || s.len() > 2 * vault.base.MOST_SECRET { s.close(); fail vault.base.trouble(.LimitExceeded, "The ${what.shown()} in the record is empty, or longer than bssh takes") }
     let targets: Vec<str> = if what == .ApiKey { [u.clone() for u in [text_in(item, "url", 2000)] if u.len() > 0] } else { places_in(item) }
     let f = vault.base.Found.new(move s, public, targets)
     if what == .Key {
-        let word = try the(item, "password")
+        let word = try only(item, "password")
         if word is .Ok(.Some(p)) { if move vault.base.secret_in(p) is .Some(x) { return f.with_passphrase(move x) } }
     }
     move f
@@ -200,10 +223,9 @@ priv fn is_called(f: [u8], name: str) -> bool { vault.base.text_of(f, "label", 1
 priv fn own_field(item: [u8], name: str) -> Option<vault.base.Secret> needs { crypto.Sys } fails { vault.base.Error } {
     let n: u64 = 0
     if name == MARK { fail vault.base.trouble(.WrongItemType, "The field $MARK says what a record is for, and has no secret in it") }
-    let lists: [str; 2] = ["fields", "custom"]
-    for l in lists { vault.base.for_each(vault.base.field(item, l) ?? "", { f => if is_called(f, name) { n += 1 }; true }) }
+    for l in LISTS { vault.base.for_each(vault.base.field(item, l) ?? "", { f => if is_called(f, name) { n += 1 }; true }) }
     if n > 1 { fail vault.base.trouble(.Ambiguous, "The record has more than one field of this name") }
-    for l in lists {
+    for l in LISTS {
         if vault.base.find_in(vault.base.field(item, l) ?? "", { f => is_called(f, name) }) is .Some(f) { return match first(f) { .Some(v) => vault.base.secret_in(v), .None => .None } }
     }
     // As in Keeper's own addresses: the type is the name of a field that has none.

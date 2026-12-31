@@ -156,6 +156,15 @@ test "a vault of Keeper" {
     for line in ["ca_file = \"/x\"", "client_id = \"x\"", "configuration = \"x\""] { assert why("$text$line\n").contains("does not know") }
 }
 
+test "nothing of another kind gets into a vault" {
+    let all = Profile { name: "x", kind: .Infisical, url: Url.parse("https://keepersecurity.eu")?, shown: "https://keepersecurity.eu", ca_file: .Some("/ca.pem"), client_id: "user.c", device_id: "d", project: "p", env: "dev", path: "/x.kdbx", folder: "F1", login: .Keychain, told: true }
+    for (kind, keys) in [(Kind.Infisical, "type url ca_file client_id project_id env path login server_can_read_ack"), (Kind.Vaultwarden, "type url ca_file client_id device_id login"), (Kind.Keeper, "type url folder login"), (Kind.Kdbx, "type path login")] {
+        let text = Vaults.read("")?.with(Profile { kind, path: if kind == .Infisical { "/ssh" } else { "/x.kdbx" }, ..all.clone() })
+        let v = Vaults.read(text)?
+        assert std.text.join([e.key.clone() for e in v.tables[1].entries], " ") == keys && v.all[0].kind == kind
+    }
+}
+
 test "a file from Notepad, with a byte order mark" {
     let id = ResourceId.parse("infisical://lab/p/prod/ssh/K")?
     for text in ["\u{feff}", "\u{feff}# my hosts\r\n", "\u{feff}version = 1\r\n", "\u{feff}\r\n\r\n"] {

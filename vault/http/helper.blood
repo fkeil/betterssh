@@ -24,7 +24,7 @@ priv fn broken(what: str) -> vault.base.Error { vault.base.trouble(.HelperFailed
 priv fn not_there(why: i64) -> vault.base.Error {
     match why {
         bssh.os.MISSING => vault.base.trouble(.HelperFailed, "bssh talks to Keeper with a second program, bssh-ksm, and that does not lie beside bssh. It is in every package of bssh. Whoever builds bssh themselves needs Rust for it: ksm/build.sh"),
-        bssh.os.INSECURE => broken("is not used: others may change it, although they cannot change bssh"),
+        bssh.os.INSECURE => broken("is not used: it has to be a file and no link, and nobody may be able to change it or to replace it who cannot change bssh as well"),
         _ => broken("cannot be started"),
     }
 }
