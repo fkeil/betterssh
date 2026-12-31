@@ -7,7 +7,7 @@ import concurrent.futures, glob, os, re, shutil, subprocess, sys, sysconfig, tem
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ["bash", "python3", "ssh", "scp", "sftp", "ssh-keygen", "git", "rsync", "openssl", "diff"]
 MODULES = ["unix", "permit", "deny", "env", "limits", "exec", "motd", "nologin", "faildelay", "group"]
-SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets", "sshd registering", "names daily", "native", "codes", "inside", "clock", "lies"]
+SHARES = ["passwords keys_of_accounts owners pam_sessions slow", "other secrets", "sshd registering displays", "names daily", "native", "codes", "inside", "clock", "lies"]
 KERNELS = [os.environ.get("BSSH_TEST_KERNEL", ""), "/boot/vmlinuz", *glob.glob(os.path.expanduser("~/go/pkg/mod/github.com/u-root/u-root@*/pkg/boot/bzimage/testdata/bzImage-debian-signed-*"))]
 
 INIT = """#!/bin/busybox sh

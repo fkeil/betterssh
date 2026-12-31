@@ -212,6 +212,26 @@ def owners(s):
     c.close()
 
 
+def displays(s):
+    """xauth and the port of a display belong to the account, also where the server is root's."""
+    write("/usr/bin/say-who", "#!/bin/sh\n{ id -u; id -G; echo $HOME; cat; } > $HOME/xauth-said\n", mode=0o755)
+    x = Server("/usr/sbin/bssh-server", QUIET + "X11Forwarding yes\nXAuthLocation /usr/bin/say-who\n", "/srv")
+    give_key("eve", x.key)
+    x.start()
+    for client in ("ssh", "/test/bssh"):
+        x.client = client
+        r = x.ssh("echo $DISPLAY; cat xauth-said; grep ' 0A ' /proc/net/tcp", user="eve", options=["-Y"], env={**os.environ, "DISPLAY": "127.0.0.1:9", "BSSH_TEST_HOME": "/srv"})
+        lines = r[1].decode().split("\n")
+        uid = str(os.stat("/home/eve").st_uid)
+        check("displays: xauth runs as the account, for " + client, lines[0] == "localhost:10.0" and lines[1] == uid and "0" not in lines[2].split() and lines[3] == "/home/eve"
+              and lines[4] == "remove unix:10.0" and re.fullmatch("add unix:10.0 MIT-MAGIC-COOKIE-1 [0-9a-f]{32}", lines[5]), r)
+        # 6010, on 127.0.0.1.
+        door = [l.split() for l in lines[6:] if ":177A" in l]
+        check("displays: the port is the account's, for " + client, door and door[0][1] == "0100007F:177A" and door[0][7] == uid, r)
+        os.unlink("/home/eve/xauth-said")
+    x.stop()
+
+
 def closed_to_the_account(s, role):
     pid = s.role(role)[0]
     check("nobody but root looks into " + role, os.stat("/proc/%d/fd" % pid).st_uid == 0)
@@ -881,6 +901,8 @@ def main():
         rules_of_sshd()
     if not parts or "slow" in parts:
         slow_pam()
+    if not parts or "displays" in parts:
+        displays(s)
     if not parts or "native" in parts:
         native_protocol()
     if not parts or "registering" in parts:
