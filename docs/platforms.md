@@ -4,7 +4,7 @@
 | --- | --- | --- | --- | --- |
 | Linux x64 | `linux-x64` | v1 | v1 | Feasibility test runs |
 | Windows x64 | `windows-x64` | v1 | v1 | The client works, tested in the VM. No server yet |
-| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop, with the list of hosts (2026-12-30, main 14d5923), and logins from there work, with a password and with a key |
+| Windows on Arm | `windows-arm64` | **v1, required** | not requested | The same client builds as an Arm program. `check.cmd` passes on a real laptop, with the list of hosts (2026-12-30, main 15aa34e), and logins from there work, with a password and with a key |
 | macOS on Apple silicon | `macos-arm64` | v1 | v1 | Not started, tested later |
 
 ## The client on Windows
@@ -87,7 +87,7 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
 - **First run, 2026-12-30**, on a real laptop, with `windows/try.cmd`: both test programs ended with 0. So these work on a
   real Arm computer: Blood's code, the C shims, the static OpenSSL 3.5.10 (records, hashes, key exchange, keys and host files), the
   ConPTY, and a thread that owns it and wakes the socket loop.
-- **The client, 2026-12-30**, on the same laptop (Windows build 28000): every line of `check.cmd` is ok, built from `77c207d`. That includes the
+- **The client, 2026-12-30**, on the same laptop (Windows build 28000): every line of `check.cmd` is ok, built from `72df2e3`. That includes the
   locked memory, the clock that counts sleep, the check of key files, the console, and `bssh.exe` itself against a server in the check. No agent
   ran there. **Next:** a login to a real server.
 - **The list of hosts** (`bssh` without arguments, cli.md section 13) runs on Windows x64, in a pseudo console of the VM, 2026-12-30:
