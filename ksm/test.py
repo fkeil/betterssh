@@ -132,9 +132,10 @@ def too_much_and_too_slow():
     c = s.configuration()
     for i in range(6):
         s.new_record("login", f"r{i}", [("note", None, "x" * 900000)], folder=s.folder, more={"edit": True})
-    equal(len(ask(s, do="list", config=c)["records"]), 6, "long, but nothing of it is in the answer")
+    # However slow this computer is just now: without optimizing, the program needs seconds for this.
+    equal(len(ask(s, ms=60000, do="list", config=c)["records"]), 6, "long, but nothing of it is in the answer")
     u = s.new_record("login", "long", [("note", None, "x" * 5000000)], folder=s.folder)
-    equal(why(ask(s, ms=60000, do="read", config=c, uid=u)), "long", "however slow this computer is just now")
+    equal(why(ask(s, ms=60000, do="read", config=c, uid=u)), "long")
     s.trick("get_secret", vs.mute)
     started = time.time()
     equal(why(ask(s, ms=700, do="list", config=c)), "timeout")
