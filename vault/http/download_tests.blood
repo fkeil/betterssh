@@ -1,0 +1,18 @@
+namespace vault.http
+
+priv fn went(address: str) -> str {
+    let p = Places { hosts: ["github.com", "files.example", "localhost:8443"] }
+    match try allowed(p, address) { .Ok(r) => "${r.0.host} ${r.0.port} ${r.1}", .Err(e) => e.text.clone() }
+}
+
+test "a download goes only where it may" {
+    assert went("https://github.com/a/b/x.txt") == "github.com 443 /a/b/x.txt"
+    assert went("https://github.com:443/x") == "github.com 443 /x"
+    assert went("https://GitHub.com/x").contains("does not go there") || went("https://GitHub.com/x") == "github.com 443 /x"
+    assert went("https://files.example/a%2Fb?sig=a%3D&x=/y#part") == "files.example 443 /a%2Fb?sig=a%3D&x=/y"
+    assert went("https://localhost:8443/") == "localhost 8443 /"
+    for a in ["http://github.com/x", "HTTPS://github.com/x", "", "/x", "//github.com/x", "ftp://github.com/x", "file:///etc/passwd"] { assert went(a).contains("without https") }
+    for a in ["https://evil.example/x", "https://github.com.evil.example/x", "https://evilgithub.com/x", "https://github.com:8443/x", "https://localhost/x", "https://127.0.0.1/x"] { assert went(a).contains("does not go there") }
+    for a in ["https://github.com", "https://github.com?x", "https://github.com\\@evil.example/x", "https://evil.example\\.github.com/x", "https://github.com@evil.example/x", "https://u:p@github.com/x", "https:///x",
+        "https://github.com/a b", "https://github.com/\r\nHost: x", "https://github.com/ä", "https://github.com/${std.text.repeat("x", 5000)}"] { assert went(a).contains("that is none") }
+}

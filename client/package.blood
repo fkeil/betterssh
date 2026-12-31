@@ -2,11 +2,12 @@
 /// glibc 2.36, not 2.34. What is decided is in `bssh.plan`; what needs the operating system is in `bssh.os` and in Blood's std; this package brings the two together.
 Package {
     name: "bssh"
+    version: "0.1.0"
     entry: "bssh.main"
     caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Process, .Scheduler]
     ffi: Ffi {}
     deps: [Dep { name: "native", allow_ffi: true }, Dep { name: "bssh.plan", caps: [.Clock], allow_ffi: true }, Dep { name: "bssh.os", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true },
         Dep { name: "keys", allow_ffi: true }, Dep { name: "hostfiles", caps: [.Clock], allow_ffi: true }, Dep { name: "ssh2", allow_ffi: true },
         Dep { name: "vault", allow_ffi: true }, Dep { name: "vault.base", allow_ffi: true }, Dep { name: "vault.http", allow_ffi: true }, Dep { name: "vault.keeper", allow_ffi: true },
-        Dep { name: "bssh.cockpit", caps: [.Env, .Fs, .Clock, .Net, .Process], allow_ffi: true }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "bssh.panel" }]
+        Dep { name: "bssh.cockpit", caps: [.Env, .Fs, .Clock, .Net, .Process], allow_ffi: true }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "bssh.panel" }, Dep { name: "bssh.update", allow_ffi: true }]
 }

@@ -68,7 +68,7 @@ helper() {
 }
 client() { # against sshd, against a small server with bssh's own protocol, and `-G` against that of `ssh`
     helper >out/ksm.log 2>&1 & local ksm=$!
-    blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver &&
+    blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver && blood build bssh.tried.main --dev -o out/bssh-tried &&
         blood build ssh2drive.main --release -o out/ssh2drive || return 1
     # Under names of their own: the job `server` builds these meanwhile.
     blood build server.main --dev -o out/server-for-client && blood build nativedrive.main --dev -o out/drive-for-client || return 1
@@ -90,6 +90,7 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/register.py & all+=($!) # client/passwords.py does this with real accounts, in 60 s
     client/vault.py & all+=($!) # against servers of its own that behave like Infisical and Vaultwarden
     client/saved.py & all+=($!) # KeePass, scan, import and saved passwords, with the same servers
+    client/update.py & all+=($!) # install, update and uninstall, with a place for releases of its own
     client/compare_config.py out/bssh & all+=($!)
     wait "$ksm"
     case $? in

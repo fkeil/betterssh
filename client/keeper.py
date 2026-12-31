@@ -264,7 +264,8 @@ def what_is_wrong_with_a_configuration():
     # A vault of one region does not take the configuration of another.
     register(home, lab=s)
     other = s.configured(hostname="keepersecurity.com")
-    s.unlock(vault(home, "test"), "lab", other).expect(f"This configuration is for keepersecurity.com, and the vault \"lab\" is at {REGION}").send("\x04").end(1)
+    # The question comes once more. What was typed before it is thrown away, as with every password.
+    s.unlock(vault(home, "test"), "lab", other).expect(f"This configuration is for keepersecurity.com, and the vault \"lab\" is at {REGION}").expect("Keeper configuration (base64)").send("\x04").end(1)
     equal(settings(home, "vaults.toml").count("[vault."), 1)
 
 

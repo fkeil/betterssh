@@ -421,7 +421,7 @@ def a_stalled_connection():
             t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ").send("echo o''ne\r").expect("one").expect("$ ")
             net.stall(*ways)
             begun = time.time()
-            t.send("echo tw''o\r").expect("two", 30).send("exit 3\r").end(3)
+            t.send("echo tw''o\r").expect("two").send("exit 3\r").end(3)
             equal(len(net.count), 2)
             if time.time() - begun < 3 and b"no answer" not in t.out:
                 return
@@ -431,6 +431,45 @@ def a_stalled_connection():
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for f in [pool.submit(what, w) for what in (person, script) for w in ways]:
             f.result()
+
+
+@case
+def a_stall_after_a_slow_login():
+    """What a login takes, on a slow way or a busy computer, says nothing about how long the answer to a key takes afterwards."""
+    for tries in range(3):  # It takes 1.6 s, and took 9 s when the login still counted. On a busy machine some are later.
+        net = Net(good, delay=0.5)
+        t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ", 20)
+        net.delay = 0
+        for _ in range(3):  # Some answers without the delay.
+            t.send("echo o''ne\r").expect("one").expect("$ ")
+        net.stall("up", "down")
+        begun = time.time()
+        t.send("echo tw''o\r").expect("two", 20)
+        took = time.time() - begun
+        t.send("exit 3\r").end(3)
+        equal(len(net.count), 2)
+        if took < 3:
+            return
+    raise Wrong(f"{took:.1f} s")
+
+
+@case
+def a_client_that_did_not_run():
+    """The answer came while the client stood still. That is not the server's silence, and no reason for a second connection."""
+    if "FAR_PORT" in os.environ:  # Nothing stops a program there from here.
+        return
+    net = Net(good, delay=0.15)
+    t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ")
+    for _ in range(2):
+        t.send("x")
+        time.sleep(0.1)
+        os.kill(t.p.pid, signal.SIGSTOP)
+        time.sleep(3.5)
+        os.kill(t.p.pid, signal.SIGCONT)
+        t.expect("x")
+    time.sleep(0.5)
+    equal(len(net.count), 1)
+    t.send("\x7f\x7fexit 3\r").end(3)
 
 
 @case

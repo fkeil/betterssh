@@ -38,7 +38,7 @@ priv fn new_ordinary(s: bssh.plan.Settings, algorithms: ssh2.Algorithms) -> Ordi
     if s.rekey_bytes > 0 { limits.rekey_bytes = s.rekey_bytes }
     if s.rekey_ms > 0 { limits.rekey_ms = s.rekey_ms }
     // Whoever offers bssh's own protocol gets that or nothing (protocol.md 3.3).
-    let options = ssh2.ClientOptions { version: "SSH-2.0-bssh_$NUMBER", user: s.user.clone(), algorithms: algorithms.clone(), refuse_native: true, limits }
+    let options = ssh2.ClientOptions { version: "SSH-2.0-bssh_${bssh.update.NUMBER}", user: s.user.clone(), algorithms: algorithms.clone(), refuse_native: true, limits }
     let conn = ssh2.Conn.client(move options, now()) catch { e => fail wrong("bssh cannot start a connection: $e") }
     Ordinary { conn: move conn, terrapin: false, alive: Alive { every: s.alive_ms, most: s.alive_max }, wanted: .None, session: .None, timed: Timed {} }
 }

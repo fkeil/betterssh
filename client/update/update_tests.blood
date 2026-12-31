@@ -1,0 +1,103 @@
+namespace bssh.update
+
+/// Two keys that are made for each run: RFC 8032 has the seeds, so everybody knows them.
+priv const ONE: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+priv const ONE_PUBLIC: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+priv const TWO: str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+priv const TWO_PUBLIC: str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+priv const SUM: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+priv const BODY: str = "bssh-release 1\nversion 0.2.0\ndate 2026-12-31\npackage linux-x86_64 3 $SUM bssh-linux-x86_64.pack\npackage windows-arm64 9 $SUM w.pack\n"
+
+priv fn hx(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+priv fn signature(seed: str, public: str, body: str) -> str needs { crypto.Sys } fails { crypto.Error } {
+    let k = crypto.Key.ed25519(hx(seed), hx(public))?
+    let sig: [u8; 64] = [0u8; 64]
+    let r = try k.sign(.Sha512, body, mut sig)
+    k.close()
+    let _ = r?
+    "signature ${std.enc.base64_str(sig, .Standard)}\n"
+}
+priv fn v(s: str) -> Version { Version.parse(s) ?? Version { major: 999, minor: 0, patch: 0 } }
+priv fn told_pack(b: str) -> str { match try read_pack(b, "bssh") { .Ok(_) => "", .Err(e) => e.text } }
+priv fn signed(body: str) -> str needs { crypto.Sys } fails { crypto.Error } { why("${signature(ONE, ONE_PUBLIC, body)?}\n$body", [hx(ONE_PUBLIC)]) }
+priv fn follows(s: str, here: str, seen: Option<Version>) -> str {
+    match try (Release { version: v(s), date: "", packages: [] }).may_follow(v(here), seen) { .Ok(true) => "yes", .Ok(false) => "no", .Err(e) => e.text.clone() }
+}
+priv fn why(all: str, keys: Vec<Vec<u8>>) -> str needs { crypto.Sys } { match try read_release(all, keys) { .Ok(_) => "", .Err(e) => e.text } }
+
+test "versions have one form and one order" {
+    assert v("0.1.0").text() == "0.1.0"
+    for s in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.3-rc1", "1.2.x", "v1.2.3", " 1.2.3", "1.2.3 ", "1..3", "1.2.1234567", "-1.2.3", "+1.2.3"] { assert Version.parse(s) is .None }
+    for (a, b) in [("0.1.1", "0.1.0"), ("0.2.0", "0.1.9"), ("1.0.0", "0.99.99"), ("0.10.0", "0.9.0"), ("0.0.10", "0.0.9")] {
+        assert v(a).is_newer(v(b)) && !v(b).is_newer(v(a)) && !v(a).is_newer(v(a))
+    }
+    assert Version.parse(NUMBER) is .Some(_)
+}
+
+test "a list counts only with a signature of a key that bssh knows" {
+    provide { crypto.Sys } {
+        let (one, two) = (hx(ONE_PUBLIC), hx(TWO_PUBLIC))
+        let (by_one, by_two) = (signature(ONE, ONE_PUBLIC, BODY)?, signature(TWO, TWO_PUBLIC, BODY)?)
+        let r = read_release("$by_one\n$BODY", [one.clone()])?
+        assert (r.version.text(), r.date.clone(), r.packages.len()) == ("0.2.0", "2026-12-31", 2)
+        assert (r.packages[0].computer.clone(), r.packages[0].size, r.packages[0].file.clone()) == ("linux-x86_64", 3, "bssh-linux-x86_64.pack")
+        // While the keys change: either signature, and either place.
+        assert why("$by_two\n$BODY", [one.clone(), two.clone()]) == "" && why("$by_two$by_one\n$BODY", [one.clone()]) == "" && why("$by_one$by_two\n$BODY", [two.clone()]) == ""
+        let no = "is not signed with a key that this bssh knows"
+        for all in ["$by_two\n$BODY", "signature \n\n$BODY", "signature AAAA\n\n$BODY", "sig\n\n$BODY", "\n\n$BODY", "$by_one\n${std.text.replace(BODY, "0.2.0", "0.3.0")}", "$by_one\n$BODY ", "$by_one\n\n$BODY",
+            "$by_two$by_two$by_two$by_two$by_one\n$BODY", "$BODY\n$BODY"] { assert why(all, [one.clone()]).contains(no) }
+        assert why(BODY, [one.clone()]).contains("no list of a release") && why("", [one.clone()]).contains("no list of a release")
+        assert why("$by_one\n$BODY", []).contains("has no key")
+        assert why(std.text.repeat("x", 70000), [one.clone()]).contains("too long")
+    }
+}
+
+test "what is signed is read strictly" {
+    provide { crypto.Sys } {
+        assert signed(std.text.replace(BODY, "date", "weather nice\ndate"))? == ""
+        assert signed(std.text.replace(BODY, "bssh-release 1", "bssh-release 2"))?.contains("newer way to update")
+        assert signed("bssh-release 1\ndate 2026-12-31\n")?.contains("no version") && signed("bssh-release 1\nversion 1.0.0\n")?.contains("no date")
+        for (a, b) in [("0.2.0", "0.2"), ("2026-12-31", "2026-12-3x"), ("linux-x86_64 3", "linux-x86_64 0"), ("linux-x86_64 3", "linux-x86_64 134217729"), ("$SUM bssh", "ba78 bssh"),
+            ("bssh-linux", "../bssh"), ("windows-arm64", "linux-x86_64"), ("date 2026-12-31\n", "date 2026-12-31\ndate 2026-12-31\n"), ("version 0.2.0", "version 0.2.0\nversion 0.3.0"), ("w.pack", "w pack")] {
+            assert signed(std.text.replace(BODY, a, b))?.contains("does not understand")
+        }
+    }
+}
+
+test "a package is the one that is meant, or none" {
+    provide { crypto.Sys } {
+        let p = Package { computer: "x", size: 3, sha256: hx(SUM), file: "x" }
+        p.check("abc")?
+        for (b, said) in [("abd", "is not the one"), ("ab", "has 2 bytes"), ("abcd", "has 4 bytes")] { assert (match try p.check(b) { .Ok(_) => "", .Err(e) => e.text }).contains(said) }
+    }
+}
+
+test "nothing older ever follows, however good its signature is" {
+    assert follows("0.2.0", "0.1.0", .None) == "yes"
+    assert follows("0.1.0", "0.1.0", .None) == "no" && follows("0.0.9", "0.1.0", .None) == "no"
+    assert follows("0.2.0", "0.1.0", .Some(v("0.3.0"))).contains("bssh 0.3.0 was there before")
+    assert follows("0.3.0", "0.1.0", .Some(v("0.3.0"))) == "yes"
+    // What was seen is installed by now, and somebody shows the one before.
+    assert follows("0.2.0", "0.3.0", .Some(v("0.3.0"))) == "no"
+}
+
+test "file names that mean something else somewhere" {
+    for s in ["bssh", "bssh.exe", "bssh-ksm-licences.txt", "vcruntime140.dll", "README.txt", "com12.txt", "console"] { assert is_file_name(s) }
+    for s in ["", ".", "..", "../x", "a/b", "a\\b", "C:x", "x:y", ".hidden", "x.", "-x", "nul", "NUL.txt", "con.exe", "Com1", "lpt9.dll", "a b", "ä", "a\nb", std.text.repeat("x", 65)] { assert !is_file_name(s) }
+}
+
+test "a package has exactly its files" {
+    let good = "bssh-pack 1\nx 3 bssh\n- 2 a.txt\nx 0 bssh-ksm\n\nabcde"
+    let all = read_pack(good, "bssh")?
+    assert [(p.name.clone(), p.runs, std.text.from_utf8_lossy(p.bytes)) for p in all] == [("bssh", true, "abc"), ("a.txt", false, "de"), ("bssh-ksm", true, "")]
+    for (a, b, said) in [("abcde", "abcd", "too early"), ("abcde", "abcdef", "behind its last file"), ("x 3 bssh", "x 99999999999999 bssh", "too early"), ("x 3 bssh", "- 3 bssh", "no bssh in it"), ("x 3 bssh", "x 3 bash", "no bssh in it"),
+        ("a.txt", "../a.txt", "wrong list"), ("a.txt", "BSSH", "twice"), ("- 2", "l 2", "wrong list"), ("- 2", "- -2", "wrong list"), ("- 2 a.txt", "- 2  a.txt", "wrong list"), ("pack 1", "pack 2", "none that this bssh knows"), ("\n\n", "\n", "none that")] {
+        assert told_pack(std.text.replace(good, a, b)).contains(said)
+    }
+    assert told_pack("").contains("none that") && told_pack("bssh-pack 1\n\n").contains("none that") && told_pack("bssh-pack 1\n\n\n").contains("none that")
+}
+
+test "keys that are written wrong are none" {
+    assert keys_of(["", ""]).len() == 0 && keys_of(["abc", "AAAA"]).len() == 0
+    assert keys_of(["", std.enc.base64_str(hx(ONE_PUBLIC), .Standard)]) == [hx(ONE_PUBLIC)]
+}

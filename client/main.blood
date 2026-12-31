@@ -1,37 +1,48 @@
 /// Better SSH's client.
 namespace bssh
 
-priv const NUMBER: str = "0.1.0"
-
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     provide { crypto.Sys, keys.Files, bssh.os.Os } {
-        // On Windows it makes room for the memory that the other one locks.
-        bssh.os.Os.start()
-        // Before anything else touches libcrypto.
-        crypto.without_configuration() catch { _ => { std.sys.Stdio.eprintln("bssh: libcrypto does not start"); return 255 } }
-        let _ = crypto.harden()
-        provide { HerePlace } {
+        provide { Source.GitHub } {
             let list = false
-            let code: u8 = try { run(mut list)? } catch { bssh.plan.Wrong { text, .. } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } }
+            let code = everything(mut list)
             // Only here, so that `bssh host` has nothing to do with the library that paints the list.
-            if list {
-                code = provide { bssh.cockpit.Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
-                    match try here() { .Ok(me) => bssh.cockpit.run(me), .Err(_) => 255 }
-                }
-            }
+            if list { code = provide { bssh.cockpit.Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { show_list() } }
             bssh.os.Os.finish()
             code
         }
     }
 }
+/// For this program and for the one of the tests (tried.blood). `list`: what is left to do is [[show_list]].
+fn everything(mut list: bool) -> u8 needs { bssh.os.Os, crypto.Sys, keys.Files, Source, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    // On Windows it makes room for the memory that the other one locks.
+    bssh.os.Os.start()
+    // Before anything else touches libcrypto.
+    crypto.without_configuration() catch { _ => { std.sys.Stdio.eprintln("bssh: libcrypto does not start"); return 255 } }
+    let _ = crypto.harden()
+    provide { HerePlace } { try { run(mut list)? } catch { bssh.plan.Wrong { text, .. } => { std.sys.Stdio.eprintln("bssh: $text"); 255 } } }
+}
+fn show_list() -> u8
+    needs { bssh.os.Os, crypto.Sys, Source, bssh.cockpit.Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Clock }
+{
+    provide { HerePlace } {
+        let .Ok(me) = try here() else { return 255 }
+        let tidies = false
+        let hello = ""
+        if somebody_reads() { hello = greeting(me, mut tidies); look_behind(me, tidies) }
+        bssh.cockpit.run(me, hello)
+    }
+}
 
 /// `list`: `main` shows the host list (docs/cli.md section 13) and has the exit status.
-priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns, std.sys.Threads } fails { bssh.plan.Wrong } {
+priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sys, Source, std.sys.Stdio, std.sys.Env, std.sys.Fs, keys.Files, std.sys.Dns, std.sys.Threads, std.sys.Clock, std.sys.Process } fails { bssh.plan.Wrong } {
     let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
     let name = match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b), .None => "bssh" }
     let me = here()?
+    // As long as this one runs, no update takes its files away.
+    if installed_here(me) is .Some(_) { bssh.os.Os.use_program() }
     match move bssh.plan.read_arguments(name, args, me)? {
-        .Version => { std.sys.Stdio.eprintln("bssh $NUMBER"); 0 }
+        .Version => { std.sys.Stdio.eprintln("bssh ${Source.number()}"); 0 }
         .Help => { std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.USAGE)); 0 }
         .Usage(why) => {
             if why.len() > 0 { std.sys.Stdio.eprintln(why) }
@@ -48,6 +59,10 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
             if word == "vault" {
                 let .Some(c) = bssh.plan.read_vault_arguments([std.text.from_utf8_lossy(a) for a in args.view_of()[1..args.len()]]) else { std.sys.Stdio.eprintln(std.text.trim_end(bssh.plan.VAULT_USAGE)); return 255 }
                 return provide { Say.To(if c.verbose { .Debug } else { .Info }, 2, if bssh.os.Os.is_terminal(2) != 0 { "\r\n" } else { "\n" }) } { status(vault_command(c, me)?) }
+            }
+            if word is "install" | "uninstall" | "update" {
+                let more = [std.text.from_utf8_lossy(a) for a in args.view_of()[1..args.len()]]
+                return provide { Say.To(.Info, 2, if bssh.os.Os.is_terminal(2) != 0 { "\r\n" } else { "\n" }) } { place_command(word, more, me) }
             }
             if word == "theme" {
                 return provide { Say.To(.Info, 2, "\n") } { status(theme_command([std.text.from_utf8_lossy(a) for a in args.view_of()[1..args.len()]], me)) }
@@ -73,6 +88,28 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
             }
         }
     }
+}
+
+/// Whether a person sits here, as far as a program can know it: only then bssh says something about itself, or looks for a new version. A script can ask for a
+/// terminal on the server (`-tt`) without having one itself.
+priv fn somebody_reads() -> bool needs { bssh.os.Os } { bssh.os.Os.is_terminal(0) != 0 && bssh.os.Os.is_terminal(2) != 0 }
+
+/// `bssh install`, `bssh uninstall` and `bssh update`.
+priv fn place_command(word: str, args: Vec<str>, me: bssh.plan.Local) -> u8
+    needs { bssh.os.Os, crypto.Sys, Source, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, Say }
+{
+    // For a window that closes with the program in it: that of a double click, or of Windows' list of installed apps.
+    let waits = word != "update" && args.len() == 1 && args[0] == "--wait"
+    let only_look = word == "update" && args.len() == 1 && args[0] == "--check"
+    if word == "update" && args.len() == 1 && args[0] == BEHIND { update_behind(me); return 0 }
+    if args.len() > 0 && !waits && !only_look { error("usage: bssh $word${if word == "update" { " [--check]" } else { "" }}"); return 255 }
+    let code: u8 = try { match word { "install" => install_command(me)?, "uninstall" => uninstall_command(me)?, _ => update_command(me, only_look)? } } catch { bssh.update.Refused { text } => { error("bssh: $text"); 255 } }
+    if waits {
+        info("Press Enter to close this window.")
+        let line = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut line) ?? 0
+    }
+    code
 }
 
 /// A host can have the name of a command (docs/cli.md section 2).
@@ -104,7 +141,7 @@ priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh
     back
 }
 priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, Source, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads, std.sys.Clock } fails { bssh.plan.Wrong }
 {
     let program: Option<bssh.plan.Program> = .None
     let terminal = c.task is .Attach(_)
@@ -127,6 +164,13 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
     let trip = Trip { route, home: me.home.clone(), way: c.way.clone() }
     if here { enter(mut w, s)? }
     let saves = program is .Some(.Shell) && terminal
+    // For a person, and not for whoever called it `ssh`. What there is to say about bssh itself comes before the server has a word.
+    let person = saves && !c.as_ssh && !s.batch && somebody_reads()
+    let tidies = false
+    if person && Say.shows(.Info) {
+        let hello = greeting(me, mut tidies)
+        if hello.len() > 0 { info("bssh: $hello") }
+    }
     let entry = if here { Entry {} } else { reach(mut w, trip.route, trip.home, match c.task {
         .Sessions | .Attach(_) => .Some("where a session ends with its connection, so there is none to come back to."),
         .SecondFactor(_) => .Some("so bssh cannot tell or change what it wants besides a key or a password. Its administrator can."),
@@ -142,6 +186,7 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
         .Sessions => { show_sessions(mut w, s.host)?; return 0 }
         .Attach(name) => { program = .Some(attach(mut w, s, me.home, name, bssh.plan.again("attach", c.way))?) }
     }
+    if person { look_behind(me, tidies) }
     run_session(mut w, s, program, terminal, trip, !c.as_ssh, c.panel)?
 }
 /// The file of `-E`, which messages are added to.

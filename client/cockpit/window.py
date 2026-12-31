@@ -119,8 +119,8 @@ def for_the_user_alone(path):
 class Window(Terminal):
     """The program at a terminal that keeps a screen."""
 
-    def __init__(self, home, *args, size=(36, 120), env={}, light=False, silent=False, shell=None):
-        super().__init__(home, *args, env={"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", **WT, **env}, size=size, shell=shell)
+    def __init__(self, home, *args, size=(36, 120), env={}, light=False, silent=False, shell=None, program=None):
+        super().__init__(home, *args, env={"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", **WT, **env}, size=size, shell=shell, program=program)
         self.screen = vt.Screen(*size, light=light)
         self.screen.silent = silent
 

@@ -1,0 +1,381 @@
+/// `bssh install` and `bssh uninstall` (docs/install.md): bssh in a place of its own in the user's home, without any rights that the user does not have.
+///
+///     versions/0.2.0/   everything that this version consists of
+///     versions/0.1.0/   the one before, until nobody runs it any more
+///     looked, news      see update.blood
+///
+/// One link says which version counts. It is all that has to change when a new one comes, and it changes in one step. So there is no moment without
+/// a bssh that works, and a bssh that runs keeps its own files, above all the bssh-ksm that fits it.
+namespace bssh
+
+/// What the update has to know about the world outside, and nothing that a user can set. The tests have a program of their own with another one
+/// (tried.blood), and what they need is not in the bssh that people get.
+pub service Source {
+    /// Which version this is.
+    fn number() -> str
+    /// Who may sign a release.
+    fn keys() -> Vec<Vec<u8>>
+    /// Which servers may be asked for it.
+    fn places() -> vault.http.Places
+    /// The address of a file of a release. Without a version: of the newest one.
+    fn address(version: str, file: str) -> str
+    /// Where in this user's registry `what` is.
+    fn registry(what: str) -> str
+    /// How many milliseconds bssh gives the servers for the list, and for a package: for all of the way, however many of them there are on it.
+    fn patience(package: bool) -> u64
+    /// Something is done, and something else comes. The tests stop here.
+    fn step(done: str)
+}
+
+priv const ON_PATH: str = "Environment"
+priv const APPS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\bssh"
+
+/// Everything of ours is in here.
+priv fn root_of(home: str) -> str { if std.os.windows() { "$home/AppData/Local/Programs/bssh" } else { "$home/.local/share/bssh" } }
+/// The link: the program itself, or on Windows the directory with it, which is what the PATH wants to have.
+priv fn link_of(home: str) -> str { if std.os.windows() { "${root_of(home)}/bin" } else { "$home/.local/bin/bssh" } }
+priv fn program_name() -> str { if std.os.windows() { "bssh.exe" } else { "bssh" } }
+/// Where the link leads for the version in this directory of `versions`.
+priv fn target_of(home: str, version: str) -> str { "${root_of(home)}/versions/$version${if std.os.windows() { "" } else { "/bssh" }}" }
+/// For people: a path as this system writes it.
+priv fn shown(path: str) -> str { if std.os.windows() { std.text.replace(path, "/", "\\") } else { path.clone() } }
+
+/// `0.2.0`, or `0.2.0-2` for the same version once more.
+priv fn version_of(dir: str) -> Option<bssh.update.Version> {
+    let p = std.text.split(dir, "-")
+    if p.len() > 2 || (p.len() == 2 && (std.num.parse_u64(p[1]) ?? 0) < 2) { return .None }
+    bssh.update.Version.parse(p[0])
+}
+priv fn own_number() -> bssh.update.Version needs { Source } { bssh.update.Version.parse(Source.number()) ?? bssh.update.Version { major: 0, minor: 0, patch: 0 } }
+
+priv fn real_directory(path: str) -> Option<str> needs { bssh.os.Os } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = bssh.os.Os.own_directory(path, mut buf)
+    if n <= 0 { .None } else { .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()])) }
+}
+/// Where this program lies: its directory, and its path.
+priv fn own_place() -> (str, str) needs { bssh.os.Os } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = bssh.os.Os.program(mut buf)
+    let path = if n <= 0 { "" } else { std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+    let parts = std.text.split(path, "/")
+    (std.text.join(parts[0..parts.len() - 1].to_vec(), "/"), path)
+}
+/// The directory in `versions` from which this program runs, if `bssh install` has put it there. Only such a one is ever replaced: any other belongs to
+/// whoever built or packed it.
+priv fn installed_here(me: bssh.plan.Local) -> Option<str> needs { bssh.os.Os } {
+    let (dir, _) = own_place()
+    let name = std.text.split(dir, "/")
+    let own = name[name.len() - 1].clone()
+    // Most copies that are not installed end here, at every start.
+    if version_of(own) is .None { return .None }
+    let .Some(all) = real_directory("${root_of(me.home)}/versions") else { return .None }
+    if real_directory(dir) == .Some("$all/$own") { .Some(own) } else { .None }
+}
+/// The directory in `versions` that counts, or nothing. Something else in the place of the link is nothing, too.
+priv fn current(me: bssh.plan.Local) -> Option<str> needs { bssh.os.Os } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = bssh.os.Os.pointed(link_of(me.home), mut buf)
+    if n <= 0 { return .None }
+    let to = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    let start = "${root_of(me.home)}/versions/"
+    if !to.starts_with(start) { return .None }
+    let name = std.text.split(to[start.len()..to.len()].clone(), "/")[0].clone()
+    if to == target_of(me.home, name) && version_of(name) is .Some(_) { .Some(name) } else { .None }
+}
+
+priv fn no(text: str) -> bssh.update.Refused { bssh.update.Refused { text: text.clone() } }
+priv fn moment() needs { bssh.os.Os } { let none: Vec<i32> = []; bssh.os.Os.poll([], mut none, 100) }
+/// `r`: what one of the calls said that change files. Windows gets some time for those that look at every new file.
+priv fn insist(f: () -> i64) -> i64 needs { bssh.os.Os } {
+    let r = f()
+    for _ in 0..50 { if r != bssh.os.AGAIN { break }; moment(); r = f() }
+    r
+}
+priv fn went(r: i64, what: str) fails { bssh.update.Refused } {
+    if r == 0 { return }
+    fail no("$what: ${match r {
+        bssh.os.FULL => "there is no room left on the disk",
+        bssh.os.EXISTS => "there is something else of this name",
+        bssh.os.MISSING => "the directory is not there",
+        _ => "this is not allowed, or the disk has a problem",
+    }}")
+}
+
+/// Only one bssh at a time changes something in there. The lock ends with the program, whatever happens to it. It is held only while files change, and never
+/// while a server is asked, so it is worth `ms` milliseconds of waiting.
+priv fn lock_place(me: bssh.plan.Local, ms: u64) -> std.sys.Fs.Lock needs { bssh.os.Os, std.sys.Fs } fails { bssh.update.Refused } {
+    let root = root_of(me.home)
+    let end = bssh.os.Os.now() + ms
+    loop {
+        let got = std.sys.Fs.try_lock_path("$root/versions") catch { e => fail no("bssh cannot write to ${shown(root)}: ${e.kind.message()}") }
+        match move got {
+            .Some(l) => return move l,
+            .None => { if bssh.os.Os.now() >= end { fail no("another bssh is installing something at this moment. Please try again in a minute") }; moment() }
+        }
+    }
+}
+/// For somebody who waits for the end of a command, and for one that has already got a whole package.
+priv const A_MOMENT: u64 = 2000
+priv const A_WHILE: u64 = 10000
+/// Removes what an attempt has left that did not come to its end. Whoever calls it has the lock.
+priv fn sweep(root: str) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("$root/versions") ?? [] { if e.name.starts_with(".new") { std.sys.Fs.remove_tree("$root/versions/${e.name}") ?? () } }
+}
+/// The versions before, once nobody runs them any more. Whoever calls it has the lock.
+priv fn tidy(me: bssh.plan.Local) needs { bssh.os.Os, std.sys.Fs, Source } {
+    let root = root_of(me.home)
+    sweep(root)
+    let .Some(keep) = current(me) else { return }
+    let own = installed_here(me)
+    for e in std.sys.Fs.list("$root/versions") ?? [] {
+        if e.name == keep || own == .Some(e.name.clone()) || version_of(e.name) is .None || bssh.os.Os.in_use("$root/versions/${e.name}/${program_name()}") == 1 { continue }
+        std.sys.Fs.remove_tree("$root/versions/${e.name}") ?? ()
+        Source.step("tidied")
+    }
+}
+
+/// Makes these files the bssh that counts, or changes nothing. Whoever calls it has the lock. `news`: what the next bssh finds out from it.
+/// A link that is not from here stays, also when an update comes.
+priv fn put_in_place(me: bssh.plan.Local, version: bssh.update.Version, files: Vec<bssh.update.Piece>, news: str)
+    needs { bssh.os.Os, std.sys.Fs, std.sys.Process, Source } fails { bssh.update.Refused }
+{
+    check_link(me)?
+    let root = root_of(me.home)
+    sweep(root)
+    let all = "$root/versions"
+    let made = "$all/.new"
+    for n in 2..100u64 { if !(std.sys.Fs.exists(made) ?? true) { break }; made = "$all/.new-$n" }
+    match try fill(made, version, files) {
+        .Ok(_) => {}
+        .Err(e) => { std.sys.Fs.remove_tree(made) ?? (); fail e }
+    }
+    // The same version may be there: one that was installed again, or that somebody still runs.
+    let name = version.text()
+    for n in 2..100u64 { if !(std.sys.Fs.exists("$all/$name") ?? true) { break }; name = "${version.text()}-$n" }
+    match insist({ => bssh.os.Os.move_to(made, "$all/$name") }) {
+        0 => {}
+        r => { std.sys.Fs.remove_tree(made) ?? (); went(r, shown("$all/$name"))? }
+    }
+    Source.step("named")
+    // Before the link: this is only about what somebody says later, and nobody else would do it if everything ended here.
+    std.sys.Fs.write_atomic("$root/news", "$news ${version.text()}\n") ?? ()
+    Source.step("noted")
+    went(insist({ => bssh.os.Os.point(link_of(me.home), target_of(me.home, name)) }), shown(link_of(me.home)))?
+    Source.step("switched")
+}
+priv fn fill(made: str, version: bssh.update.Version, files: Vec<bssh.update.Piece>) needs { bssh.os.Os, std.sys.Process, Source } fails { bssh.update.Refused } {
+    went(insist({ => bssh.os.Os.make_directory(made, 1) }), shown(made))?
+    Source.step("made")
+    for p in files {
+        went(bssh.os.Os.put("$made/${p.name}", p.bytes, if p.runs { 1 } else { 0 }), shown("$made/${p.name}"))?
+        Source.step("wrote")
+    }
+    // What does not start here never takes the place of what does: a missing library, another processor, or a disk that no program may run from.
+    let c = std.sys.Command { program: "$made/${program_name()}", args: ["-V"], cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 60000000000 }
+    let said = match try std.sys.Process.run_status(c) { .Ok(o) => "${o.stdout}${o.stderr}", .Err(e) => e.kind.message().clone() }
+    if std.text.trim(said) != "bssh ${version.text()}" { fail no("bssh ${version.text()} does not run on this computer (\"${vault.base.harmless(std.text.trim(said), 200)}\"), so everything stays as it was") }
+    Source.step("ran")
+}
+
+/// What belongs to bssh among the files beside it, and whether it is a program. Never bssh-server, which is for administrators.
+priv fn companions() -> Vec<(str, bool)> {
+    // Whoever has the programs has to have the licences, too.
+    let all: Vec<(str, bool)> = [("LICENSE", false), ("NOTICE", false), ("THIRD-PARTY.txt", false), ("bssh-ksm-licences.txt", false)]
+    all.push((if std.os.windows() { "bssh-ksm.exe" } else { "bssh-ksm" }, true))
+    if std.os.windows() { all.push(("vcruntime140.dll", false)); all.push(("README.txt", false)) }
+    all
+}
+priv fn gather() -> Vec<bssh.update.Piece> needs { bssh.os.Os, std.sys.Fs } fails { bssh.update.Refused } {
+    let (dir, program) = own_place()
+    let own = std.sys.Fs.read_regular_bounded(program, bssh.update.MAX_PACKAGE) catch { e => fail no("bssh cannot read ${shown(program)}: ${e.kind.message()}") }
+    let out = [bssh.update.Piece { name: program_name(), runs: true, bytes: own.view_of().to_vec() }]
+    for (name, runs) in companions() {
+        match try std.sys.Fs.read_regular_bounded("$dir/$name", bssh.update.MAX_PACKAGE) {
+            .Ok(b) => out.push(bssh.update.Piece { name: name.clone(), runs, bytes: b.view_of().to_vec() }),
+            .Err(e) => { if e.kind != .NotFound { fail no("bssh cannot read ${shown("$dir/$name")}: ${e.kind.message()}") } }
+        }
+    }
+    out
+}
+
+/// The directories above it that are missing are the user's, like any others, but nobody else can write to them. Those of ours are for this user only.
+priv fn make_place(me: bssh.plan.Local) needs { bssh.os.Os, Say } fails { bssh.update.Refused } {
+    let root = root_of(me.home)
+    for path in [root.clone(), link_of(me.home)] {
+        let parts = std.text.split(path[me.home.len()..path.len()].clone(), "/")
+        let above = "${me.home}${std.text.join(parts[0..parts.len() - 1].to_vec(), "/")}"
+        if above == root { continue }
+        check_way(me, above)?
+        let next = me.home.clone()
+        for name in parts[1..parts.len() - 1].to_vec() {
+            next = "$next/$name"
+            let r = bssh.os.Os.make_directory(next, 0)
+            if r != bssh.os.EXISTS { went(r, shown(next))? }
+        }
+    }
+    for d in [root.clone(), "$root/versions"] {
+        let r = bssh.os.Os.make_directory(d, 1)
+        if r != bssh.os.EXISTS { went(r, shown(d))? }
+        if real_directory(d) is .None { fail no("${shown(d)} has to be a directory of yours that nobody else may write to") }
+    }
+}
+
+/// Somebody else who can write to a directory on the way could put another program into the place of this one, whatever the rules of ours are.
+priv fn check_way(me: bssh.plan.Local, path: str) needs { bssh.os.Os, Say } fails { bssh.update.Refused } {
+    let buf: [u8; 4200] = [0u8; 4200]
+    let n = bssh.os.Os.open_way(me.home, path, mut buf)
+    if n == 0 { return }
+    if n < 0 { fail no("bssh cannot find out who may write to ${shown(path)}") }
+    let said = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    let cut = std.bytes.find_byte(said, 0, said.len(), ' ')
+    let dir = shown(said[cut + 1..said.len()].clone())
+    match said[0..cut] {
+        "others" => fail no("others can write to $dir, so they could put another program into the place of bssh. To repair that:   chmod go-w ${quoted(dir)}"),
+        "owner" => fail no("$dir belongs to somebody else, who could put another program into the place of bssh. It has to be yours"),
+        _ => {}
+    }
+    // Refusing would be wrong for whoever is alone in that group, and bssh cannot see it.
+    if std.os.windows() { info("bssh: somebody else may be able to write to $dir, and so to put another program into the place of bssh. To see who:   icacls \"$dir\"") }
+    else { info("bssh: the group of $dir can write to it, and bssh cannot tell whether that is only you. Others in it could put another program into the place of bssh. To make sure:   chmod g-w ${quoted(dir)}") }
+}
+/// As one word for a shell.
+priv fn quoted(path: str) -> str {
+    let b: [u8] = path
+    if b.all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '/' | '.' | '-' | '_' }) { return path.clone() }
+    "'${std.text.replace(path, "'", "'\\''")}'"
+}
+
+/// `bssh install`.
+priv fn install_command(me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys.Fs, std.sys.Env, std.sys.Process, Source, Say } fails { bssh.update.Refused } {
+    let link = link_of(me.home)
+    let mine = own_number()
+    let here = installed_here(me)
+    let before = current(me)
+    let again = here is .Some(_) && here == before
+    if !again {
+        check_link(me)?
+        let files = gather()?
+        make_place(me)?
+        let l = lock_place(me, A_MOMENT)?
+        let r = try put_in_place(me, mine, files, "quiet")
+        l.release()
+        r?
+        if before is .Some(b) { if (version_of(b) ?? mine).is_newer(mine) { info("bssh: this is older than bssh ${(version_of(b) ?? mine).text()}, which was installed. It takes its place all the same.") } }
+        if !files.any({ f => f.name.starts_with("bssh-ksm") && f.runs }) { info("bssh: there is no bssh-ksm beside this bssh, so the installed one cannot use vaults of Keeper either.") }
+    }
+    info("bssh: bssh ${mine.text()} is installed${if again { " already" } else { "" }}: ${shown(if std.os.windows() { "$link/bssh.exe" } else { link })}")
+    let good = if std.os.windows() { tell_windows(me, mine) } else { tell_path(link) }
+    if Source.keys().len() > 0 { info("bssh: it looks for a new version once a day and installs it. If you do not want that: ${shown("${me.own}/$SETTINGS")} with the line   update = \"off\"") }
+    if good { 0 } else { 1 }
+}
+/// What the user has put there is not ours to replace, whether it is a file or a link to something else. On Windows the link is in our own directory.
+priv fn check_link(me: bssh.plan.Local) needs { bssh.os.Os } fails { bssh.update.Refused } {
+    if std.os.windows() { return }
+    let link = link_of(me.home)
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = bssh.os.Os.pointed(link, mut buf)
+    if n == bssh.os.MISSING || (n > 0 && std.text.from_utf8_lossy(buf[0..n.to_u64()]).starts_with("${root_of(me.home)}/versions/")) { return }
+    fail no("$link is there already, and it does not come from `bssh install`. Please remove it or give it another name first")
+}
+
+/// The directories of the PATH as bssh writes paths.
+priv fn path_places() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for p in std.text.split(std.sys.Env.var("PATH") ?? "", if std.os.windows() { ";" } else { ":" }) {
+        let one = if std.os.windows() { std.text.replace(std.text.replace(p, "\"", ""), "\\", "/") } else { p.clone() }
+        while one.len() > 1 && one.ends_with("/") { one = one[0..one.len() - 1].clone() }
+        if one.len() > 0 { out.push(one) }
+    }
+    out
+}
+/// Changes no file of the shell: how they belong together only the user knows.
+priv fn tell_path(link: str) -> bool needs { std.sys.Env, std.sys.Fs, Say } {
+    let dir = std.text.join(std.text.split(link, "/")[0..std.text.split(link, "/").len() - 1].to_vec(), "/")
+    for p in path_places() {
+        if p == dir { return true }
+        if std.sys.Fs.exists("$p/bssh") ?? false { tell_other(p); return true }
+    }
+    info("bssh: $dir is not on your PATH, so your shell does not find it yet. Some systems put it there at the next login. If yours does not, add this to the file that your shell reads at the start:   export PATH=\"$dir:${"$"}PATH\"")
+    true
+}
+priv fn tell_other(dir: str) needs { Say } { info("bssh: there is another bssh in ${shown(dir)}, and your PATH comes to that one first. Take that directory off your PATH, or delete the bssh in it.") }
+/// Whether the registry may be changed. The home of a test is no place for the PATH of whoever runs it.
+priv fn has_registry() -> bool needs { bssh.os.Os, std.sys.Env, Source } { std.os.windows() && !(has_test_home() && Source.registry("").len() == 0) }
+/// The PATH and the list of installed apps. Both are of this user only.
+priv fn tell_windows(me: bssh.plan.Local, version: bssh.update.Version) -> bool needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Source, Say } {
+    if !has_registry() { info("bssh: BSSH_TEST_HOME is set, so your PATH stays as it is."); return true }
+    let bin = link_of(me.home)
+    let changed = bssh.os.Os.user_path(1, Source.registry(ON_PATH), bin)
+    note_app(me, version)
+    for p in path_places() {
+        if std.text.ascii_lower_str(p) == std.text.ascii_lower_str(bin) { break }
+        if ["exe", "com", "cmd", "bat"].any({ e => std.sys.Fs.exists("$p/bssh.$e") ?? false }) { tell_other(p); break }
+    }
+    match changed {
+        1 => info("bssh: its directory is on your PATH now. Open a new terminal, and type: bssh"),
+        0 => info("bssh: its directory was on your PATH already. In any terminal, type: bssh"),
+        bssh.os.FULL => error("bssh: your PATH is so long that nothing more goes into it. It stays as it was. Please make room and try again: ${shown(bin)} has to be on it"),
+        _ => error("bssh: your PATH could not be changed, and stays as it was. Please add this to it by hand: ${shown(bin)}"),
+    }
+    changed >= 0
+}
+/// Settings, Apps, Installed apps. The version there follows every update.
+priv fn note_app(me: bssh.plan.Local, version: bssh.update.Version) needs { bssh.os.Os, std.sys.Fs, std.sys.Env, Source, Say } {
+    if !has_registry() { return }
+    let key = Source.registry(APPS)
+    let program = shown("${link_of(me.home)}/bssh.exe")
+    let bytes: i64 = 0
+    if current(me) is .Some(c) { for e in std.sys.Fs.list("${root_of(me.home)}/versions/$c") ?? [] { if (try std.sys.Fs.stat("${root_of(me.home)}/versions/$c/${e.name}")) is .Ok(s) { bytes += s.len.to_i64() } } }
+    let good = true
+    for (name, text, number) in [("DisplayName", "bssh (Better SSH)", 0i64), ("DisplayVersion", version.text(), 0i64), ("Publisher", "Better SSH", 0i64), ("DisplayIcon", program.clone(), 0i64), ("InstallLocation", shown(root_of(me.home)), 0i64),
+        ("URLInfoAbout", PROJECT.clone(), 0i64), ("UninstallString", "\"$program\" uninstall --wait", 0i64), ("QuietUninstallString", "\"$program\" uninstall", 0i64), ("NoModify", "", 1i64), ("NoRepair", "", 1i64), ("EstimatedSize", "", bytes / 1024)] {
+        if bssh.os.Os.note_app(key, name, text, number.to_u32()) != 0 { good = false }
+    }
+    if !good { info("bssh: Windows' list of installed apps could not be changed. To remove bssh: bssh uninstall") }
+}
+
+/// `bssh uninstall`: only what `bssh install` and the updates have put there.
+priv fn uninstall_command(me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys.Fs, std.sys.Env, Source, Say } fails { bssh.update.Refused } {
+    let (root, link) = (root_of(me.home), link_of(me.home))
+    if real_directory("$root/versions") is .None && current(me) is .None { fail no("`bssh install` has put no bssh here for you, so there is nothing to remove") }
+    // Nothing new may come in the middle of this, so the lock stays until there is nothing left where it could come to.
+    let l = lock_place(me, A_MOMENT)?
+    let r = try take_away(me, root, link)
+    // Its file goes last. Windows deletes none that is open.
+    let file = "$root/.versions.lock"
+    if r is .Err(_) { l.release() } else if std.os.windows() { l.release(); let _ = bssh.os.Os.remove(file) } else { let _ = bssh.os.Os.remove(file); l.release() }
+    let stays = r?
+    if bssh.os.Os.remove(root) == bssh.os.EXISTS && !stays { info("bssh: ${shown(root)} stays, because there is something in it that is not from bssh.") }
+    info("bssh: bssh is removed. Your settings stay in ${shown(me.own)}, your keys in ${shown("${me.home}/.ssh")}, and the logins of vaults in the keychain.")
+    0
+}
+/// Everything of bssh except for the lock, which the caller has. Returns whether some of it could not go.
+priv fn take_away(me: bssh.plan.Local, root: str, link: str) -> bool needs { bssh.os.Os, std.sys.Fs, std.sys.Env, Source, Say } fails { bssh.update.Refused } {
+    let windows = std.os.windows()
+    let own = installed_here(me)
+    let others = [e.name.clone() for e in std.sys.Fs.list("$root/versions") ?? [] if own != .Some(e.name.clone()) && bssh.os.Os.in_use("$root/versions/${e.name}/${program_name()}") == 1].len() > 0
+    if has_registry() {
+        if bssh.os.Os.user_path(2, Source.registry(ON_PATH), link) < 0 { info("bssh: your PATH could not be changed. Please take this off it by hand: ${shown(link)}") }
+        if bssh.os.Os.forget_app(Source.registry(APPS)) != 0 { info("bssh: Windows' list of installed apps could not be changed.") }
+    }
+    if current(me) is .Some(_) { went(insist({ => bssh.os.Os.remove(link) }), shown(link))? }
+    Source.step("unlinked")
+    let stays = false
+    if windows {
+        // A program that runs cannot be deleted, and this one does. Its directory can get out of the way, and goes when it has ended.
+        let aside = "$root-removed"
+        for n in 2..100u64 { if !(std.sys.Fs.exists(aside) ?? true) { break }; aside = "$root-removed-$n" }
+        let from = if insist({ => bssh.os.Os.move_to("$root/versions", aside) }) == 0 { aside } else { "$root/versions" }
+        std.sys.Fs.remove_tree(from) ?? ()
+        if std.sys.Fs.exists(from) ?? true {
+            stays = bssh.os.Os.remove_later(from) != 0
+            if others || stays { info("bssh: a bssh is still running. Its files are in ${shown(from)}, and go within a minute after it has ended, or can be deleted later.") }
+        }
+    } else {
+        std.sys.Fs.remove_tree("$root/versions") catch { e => { stays = true; info("bssh: $root/versions could not be deleted: ${e.kind.message()}") } }
+        if others { info("bssh: a bssh that is still running goes on, but it cannot use vaults of Keeper any more.") }
+    }
+    for f in ["looked", "news", ".looked.lock"] { let _ = bssh.os.Os.remove("$root/$f") }
+    stays
+}

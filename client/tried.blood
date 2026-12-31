@@ -1,0 +1,57 @@
+/// bssh with another world around it, for client/update.py: `blood build bssh.tried.main`. Its releases come from a server of the test, are signed with a key of
+/// the test, and what it changes in the registry is somewhere else. Nothing of this is in the bssh that people get: `release/make.sh` and the tests look for that.
+namespace bssh.tried
+
+/// The file in `BSSH_TEST_UPDATE`: a word and its value in each line.
+///
+///     at https://localhost:1234    the place of the releases
+///     host 127.0.0.1:5678          a server that may be asked, too
+///     ca /path                     the only certificates that count
+///     key <base64>                 signs releases
+///     registry Software\x\         in front of every key of the registry
+///     stop wrote                   says "PATH-OF-THIS-FILE.stopped" there, and waits to be killed
+priv fn told(word: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(std.sys.Env.var("BSSH_TEST_UPDATE") ?? "") ?? [])
+    [l[word.len() + 1..l.len()].clone() for l in std.text.split(text, "\n") if l.starts_with("$word ")]
+}
+priv fn one(word: str) -> str needs { std.sys.Env, std.sys.Fs } { let all = told(word); if all.len() == 0 { "" } else { all[0].clone() } }
+
+priv layer Source.Tried: bssh.Source needs { std.sys.Env, std.sys.Fs, bssh.os.Os } {
+    /// The test writes it behind the end of the program: `BSSH-TRIED 0.2.0` and spaces, 32 bytes together.
+    fn number() -> str {
+        let buf: [u8; 4096] = [0u8; 4096]
+        let n = bssh.os.Os.program(mut buf)
+        let all = std.sys.Fs.read(std.text.from_utf8_lossy(buf[0..std.num.max(n, 0).to_u64()])) ?? []
+        if all.len() < 32 { return "0.0.0" }
+        let end = std.text.trim(std.text.from_utf8_lossy(all.view_range(all.len() - 32, all.len())))
+        if end.starts_with("BSSH-TRIED ") { end[11..end.len()].clone() } else { "0.1.0" }
+    }
+    fn keys() -> Vec<Vec<u8>> { bssh.update.keys_of(told("key")) }
+    fn places() -> vault.http.Places {
+        let hosts = told("host")
+        hosts.push(one("at").replace("https://", ""))
+        vault.http.Places { hosts, ca: std.sys.Fs.read(one("ca")) ?? [] }
+    }
+    fn address(version: str, file: str) -> str { "${one("at")}/${if version.len() == 0 { "latest/download" } else { "download/v$version" }}/$file" }
+    fn registry(what: str) -> str { "${one("registry")}$what" }
+    fn patience(package: bool) -> u64 { std.num.parse_u64(one("patience")) ?? (if package { 60000 } else { 30000 }) }
+    fn step(done: str) {
+        if one("stop") != done { return }
+        // Until it is killed, or the file says something else.
+        std.sys.Fs.write_atomic("${std.sys.Env.var("BSSH_TEST_UPDATE") ?? ""}.stopped", "$done\n") ?? ()
+        let none: Vec<i32> = []
+        while one("stop") == done { bssh.os.Os.poll([], mut none, 100) }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    provide { crypto.Sys, keys.Files, bssh.os.Os } {
+        provide { Source.Tried } {
+            let list = false
+            let code = bssh.everything(mut list)
+            if list { code = provide { bssh.cockpit.Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { bssh.show_list() } }
+            bssh.os.Os.finish()
+            code
+        }
+    }
+}

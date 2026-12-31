@@ -22,10 +22,13 @@ priv const PUT_BACK: str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?20
 
 /// Runs this program again with `arguments` and waits. The exit status, 256 and more if it was ended before its time (on Linux and macOS
 /// with the number of the signal, on Windows 258 for Ctrl-C and 256 for everything else), or -1.
-priv fn start(arguments: Vec<str>) -> i32 needs { std.sys.Process, bssh.os.Os, Child } {
-    let .Ok(me) = try std.sys.Process.self_path() else { return -1 }
+priv fn start(arguments: Vec<str>) -> i32 needs { bssh.os.Os, Child } {
+    // This very one, also when an update has put another one into its place since.
+    let me: [u8; 4096] = [0u8; 4096]
+    let n = bssh.os.Os.program(mut me)
+    if n <= 0 { return -1 }
     let packed = std.bytes.Bytes.new()
-    packed.push_str(me)
+    packed.push_bytes(me[0..n.to_u64()])
     packed.push_byte(0)
     for a in arguments { packed.push_str(a); packed.push_byte(0) }
     let status = Child.run(packed)
@@ -99,9 +102,9 @@ priv fn told(file: str) -> Told needs { Shelf } {
     match Shelf.read(file) { .Bytes(text) => told_by(std.text.from_utf8_lossy(text.view_of())), _ => .Nothing }
 }
 
-/// The list, until the user quits. Returns the exit status of bssh.
-pub fn run(me: bssh.plan.Local) -> u8
-    needs { bssh.plan.Place, bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio, Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+/// The list, until the user quits. Returns the exit status of bssh. `hello`: what is said at the bottom of the first one, or nothing.
+pub fn run(me: bssh.plan.Local, hello: str) -> u8
+    needs { bssh.plan.Place, bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Stdio, Child, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
 {
     Child.plain_signals()
     provide { Shelf.Live, Reach.Live } {
@@ -112,6 +115,7 @@ pub fn run(me: bssh.plan.Local) -> u8
         file.push_byte(0)
         Child.note_file(file)
         s.load()
+        if hello.len() > 0 { s.note = Note { text: "$hello.", tone: .Good } }
         while true {
             if show(mut s) != 0 { return 255 }
             let leave = std.mem.replace(mut s.leave, .Stay)

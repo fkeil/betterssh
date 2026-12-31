@@ -11,6 +11,8 @@ bssh                                  no arguments, in a terminal: the host list
 bssh sessions user@server             what goes on there without you
 bssh attach user@server               back into it
 bssh mfa setup user@server            a second factor for the account there
+bssh install                          puts bssh where every terminal finds it (install.md)
+bssh update                           gets the new version, which an installed bssh does by itself as well
 ```
 
 ## 1. Servers you already use
@@ -41,7 +43,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 
 ## 2. Host or subcommand
 
-bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `theme`, `help`, `version`.
+bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `theme`, `install`, `uninstall`, `update`, `help`, `version`.
 
 - They count only as the **very first** argument. After any option, or with `user@`, a word is a host:
   `bssh me@vault` and `bssh -- vault` connect to a host named `vault`.
@@ -51,6 +53,9 @@ bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`
   list. Every word means what it means to `ssh`, and no arguments prints the usage text. For an alias, which
   the program cannot see, use `alias ssh='bssh --as-ssh'`.
 - bssh never replaces the system's `ssh` by itself. Doing that is the user's choice.
+
+`install`, `uninstall [--wait]` and `update [--check]` are about bssh itself, and install.md has everything about them. `--wait`, which `install` knows as well, waits for Enter at the end, for a window that closes with the program. After an update the next `bssh` that a person starts for a
+shell or for the list says one line, `bssh is now 0.2.0`, before the server has said anything. Nothing about updates ever appears in a session, in a command (`bssh host uptime`), with `BatchMode`, when bssh is called as `ssh`, without a terminal for the keyboard and the messages, or with `-q`.
 
 ## 3. Options
 
@@ -273,6 +278,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
 | Accounts never to ask about (sections 11 and 14), and the registered vaults (section 14) | `%APPDATA%\bssh\no_key_offer`, `no_password_offer`, `vaults.toml` |
 | Whether the panel beside the shell was left open (section 15.1) | `%LOCALAPPDATA%\bssh\panel` |
+| The installed program, and the setting for its updates (install.md) | `%LOCALAPPDATA%\Programs\bssh`, `%APPDATA%\bssh\settings.toml` |
 | The hosts of the list (section 13), and which login has its key in a vault | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |

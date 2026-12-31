@@ -843,7 +843,8 @@ def a_login_in_the_keychain():
         t = add_in(there("vault", "add"), s, name)
         t = unlock(t, s, name).expect("reading.")
         if WINDOWS:
-            wait_for(lambda: t.more(0.1) and re.search(rb"There is no keychain|Keep this login", t.out), "what the keychain says")
+            # It may have come together with the text before it.
+            wait_for(lambda: re.search(rb"There is no keychain|Keep this login", t.out) or (t.more(0.1) and None), "what the keychain says")
             if b"There is no keychain" in t.out:
                 t.end(0)
                 return print("skip a login in the keychain: a login over the network, as this one with sshd, has no Credential Manager")

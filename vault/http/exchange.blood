@@ -5,6 +5,8 @@ pub struct Server {
     pub url: vault.base.Url
     /// The certificates of `ca_file`, or nothing for what this computer trusts.
     pub ca: Vec<u8> = []
+    /// It is no vault, but a place where everybody gets the same (download.blood). Nothing secret is on the way, so we may go where it sends us.
+    pub public: bool = false
 }
 
 /// So long may it take to look the name up, to connect to one address, and to agree on the encryption.
@@ -29,15 +31,23 @@ pub fn exchange(s: Server, a: vault.base.Ask, token: [u8], body: [u8], wait: (i3
     needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error }
 {
     let out = request(s.url, a, token, body)?
+    let path = "${s.url.prefix}${a.path}"
     let r = try send_and_receive(s, a, out, wait)
     out.close()
     match move r {
-        .Ok(r) => r.to("${s.url.prefix}${a.path}"),
+        .Ok(x) => {
+            if x.status >= 300 && x.status < 400 && x.status != 304 {
+                let to = if x.elsewhere.len() > 0 { " to ${x.elsewhere}" } else { "" }
+                x.close()
+                fail vault.base.trouble(.Protocol, "${s.url.place()}: the server sends us elsewhere$to, and bssh does not follow with a login in its hands. If that is the right address, write it into vaults.toml")
+            }
+            x.finish().to(path)
+        }
         // It says which server it was. Several vaults can be involved.
         .Err(e) => fail vault.base.trouble(e.why, "${s.url.place()}: ${e.text}"),
     }
 }
-priv fn send_and_receive(s: Server, a: vault.base.Ask, out: vault.base.Secret, wait: (i32, i32, u64) -> i32) -> vault.base.Reply
+priv fn send_and_receive(s: Server, a: vault.base.Ask, out: vault.base.Secret, wait: (i32, i32, u64) -> i32) -> Answer
     needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error }
 {
     if bssh.os.Os.tls_ready() != 1 { fail vault.base.trouble(.Tls, "bssh needs OpenSSL's libssl.so.3 for this, and it is not on this computer") }
@@ -52,27 +62,23 @@ priv fn send_and_receive(s: Server, a: vault.base.Ask, out: vault.base.Secret, w
         // Also when it failed: the server is told why.
         push(fd, t, end, wait)?
         if r == 1 { break }
-        if r != bssh.os.AGAIN { fail tls_trouble(t, r) }
+        if r != bssh.os.AGAIN { fail tls_trouble(s, t, r) }
         pull(fd, t, end, "the encryption", wait)?
     }
     let end = bssh.os.Os.now() + a.ms
     if bssh.os.Os.tls_write(t, out.bytes()) != 0 { fail vault.base.trouble(.Tls, "the request cannot be encrypted") }
     let answer = Answer.new(a.most, a.sealed)
-    match move try receive(fd, t, mut answer, end, wait) {
+    answer.whole = s.public
+    match move try receive(s, fd, t, mut answer, end, wait) {
         .Ok(_) => {}
         .Err(e) => { answer.close(); fail e }
     }
     bssh.os.Os.tls_end(t)
     // The answer is there, whether the server hears this or not.
     if (try push(fd, t, bssh.os.Os.now() + 1000, wait)).is_err() {}
-    if answer.status >= 300 && answer.status < 400 && answer.status != 304 {
-        let to = if answer.elsewhere.len() > 0 { " to ${answer.elsewhere}" } else { "" }
-        answer.close()
-        fail vault.base.trouble(.Protocol, "the server sends us elsewhere$to, and bssh does not follow with a login in its hands. If that is the right address, write it into vaults.toml")
-    }
-    answer.finish()
+    move answer
 }
-priv fn receive(fd: i32, t: bssh.os.Tls, mut answer: Answer, end: u64, wait: (i32, i32, u64) -> i32) needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error } {
+priv fn receive(s: Server, fd: i32, t: bssh.os.Tls, mut answer: Answer, end: u64, wait: (i32, i32, u64) -> i32) needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error } {
     let buf: [u8; 16384] = [0u8; 16384]
     defer crypto.cleanse(mut buf)
     push(fd, t, end, wait)?
@@ -80,17 +86,17 @@ priv fn receive(fd: i32, t: bssh.os.Tls, mut answer: Answer, end: u64, wait: (i3
         let n = bssh.os.Os.tls_read(t, mut buf)
         if n > 0 { answer.feed(buf[0..n.to_u64()])?; continue }
         if n == 0 { answer.end()?; return }
-        if n != bssh.os.AGAIN { fail tls_trouble(t, n) }
+        if n != bssh.os.AGAIN { fail tls_trouble(s, t, n) }
         push(fd, t, end, wait)?
         pull(fd, t, end, "the answer", wait)?
     }
 }
-priv fn tls_trouble(t: bssh.os.Tls, r: i64) -> vault.base.Error needs { bssh.os.Os } {
+priv fn tls_trouble(s: Server, t: bssh.os.Tls, r: i64) -> vault.base.Error needs { bssh.os.Os } {
     let buf: [u8; 300] = [0u8; 300]
     let n = std.num.max(bssh.os.Os.tls_why(t, mut buf), 0).to_u64()
     let text = vault.base.harmless(buf[0..n], 200)
     match r {
-        bssh.os.INSECURE => vault.base.trouble(.Tls, "its certificate is not to be trusted ($text), so bssh has sent it nothing. If its authority is your own, name its certificate in ca_file"),
+        bssh.os.INSECURE => vault.base.trouble(.Tls, "its certificate is not to be trusted ($text), so bssh has sent it nothing${if s.public { "" } else { ". If its authority is your own, name its certificate in ca_file" }}"),
         bssh.os.GONE => vault.base.trouble(.Network, text),
         _ => vault.base.trouble(.Tls, text),
     }

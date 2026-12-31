@@ -29,11 +29,21 @@ One source for both processors. What it does differently from `ssh` there is in 
 with Windows 11 for Arm may lack. The script stops if a program in the zip is for another processor, or a mixed one (ARM64EC). Microsoft's
 `vcruntime140.dll` for Arm is ARM64X: native ARM64 for our programs, with a second half for ARM64EC that is not used.
 
+**Installed** (install.md). `client/os/install.c` has the calls for it. What was tried in the VM (Windows 11, NTFS):
+
+- `bin` is a junction, which nobody needs rights for. `FSCTL_SET_REPARSE_POINT` on one that is there gives it another target in one step, also while a program runs that was started through it.
+- Such a program is asked for its own path with `QueryFullProcessImageName`, which has no junction in it. `GetModuleFileName` says the path that was started, and that leads to the new version after an update. `bssh-ksm.exe` is looked for beside
+  the first, so it is always the one of the same version.
+- A program that runs cannot be deleted, not even with the rules of POSIX. Its directory can get another name. `bssh uninstall` gives it one, and a `cmd` that starts at the end deletes it afterwards.
+- The lock of an update is an open file in bssh's own directory, and does not keep `versions` in there from getting another name. So `bssh uninstall` holds it to the end; only the file itself has to be closed before it can be deleted.
+- `Path` in `HKCU\Environment` is read and written with its own type and without filling in variables. .NET's `SetEnvironmentVariable` and `setx` fill them in or cut the text.
+
 **Tests**
 
 | What | How |
 | --- | --- |
 | Unit tests | `windows/test.ps1` in the VM |
+| Install, update and uninstall | `client/windows/update.py PROGRAM`, with `bssh.tried.main` built in the VM |
 | The program in a real console (ConPTY) in the VM, against sshd and our server on this Linux computer | `client/windows/run.py own.py`, and the same tests as on Linux with `against_openssh.py`, `native.py`, `attach.py`, `register.py`, `vault.py` or `saved.py` |
 | bssh on Linux puts a key on the OpenSSH server of Windows | `client/windows/enrol.py`, with an sshd of its own for each case in the VM |
 | A computer we do not have | `check.cmd` in the zip. It needs no server and writes `bssh-check.txt` to send back |
