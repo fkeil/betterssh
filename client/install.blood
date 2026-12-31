@@ -168,7 +168,11 @@ priv fn fill(made: str, version: bssh.update.Version, files: Vec<bssh.update.Pie
 
 /// What belongs to bssh among the files beside it, and whether it is a program. Never bssh-server, which is for administrators.
 priv fn companions() -> Vec<(str, bool)> {
-    if std.os.windows() { [("bssh-ksm.exe", true), ("vcruntime140.dll", false), ("bssh-ksm-licences.txt", false), ("README.txt", false)] } else { [("bssh-ksm", true), ("bssh-ksm-licences.txt", false)] }
+    // Whoever has the programs has to have the licences, too.
+    let all: Vec<(str, bool)> = [("LICENSE", false), ("NOTICE", false), ("THIRD-PARTY.txt", false), ("bssh-ksm-licences.txt", false)]
+    all.push((if std.os.windows() { "bssh-ksm.exe" } else { "bssh-ksm" }, true))
+    if std.os.windows() { all.push(("vcruntime140.dll", false)); all.push(("README.txt", false)) }
+    all
 }
 priv fn gather() -> Vec<bssh.update.Piece> needs { bssh.os.Os, std.sys.Fs } fails { bssh.update.Refused } {
     let (dir, program) = own_place()

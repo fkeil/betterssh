@@ -428,11 +428,12 @@ static WCHAR *meant(const WCHAR *from, size_t n) {
     WCHAR *raw = calloc(n + 1, sizeof *raw), *full = NULL;
     size_t at = 0;
     if (!raw) return NULL;
-    for (size_t i = 0; i < n; i++) if (from[i] != L'"') raw[at++] = from[i] == L'/' ? L'\\' : from[i];
+    for (size_t i = 0; i < n; i++) if (from[i] != L'"') raw[at++] = from[i];
     DWORD len = ExpandEnvironmentStringsW(raw, NULL, 0);
     if (len > 0 && (full = calloc(len + 1, sizeof *full))) ExpandEnvironmentStringsW(raw, full, len + 1);
     free(raw);
     if (!full) return NULL;
+    for (WCHAR *c = full; *c; c++) if (*c == L'/') *c = L'\\';
     size_t from_at = 0, end = wcslen(full);
     while (from_at < end && full[from_at] == L' ') from_at++;
     while (end > from_at && (full[end - 1] == L'\\' || full[end - 1] == L' ')) end--;

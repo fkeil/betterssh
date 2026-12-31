@@ -17,6 +17,7 @@ tried = os.environ.get("BSSH_TRIED", str(root / "out" / "bssh-tried"))
 SECRETS.clear()  # Nobody types one here, and copies of a program have all kinds of words in them.
 COMPUTER = "linux-" + {"x86_64": "x86_64", "aarch64": "arm64"}[os.uname().machine]
 LIST = "bssh-release.txt"
+LICENCES = ("LICENSE", "NOTICE", "THIRD-PARTY.txt", "bssh-ksm-licences.txt")
 KSM = b"#!/bin/sh\necho %s\n"
 
 
@@ -37,7 +38,7 @@ def pack(files):
 
 
 def files_of(version, **other):
-    return [("bssh", True, other.get("program") or program(version)), ("bssh-ksm", True, KSM % version.encode()), ("bssh-ksm-licences.txt", False, b"licences")]
+    return [("bssh", True, other.get("program") or program(version)), ("bssh-ksm", True, KSM % version.encode()), *((n, False, n.encode()) for n in LICENCES)]
 
 
 class Hub:
@@ -168,7 +169,7 @@ def installs_and_removes_and_leaves_the_rest():
     equal("PATH" in err, False, err)
     equal(os.readlink(link(home)), str(share(home) / "versions" / "0.1.0" / "bssh"))
     there = share(home) / "versions" / "0.1.0"
-    equal(sorted((p.name, stat.S_IMODE(p.stat().st_mode)) for p in there.iterdir()), [("bssh", 0o755), ("bssh-ksm", 0o755), ("bssh-ksm-licences.txt", 0o644)])
+    equal(sorted((p.name, stat.S_IMODE(p.stat().st_mode)) for p in there.iterdir()), sorted([("bssh", 0o755), ("bssh-ksm", 0o755), *((n, 0o644) for n in LICENCES)]))
     # Nobody else may write there, or bssh would not start its bssh-ksm.
     equal([stat.S_IMODE(p.stat().st_mode) for p in (share(home), there.parent, there)], [0o755] * 3)
     equal(counts(home), "0.1.0")
@@ -630,8 +631,8 @@ def what_make_sh_makes_is_what_a_bssh_takes():
         here = f"# {knows} {more}"
         windows = f"MZ {here}".encode() + "ProductVersion\0\0".encode("utf-16-le") + f"{version}\0".encode("utf-16-le")
         shutil.rmtree(repo / "out", ignore_errors=True)
-        for name, program, files in (("bssh-linux-x86_64", f'#!/bin/sh\n{here}\necho "bssh {version}" >&2\n'.encode(), ("bssh", "bssh-ksm", "bssh-server", "bssh-ksm-licences.txt", "version.txt")),
-                *((f"bssh-windows-{a}", windows, ("bssh.exe", "bssh-ksm.exe", "vcruntime140.dll", "README.txt", "check.cmd", "bssh-ksm-licences.txt", "check/version.txt")) for a in ("x86_64", "arm64"))):
+        for name, program, files in (("bssh-linux-x86_64", f'#!/bin/sh\n{here}\necho "bssh {version}" >&2\n'.encode(), ("bssh", "bssh-ksm", "bssh-server", "version.txt", *LICENCES)),
+                *((f"bssh-windows-{a}", windows, ("bssh.exe", "bssh-ksm.exe", "vcruntime140.dll", "README.txt", "check.cmd", "check/version.txt", *LICENCES)) for a in ("x86_64", "arm64"))):
             to = repo / "out" / name
             (to / "check").mkdir(parents=True)
             for f in files:
@@ -683,7 +684,7 @@ def what_make_sh_makes_is_what_a_bssh_takes():
     home = bare(world(hub), "0.1.0")
     err, code = update(home)
     equal((code, counts(home)), (0, "0.2.0"), err)
-    equal(sorted((p.name, p.read_bytes()[:20]) for p in (share(home) / "versions" / "0.2.0").iterdir() if p.name != "bssh"), [("bssh-ksm", b"bssh-linux-x86_64 bs"), ("bssh-ksm-licences.txt", b"bssh-linux-x86_64 bs")])
+    equal(sorted((p.name, p.read_bytes()[:20]) for p in (share(home) / "versions" / "0.2.0").iterdir() if p.name != "bssh"), sorted((n, f"bssh-linux-x86_64 {n}".encode()[:20]) for n in ("bssh-ksm", *LICENCES)))
 
 
 public = {}

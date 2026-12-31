@@ -68,8 +68,8 @@ END
     echo "package $computer $(stat -c %s "$to/$name") $(sha256sum <"$to/$name" | cut -d ' ' -f 1) $name" >>"$body"
     cp "$archive" "$to/"
 }
-package linux-x86_64 out/bssh-linux-x86_64.tar.gz bssh xbssh xbssh-ksm bssh-ksm-licences.txt
-for a in x86_64 arm64; do package windows-$a out/bssh-windows-$a.zip bssh.exe xbssh.exe xbssh-ksm.exe vcruntime140.dll bssh-ksm-licences.txt README.txt; done
+package linux-x86_64 out/bssh-linux-x86_64.tar.gz bssh xbssh xbssh-ksm LICENSE NOTICE THIRD-PARTY.txt bssh-ksm-licences.txt
+for a in x86_64 arm64; do package windows-$a out/bssh-windows-$a.zip bssh.exe xbssh.exe xbssh-ksm.exe vcruntime140.dll README.txt LICENSE NOTICE THIRD-PARTY.txt bssh-ksm-licences.txt; done
 
 openssl pkeyutl -sign -rawin -inkey "$key" -in "$body" -out "$work/signature"
 openssl pkeyutl -verify -rawin -pubin -inkey "$work/public.pem" -in "$body" -sigfile "$work/signature" >/dev/null || no "The signature is wrong. Nothing is ready"
