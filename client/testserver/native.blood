@@ -70,7 +70,7 @@ linear struct Srv {
 const WINDOW: u32 = 2097152
 
 fn run_native(listener: i32, move setup: Setup, move host: keys.PrivateKey) needs { bssh.os.Os, ssh2drive.os.Os, crypto.Sys } {
-    let config = native.ServerConfig {
+    let config = native.ServerConfig { packs: true,
         banner: native.banner("0.1") ?? [], suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups: [crypto.Group.X25519, crypto.Group.X25519MlKem768],
         host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }],
     }

@@ -381,6 +381,19 @@ def every_byte_once_through_many_cuts():
 
 
 @case
+def compressed_output():
+    """With -C the program gets less over the line, and shows the same."""
+    home = home_for(good)
+    loud = "for i in $(seq 1 3000); do printf '\\033[%d;%dH\\033[1;3%dm%5d\\033[0m     line %d of all of them \\342\\224\\200\\342\\224\\200\\r\\n' $((i % 40 + 1)) $((i % 9 + 1)) $((i % 8)) $i $i; done"
+    plain, err, code = run(home, "-v", "-p", good, "127.0.0.1", loud)
+    equal((code, len(plain) > 100000, "comes compressed" in err), (0, True, False), err)
+    packed, err, code = run(home, "-v", "-C", "-p", good, "127.0.0.1", loud)
+    equal((code, digest(packed.encode()) == digest(plain.encode())), (0, True), err)
+    if "what programs write comes compressed" not in err:
+        raise Wrong(f"not compressed:\n{shorter(err)}")
+
+
+@case
 def a_cut_at_any_moment():
     """The exit status, the end of the output and a short command are not lost when they fall into a cut."""
 
