@@ -177,8 +177,9 @@ fn Engine.lost(mut e: Engine, id: u32, name: str) needs { bssh.os.Os, crypto.Sys
 fn Engine.data(e: Engine) -> [u8] from { e } { if e.is_native() { e.native[0].data() } else { e.ordinary[0].data() } }
 fn Engine.deadline(e: Engine) -> Option<u64> { if e.is_native() { e.native[0].client.deadline() } else { e.ordinary[0].deadline() } }
 /// `name` is the server's, for messages.
-fn Engine.tick(mut e: Engine, name: str) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
-    if e.is_native() { e.native[0].client.tick(now()) } else { e.ordinary[0].tick(name)? }
+/// `unread`: something has arrived that the engine was not given yet.
+fn Engine.tick(mut e: Engine, name: str, unread: bool) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    if e.is_native() { if unread { e.native[0].client.tick_unread(now()) } else { e.native[0].client.tick(now()) } } else { e.ordinary[0].tick(name)? }
 }
 fn Engine.next(mut e: Engine, name: str) -> Option<Event> needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if e.is_native() {

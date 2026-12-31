@@ -159,6 +159,42 @@ test "a client's probes: the first frame of a burst, then a ping when it is quie
     assert p.check(46_000) == .Dead
 }
 
+test "a slow handshake: quick answers after it do not make the client more patient" {
+    // Times of a real one on a busy computer, which waited for 14.3 s.
+    let p = Pulse.new(.Client, 0, IDLE_PING, 1500)
+    p.sample(1379)
+    // Three times the RTO would be 12.4 s.
+    assert p.rto() == 4137 && p.last_trip() == .Some((1379, 1))
+    p.probed(0, .Data { rseq: 0 })
+    assert p.check(4999) == .Nothing && p.check(5000) == .Race
+    p.heard(107)
+    p.ack(107, 1)
+    assert p.srtt == 107_000 && p.rto() == 321 && p.last_trip() == .Some((107, 2))
+    p.probed(200, .Data { rseq: 1 })
+    p.heard(211)
+    p.ack(211, 2)
+    assert p.rto() == 100
+    p.probed(300, .Data { rseq: 2 })
+    assert p.check(1799) == .Nothing && p.check(1800) == .Race
+}
+
+test "a slow line: the client waits for an answer that takes seconds, and races that did not help count for more than the limit" {
+    let p = Pulse.new(.Client, 0, IDLE_PING, 1500)
+    p.sample(3000)
+    for i in 0..20u64 {
+        let at = i * 10_000
+        p.heard(at)
+        p.probed(at, .Data { rseq: i })
+        assert p.check(at + 4000) == .Nothing && p.check(at + 5000) == .Race
+        p.heard(at + 4000)
+        p.ack(at + 4000, i + 1)
+    }
+    p.floor = 12_000
+    p.probed(200_000, .Data { rseq: 20 })
+    p.heard(200_000)
+    assert p.check(211_999) == .Nothing && p.check(212_000) == .Race
+}
+
 test "a ping that had to wait for room: patience from when it was due, the round trip from when it went out" {
     let p = Pulse.new(.Server, 0, IDLE_TIMEOUT, 0)
     p.sample(50)
@@ -199,11 +235,14 @@ test "RFC 6298: the smoothed round trip, within its limits" {
     assert p.rto() == 600 && p.last_trip() == .Some((200, 1))
     p.sample(200)
     assert p.rto() == 500
+    // As the RFC has it, as long as it is not much quicker.
+    p.sample(100)
+    assert p.srtt == 187_500 && p.rttvar == 81_250
     p.sample(0)
     // The last one as it was, for people: a round trip under a millisecond is one too.
-    assert p.srtt == 175_000 && p.rttvar == 106_249 && p.last_trip() == .Some((0, 3))
+    assert p.srtt == 1 && p.rto() == 100 && p.last_trip() == .Some((0, 4))
     for _ in 0..50u32 { p.sample(1) }
-    assert p.rto() == 100 && p.last_trip() == .Some((1, 53))
+    assert p.rto() == 100 && p.last_trip() == .Some((1, 54))
 }
 
 test "the waits between attempts: doubling to 30 s, a quarter up or down" {
