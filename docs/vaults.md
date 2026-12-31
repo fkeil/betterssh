@@ -481,7 +481,7 @@ Those texts are in `ksm/LICENCES.txt` (`ksm/licences.py` writes it, and `ksm/bui
 | --- | --- | --- |
 | Linux x86_64 | 5.2 MB | glibc 2.34 |
 | Windows x86_64 | 5.0 MB | nothing that does not come with Windows |
-| Windows arm64 | 4.6 MB | the same. **Built, never started:** there is no such computer here |
+| Windows arm64 | 4.5 MB | the same. **Built, never started:** there is no such computer here |
 
 ### 2.9 What the tests show, and what only Keeper can show
 

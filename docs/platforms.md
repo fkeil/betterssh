@@ -61,7 +61,7 @@ Which library does the encryption of the connection, and why, is in vaults.md se
 | Which certificates count | The list of the distribution | What Windows trusts | The list of OpenSSL. Not tried |
 | Keychain (`client/os/keychain.c`) | `libsecret-1.so.0` if it is there, over D-Bus. It is no dependency of a package | Credential Manager | None yet |
 | Locked memory (`crypto/c/vault.c`) | `mlock`, `MADV_DONTDUMP` | `VirtualLock` | `mlock` |
-| Keeper (`bssh-ksm`, `ksm/`) | `ksm/build.sh`, 5.2 MB, glibc 2.34 | `windows/helper.ps1`, x64 5.2 MB, Arm 4.6 MB, needs no other DLL | The same source. Not tried |
+| Keeper (`bssh-ksm`, `ksm/`) | `ksm/build.sh`, 5.2 MB, glibc 2.34 | `windows/helper.ps1`, x64 5.0 MB, Arm 4.5 MB, needs no other DLL | The same source. Not tried |
 | How bssh starts it (`client/os/`) | A socket pair, a session of its own, ends with bssh | Two pipes, a job object, no window | Like Linux, but it does not end with bssh by itself. Not tried |
 
 **Rust** is needed for `bssh-ksm` only, 1.88 or newer. `ksm/rust.sh` puts one into `.rust/` of the repository, `windows/rust.ps1` into the directory in `BSSH_RUST`, and neither touches a Rust that is there already.

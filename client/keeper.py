@@ -161,9 +161,11 @@ def a_vault_that_cannot_be_written_down():
     for change, back, says in ((lambda: own.chmod(0o500), lambda: own.chmod(0o700), "bssh cannot write"), (lambda: own.chmod(0o777), lambda: own.chmod(0o700), "nobody else may write to"), (lambda: put(home, "vaults.toml", "version = 2\n"), lambda: put(home, "vaults.toml", "version = 1\n"), "version = 1")):
         t = begin(vault(home, "add")).send(f"{token}\r").expect("Go on? (yes/no): ")
         change()
-        t.send("yes\r").expect("That does not work.").expect(says).expect("The token was not used, and is still good").expect("try again?").send("no\r")
-        nothing_secret(t.end(1))
-        back()
+        try:
+            t.send("yes\r").expect("That does not work.").expect(says).expect("The token was not used, and is still good").expect("try again?").send("no\r")
+            nothing_secret(t.end(1))
+        finally:
+            back()  # Otherwise nobody can delete it.
         equal((s.calls, [x.name for x in own.iterdir()]), ([], ["vaults.toml"]))
 
 
@@ -321,9 +323,11 @@ def with_helper(name, text=None):
         subprocess.run(["tee", f"{helper}.sh" if helper.exists() else helper], input=text.encode(), stdout=subprocess.DEVNULL, check=True)
         for f in d.iterdir():
             f.chmod(0o755)
-    yield d / "bssh"
-    d.chmod(0o700)
-    shutil.rmtree(d)
+    try:
+        yield d / "bssh"
+    finally:
+        d.chmod(0o700)
+        shutil.rmtree(d)
 
 
 @case
