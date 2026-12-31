@@ -1,4 +1,4 @@
-/// `nativedrive PORT USER KEYFILE`, or `nativedrive local SOCKET` in a login on the server itself. The commands, with N for a channel and HEX for bytes:
+/// `nativedrive PORT USER KEYFILE [pack]`, or `nativedrive local SOCKET` in a login on the server itself. The commands, with N for a channel and HEX for bytes:
 ///
 ///     query | key | password HEX | methods | answer HEX...
 ///     open N shell|exec|sub PTY(0|1) HEX | tcp N HOST PORT | data N HEX | flood N BYTES | eof N | close N | window N ADD | signal N NAME | resize N COLS ROWS
@@ -36,14 +36,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     provide { server.os.Os, crypto.Sys, keys.Files, Sys } {
         let a = std.os.args()
         if a.len() == 2 && a[0] == "local" { return local(a[1]) }
-        if a.len() != 3 { say("usage: nativedrive PORT USER KEYFILE"); return 2 }
+        if a.len() != 3 && !(a.len() == 4 && a[3] == "pack") { say("usage: nativedrive PORT USER KEYFILE [pack]"); return 2 }
         server.os.Os.begin()
         Sys.start()
         let port: Option<u64> = try std.text.parse_u64(a[0])
         let d = Drive { port: (port ?? 0).to_u32(), user: a[1].clone(), key: a[2].clone(), scratch: Vec.filled<u8>(32768, 'x') }
         let config = native.ClientConfig.default(.Native, server.os.Os.ms())
+        config.offers.packs = a.len() == 4
         let c = native.Client.new(move config, server.os.Os.ms())
         while !d.over { d.round(mut c) }
+        if c.packed() is .Some((came, shown)) { say("packed $came $shown") }
         c.close()
         0
     }

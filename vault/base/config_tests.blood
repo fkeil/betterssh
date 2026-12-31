@@ -186,7 +186,7 @@ test "a file from Notepad, with a byte order mark" {
     assert (try check_file(HOSTS_FILE, "version = 1\n\u{feff}# x\n")) is .Err(_) && (try check_file(HOSTS_FILE, "[host.a]\n")) is .Err(_) && (try check_file(VAULTS_FILE, "x = 1\n")) is .Err(_)
 }
 
-priv fn panel(file: str, name: str, host: str, port: u16) -> str { match try panel_for(file, name, host, port) { .Ok(.Some(p)) => "$p", .Ok(.None) => "none", .Err(e) => "${e.why}" } }
+priv fn panel(file: str, name: str, host: str, port: u16) -> str { match try wish_for(file, "panel", name, host, port) { .Ok(.Some(p)) => "$p", .Ok(.None) => "none", .Err(e) => "${e.why}" } }
 test "hosts.toml: the panel beside the shell, for one host before all hosts" {
     let file = "version = 1\npanel = true\n\n[host.web1]\naddress = \"web1.example.lan\"\npanel = false\n\n[host.db]\naddress = \"10.0.0.7\"\nport = 2222\n\n[host.odd]\npanel = \"yes\"\n"
     // By the name of the entry, in any case of letters, or by its address and port.

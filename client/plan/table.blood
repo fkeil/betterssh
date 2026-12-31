@@ -45,6 +45,7 @@ priv fn honoured(key: str, kind: Kind) -> Option<Row> { .Some(Row { key: key.clo
 priv fn row(name: str) -> Option<Row> {
     match name {
         "batchmode" | "identitiesonly" | "clearallforwardings" | "hashknownhosts" | "passwordauthentication" | "exitonforwardfailure" | "stdinnull"
+            | "compression"
             => honoured(name, .Flag),
         "kbdinteractiveauthentication" | "challengeresponseauthentication" | "skeyauthentication" | "tisauthentication"
             => honoured("kbdinteractiveauthentication", .Flag),
@@ -73,7 +74,7 @@ priv fn row(name: str) -> Option<Row> {
         "gssapiauthentication" | "gssapiclientidentity" | "gssapidelegatecredentials" | "gssapikexalgorithms" | "gssapikeyexchange"
             | "gssapirenewalforcesrekey" | "gssapiserveridentity" | "gssapitrustdns"
             | "controlmaster" | "controlpath" | "controlpersist" | "tcpkeepalive" | "keepalive"
-            | "compression" | "ipqos" | "addkeystoagent" | "updatehostkeys" | "visualhostkey" | "verifyhostkeydns" | "fingerprinthash"
+            | "ipqos" | "addkeystoagent" | "updatehostkeys" | "visualhostkey" | "verifyhostkeydns" | "fingerprinthash"
             | "nohostauthenticationforlocalhost" | "hostbasedauthentication" | "hostbasedacceptedalgorithms" | "hostbasedkeytypes" | "enablesshkeysign"
             | "kbdinteractivedevices" | "casignaturealgorithms" | "syslogfacility" | "logverbose" | "warnweakcrypto" | "versionaddendum"
             | "channeltimeout" | "enableescapecommandline" | "proxyusefdpass" | "streamlocalbindmask" | "streamlocalbindunlink" | "tunneldevice"

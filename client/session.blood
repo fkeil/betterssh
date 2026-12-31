@@ -89,6 +89,10 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         x.side.wanted = panel_wanted(panel, s, trip.home)
         x.out.keep = true
     }
+    if program.is_some() && wants_compression(s) {
+        let e = w.hops[w.last()].engine
+        debug(if e.packed() is .Some(_) { "what programs write comes compressed" } else if e.is_native() { "the server does not compress" } else { "the server speaks ordinary SSH, where bssh does not compress" })
+    }
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
     defer bssh.os.Os.restore()

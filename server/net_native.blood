@@ -9,7 +9,7 @@ priv fn native_config(s: Shared) -> native.ServerConfig needs { crypto.Sys } {
     }
     let groups: Vec<crypto.Group> = [crypto.Group.X25519]
     if crypto.Group.X25519MlKem768.is_supported() { groups.push(.X25519MlKem768) }
-    native.ServerConfig { banner: std.bytes.of_str("${version(s.settings)}\r\n"), suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups, host_keys }
+    native.ServerConfig { banner: std.bytes.of_str("${version(s.settings)}\r\n"), suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups, host_keys, packs: s.settings.compression }
 }
 
 /// Sends a parcel and wipes it. False if there is none, or nobody to take it.

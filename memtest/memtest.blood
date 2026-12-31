@@ -281,6 +281,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             case(mut t, "handover, $alg", || try use_handover(alg, 56, 0))
             case(mut t, "a handover that fails, $alg", || try use_handover(alg, 57, 1))
         }
+        for seed in [58u64, 59] { case(mut t, "packed output, $seed", || try use_packing(seed)) }
         match std.sys.Env.var("MEMTEST_DIR") {
             .Some(dir) => files(mut t, dir)?,
             .None => { t.bad += 1; std.sys.Stdio.eprintln("FAIL set MEMTEST_DIR") }

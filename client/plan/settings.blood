@@ -74,7 +74,12 @@ pub struct Settings {
     pub remarks: Vec<str>
     /// Where bssh's own settings are: those about vaults.
     pub own: str
+    /// Whether to pack output, if anything says so.
+    pub compression: Option<Asked>
 }
+/// `typed`: on the command line, which counts more than hosts.toml.
+@derive(Copy, Eq, Show)
+pub struct Asked { pub yes: bool, pub typed: bool }
 
 /// `made`: bssh made it for this account, or saved it in a vault for it, and it is tried first.
 /// `in_vault`: `path` is a place in a vault. Only hosts.toml can say that. With `-i` and in ssh_config it is a file with a strange name.
@@ -202,6 +207,7 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
         rekey_bytes, rekey_ms: rekey_s * 1000,
         level: match word_of(o, "loglevel") ?? "INFO" { "SILENT" => .Quiet, "FATAL" | "ERROR" => .Error, "INFO" => .Info, "VERBOSE" => .Verbose, _ => .Debug },
         jumps, warnings, remarks, own: local.own.clone(),
+        compression: match o.entry("compression") { .Some(e) => .Some(Asked { yes: is_on(o, "compression", false), typed: e.at == LINE }), .None => .None },
     }
 }
 priv fn number(o: Options, key: str, default: u64) -> u64 { whole(word_of(o, key) ?? "", 2147483647) ?? default }

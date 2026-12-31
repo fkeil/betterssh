@@ -336,3 +336,38 @@ priv fn passed(kind: native.Parcel, move parcel: Option<native.Secret>, how: u32
     }
     move box
 }
+
+/// Output that is packed and unpacked: it stands in the history of both sides, and in what is sent.
+@inline(never)
+priv fn use_packing(seed: u64) -> u64 needs { crypto.Sys, Probe } fails { crypto.Error } {
+    let shown = Vec.filled<u8>(400, ' ')
+    let secret: [u8; 32] = [0u8; 32]
+    Probe.fresh(seed, mut secret)
+    shown.copy_from_slice(100, secret, 0, 32)
+    crypto.cleanse(mut secret)
+    let marks = native.Packers.new(true)
+    defer marks.close()
+    let other = native.Unpackers.new(true)
+    defer other.close()
+    let s = native.Stream.new(.Server, 0)
+    defer s.close()
+    marks.mark(1)
+    other.mark(1)
+    let message: Vec<u8> = Vec.with_capacity<u8>(1000)
+    let packed = false
+    {
+        // The same as the stream does with a packer of the list.
+        let p = native.Packer.new(1)
+        defer p.close()
+        message.push_bytes("\x04\0\0\0\x01\0")
+        packed = p.pack(shown, mut message)
+    }
+    let good = packed && other.unpack(message) is .Some(_) && s.push_output(1, false, shown, mut marks) && s.push_output(1, true, shown.view_of()[90..150], mut marks)
+    let seen = Probe.copies()
+    crypto.cleanse(mut shown)
+    message.zeroize()
+    // The channel ends before the session does.
+    if seed % 2 == 0 { marks.drop(1); other.drop(1) }
+    if !good { fail crypto.Error.Backend }
+    seen
+}

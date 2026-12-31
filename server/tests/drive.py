@@ -71,13 +71,13 @@ FORKS = itertools.count(1)
 
 
 class Drive:
-    def __init__(self, server, port=None, key="key", fifos=None, user=ME):
+    def __init__(self, server, port=None, key="key", fifos=None, user=ME, more=()):
         self.server, self.said, self.at, self.more = server, [], 0, threading.Condition()
         if fifos:
             self.process = None
             self.input, output = open(fifos[0], "w"), open(fifos[1])
         else:
-            self.process = subprocess.Popen([PROGRAM, str(port or server.port), user, "%s/%s" % (server.dir, key)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.process = subprocess.Popen([PROGRAM, str(port or server.port), user, "%s/%s" % (server.dir, key), *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             self.input, output = self.process.stdin, self.process.stdout
         threading.Thread(target=self.read, args=(output,), daemon=True).start()
 

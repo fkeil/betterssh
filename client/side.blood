@@ -61,13 +61,16 @@ priv const PASTED_END: str = "\x1b[201~"
 /// the user did the last time with Ctrl+] p.
 priv fn panel_wanted(asked: Option<bool>, s: bssh.plan.Settings, home: str) -> bool needs { bssh.os.Os, std.sys.Env, Say } {
     if asked is .Some(yes) { return yes }
-    if read_own_file(s.own, vault.base.HOSTS_FILE) is .Bytes(file) {
-        match try vault.base.panel_for(file, s.typed, s.host, s.port) { .Ok(.Some(yes)) => { return yes }, .Ok(.None) => {}, .Err(e) => debug("${vault.base.HOSTS_FILE}: ${e.text}") }
-    }
+    if wish_in_file(s, "panel") is .Some(yes) { return yes }
     let .Some(file) = own_file(natives_dir(home), PANEL_FILE) else { return false }
     let buf: [u8; 16] = [0u8; 16]
     let n = bssh.os.Os.read_file(file, 2, mut buf)
     n > 0 && std.text.trim(std.text.from_utf8_lossy(buf[0..std.num.min(n.to_u64(), 16)])) == "open"
+}
+/// What hosts.toml says for this host, or for all.
+priv fn wish_in_file(s: bssh.plan.Settings, key: str) -> Option<bool> needs { bssh.os.Os, Say } {
+    let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
+    vault.base.wish_for(file, key, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); .None } }
 }
 /// One word: `open` or `closed`, as the user left the panel with Ctrl+] p.
 priv const PANEL_FILE: str = "panel"

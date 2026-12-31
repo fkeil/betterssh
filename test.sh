@@ -41,6 +41,7 @@ server() { # as an ordinary user on 127.0.0.1; server/tests/machine.py tests it 
     for_older out/bssh-server && for_older out/bssh-for-server || bad=1
     server/tests/native.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/attach.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
+    server/tests/pack.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/local.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/register.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)
     server/tests/factor.py out/bssh-server out/bssh-for-server out/nativedrive & all+=($!)

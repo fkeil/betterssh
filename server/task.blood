@@ -8,6 +8,8 @@ priv const TASKS: u64 = 64
 priv const LEFTOVERS: u64 = 64
 /// Terminals in one session (protocol.md 11.3).
 priv const TERMINALS: u64 = 8
+/// Less than this is an answer to a key, and nobody waits after it.
+priv const PICTURE: u64 = 64
 
 @derive(Copy)
 priv enum Word {
@@ -64,6 +66,10 @@ pub struct Task {
     alone: bool = false
     /// The program is asked to paint its screen again once the client has all that is in the ring.
     repaint: bool = false
+    /// The terminal's output is packed on its way (protocol.md 6.6). Then it is not read again until `rests`, so that a picture that
+    /// a program writes in many small pieces goes in few.
+    gathers: bool = false
+    rests: u64 = 0
     /// As in OpenSSH, a client may not send signals to what it did not choose.
     chosen: bool = true
 
@@ -170,6 +176,7 @@ fn Task.next(mut t: Task, room: u64, mut buffer: Vec<u8>, now: u64) -> Word need
         return .Data { stderr: false, n: t.ring.take(mut buffer.slice_mut(0, std.num.min(buffer.len(), room))) }
     }
     if t.repaint && !t.alone { t.repaint = false; if t.fds[0] >= 0 { server.os.Os.repaint(t.fds[0]) } }
+    if t.gathers && now < t.rests { return .Nothing }
     // From the program. While nobody is there and nothing more can wait on its way, what a terminal shows goes into the ring only.
     let aside = t.keeps && t.alone && (room == 0 || t.ring.behind > 0)
     let reads: u32 = 0
@@ -179,6 +186,16 @@ fn Task.next(mut t: Task, room: u64, mut buffer: Vec<u8>, now: u64) -> Word need
             if n == server.os.BLOCKED { break }
             if n < 0 { server.os.Os.close(t.fds[which]); t.fds[which] = -1; break }
             let got = n.to_u64()
+            if t.gathers && !aside {
+                let most = std.num.min(buffer.len(), room)
+                while got < most {
+                    let more = server.os.Os.read(t.fds[which], mut buffer.slice_mut(got, most))
+                    // What went wrong shows again the next time.
+                    if more < 0 { break }
+                    got += more.to_u64()
+                }
+                if got >= PICTURE && got < most { t.rests = now + 3 }
+            }
             if t.keeps { t.ring.add(buffer.view_of()[0..got]) }
             if !aside { return .Data { stderr: which == 2, n: got } }
             t.ring.behind += got

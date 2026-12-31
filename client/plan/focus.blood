@@ -86,6 +86,8 @@ pub struct About {
     pub here: u64
     pub shown: u64
     pub typed: u64
+    /// If the server packs what programs write: how many bytes of it came, and what that is unpacked.
+    pub packed: Option<(u64, u64)> = .None
     pub forwards: u64 = 0
     /// The vault that gave the key of this login, if one did.
     pub key: str = ""
@@ -195,6 +197,7 @@ priv fn link(a: About, k: Ink, calm: bool) -> Frame {
     facts.push(fact("Here for", if calm && a.here >= 60 { if a.here < 3600 { "${a.here / 60} min" } else { "${a.here / 3600} h ${two(a.here / 60 % 60)} min" } } else { clock(a.here) }))
     // Beside the shell, how to come back counts for more than these two.
     facts.push(Fact { label: "Shown", text: amount(a.shown), extra: calm })
+    if a.packed is .Some((came, _)) { facts.push(Fact { label: "Received", text: amount(came), extra: calm }) }
     facts.push(Fact { label: "Typed", text: amount(a.typed), extra: calm })
     if calm && a.key.len() > 0 { facts.push(fact("Key", "vault ${harmless_line(a.key, 32)}")) }
     facts.push(gap())

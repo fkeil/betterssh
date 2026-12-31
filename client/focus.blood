@@ -136,7 +136,7 @@ fn Session.about(x: Session, w: Way) -> bssh.plan.About needs { bssh.os.Os } {
     bssh.plan.About {
         host: x.focus.name.clone(), account: x.focus.account.clone(), through: x.focus.through.clone(), native: w.hops[i].engine.is_native(), keeps,
         silent: match sooner(w.silent_since(), w.unanswered_since()) { .Some(t) if time >= t + NOTICED => .Some((time - t) / 1000), _ => .None },
-        here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, factor: x.focus.factor, sessions: x.focus.sessions,
+        here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, packed: w.hops[i].engine.packed(), factor: x.focus.factor, sessions: x.focus.sessions,
         key: w.hops[i].vault.clone(), trips: x.focus.trips.clone(), trip_age: (time - std.num.min(x.focus.trip_at, time)) / 1000,
         name: if keeps > 0 { bssh.plan.session_name(w.hops[i].engine.handle()) } else { "" },
         back: x.me.back.clone(), list: x.focus.list.clone(), escape: x.me.escape,

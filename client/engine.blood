@@ -123,7 +123,7 @@ priv const MAX_QUESTION: u64 = 8192
 priv const MAX_CHANNELS: u64 = 64
 
 /// For a connection that is there, with the number 1. `mode`: what is known about the server.
-priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Engine needs { bssh.os.Os, crypto.Sys } {
+priv fn new_engine(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Engine needs { bssh.os.Os, crypto.Sys, Say } {
     let e = Engine { native: Vec.new_linear<Native>(), ordinary: Vec.new_linear<Ordinary>(), line: 0, settings: s.clone(), algorithms: algorithms.clone(), early: new_queue() }
     e.native.push_linear(new_native(s, algorithms, mode))
     move e
@@ -207,6 +207,8 @@ fn Engine.silent_since(e: Engine) -> Option<u64> needs { bssh.os.Os } { if e.is_
 fn Engine.unanswered_since(e: Engine) -> Option<u64> { if e.is_native() { .None } else { e.ordinary[0].unanswered_since() } }
 /// When its silence starts to count.
 fn Engine.stalls_at(e: Engine) -> Option<u64> { if e.is_native() { e.native[0].client.stalls_at() } else { .None } }
+/// See [[native.Client.packed]].
+fn Engine.packed(e: Engine) -> Option<(u64, u64)> { if e.is_native() { e.native[0].client.packed() } else { .None } }
 /// Whether the session lives on without a connection.
 fn Engine.survives(e: Engine) -> bool { e.is_native() && e.native[0].survives() }
 /// Somebody waits at the keyboard.

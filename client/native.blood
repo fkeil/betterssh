@@ -45,18 +45,27 @@ linear struct Native {
     here: bool
 }
 
-priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Native needs { bssh.os.Os, crypto.Sys } {
+priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: native.Mode) -> Native needs { bssh.os.Os, crypto.Sys, Say } {
     let offers = bssh.plan.native_offers(algorithms, s.algorithms.host_keys)
     let lacking = if offers.hostkey_algs.len() == 0 { "host key type" } else if offers.suites.len() == 0 { "cipher" } else if offers.groups.len() == 0 { "key exchange method" } else { "" }
     let time = now()
     // Without something to offer the first message cannot be built, and this may still be an ordinary server.
     let config = client_config(if lacking.len() > 0 && mode is .Auto { .. } { .Auto { cached: false } } else { mode })
     config.offers = offers
+    config.offers.packs = wants_compression(s)
     let c = native_with(native.Client.new(move config, time), s.user, lacking)
     // The caller has made the first connection already.
     let _ = c.client.next(time)
     c.client.connected(1, time)
     move c
+}
+/// Whether output is packed without a word from the user. Its length tells a little more about it then than without: docs/protocol.md
+/// section 6.6.
+priv const DEFAULT_COMPRESSION: bool = false
+/// Whether to ask the server for that (docs/cli.md section 2): the command line first, then hosts.toml, then ssh_config.
+fn wants_compression(s: bssh.plan.Settings) -> bool needs { bssh.os.Os, Say } {
+    if s.compression is .Some(c) { if c.typed { return c.yes } }
+    wish_in_file(s, "compression") ?? (if s.compression is .Some(c) { c.yes } else { DEFAULT_COMPRESSION })
 }
 priv fn client_config(mode: native.Mode) -> native.ClientConfig needs { bssh.os.Os } { native.ClientConfig.default(mode, now() ^ (bssh.os.Os.uid().to_u64() << 32)) }
 priv fn native_with(move client: native.Client, user: str, lacking: str) -> Native {

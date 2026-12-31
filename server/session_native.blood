@@ -255,6 +255,8 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
         x.tasks.truncate(i)
         return c.say(id, .Refuse(4))
     }
+    // Not of a subsystem: files go as they are.
+    if mode != 3 { c.s.mark_program(id) }
     c.say(id, .Open)
     let text = x.greeting()
     let n = std.num.min(text.len(), c.room(id))
@@ -262,10 +264,15 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
 }
 /// Says what a task has to say.
 priv fn serve_native(mut t: Task, mut c: Channels, mut buffer: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } {
+    let packs = c.s.packs(t.ch)
+    t.gathers = t.terminal is .Some(_) && !t.alone && packs
+    let said: u64 = 0
     loop {
+        // Packing takes time. What there is goes out first, and the answers to it say whether the network is too fast for this.
+        if packs && said >= 131072 { return }
         match t.next(c.room(t.ch), mut buffer, now) {
             .Nothing => return,
-            .Data { stderr, n } => c.send_data(t.ch, stderr, buffer.view_of()[0..n]),
+            .Data { stderr, n } => { said += n; c.send_data(t.ch, stderr, buffer.view_of()[0..n]) }
             w => c.say(t.ch, w),
         }
     }

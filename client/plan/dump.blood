@@ -19,6 +19,7 @@ pub fn Settings.dump(s: Settings, o: Options) -> str {
     out.push(("addressfamily", word_of(o, "addressfamily") ?? "any"))
     out.push(("batchmode", yes(is_on(o, "batchmode", false))))
     out.push(("clearallforwardings", yes(is_on(o, "clearallforwardings", false))))
+    if s.compression is .Some(c) { out.push(("compression", yes(c.yes))) }
     out.push(("exitonforwardfailure", yes(is_on(o, "exitonforwardfailure", false))))
     out.push(("hashknownhosts", yes(is_on(o, "hashknownhosts", false))))
     out.push(("identitiesonly", yes(is_on(o, "identitiesonly", false))))
