@@ -4,5 +4,5 @@ Package {
     name: "vault"
     caps: []
     deps: [Dep { name: "vault.base", allow_ffi: true }, Dep { name: "vault.infisical", allow_ffi: true }, Dep { name: "vault.vaultwarden", allow_ffi: true },
-        Dep { name: "vault.kdbx", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
+        Dep { name: "vault.kdbx", allow_ffi: true }, Dep { name: "vault.keeper", allow_ffi: true }, Dep { name: "crypto", allow_ffi: true }, Dep { name: "keys", allow_ffi: true }]
 }

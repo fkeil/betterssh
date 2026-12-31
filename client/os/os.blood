@@ -160,4 +160,13 @@ pub extern service Os {
     /// What came of it: how long the secret is (which only 1 puts into `out`), or 0, [[MISSING]], [[GONE]] for a keychain that cannot be used, or
     /// [[AGAIN]] if it was not done and nobody will wait for it any more.
     fn keychain_finish(fd: i32, mut out: [u8]) -> i64 = "bssh_os_keychain_finish"
+
+    /// Starts the `bssh-ksm` that lies beside this program, and no other one, for one question (client/vaults.blood). The descriptor is its stdin and
+    /// its stdout. It has nothing in its environment, no terminal and no other descriptors. [[MISSING]]: there is none. [[INSECURE]]: it is
+    /// no file, or a link, or somebody who could not change bssh could change it. What is looked at is what is started. Only one at a time.
+    fn helper_start() -> i32 = "bssh_os_helper_start"
+    /// Closes the descriptor and waits a moment for the end of the program, or ends it. How it ended: its exit status, or 256 and a signal.
+    fn helper_finish(fd: i32) -> i32 = "bssh_os_helper_finish"
+    /// How long the text in `BSSH_TEST_KEEPER` is, which only tests have, 0 for none, or [[GONE]]: this is a test without it.
+    fn helper_test(mut out: [u8]) -> i64 = "bssh_os_helper_test"
 }

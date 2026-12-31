@@ -45,6 +45,22 @@ test "what is written can be read" {
     }
 }
 
+priv fn nth(list: str, n: u64) -> str {
+    let at: u64 = 0
+    match find_in(list, { _ => { at += 1; at == n } }) { .Some(v) => std.text.from_utf8_lossy(v), .None => "none" }
+}
+
+test "the first one of a list that fits" {
+    let list = " [ 1 , \"a]\" , {\"x\":[2]}, [3,4] ] "
+    assert [nth(list, n) for n in 1u64..6] == ["1", "\"a]\"", "{\"x\":[2]}", "[3,4]", "none"]
+    for bad in ["", "7", "{\"a\":1}", "[", "[1", "[,", "nothing"] { assert find_in(bad, { v => std.bytes.eq(v, "2") }) is .None }
+    provide { crypto.Sys } {
+        for (text, want) in [("\"a\\u0041\"", "aA"), ("7", "none"), ("\"open", "none")] {
+            assert (match move secret_in(text) { .Some(s) => { let t = std.text.from_utf8_lossy(s.bytes()); s.close(); t }, .None => "none" }) == want
+        }
+    }
+}
+
 test "what is no json" {
     for bad in ["", "x", "[", "{", "{\"a\"", "{\"a\":", "[1]", "\"a\"", "{\"b\":1,,\"a\":2}", "{\"a\":nul}", "{\"a\":null}"] { assert field(bad, "a") is .None }
     assert field("  {\"A\" : {\"b\":{\"C\": 3 }} } ", "a") is .Some(a) && std.text.from_utf8_lossy(a) == "{\"b\":{\"C\": 3 }}"

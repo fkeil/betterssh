@@ -7,7 +7,7 @@ bssh alone, without a server, shows the list of your hosts: the arrows and Enter
 To use it from every folder, without administrator rights:
 
 1. Put this folder where it can stay, for example  C:\Users\YOU\bssh
-   bssh.exe and vcruntime140.dll have to stay together.
+   bssh.exe, bssh-ksm.exe and vcruntime140.dll have to stay together.
 2. Open PowerShell in that folder (right-click in it, "Open in Terminal") and enter:
 
    Unblock-File .\*, .\check\*
@@ -24,4 +24,6 @@ check.cmd tests bssh on this computer. It needs no server, and changes nothing. 
 A key file must belong to you alone. If bssh says "bad permissions", it also says which commands put that right.
 For git:  git config --global core.sshCommand bssh
 
-bssh.exe contains OpenSSL (Apache License 2.0). vcruntime140.dll is from Microsoft.
+bssh-ksm.exe is there only for keys and passwords in Keeper: bssh.exe starts it when it needs Keeper, and nobody else has to.
+
+bssh.exe contains OpenSSL (Apache License 2.0). vcruntime140.dll is from Microsoft. What bssh-ksm.exe contains is in bssh-ksm-licences.txt.

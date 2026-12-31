@@ -248,9 +248,9 @@ pub fn Vault.logins(v: Vault) -> Vec<vault.base.Written> needs { crypto.Sys } fa
         if e.is_deleted { continue }
         let one = vault.base.Written { id: v.id_of(e), title: v.text(e, "Title")?, what: .Password, targets: [], trouble: "" }
         match try v.targets(e) { .Ok(t) => { if t.len() == 0 { continue }; one.targets = t }, .Err(e) => { one.trouble = e.text } }
-        match try v.key_file(e, .None) {
-            .Ok(_) => { one.what = .Key }
-            .Err(e) => { if e.why != .NotFound { one.what = .Key; if one.trouble.len() == 0 { one.trouble = e.text } } }
+        if v.has_key(e) {
+            one.what = .Key
+            if (try v.key_file(e, .None)) is .Err(e) { if one.trouble.len() == 0 { one.trouble = e.text } }
         }
         if one.what == .Password && one.trouble.len() == 0 {
             match move try v.password(e, .None) { .Ok(s) => s.close(), .Err(e) => { if e.why == .NotFound { continue }; one.trouble = e.text } }
@@ -270,6 +270,12 @@ priv fn is_putty(d: [u8]) -> bool { d.starts_with("PuTTY-User-Key-File-") }
 priv fn Vault.bytes_of(v: Vault, f: File) -> [u8] from { v } fails { vault.base.Error } {
     if f.piece >= v.pieces.len() { fail broken("an attachment is missing") }
     v.pieces[f.piece].of(v.all.bytes())
+}
+/// Whether the entry is about a key, also if bssh cannot read that. Then its password is the passphrase.
+priv fn Vault.has_key(v: Vault, e: Entry) -> bool needs { crypto.Sys } {
+    // An error says that there is one somewhere else, and of an attachment that cannot be read nobody knows what it is.
+    if !((try v.named_key(e)) is .Ok(.None)) { return true }
+    e.files.any({ f => match try v.bytes_of(f) { .Ok(d) => is_key(d), .Err(_) => true } })
 }
 /// Which attachment is the key: the one that somebody names, the one that the plugin for ssh keys names, or the only one that looks like a key.
 priv fn Vault.key_file(v: Vault, e: Entry, name: Option<str>) -> [u8] from { v } needs { crypto.Sys } fails { vault.base.Error } {
@@ -338,7 +344,11 @@ pub fn Vault.read(v: Vault, id: vault.base.ResourceId, what: vault.base.What) ->
     let e = v.entries[v.entry(id)?].clone()
     // Without a login that makes sense a key is still a key. Whoever sends a password looks at the targets.
     let targets = match try v.targets(e) { .Ok(t) => [x.uri() for x in t], .Err(e) => if what == .Key { [] } else { fail e } }
-    if what != .Key { return vault.base.Found.new(v.password(e, id.field)?, "", targets) }
+    if what != .Key {
+        // Whoever names another field knows what they have written there.
+        if (id.field ?? "Password") == "Password" && v.has_key(e) { fail vault.base.trouble(.WrongItemType, "The entry has an SSH key, so its password is the passphrase of that and no ${what.shown()}") }
+        return vault.base.Found.new(v.password(e, id.field)?, "", targets)
+    }
     let key = vault.base.Secret.of(v.key_file(e, id.field)?)
     let passphrase = match move try v.password(e, .None) { .Ok(s) => move s, .Err(_) => vault.base.Secret.plain(0) }
     vault.base.Found.key(move key, move passphrase, targets)

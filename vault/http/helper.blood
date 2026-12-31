@@ -1,0 +1,88 @@
+/// One question to `bssh-ksm`, the program beside bssh that talks to Keeper (docs/vaults.md section 2). It is started for the question and ends
+/// with the answer.
+namespace vault.http
+
+priv const FRONT: str = "BSSHKSM1"
+/// So much longer than the program itself may this wait for it.
+priv const GRACE: u64 = 3000
+
+/// `question` is JSON with secrets in it, and so is the answer, whose status is always 200.
+pub fn ask_helper(a: vault.base.Ask, question: [u8], wait: (i32, i32, u64) -> i32) -> vault.base.Reply needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error } {
+    let out = frame(a, question)?
+    let fd = bssh.os.Os.helper_start()
+    if fd < 0 { out.close(); fail not_there(fd.to_i64()) }
+    let r = try talk(fd, a, out.bytes(), wait)
+    out.close()
+    let end = bssh.os.Os.helper_finish(fd)
+    match move r {
+        .Ok(.Some(body)) => vault.base.Reply.new(200, move body, .None),
+        .Ok(.None) => fail broken(if end == 127 { "cannot be started" } else if end > 256 { "was ended by signal ${end - 256}" } else { "ended without an answer (exit status $end)" }),
+        .Err(e) => fail e,
+    }
+}
+priv fn broken(what: str) -> vault.base.Error { vault.base.trouble(.HelperFailed, "bssh-ksm, the program beside bssh that talks to Keeper, $what") }
+priv fn not_there(why: i64) -> vault.base.Error {
+    match why {
+        bssh.os.MISSING => vault.base.trouble(.HelperFailed, "bssh talks to Keeper with a second program, bssh-ksm, and that does not lie beside bssh. It is in every package of bssh. Whoever builds bssh themselves needs Rust for it: ksm/build.sh"),
+        bssh.os.INSECURE => broken("is not used: it has to be a file and no link, and nobody may be able to change it or to replace it who cannot change bssh as well"),
+        _ => broken("cannot be started"),
+    }
+}
+/// The question with how long it may take, and with the server of a test instead of Keeper's.
+priv fn frame(a: vault.base.Ask, question: [u8]) -> vault.base.Secret needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error } {
+    let place = Vec.filled<u8>(8192, 0)
+    let n = bssh.os.Os.helper_test(mut place)
+    if n < 0 { fail broken("asks nothing in a test without a server of its own") }
+    match move framed(a.ms, place[0..n.to_u64()], question) { .Some(s) => move s, .None => fail broken("cannot be asked (internal error)") }
+}
+priv fn framed(ms: u64, server: [u8], question: [u8]) -> Option<vault.base.Secret> needs { crypto.Sys } {
+    let front = "{\"ms\":$ms${if server.len() > 0 { ",\"test\":" } else { "" }}"
+    let size = front.len() + server.len() + 7 + question.len() + 1
+    let out = vault.base.Secret.new(12 + size)
+    let ok = out.push(FRONT) && out.push([(size & 255).to_u8(), (size >> 8 & 255).to_u8(), (size >> 16 & 255).to_u8(), (size >> 24 & 255).to_u8()]) &&
+        out.push(front) && out.push(server) && out.push(",\"ask\":") && out.push(question) && out.push("}")
+    if ok { return .Some(move out) }
+    out.close()
+    .None
+}
+/// How long the answer behind these twelve bytes is. `.None`: they are none of the program's.
+priv fn size_in(head: [u8]) -> Option<u64> {
+    if head.len() != 12 || !std.bytes.eq(head[0..8], FRONT) { return .None }
+    .Some(head[8].to_u64() | head[9].to_u64() << 8 | head[10].to_u64() << 16 | head[11].to_u64() << 24)
+}
+/// `.None`: it is gone, and did not answer.
+priv fn talk(fd: i32, a: vault.base.Ask, out: [u8], wait: (i32, i32, u64) -> i32) -> Option<vault.base.Secret> needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error } {
+    let end = bssh.os.Os.now() + a.ms + GRACE
+    let at: u64 = 0
+    while at < out.len() {
+        match bssh.os.Os.write(fd, out[at..out.len()]) {
+            bssh.os.AGAIN => wait_for(fd, bssh.os.WRITE, end, SLOW, wait)?,
+            // It has ended already.
+            w => { if w < 0 { return .None }; at += w.to_u64() }
+        }
+    }
+    let head = vault.base.Secret.new(12)
+    let got = try fill(fd, mut head, end, wait)
+    let size = size_in(head.bytes())
+    head.close()
+    if !got? { return .None }
+    let .Some(size) = size else { fail broken("says something that makes no sense") }
+    if size > a.most { fail broken("says more than bssh wants to hear") }
+    let body = vault.base.Secret.new(size)
+    let got = try fill(fd, mut body, end, wait)
+    if got is .Ok(true) { return .Some(move body) }
+    body.close()
+    if got is .Err(e) { fail e }
+    .None
+}
+priv const SLOW: str = "bssh-ksm, the program that talks to Keeper,"
+/// Reads until `to` is full. False: there was less.
+priv fn fill(fd: i32, mut to: vault.base.Secret, end: u64, wait: (i32, i32, u64) -> i32) -> bool needs { bssh.os.Os } fails { vault.base.Error } {
+    while to.left() > 0 {
+        match bssh.os.Os.read(fd, mut to.room()) {
+            bssh.os.AGAIN => wait_for(fd, bssh.os.READ, end, SLOW, wait)?,
+            n => { if n <= 0 { return false }; to.filled(n.to_u64()) }
+        }
+    }
+    true
+}

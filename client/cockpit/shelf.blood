@@ -130,7 +130,7 @@ pub struct Registered {
     pub kind: str = ""
     /// The address as it was typed, or the file.
     pub place: str = ""
-    /// The environment and the folder, where a vault has them.
+    /// The environment and the folder, where a vault has them. Keeper's is the UID: only Keeper knows its name.
     pub folder: str = ""
     /// Only this certificate authority counts for its server.
     pub authority: str = ""
@@ -155,7 +155,7 @@ pub fn read_vaults(path: str) -> (Vec<Registered>, str) needs { Shelf } {
                     let served = p.shown.len() > 0
                     all.push(Registered {
                         name: p.name.clone(), kind: p.kind.name(), place: if served { p.shown.clone() } else { p.path.clone() },
-                        folder: if served && p.path.len() > 0 { std.text.trim("${p.env} ${p.path}") } else { "" }, authority: match p.ca_file { .Some(f) => f.clone(), .None => "" },
+                        folder: if served && p.path.len() > 0 { std.text.trim("${p.env} ${p.path}") } else { p.folder.clone() }, authority: match p.ca_file { .Some(f) => f.clone(), .None => "" },
                         kept: p.login == .Keychain, favourite: v.favourite == .Some(p.name.clone()), file: !served, read_only: !p.is_writable(),
                     })
                 }

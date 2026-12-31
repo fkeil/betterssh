@@ -4,6 +4,8 @@ namespace vault.base
 @derive(Copy, Eq, Show)
 pub enum Kind { Infisical, Vaultwarden, Keeper, Kdbx }
 pub fn Kind.scheme(k: Kind) -> str { match k { .Infisical => "infisical", .Vaultwarden => "vaultwarden", .Keeper => "ksm", .Kdbx => "kdbx" } }
+/// Its `type` in vaults.toml.
+pub fn Kind.word(k: Kind) -> str { if k == .Keeper { "keeper" } else { k.scheme() } }
 /// What people call it.
 pub fn Kind.name(k: Kind) -> str { match k { .Infisical => "Infisical", .Vaultwarden => "Vaultwarden", .Keeper => "Keeper", .Kdbx => "KeePass" } }
 
@@ -65,5 +67,7 @@ pub fn ResourceId.text(r: ResourceId) -> str {
     let path = std.text.join([percent_encode(p) for p in r.path], "/")
     "${r.kind.scheme()}://${r.profile}/$path${match r.field { .Some(f) => "?field=${percent_encode(f)}", .None => "" }}"
 }
+/// What Keeper calls a record or a folder: 22 letters of base64 for addresses, as a rule.
+pub fn is_uid(s: str) -> bool { s.len() > 0 && s.len() <= 64 && std.bytes.of_str(s).all({ c => is_letter(c) || c is '-' | '_' }) }
 /// Letters, digits, `-` and `_`, so that it means the same in an address, in vaults.toml and in a keychain.
 pub fn is_profile_name(s: str) -> bool { s.len() > 0 && s.len() <= 32 && !s.starts_with("-") && std.bytes.of_str(s).all({ c => is_letter(c) || c is '-' | '_' }) }

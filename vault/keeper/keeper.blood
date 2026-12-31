@@ -1,0 +1,368 @@
+/// The questions for `bssh-ksm`, and what its answers mean. An answer comes from a server, through that program: it is no more to be trusted than
+/// any other one, except that nobody without the key of the application can write a record.
+namespace vault.keeper
+
+pub linear struct Vault { priv p: vault.base.Profile, priv config: vault.base.Secret }
+
+/// So long may an answer be, and so long may it take. The program comes to an end by itself then.
+priv const MOST: u64 = 4194304
+priv const TIME: u64 = 45000
+/// What is asked without the network.
+priv const QUICK: u64 = 10000
+
+priv fn ask(what: str, config: [u8], room: u64) -> vault.base.Writer needs { crypto.Sys } {
+    let w = vault.base.Writer.new(room + vault.base.json_room([config.len()], 4))
+    w.begin("", "{")
+    w.text("do", what)
+    if config.len() > 0 { w.text("config", config) }
+    move w
+}
+/// `doing`: what is tried, for people.
+priv fn send(move w: vault.base.Writer, what: str, doing: str, ms: u64, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Reply needs { crypto.Sys } fails { vault.base.Error } {
+    w.end("}")
+    let body = w.finish()?
+    let got = net(.{ method: "ASK", path: what.clone(), helper: true, most: MOST, ms }, "", body.bytes())
+    body.close()
+    let r = match move got {
+        .Ok(r) => move r,
+        // The program is gone, and with it what it knew about the token.
+        .Err(e) => fail if what == "bind" { vault.base.trouble(e.why, "${e.text}$PERHAPS") } else { e },
+    }
+    if vault.base.is_true(r.body.bytes(), "ok") { return move r }
+    let e = meaning(r.body.bytes(), what, doing)
+    r.close()
+    fail e
+}
+priv const PERHAPS: str = ". The token may be used up now"
+priv const USED: str = ". The token is used up now. In Keeper, add a device to the application again, for a new one"
+/// Why it did not work. What the server said is shown: it cannot read anything that bssh sends to be saved.
+priv fn meaning(json: [u8], what: str, doing: str) -> vault.base.Error {
+    let said = vault.base.harmless(vault.base.text_of(json, "said", 2000) ?? "", 200)
+    let end = if said.len() > 0 { ". It says: $said" } else { "" }
+    let wait = match vault.base.number_of(json, "wait") { .Some(s) => ". It wants $s seconds without any", .None => "" }
+    // Unless the program knows better, nobody should count on the token any more.
+    let token = if what != "bind" { "" } else { match vault.base.text_of(json, "token", 20) ?? "" { "good" => "", "used" => USED, _ => PERHAPS } }
+    let (why, text): (vault.base.Why, str) = match vault.base.text_of(json, "why", 100) ?? "" {
+        "timeout" => (.Timeout, "Keeper takes too long"),
+        "network" => (.Network, "there is no connection to Keeper, or it broke"),
+        "tls" => (.Tls, "the certificate of Keeper's server is not to be trusted, so bssh has sent it nothing"),
+        "long" => (.LimitExceeded, "the answer is longer than bssh takes"),
+        "throttled" => (.RateLimited, "Keeper has had too many requests$wait"),
+        "denied" if what == "bind" => (.AccessDenied, "Keeper does not take it$end. A token is good once, and not for long. In Keeper, add a device to the application again, for a new one"),
+        "denied" => (.AccessDenied, "Keeper refuses this device$end. Either somebody has removed it from its application, or Keeper lets it in only from the address that it was first used from (IP lock)"),
+        "readonly" => (.AccessDenied, "this application may only read there$end. In Keeper, share the folder with it once more, with \"Can Edit\""),
+        "nofolder" => (.NotFound, "the folder is not shared with this application. One of Keeper Drive has to have a record in it already"),
+        "noowner" => (.ConfigInvalid, "the configuration has no key of the owner in it (appOwnerPublicKey), and without that nothing can be saved. A new one-time token gives a complete one"),
+        "missing" => (.NotFound, "there is no such record, or it is not shared with this application"),
+        "unreadable" => (.IntegrityFailed, "the record cannot be decrypted with the key of this application"),
+        "version" => (.UnsupportedFormat, "Keeper does not take this version of bssh-ksm any more$end. A newer bssh may help"),
+        "refused" => (.Protocol, "Keeper does not want that$end"),
+        "server" => (.ServerError, "Keeper has a problem$end"),
+        "protocol" => (.Protocol, "the answer is not one of Keeper. Something between it and this computer may have changed it"),
+        "form" => (.AuthenticationFailed, "This is neither a one-time token nor a configuration of Keeper Secrets Manager"),
+        "noregion" => (.AuthenticationFailed, "The beginning of the token is missing: it says where the account is, as in US:... or EU:..."),
+        "region" => (.AuthenticationFailed, "This is for a server that is not one of Keeper's own, so bssh does not use it"),
+        "unbound" => (.AuthenticationFailed, "This configuration was never bound to an application (there is no appKey in it), so it is good for nothing"),
+        "damaged" => (.AuthenticationFailed, "This configuration has something in it that cannot be right"),
+        _ => (.HelperFailed, "bssh-ksm, the program that talks to Keeper, could not do it"),
+    }
+    // Those of the first kind are about what somebody typed, and not about what is tried with it. The second one has said it already.
+    vault.base.trouble(why, if why == .AuthenticationFailed { text } else if why == .AccessDenied { "$doing: $text" } else { "$doing: $text$token" })
+}
+
+// Before there is a vault: a one-time token becomes a configuration.
+
+/// What somebody has typed. `host`: the server that it is for.
+pub struct Look { pub is_token: bool, pub host: str }
+pub fn look(text: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Look needs { crypto.Sys } fails { vault.base.Error } {
+    let r = seen(text, net)?
+    let l = Look { is_token: vault.base.text_of(r.body.bytes(), "kind", 100) == .Some("token"), host: vault.base.text_of(r.body.bytes(), "host", 255) ?? "" }
+    r.close()
+    l
+}
+priv fn seen(text: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Reply needs { crypto.Sys } fails { vault.base.Error } {
+    let w = ask("look", "", vault.base.json_room([text.len()], 1))
+    w.text("text", if std.bytes.is_valid_utf8(text) { text } else { "" })
+    send(move w, "look", "Looking at it", QUICK, net)?
+}
+/// Whether the program is there and works, before anybody has to type something.
+pub fn is_ready(net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } { send(ask("hello", "", 0), "hello", "Starting bssh-ksm", QUICK, net)?.close() }
+/// Uses up the token. What comes back is the only thing that opens the application from now on, and exists nowhere else.
+pub fn bind(token: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
+    let w = ask("bind", "", vault.base.json_room([token.len()], 1))
+    w.text("token", token)
+    let r = send(move w, "bind", "Using the one-time token", TIME, net)?
+    let config = vault.base.secret_of(r.body.bytes(), "config")
+    r.close()
+    let .Some(c) = move config else { fail vault.base.trouble(.HelperFailed, "bssh-ksm has given no configuration for the token$USED") }
+    move c
+}
+
+// An open vault.
+
+/// Nobody hears of this: whether Keeper takes the configuration shows with the first question.
+pub fn Vault.open(p: vault.base.Profile, config: [u8], net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vault needs { crypto.Sys } fails { vault.base.Error } {
+    let r = seen(config, net)?
+    let host = vault.base.text_of(r.body.bytes(), "host", 255) ?? ""
+    let clean = vault.base.secret_of(r.body.bytes(), "config")
+    r.close()
+    let .Some(c) = move clean else { fail vault.base.trouble(.AuthenticationFailed, "This is a one-time token. The vault \"${p.name}\" needs the configuration that bssh made out of one. If that is lost, remove the vault and add it again with a new token") }
+    if host != p.url.host { c.close(); fail vault.base.trouble(.AuthenticationFailed, "This configuration is for $host, and the vault \"${p.name}\" is at ${p.url.host}") }
+    Vault { p: p.clone(), config: move c }
+}
+pub fn Vault.close(move v: Vault) needs { crypto.Sys } { let Vault { config, .. } = move v; config.close() }
+
+/// `ksm://<profile>/<uid of the record>`
+priv fn uid_of(id: vault.base.ResourceId) -> str fails { vault.base.Error } {
+    if id.path.len() != 1 || !vault.base.is_uid(id.path[0]) { fail vault.base.trouble(.InvalidResourceId, "\"${id.text()}\" has to look like ksm://vault/THE-UID-OF-A-RECORD") }
+    id.path[0].clone()
+}
+priv fn Vault.id(v: Vault, uid: str) -> vault.base.ResourceId { vault.base.ResourceId { kind: .Keeper, profile: v.p.name.clone(), path: [uid.clone()] } }
+
+// A record is one piece of ciphertext, with a key of its own. So a server can keep it back or give an older one or another one, but it cannot put
+// one text of it in the place of another. What another one is for says that one itself.
+
+priv const MARK: str = "bssh.target"
+priv fn is_a(f: [u8], kind: str) -> bool { vault.base.text_of(f, "type", 100) == .Some(kind.clone()) }
+/// Every field has a list of values, and the first one counts.
+priv fn first(f: [u8]) -> Option<[u8]> from { f } { vault.base.find_in(vault.base.field(f, "value") ?? "", { _ => true }) }
+priv fn is_empty(v: [u8]) -> bool { std.bytes.eq(v, "\"\"") || std.bytes.eq(v, "null") || std.bytes.eq(v, "{}") }
+priv fn has_something(f: [u8]) -> bool { match first(f) { .Some(v) => !is_empty(v), .None => false } }
+/// Whether any of its values has something in it.
+priv fn holds(f: [u8]) -> bool { vault.base.find_in(vault.base.field(f, "value") ?? "", { v => !is_empty(v) }) is .Some(_) }
+/// The fields that come with the type of a record, and those that somebody has added. A field for a key or a password means the same in both.
+priv const LISTS: [str; 2] = ["fields", "custom"]
+/// Whether it is about a key. Then its password is the passphrase of that key, also if the key itself lies somewhere else, as in an attached file.
+priv fn is_ssh_key(item: [u8]) -> bool {
+    is_a(item, "sshKeys") || LISTS.any({ l => vault.base.find_in(vault.base.field(item, l) ?? "", { f => is_a(f, "keyPair") && holds(f) }) is .Some(_) })
+}
+/// The value of the only field of this type in a list.
+priv fn one_of(list: [u8], kind: str) -> Option<[u8]> from { list } fails { vault.base.Error } {
+    let n: u64 = 0
+    vault.base.for_each(list, { f => if is_a(f, kind) && has_something(f) { n += 1 }; true })
+    if n > 1 { fail many(kind) }
+    match vault.base.find_in(list, { f => is_a(f, kind) && has_something(f) }) { .Some(f) => first(f), .None => .None }
+}
+priv fn many(kind: str) -> vault.base.Error { vault.base.trouble(.Ambiguous, "The record has more than one field of the type $kind, and nothing says which one is meant") }
+/// Among those that come with the type of the record.
+priv fn the(item: [u8], kind: str) -> Option<[u8]> from { item } fails { vault.base.Error } { one_of(vault.base.field(item, "fields") ?? "", kind)? }
+/// In the whole record.
+priv fn only(item: [u8], kind: str) -> Option<[u8]> from { item } fails { vault.base.Error } {
+    let (usual, own) = (the(item, kind)?, one_of(vault.base.field(item, "custom") ?? "", kind)?)
+    if usual is .Some(_) && own is .Some(_) { fail many(kind) }
+    if usual is .Some(_) { usual } else { own }
+}
+priv fn text_in(item: [u8], kind: str, most: u64) -> str {
+    let .Ok(.Some(v)) = try the(item, kind) else { return "" }
+    if v.len() > most { return "" }
+    match try std.json.Cursor.new(v).as_str() { .Ok(s) => s, .Err(_) => "" }
+}
+/// The logins that a record is for: those that bssh wrote down, and without any of them the usual fields for a host and a user, which is how people
+/// write one themselves.
+priv fn places_in(item: [u8]) -> Vec<str> {
+    let all: Vec<str> = []
+    vault.base.for_each(vault.base.field(item, "custom") ?? "", { f =>
+        if vault.base.text_of(f, "label", 100) == .Some(MARK) {
+            vault.base.for_each(vault.base.field(f, "value") ?? "", { v =>
+                if v.len() < 2000 { if (try std.json.Cursor.new(v).as_str()) is .Ok(t) { all.push(t) } }
+                all.len() < vault.base.MOST_TARGETS
+            })
+        }
+        all.len() < vault.base.MOST_TARGETS
+    })
+    if all.len() > 0 { return all }
+    let user = text_in(item, "login", 1000)
+    let .Ok(.Some(h)) = try the(item, "host") else { return [] }
+    let (host, port) = (vault.base.text_of(h, "hostName", 300) ?? "", std.text.trim(vault.base.text_of(h, "port", 20) ?? "").clone())
+    // This would be the end of another user's name.
+    if host.contains("@") { return [] }
+    let place = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host }
+    match try vault.base.Target.parse("$user@$place${if port.len() > 0 { ":$port" } else { "" }}") { .Ok(t) => [t.uri()], .Err(_) => [] }
+}
+/// The public half beside a private key, written anew from what it means, or `?` if it is none.
+priv fn public_in(pair: [u8]) -> str {
+    let text = std.text.trim(vault.base.text_of(pair, "publicKey", 20000) ?? "").clone()
+    if text.len() == 0 { return "" }
+    let words = std.text.split(text, " ")
+    if words.len() < 2 { return "?" }
+    match try keys.PublicKey.from_text(words[0], words[1]) { .Ok(k) => k.to_text(), .Err(_) => "?" }
+}
+
+/// Reads one record. `what`: one of another kind is an error and never a guess. The address can name a field of the user's own instead.
+pub fn Vault.read(v: Vault, id: vault.base.ResourceId, what: vault.base.What, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
+    let uid = uid_of(id)?
+    let w = ask("read", v.config.bytes(), 200)
+    w.text("uid", uid)
+    let r = send(move w, "read", "Reading a record of \"${v.p.name}\"", TIME, net)?
+    defer r.close()
+    let item = r.body.bytes()
+    if vault.base.text_of(item, "uid", 100) != .Some(uid) { fail vault.base.trouble(.Protocol, "Keeper has sent another record of \"${v.p.name}\", or none") }
+    open_record(item, id, what)?
+}
+priv fn open_record(item: [u8], id: vault.base.ResourceId, what: vault.base.What) -> vault.base.Found needs { crypto.Sys } fails { vault.base.Error } {
+    // There the field for a password has the passphrase of the key.
+    if what != .Key && is_ssh_key(item) { fail vault.base.trouble(.WrongItemType, "The record is an SSH key, and no ${what.shown()}") }
+    let public = ""
+    let got: Option<vault.base.Secret> = if id.field is .Some(name) { own_field(item, name)? } else if what == .Key {
+        let .Some(p) = only(item, "keyPair")? else { fail vault.base.trouble(.WrongItemType, "The record has no key in a field for key pairs. In notes and in attached files bssh does not look for one") }
+        public = public_in(p)
+        vault.base.secret_of(p, "privateKey")
+    } else { match only(item, "password")? { .Some(p) => vault.base.secret_in(p), .None => .None } }
+    let .Some(s) = move got else { fail vault.base.trouble(.NotFound, "The record has nothing in the place where the ${what.shown()} should be") }
+    if s.len() == 0 || s.len() > 2 * vault.base.MOST_SECRET { s.close(); fail vault.base.trouble(.LimitExceeded, "The ${what.shown()} in the record is empty, or longer than bssh takes") }
+    let targets: Vec<str> = if what == .ApiKey { [u.clone() for u in [text_in(item, "url", 2000)] if u.len() > 0] } else { places_in(item) }
+    let f = vault.base.Found.new(move s, public, targets)
+    if what == .Key {
+        let word = try only(item, "password")
+        if word is .Ok(.Some(p)) { if move vault.base.secret_in(p) is .Some(x) { return f.with_passphrase(move x) } }
+    }
+    move f
+}
+priv fn is_called(f: [u8], name: str) -> bool { vault.base.text_of(f, "label", 1000) == .Some(name.clone()) && has_something(f) }
+/// The value of the only field that is called so.
+priv fn own_field(item: [u8], name: str) -> Option<vault.base.Secret> needs { crypto.Sys } fails { vault.base.Error } {
+    let n: u64 = 0
+    if name == MARK { fail vault.base.trouble(.WrongItemType, "The field $MARK says what a record is for, and has no secret in it") }
+    for l in LISTS { vault.base.for_each(vault.base.field(item, l) ?? "", { f => if is_called(f, name) { n += 1 }; true }) }
+    if n > 1 { fail vault.base.trouble(.Ambiguous, "The record has more than one field of this name") }
+    for l in LISTS {
+        if vault.base.find_in(vault.base.field(item, l) ?? "", { f => is_called(f, name) }) is .Some(f) { return match first(f) { .Some(v) => vault.base.secret_in(v), .None => .None } }
+    }
+    // As in Keeper's own addresses: the type is the name of a field that has none.
+    match the(item, name)? { .Some(v) => vault.base.secret_in(v), .None => .None }
+}
+
+/// The records with exactly this title that the application sees. Titles are not unique there.
+pub fn Vault.find(v: Vault, name: str, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Vec<vault.base.Seen> needs { crypto.Sys } fails { vault.base.Error } {
+    let w = ask("list", v.config.bytes(), vault.base.json_room([name.len()], 1))
+    w.text("title", name)
+    let r = send(move w, "list", "Reading \"${v.p.name}\"", TIME, net)?
+    defer r.close()
+    let seen: Vec<vault.base.Seen> = []
+    vault.base.for_each(vault.base.field(r.body.bytes(), "records") ?? "", { x =>
+        let uid = vault.base.text_of(x, "uid", 100) ?? ""
+        let targets: Vec<str> = []
+        vault.base.for_each(vault.base.field(x, "targets") ?? "", { t => if (try std.json.Cursor.new(t).as_str()) is .Ok(s) { targets.push(s) }; targets.len() < vault.base.MOST_TARGETS })
+        if vault.base.is_uid(uid) { seen.push(vault.base.Seen { id: v.id(uid), targets }) }
+        true
+    })
+    seen
+}
+
+/// A shared folder, or one inside of it. `locked`: so many of the records in it may only be read.
+pub struct Folder { pub uid: str, pub parent: str, pub name: str, pub records: u64 = 0, pub locked: u64 = 0 }
+/// Whether everything that is in it may only be read. In an empty one nobody can tell.
+pub fn Folder.is_closed(f: Folder) -> bool { f.records > 0 && f.locked >= f.records }
+/// The name as people see it, with those of the folders around it.
+pub fn shown_folder(all: Vec<Folder>, uid: str) -> str {
+    let (out, next) = ("", uid.clone())
+    for _ in 0..20u32 {
+        let .Some(i) = all.find_index({ f => f.uid == next }) else { break }
+        let name = vault.base.harmless(if all[i].name.len() > 0 { all[i].name } else { all[i].uid }, 60)
+        out = if out.len() > 0 { "$name/$out" } else { name }
+        if all[i].parent.len() == 0 { break }
+        next = all[i].parent.clone()
+    }
+    out
+}
+pub struct Sights { pub folders: Vec<Folder> = [], pub records: u64 = 0, pub unreadable: u64 = 0 }
+/// Everything that is shared with the application, without what is in the records.
+pub fn Vault.folders(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> Sights needs { crypto.Sys } fails { vault.base.Error } {
+    let r = send(ask("folders", v.config.bytes(), 0), "folders", "Reading \"${v.p.name}\"", TIME, net)?
+    defer r.close()
+    let b = r.body.bytes()
+    let s = Sights { records: vault.base.number_of(b, "records") ?? 0, unreadable: vault.base.number_of(b, "unreadable") ?? 0 }
+    vault.base.for_each(vault.base.field(b, "folders") ?? "", { f =>
+        let one = Folder { uid: vault.base.text_of(f, "uid", 100) ?? "", parent: vault.base.text_of(f, "parent", 100) ?? "", name: vault.base.text_of(f, "name", 2000) ?? "", records: vault.base.number_of(f, "records") ?? 0, locked: vault.base.number_of(f, "locked") ?? 0 }
+        if vault.base.is_uid(one.uid) { s.folders.push(one) }
+        s.folders.len() < 1000
+    })
+    if s.unreadable > 0 && s.records == 0 && s.folders.len() == 0 { fail vault.base.trouble(.IntegrityFailed, "Nothing that is shared can be decrypted. The configuration may have the key of another application in it") }
+    s
+}
+/// Whether the application lets this device in, and what it sees. Returns what else to tell the user, as a sentence with a blank in front.
+pub fn Vault.probe(v: Vault, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> str needs { crypto.Sys } fails { vault.base.Error } {
+    v.folders(net)?.remark(v.p.folder)
+}
+/// `folder`: the one for new records.
+pub fn Sights.remark(s: Sights, folder: str) -> str {
+    let out = " The application sees ${if s.records == 1 { "one record" } else { "${s.records} records" }}."
+    if s.unreadable > 0 { out.push(" ${s.unreadable} more cannot be read.") }
+    let all = s.folders.clone()
+    out.push(match s.folders.find_index({ f => f.uid == folder }) {
+        .Some(i) => if s.folders[i].is_closed() { " It may only read what is in the folder \"${shown_folder(all, folder)}\", so bssh cannot save anything there: in Keeper, share it with \"Can Edit\"." } else { " New ones go into the folder \"${shown_folder(all, folder)}\"." }
+        .None => " The folder $folder is not shared with it, so bssh cannot save anything."
+    })
+    out
+}
+
+/// Saves something new. Titles are not unique, so look for one before.
+pub fn Vault.create(v: Vault, name: str, n: vault.base.NewItem, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) -> vault.base.ResourceId needs { crypto.Sys } fails { vault.base.Error } {
+    n.check()?
+    vault.base.check_name(.Keeper, name)?
+    let targets = [t.uri() for t in n.targets]
+    let w = ask("create", v.config.bytes(), vault.base.json_room([n.secret.len(), n.public.len(), 4 * name.len(), targets.map({ t => t.len() + 10 }).fold(0u64, { a, b => a + b }), 1000], 40 + 5 * targets.len()))
+    w.text("folder", v.p.folder)
+    write_record(mut w, name, n, targets)
+    let r = send(move w, "create", "Saving \"${vault.base.harmless(name, 200)}\" in \"${v.p.name}\"", TIME, net)?
+    let uid = vault.base.text_of(r.body.bytes(), "uid", 100) ?? ""
+    r.close()
+    if !vault.base.is_uid(uid) { fail vault.base.trouble(.HelperFailed, "bssh-ksm does not say what it has saved in \"${v.p.name}\"") }
+    v.id(uid)
+}
+/// As Keeper's own programs have these types of records, so that people can read and use them there (docs/vaults.md section 8.1).
+priv fn write_record(mut w: vault.base.Writer, name: str, n: vault.base.NewItem, targets: Vec<str>) {
+    w.begin("record", "{")
+    w.text("title", name)
+    w.text("type", match n.what { .Key => "sshKeys", .Password => "serverCredentials", .ApiKey => "login" })
+    w.begin("fields", "[")
+    match n.targets[0] {
+        .Login { user, host, port } => {
+            begin_field(mut w, "login", "")
+            w.text("", user)
+            end_field(mut w)
+            begin_field(mut w, "host", "")
+            w.begin("", "{")
+            w.text("hostName", host)
+            w.text("port", "$port")
+            w.end("}")
+            end_field(mut w)
+        }
+        .Service { url, account } => {
+            if account.len() > 0 { begin_field(mut w, "login", ""); w.text("", account); end_field(mut w) }
+            begin_field(mut w, "url", "")
+            w.text("", url)
+            end_field(mut w)
+        }
+    }
+    if n.what == .Key {
+        begin_field(mut w, "keyPair", "")
+        w.begin("", "{")
+        w.text("publicKey", n.public)
+        w.text("privateKey", n.secret)
+        w.end("}")
+    } else {
+        begin_field(mut w, "password", "")
+        w.text("", n.secret)
+    }
+    end_field(mut w)
+    w.end("]")
+    w.begin("custom", "[")
+    if n.what != .ApiKey { for t in targets { begin_field(mut w, "text", MARK); w.text("", t); end_field(mut w) } }
+    w.end("]")
+    w.end("}")
+}
+priv fn begin_field(mut w: vault.base.Writer, kind: str, label: str) {
+    w.begin("", "{")
+    w.text("type", kind)
+    if label.len() > 0 { w.text("label", label) }
+    w.begin("value", "[")
+}
+priv fn end_field(mut w: vault.base.Writer) { w.end("]"); w.end("}") }
+
+pub fn Vault.delete(v: Vault, id: vault.base.ResourceId, net: (vault.base.Ask, [u8], [u8]) -> Result<vault.base.Reply, vault.base.Error>) needs { crypto.Sys } fails { vault.base.Error } {
+    let uid = uid_of(id)?
+    let w = ask("delete", v.config.bytes(), 200)
+    w.text("uid", uid)
+    send(move w, "delete", "Deleting a record of \"${v.p.name}\"", TIME, net)?.close()
+}

@@ -22,6 +22,7 @@ SECRETS = ["right answer", "secret words", "another secret", "123456789012"]
 LONG = "a password that is long enough to be found again in memory"  # Not a secret: it is the same as in the servers' arguments.
 REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
 started, cases, prints = [], [], {}
+homes = {}  # What the client gets in its environment for one of these home directories.
 signal.signal(signal.SIGINT, signal.default_int_handler)  # A script's background job ignores ^C, and so would all it starts.
 
 
@@ -285,7 +286,7 @@ def home_env(home, **more):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "USER", "LOGNAME", "LANG")}
     if "FAR_PORT" in os.environ:
         env |= {k: v for k, v in os.environ.items() if k.startswith("FAR_")} | {"FAR_DIR": str(dir)}
-    return {**env, "HOME": str(home), "BSSH_TEST_HOME": str(home), "HISTFILE": "/dev/null", "TERM": "xterm-test", **more}
+    return {**env, "HOME": str(home), "BSSH_TEST_HOME": str(home), "HISTFILE": "/dev/null", "TERM": "xterm-test", **homes.get(home, {}), **more}
 
 
 def new_home(known=None, key="ed25519", config=""):
@@ -338,11 +339,12 @@ def lost_output(home, port):
 class Terminal:
     """A program that sits at a terminal of its own."""
 
-    def __init__(self, home, *args, env={}, size=(30, 100), shell=None):
+    def __init__(self, home, *args, env={}, size=(30, 100), shell=None, program=None):
         self.fd, slave = os.openpty()
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
         self.before = termios.tcgetattr(self.fd)
-        argv = ["sh", "-c", shell, "sh", bssh, *map(str, args)] if shell else [bssh, *map(str, args)]
+        argv = [program or bssh, *map(str, args)]
+        argv = ["sh", "-c", shell, "sh", *argv] if shell else argv
         self.p = subprocess.Popen(["setsid", "--ctty", *argv], stdin=slave, stdout=slave, stderr=slave, env=home_env(home, **env), cwd=home)
         os.close(slave)
         self.out, self.at = b"", 0

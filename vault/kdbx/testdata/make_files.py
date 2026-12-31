@@ -57,17 +57,18 @@ def document(body): return f'<?xml version="1.0" encoding="utf-8" standalone="ye
 def inside():
     x = Xml()
     first = x.entry(1, "web <1> & more", "deploy", "pass & <word> é", "ssh://Web1.example.com", old="the one before", more=[("KP2A_URL", "ssh://10.0.0.5:2222"), ("KP2A_URL_1", "https://web1.example.com")])
-    # The passphrase of this key is the password of the entry.
+    # The password of an entry with a key is the passphrase of that.
     key_entry = x.entry(2, "a key", "anna", "", "ssh://web2.example.com:2200", files=[("notes.txt", b"nothing"), ("id_ed25519", KEYS[0])])
-    named = x.entry(3, "a key with settings", "", "", "ssh://ops@[2001:db8::1]", files=[("one", KEYS[0]), ("two", KEYS[1]), ("KeeAgent.settings", settings("attachment", "two"))])
+    named = x.entry(3, "a key with settings", "", "words 3", "ssh://ops@[2001:db8::1]", files=[("one", KEYS[0]), ("two", KEYS[1]), ("KeeAgent.settings", settings("attachment", "two"))])
     others = x.entry(4, "no login", "me", "secret 4", "https://shop.example.com")
     others += x.entry(5, "two users", "me", "secret 5", "ssh://you@web5.example.com")
-    others += x.entry(6, "outside", "me", "", "ssh://web6.example.com", files=[("KeeAgent.settings", settings("file", "", "utf-8"))])
-    others += x.entry(7, "two keys", "me", "", "ssh://web7.example.com", files=[("a", KEYS[0]), ("b", KEYS[1])])
-    others += x.entry(8, "putty", "me", "", "ssh://web8.example.com", files=[("k.ppk", b"PuTTY-User-Key-File-3: ssh-ed25519\r\n")])
+    others += x.entry(6, "outside", "me", "words 6", "ssh://web6.example.com", files=[("KeeAgent.settings", settings("file", "", "utf-8"))])
+    others += x.entry(7, "two keys", "me", "words 7", "ssh://web7.example.com", files=[("a", KEYS[0]), ("b", KEYS[1])])
+    others += x.entry(8, "putty", "me", "words 8", "ssh://web8.example.com", files=[("k.ppk", b"PuTTY-User-Key-File-3: ssh-ed25519\r\n")])
     others += x.entry(9, "refers", "me", "{REF:P@I:01010101010101010101010101010101}", "ssh://web9.example.com")
     others += x.entry(10, "nobody", "", "secret 10", "ssh://web10.example.com")
     others += x.entry(12, "no password", "me", "", "ssh://web12.example.com")
+    others += x.entry(14, "a key that is gone", "me", "words 14", "ssh://web14.example.com", files=[("KeeAgent.settings", settings("attachment", "lost"))])
     deleted = x.entry(11, "thrown away", "deploy", "secret 11", "ssh://web11.example.com")
     last = x.entry(13, "after the bin", "deploy", "secret 13", "ssh://web13.example.com")
     body = group(b"\x01" * 16, "Root", first + group(b"\x02" * 16, "Servers &amp; more", key_entry + named) + others + group(BIN, "Recycle Bin", group(b"\x03" * 16, "inside", deleted)) + group(b"\x04" * 16, "Last", last))

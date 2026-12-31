@@ -197,7 +197,7 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Subcommand words as host names, and the program called as `ssh`.
 - Sessions (section 10): `client/attach.py`, against the server of this repository. `client/windows/run.py attach.py` does the same with
   the Windows client. On the server itself (10.1): `client/here.py`.
-- Vaults: `client/vault.py`, and `client/saved.py` for KeePass, `scan` and saved passwords, with servers of their own that behave like Infisical and Vaultwarden (platforms.md).
+- Vaults: `client/vault.py`, and `client/saved.py` for KeePass, `scan` and saved passwords, with servers of their own that behave like Infisical and Vaultwarden (platforms.md), and `client/keeper.py` with one that stands for Keeper (vaults.md 2.9).
 - Keys (section 11): `client/register.py` with small test servers that check a password, `client/passwords.py` with bssh-server and sshd as root
   and real accounts in a small virtual machine, and `client/windows/enrol.py` with the OpenSSH server of Windows.
 - The second factor (section 12): `client/factor.py` against bssh-server, over both protocols, with a reader of its own for the QR code and a search
@@ -630,15 +630,15 @@ and whether the login may save.
 
 ## 14. Vaults
 
-A vault keeps keys, passwords and API keys, so that nobody has to keep them in files. bssh knows **Infisical**, **Vaultwarden** and **KeePass** files (KDBX 4) so far. It only
-reads KeePass files and never changes one. How it talks to them, what it checks and what each of them can see is in [vaults.md](vaults.md), with the screens in its section 7.9.
+A vault keeps keys, passwords and API keys, so that nobody has to keep them in files. bssh knows **Infisical**, **Vaultwarden**, **Keeper** (its Secrets Manager) and **KeePass** files (KDBX 4). It only
+reads KeePass files and never changes one. **With Keeper it was tried only against a server of our own so far, never against the real service** (vaults.md 2.9). How it talks to them, what it checks and what each of them can see is in [vaults.md](vaults.md), with the screens in its section 7.9.
 
 | Command | What it does |
 | --- | --- |
 | `bssh vault add` | registers one: asks for the kind, a name, the address and the login, tries the login and reading, and only then writes it to `vaults.toml` |
 | `bssh vault list`, `test [VAULT]` | shows them; tries certificate, login and reading |
 | `bssh vault favourite VAULT`, `--none` | the one that is offered first |
-| `bssh vault remove VAULT` | forgets it, and its login in the keychain. What is in the vault stays there |
+| `bssh vault remove VAULT` | forgets it, and its login in the keychain. What is in the vault stays there. For a name that is not registered it deletes what an `add` without an end has left in the keychain |
 | `bssh vault save key FILE` | puts a key file into a vault, and asks then whether to delete the file. Enter means no |
 | `bssh vault save password [NAME]`, `save api [NAME]` | asks for the secret without showing it, or reads it from another program with `--stdin` |
 | `bssh vault keygen [NAME]` | makes a new key in a vault and prints its public half |
@@ -659,6 +659,20 @@ The file has to open with a password alone. If its settings ask for more than 51
 first, for whoever wrote the file has chosen them. Ctrl+C stops the work.
 
 **The login of a vault** is kept in the system's keychain if there is one and the user wants that, otherwise it is typed each time.
+
+**Keeper** needs the program `bssh-ksm` beside `bssh`. It is in the packages, or `ksm/build.sh out/bssh-ksm` makes it (that needs Rust). bssh starts only the one beside itself, no link to one and none that others could change, and without it everything else works.
+In Keeper you need an application in the Secrets Manager, a shared folder that is shared with it with "Can Edit", and the one-time token of a new device. `bssh vault add` asks for the token and makes a configuration out of
+it, which is the login from then on. A token is good once and not for long, so:
+
+| What happens | What bssh does |
+| --- | --- |
+| There is a keychain, and you want it there | The configuration goes into the keychain and is read back before anything else is tried. If the rest fails, `bssh vault add` with the same name goes on with it, and `bssh vault remove` with that name deletes it |
+| No keychain, or you do not want that | Says before it uses the token that it will show the configuration once, for you to keep, and that you have to paste it at each login. `no` leaves the token unused |
+| You have a configuration in base64 already | Takes that in place of a token |
+| Keeper refuses the device later | Says so. Somebody has removed it, or "Lock external WAN IP Address" was on when it was made, and this computer has another address now. That needs a new device without the lock |
+| The folder is shared only for reading | Says so when a folder is chosen, in `bssh vault test`, and when something is to be saved |
+
+bssh talks only to Keeper's own hosts, and not through a proxy yet. A key file with a passphrase keeps it, and bssh asks for the passphrase at each login.
 
 **A new key goes into a vault.** Once one is registered, the question after a login with a password (section 11) goes on like this:
 

@@ -14,7 +14,9 @@ priv fn read_own(dir: str, name: str) -> Vec<u8> needs { bssh.os.Os } fails { va
     }
 }
 /// All of it at once, so that nobody ever sees half of it, and only what bssh can read again.
-priv fn write_own(dir: str, name: str, text: str) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } {
+priv fn write_own(dir: str, name: str, text: str) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } { put_own(dir, name, text, true)? }
+/// `stays`: false only tries whether it would work, for whoever is about to do something that cannot be done twice.
+priv fn put_own(dir: str, name: str, text: str, stays: bool) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } {
     vault.base.check_file(name, text)?
     make_directories(dir)
     let real: [u8; 4096] = [0u8; 4096]
@@ -22,7 +24,7 @@ priv fn write_own(dir: str, name: str, text: str) needs { bssh.os.Os, std.sys.Fs
     if n <= 0 { fail vault.base.trouble(.InsecurePermissions, "bssh does not write to $dir: it has to be a directory of yours, and nobody else may write to it") }
     try {
         let f = std.sys.AtomicFile.create("${std.text.from_utf8_lossy(real[0..n.to_u64()])}/$name", 384)?
-        match try f.write_all(std.bytes.of_str(text)) { .Ok(_) => f.commit()?, .Err(e) => { f.abort(); fail e } }
+        match try f.write_all(std.bytes.of_str(text)) { .Ok(_) => if stays { f.commit()? } else { f.abort() }, .Err(e) => { f.abort(); fail e } }
     } catch { e => fail vault.base.trouble(.Io, "bssh cannot write $dir/$name: ${e.kind.message()}") }
 }
 priv fn read_vaults(dir: str) -> vault.base.Vaults needs { bssh.os.Os } fails { vault.base.Error } { vault.base.Vaults.read(read_own(dir, vault.base.VAULTS_FILE)?)? }
@@ -121,8 +123,14 @@ priv fn Way.fetch(mut w: Way, server: vault.http.Server, a: vault.base.Ask, toke
     needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads }
 {
     if a.work is .Some(how) { return w.stretch(vault.base.Stretch.new(token, body, how), mut broken) }
+    if a.helper { return w.ask_helper(a, body, mut broken) }
     debug("vault: ${a.method} at ${server.url.place()}")
     try vault.http.exchange(server, a, token, body, { fd, events, ms => w.stand_by(fd, events, ms, mut broken) })
+}
+/// The same for a question that goes to Keeper through bssh-ksm.
+fn Way.ask_helper(mut w: Way, a: vault.base.Ask, body: [u8], mut broken: Option<bssh.plan.Wrong>) -> Result<vault.base.Reply, vault.base.Error> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
+    debug("vault: bssh-ksm, ${a.path}")
+    try vault.http.ask_helper(a, body, { fd, events, ms => w.stand_by(fd, events, ms, mut broken) })
 }
 priv fn Way.stand_by(mut w: Way, fd: i32, events: i32, ms: u64, mut broken: Option<bssh.plan.Wrong>) -> i32 needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } {
     let ready: Vec<i32> = [events]
@@ -211,7 +219,7 @@ fn Way.enter(mut w: Way, p: vault.base.Profile, server: vault.http.Server, secre
 priv fn type_login(mut w: Way, p: vault.base.Profile, reason: str) -> Option<Vec<vault.base.Secret>> needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
     let all = Vec.new_linear<vault.base.Secret>()
     for n in p.needs() {
-        let typed = try ask(mut w, "${n.shown} of the vault \"${p.name}\"$reason: ", true)
+        let typed = try put_question(mut w, "${n.shown} of the vault \"${p.name}\"$reason: ", How { hidden: true, long: p.kind == .Keeper })
         match move typed {
             .Ok(.Some(t)) => {
                 let empty = t.len == 0
@@ -278,6 +286,11 @@ fn Opened.probe(mut o: Opened, mut w: Way) -> str needs { bssh.os.Os, crypto.Sys
     let broken: Option<bssh.plan.Wrong> = .None
     let server = o.server.clone()
     match try o.vault.probe({ a, t, b => w.fetch(server, a, t, b, mut broken) }) { .Ok(s) => s, .Err(e) => { if broken is .Some(b) { fail b }; fail e } }
+}
+fn Opened.folders(mut o: Opened, mut w: Way) -> vault.keeper.Sights needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
+    let broken: Option<bssh.plan.Wrong> = .None
+    let server = o.server.clone()
+    match try o.vault.folders({ a, t, b => w.fetch(server, a, t, b, mut broken) }) { .Ok(s) => s, .Err(e) => { if broken is .Some(b) { fail b }; fail e } }
 }
 fn Opened.delete(mut o: Opened, mut w: Way, id: vault.base.ResourceId) needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say, std.sys.Threads } fails { vault.base.Error, bssh.plan.Wrong } {
     let broken: Option<bssh.plan.Wrong> = .None

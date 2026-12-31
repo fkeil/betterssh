@@ -31,8 +31,17 @@ def known(s):
     return s
 
 
+# What the cases that are for every kind of vault are tried with. client/keeper.py has others, which are not of vault_servers.py: they know
+# themselves how they are registered, opened and looked into.
+KINDS, MORE = [infisical, vaultwarden], [lambda: vaultwarden(version="1.38.0"), lambda: infisical(old=True)]
+
+
 def is_infisical(s):
     return isinstance(s, vs.Infisical)
+
+
+def scheme(s):
+    return "infisical" if is_infisical(s) else getattr(s, "scheme", "vaultwarden")
 
 
 def settings(home, name):
@@ -55,6 +64,9 @@ def register(home, login="prompt", ca="ca.pem", favourite=None, told=True, **vau
         d.chmod(0o700)
     out = "version = 1\n" + (f'favourite = "{favourite}"\n' if favourite else "")
     for name, s in vaults.items():
+        if hasattr(s, "entry"):
+            out += s.entry(home, name, login)
+            continue
         out += f'\n[vault.{name}]\ntype = "{"infisical" if is_infisical(s) else "vaultwarden"}"\nurl = "{s.url}"\n' + (f'ca_file = "{dir}/certs/{ca}"\n' if ca else "") + f'client_id = "{s.client}"\nlogin = "{login}"\n'
         out += f'project_id = "{s.project}"\nenv = "{s.env}"\npath = "/ssh"\n' + ("server_can_read_ack = true\n" if told else "") if is_infisical(s) else f'device_id = "{uuid4()}"\n'
     f = own / "vaults.toml"
@@ -69,6 +81,8 @@ def uuid4():
 
 def unlock(t, s, name, secret=None, password=None):
     """Types the login of a vault."""
+    if hasattr(s, "unlock"):
+        return s.unlock(t, name)
     if is_infisical(s):
         return t.expect(f'client secret of the vault "{name}"').expect(": ").send(f"{secret or s.secret}\r")
     t.expect(f'API client_secret of the vault "{name}"').expect(": ").send(f"{secret or s.secret}\r")
@@ -111,6 +125,8 @@ def add_in(t, s, name="lab", ca="ca.pem", url=None):
 
 def kept(s):
     """What is in a vault, as its owner sees it: name, value, and whom it is for."""
+    if hasattr(s, "kept"):
+        return s.kept()
     if is_infisical(s):
         return [(k[1], v["value"], [m["value"] for m in v["metadata"] if m["key"].startswith("bssh.target")] or [l[12:] for l in v["comment"].split("\n") if l.startswith("bssh.target=")]) for k, v in s.secrets.items()]
     out = []
@@ -186,7 +202,7 @@ def a_vault_is_added():
 @case
 def answers_that_make_no_sense():
     s, home = infisical(), new_home(key=None)
-    t = vault(home, "add").expect("The number: ").send("4\r").expect("Please type a number from 1 to 3: ").send("1\r")
+    t = vault(home, "add").expect("The number: ").send("5\r").expect("Please type a number from 1 to 4: ").send("1\r")
     t.expect("A short name").send("a b\r").expect("At most 32 letters").send("lab\r")
     t.expect("Address").expect(": ").send("http://127.0.0.1\r").expect("https only").expect("The address: ").send("https://anna:pw@127.0.0.1\r").expect("The address: ").send(f"{s.url}\r")
     t.expect("File").expect(": ").send("ca.pem\r").expect("the whole path").expect(": ").send(f"{dir}/no-such-file\r").expect("is not there").expect(": ").send(f"{dir}/certs/ca.pem\r")
@@ -312,12 +328,12 @@ def saved(t, name, s, code=0):
     text = stays(t).end(code)
     clean(text)
     equal([x for x in SECRETS if x in text], [])
-    return re.search(r"(infisical|vaultwarden)://\S+", text)[0]
+    return re.search(rf"{scheme(s)}://\S+", text)[0]
 
 
 @case
 def passwords_and_api_keys():
-    for make in (infisical, vaultwarden, lambda: vaultwarden(version="1.38.0"), lambda: infisical(old=True)):
+    for make in KINDS + MORE:
         s, other, home = make(), infisical(), new_home(key=None)
         register(home, lab=s, other=other)
         t = vault(home, "save", "password", "db-admin").expect("For which login is it?").expect(": ").send("admin@db1\r").expect("For another one as well?").expect(": ").send("admin@[::1]:2222\r")
@@ -356,7 +372,7 @@ def passwords_and_api_keys():
         unlock(t, other, "other").expect("Name in the vault").expect(": ").send("MINE\r")
         saved(t, "other", other)
         equal(kept(other), [("MINE", "z", ["ssh://anna@web2:22"])])
-        equal(id.startswith("infisical://lab/project-1/prod/ssh/SSH_PW" if is_infisical(s) else "vaultwarden://lab/"), True, id)
+        equal(id.startswith("infisical://lab/project-1/prod/ssh/SSH_PW" if is_infisical(s) else f"{scheme(s)}://lab/"), True, id)
 
 
 @case
@@ -410,7 +426,7 @@ def what_goes_wrong_while_saving():
 
 @case
 def keys_go_into_a_vault():
-    for make in (infisical, vaultwarden):
+    for make in KINDS:
         s, home = make(), new_home(key=None)
         register(home, lab=s)
         # A plain one.
@@ -427,16 +443,16 @@ def keys_go_into_a_vault():
         # One with a passphrase: only Infisical takes it as it is.
         t = vault(home, "save", "key", dir / "user-ed25519-locked", "--target", "deploy@web1", "--name", "locked").expect("Enter passphrase for key").expect(": ").send("wrong\r").expect("Bad passphrase").expect(": ").send("secret words\r")
         unlock(t, s, "lab").expect("came back from there as it was").expect("deploy@web1:22 has a key in the vault").expect("(yes/no): ").send("yes\r")
-        id = re.search(r"\n((infisical|vaultwarden)://\S+)", stays(t).end(0))[1]
+        id = re.search(r"\n((infisical|vaultwarden|ksm)://\S+)", stays(t).end(0))[1]
         value, want = kept(s)[1][1], (dir / "user-ed25519-locked").read_text()
-        if is_infisical(s):
+        if scheme(s) != "vaultwarden":
             equal(value, want)
         else:
             equal(public_of(value)[:2], (dir / "user-ed25519-locked.pub").read_text().split()[:2])
         equal(settings(home, "hosts.toml").count(id), 1)
         # An old format, and things that are no keys.
         t = vault(home, "save", "key", dir / "user-rsa-pem", "--target", "deploy@web3")
-        if is_infisical(s):
+        if scheme(s) != "vaultwarden":
             unlock(t, s, "lab").expect("Name in the vault").expect(": ").send("\r")
             saved(t, "lab", s)
         else:
@@ -460,11 +476,16 @@ def offer(home, port, *more):
     return with_password(login(home, port, *more)).expect(ASKS).send("yes\r")
 
 
+def one_reading(s):
+    """The requests for that. Keeper has no login of its own."""
+    return ["POST"] if scheme(s) == "ksm" else ["POST", "GET"]
+
+
 def in_vault(home, s, port, name="lab"):
     """The new key is in the vault, for this login, and nowhere else."""
     (title, value, targets), = kept(s)
     equal(targets, [f"ssh://{me}@{HOST}:{port}"])
-    has(settings(home, "hosts.toml"), f'address = "{HOST}"', f"port = {port}", f'user = "{me}"', 'auth = "key"', f'credential = "{"infisical" if is_infisical(s) else "vaultwarden"}://{name}/')
+    has(settings(home, "hosts.toml"), f'address = "{HOST}"', f"port = {port}", f'user = "{me}"', 'auth = "key"', f'credential = "{scheme(s)}://{name}/')
     equal([f.name for f in (home / ".ssh").iterdir() if f.name.startswith("id_")], [])
     body = "".join(value.split("\n")[1:-2])
     for f in home.rglob("*"):
@@ -475,7 +496,7 @@ def in_vault(home, s, port, name="lab"):
 
 @case
 def a_new_key_goes_into_a_vault():
-    for make in (infisical, vaultwarden, lambda: vaultwarden(version="1.38.0")):
+    for make in KINDS + MORE[:1]:
         s, there = make(), account()
         port, log = native("flags=6")
         plain, _ = ordinary(there)
@@ -495,8 +516,8 @@ def a_new_key_goes_into_a_vault():
             asked = len(s.asked)
             t = login(home, p)
             unlock(t, s, "lab").expect("$ ").send("exit 3\r")
-            equal("assword" in t.end(3).replace("master password", ""), False)
-            equal([a[0] for a in s.asked[asked:]], ["POST", "GET"])
+            equal("'s password: " in t.end(3), False)  # The word alone is in what bssh says while a slow computer makes the key of a vault.
+            equal([a[0] for a in s.asked[asked:]], one_reading(s))
             # Another login does not ask the vault for anything.
             asked = len(s.asked)
             t = login(home, p, "-l", "somebody").expect("assword: ").send("\x03")
@@ -567,7 +588,7 @@ def the_vault_does_not_take_the_new_key():
 @case
 def the_server_does_not_take_the_key():
     """Then nothing stays in the vault, and what was there before counts again."""
-    for make in (infisical, vaultwarden):
+    for make in KINDS:
         s = make()
         port, _ = native("flags=6", "register=3")
         home = register(new_home([port], key=None), lab=s)
@@ -714,7 +735,7 @@ def a_key_with_a_passphrase_and_one_of_two_vaults():
 @case
 def a_key_from_a_vault_and_a_second_factor():
     """The vault is asked once per login, and not again when the code is due."""
-    for make in (infisical, vaultwarden):
+    for make in KINDS:
         s, store = make(), pathlib.Path(tempfile.mkdtemp(dir=dir, prefix="mfa-"))
         port, _ = real_server(f"Mfa required\nMfaStore {store}\n")
         conf = next(f for f in dir.glob("real*.conf") if f"Port {port}\n" in f.read_text())
@@ -736,14 +757,14 @@ def a_key_from_a_vault_and_a_second_factor():
         b = hmac.new(seed, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
         t.send("%06d\r" % ((struct.unpack(">I", b[(at := b[19] & 15):at + 4])[0] & 0x7FFFFFFF) % 1000000))
         t.expect("type the name of a new file for them:").send("\r").expect("The second factor is set up").expect("$ ").send("exit 3\r").end(3)
-        equal([a[0] for a in s.asked[asked:]], ["POST", "GET"])
+        equal([a[0] for a in s.asked[asked:]], one_reading(s))
         # The codes of this time step are good again.
         f = store / str(os.getuid())
         f.write_text(re.sub(r"(?m)^used .*$", "used 0", f.read_text()))
         asked = len(s.asked)
         t = unlock(Terminal(home, "-p", port, f"{me}@{HOST}"), s, "lab").expect("Verification code: ").send(code() + "\r").expect("$ ").send("exit 4\r")
         t.end(4)
-        equal([a[0] for a in s.asked[asked:]], ["POST", "GET"])
+        equal([a[0] for a in s.asked[asked:]], one_reading(s))
 
 
 @case
@@ -776,6 +797,9 @@ def nothing_secret_is_left_behind():
 # --- the keychain ---
 
 
+keyrings = {}  # Their processes.
+
+
 def own_keychain(home, locked=False):
     """A gnome-keyring of this script's own, on a bus of its own that starts nothing by itself. Returns the environment that leads there."""
     place = pathlib.Path(tempfile.mkdtemp(dir=dir, prefix="bus-"))
@@ -798,7 +822,8 @@ def own_keychain(home, locked=False):
     if locked:
         p.terminate()
         p.wait()
-        daemon()
+        p = daemon()
+    keyrings[bus] = p
     return {"DBUS_SESSION_BUS_ADDRESS": bus, "BSSH_TEST_KEYCHAIN": bus, "XDG_RUNTIME_DIR": str(place), "XDG_DATA_HOME": str(place)}
 
 

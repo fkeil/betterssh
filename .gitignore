@@ -1,3 +1,4 @@
 out/
 .blood/
 __pycache__/
+.rust/

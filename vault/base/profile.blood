@@ -24,6 +24,8 @@ pub struct Profile {
     pub env: str = ""
     /// The folder, with a `/` in front, or the KeePass file.
     pub path: str = ""
+    /// The folder of Keeper that new records go into: its UID.
+    pub folder: str = ""
     pub login: Login
     /// The user knows that the server can read what is saved there.
     pub told: bool = false
@@ -36,9 +38,12 @@ pub fn needs_of(k: Kind) -> Vec<Need> {
         .Infisical => [Need { id: "client-secret", shown: "client secret" }],
         .Vaultwarden => [Need { id: "client-secret", shown: "API client_secret" }, Need { id: "master-password", shown: "master password" }],
         .Kdbx => [Need { id: "database-password", shown: "database password" }],
-        _ => [],
+        // 750 letters or so, so nobody types it: it is pasted.
+        .Keeper => [Need { id: "configuration", shown: "Keeper configuration (base64)" }],
     }
 }
+/// Every server that Keeper has for its customers, one for each region. Nothing for Keeper goes anywhere else: ksm/src/config.rs has the last word.
+pub const KEEPER_HOSTS: [str; 7] = ["keepersecurity.com", "keepersecurity.eu", "keepersecurity.com.au", "govcloud.keepersecurity.us", "keepersecurity.jp", "keepersecurity.ca", "il5.keepersecurity.us"]
 
 pub struct Vaults {
     pub text: str = ""
@@ -86,9 +91,10 @@ priv fn read_profile(t: Table) -> Profile fails { Error } {
         "infisical" => Kind.Infisical,
         "vaultwarden" => Kind.Vaultwarden,
         "kdbx" => Kind.Kdbx,
-        x => fail trouble(.UnsupportedProvider, "$VAULTS_FILE line ${t.line}: this version of bssh knows vaults of the types infisical, vaultwarden and kdbx, not \"${harmless(x, 40)}\""),
+        "keeper" => Kind.Keeper,
+        x => fail trouble(.UnsupportedProvider, "$VAULTS_FILE line ${t.line}: this version of bssh knows vaults of the types infisical, vaultwarden, keeper and kdbx, not \"${harmless(x, 40)}\""),
     }
-    let more: Vec<str> = match kind { .Infisical => ["url", "ca_file", "client_id", "project_id", "env", "path", "server_can_read_ack"], .Kdbx => ["path"], _ => ["url", "ca_file", "client_id", "device_id"] }
+    let more: Vec<str> = match kind { .Infisical => ["url", "ca_file", "client_id", "project_id", "env", "path", "server_can_read_ack"], .Kdbx => ["path"], .Keeper => ["url", "folder"], .Vaultwarden => ["url", "ca_file", "client_id", "device_id"] }
     more.push("type")
     more.push("login")
     check_keys(t, more)?
@@ -99,6 +105,11 @@ priv fn read_profile(t: Table) -> Profile fails { Error } {
         return p
     }
     let shown = text_in(t, "url")?
+    if kind == .Keeper {
+        let p = Profile { name, kind, url: Url.parse(shown)?, shown, folder: text_in(t, "folder")?, login }
+        p.check()?
+        return p
+    }
     let p = Profile { name, kind, url: Url.parse(shown)?, shown, client_id: text_in(t, "client_id")?, login }
     if t.get("ca_file") is .Some(_) { p.ca_file = .Some(text_in(t, "ca_file")?) }
     if kind == .Infisical {
@@ -116,6 +127,11 @@ pub fn Profile.check(p: Profile) fails { Error } {
     if p.kind == .Kdbx {
         // Where bssh starts should not matter.
         if !is_whole_path(p.path) { fail p.bad("the file has to be named with its whole path") }
+        return
+    }
+    if p.kind == .Keeper {
+        if p.url.prefix.len() > 0 || p.url.port != 443 || !KEEPER_HOSTS.any({ h => h == p.url.host }) { fail p.bad("the address is none of Keeper's own, such as https://keepersecurity.eu") }
+        if !is_uid(p.folder) { fail p.bad("the folder is its UID, as Keeper shows it: letters, digits, - and _") }
         return
     }
     if !is_id(p.client_id) { fail p.bad("the client ID has characters in it that no client ID has") }
@@ -144,16 +160,21 @@ pub fn is_folder(s: str) -> bool {
 
 /// The file with one more vault in it.
 pub fn Vaults.with(v: Vaults, p: Profile) -> str {
-    let e: Vec<(str, str)> = [("type", quoted(p.kind.scheme()))]
-    if p.kind != .Kdbx {
-        e.push(("url", quoted(p.shown)))
+    let e: Vec<(str, str)> = [("type", quoted(p.kind.word()))]
+    // Only what [[read_profile]] takes for this kind. The rest of it may be from a try with another one.
+    if p.kind != .Kdbx { e.push(("url", quoted(p.shown))) }
+    if p.kind is .Infisical | .Vaultwarden {
         if p.ca_file is .Some(f) { e.push(("ca_file", quoted(f))) }
         e.push(("client_id", quoted(p.client_id)))
     }
     if p.kind == .Infisical { e.push(("project_id", quoted(p.project))); e.push(("env", quoted(p.env))) }
-    if p.kind == .Vaultwarden { e.push(("device_id", quoted(p.device_id))) } else { e.push(("path", quoted(p.path))) }
+    match p.kind {
+        .Vaultwarden => e.push(("device_id", quoted(p.device_id))),
+        .Keeper => e.push(("folder", quoted(p.folder))),
+        .Infisical | .Kdbx => e.push(("path", quoted(p.path))),
+    }
     e.push(("login", quoted(p.login.word())))
-    if p.told { e.push(("server_can_read_ack", "true")) }
+    if p.told && p.kind == .Infisical { e.push(("server_can_read_ack", "true")) }
     let text = if v.tables.len() < 2 && (v.tables.len() == 0 || v.tables[0].get("version") is .None) { with_first_line(v.text, "version = 1") } else { v.text.clone() }
     with_table(text, ["vault", p.name.clone()], e)
 }

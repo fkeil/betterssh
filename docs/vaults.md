@@ -4,13 +4,13 @@ Research date: 2026-12-30. Vendor facts come from the linked documentation or ve
 fetched on that day. Blood facts come from a read-only clone of `blood-src` (v0.0.26). Nothing was
 executed against a real or local vault. Anything not confirmed is marked **unconfirmed**.
 
-**What is built (stages 1 and 2, 2026-12-30):** the common base, HTTPS (0.5), `bssh vault add | list | test | remove | favourite` with the keychains
+**What is built (stages 1 to 3, 2026-12-30):** the common base, HTTPS (0.5), `bssh vault add | list | test | remove | favourite` with the keychains
 of Linux and Windows, Infisical and Vaultwarden (V1 accounts) for reading and creating, `save key | password | api`, `keygen`, a new key
 after a login with a password that goes into a vault and comes from there at the next login, KeePass files for reading with `link` (4), `scan` and import with
-the offer to delete the original (7.5, 7.7), and stored passwords (10.1, 10.2, 10.6). Paragraphs that begin with **Built:** say how it is.
-Not built yet: replacing and changing what is in a vault, adding a target to an item, Keeper, the main vault, everything of section 11 that touches a vault.
+the offer to delete the original (7.5, 7.7), stored passwords (10.1, 10.2, 10.6), and Keeper with all of that, through `bssh-ksm` (2.8). Paragraphs that begin with **Built:** say how it is.
+Not built yet: replacing and changing what is in a vault, adding a target to an item, the main vault, everything of section 11 that touches a vault.
 All tests ran against small servers of our own that behave as the public source of Infisical and of Vaultwarden 1.37.5 and 1.38.0 says, and with KeePass files
-that a script of our own writes. Outside of the test suite bssh also got 18 sample files of the open source projects keepass-rs and KeePassXC (4.6).
+that a script of our own writes. For Keeper there is a server of our own that Keeper's own SDKs for Python and Rust agree with (2.9). Outside of the test suite bssh also got 18 sample files of the open source projects keepass-rs and KeePassXC (4.6).
 **What only a real server can show has not been tried yet.**
 
 Sections 0 to 6 cover reading; 7 registration, saving, import and scanning; 8 saved targets; 9 the host
@@ -339,6 +339,10 @@ The token is consumed once. Binding produces a long-lived configuration: `hostna
 keychain (7.2) and never in a file. Without a keychain or main vault, the user must paste the base64
 configuration each time: the one-time token cannot be reused.
 
+**IP lock**, "Lock external WAN IP Address of device for initial request", restricts the device to the first address that a request of it comes from. Binding works
+from anywhere; requests that come from another address afterwards are refused. So a configuration that was bound elsewhere may be refused here, and a notebook that moves
+needs a device without that lock.
+
 ### 2.3 Fetching one SSH key
 
 From [core.py](https://github.com/Keeper-Security/secrets-manager/blob/master/sdk/python/core/keeper_secrets_manager_core/core.py):
@@ -377,7 +381,7 @@ server accepts an unknown prefix, and whether Keeper's terms allow reusing an SD
 Plan:
 
 1. Ask Keeper (the SDK headers list `sm@keepersecurity.com`) for a bssh identifier.
-2. **Accepted until they answer:** a small helper, `bssh-ksm`, built on the **official Rust
+2. **Accepted until they answer, and built (2.8):** a small helper, `bssh-ksm`, built on the **official Rust
    SDK** (MIT). It sends its own `mr...` identifier because it *is* that SDK. bssh talks to it over
    pipes, passing the configuration on stdin; the SDK has `InMemoryKeyValueStorage`, so nothing need be
    written (verify that no cache file is enabled). Cost: a Rust toolchain at build time and a second
@@ -415,7 +419,7 @@ OpenSSL. The SDK embeds server public keys per region (`keeper_globals.py`), whi
 
 ### 2.6 Local testing
 
-No self-hosted Keeper server exists. Write a mock that implements `get_secret` with its own P-256 key; the
+No self-hosted Keeper server exists. **Built:** 2.9. Write a mock that implements `get_secret` with its own P-256 key; the
 SDK supports a custom server public key, so the real Python SDK can validate the mock and produce test
 vectors. One manual test against a real tenant or trial is still required.
 
@@ -423,6 +427,90 @@ vectors. One manual test against a real tenant or trial is still required.
 
 In v1. Write the native KSM protocol if Keeper grants a client identifier; otherwise ship the `bssh-ksm`
 helper (2.3). Where Keeper Desktop is running, its SSH agent needs no Keeper code in bssh.
+
+### 2.8 What is built
+
+**bssh-ksm** (`ksm/`) is a small Rust program on `keeper-secrets-manager-core` 18.0.1 from crates.io (MIT; the exact version and every crate below it are in `ksm/Cargo.lock`). It answers
+one question and ends: a frame with a length and JSON on stdin, the same on stdout, at most 512 KiB in and 4 MiB out. The questions are `hello`, `look` (what somebody has typed),
+`bind`, `folders`, `list`, `read`, `create` and `delete`. It takes no arguments and no settings.
+
+- **bssh starts only the program beside itself**, by its absolute path, never through `PATH` or the current directory, with an empty environment (on Windows only `SystemRoot`),
+  stdin and stdout, and nothing else that is open. On Linux it ends with bssh, on Windows a
+  job object does that. bssh waits 3 seconds longer than the time that it has given it, takes no longer answer than it asked for, and then ends it. Whatever goes wrong is
+  `HelperFailed` with one sentence, and what the program says on stderr goes nowhere.
+- **What bssh looked at is what it starts**, because the program gets the configuration with the first question. It has to be a file and no link, and nobody may be able to change it who cannot
+  change bssh as well. *Linux:* the file belongs to root, to the user or to the owner of bssh; not everybody may write to it or to its directory; if a group may write to it, the same group may write to
+  bssh. It is opened once, looked at and started from that descriptor (`execveat`), so its name does not matter any more. *Windows:* it is held open, so that nobody can write to it, rename
+  it or replace it until it runs, and is started under the name that Windows gives for the open file. Its libraries come only from the system's directory. A package works wherever somebody unpacks it: in a home directory, also with umask 002, in Downloads, in
+  `/usr/local/bin`, or in a directory with a link to bssh from somewhere else. **What is left:** whoever may change bssh itself needs no helper for anything. On Windows a directory
+  such as `C:\tools` often lets every user of the computer change everything in it, bssh too, and bssh does not refuse to work there. In a directory on a server, a link in the way to the file could
+  still be changed at the last moment. A drive without rights for users (FAT, `/mnt/c` in WSL) looks on Linux as if everybody could write to it, so there bssh does not use the helper.
+- **Without the program** everything else in bssh works. `bssh vault add` says so before anybody has to look for a token.
+- **In the helper:** no core dump, no other process of the user can look into it (`PR_SET_DUMPABLE`; not on Windows), nothing to stderr after a crash, every block of memory is wiped when it is
+  given back, and the whole question may take only so long.
+- **A crash on Windows.** An exception ends the helper without a report. Rust's `abort` goes past every handler: tried on Windows 11, `WerFault.exe` started and took a picture of the process. No file with a secret was
+  found there afterwards, but a computer that is set up to keep dumps would have kept one. So the helper ends itself before Rust gets to that point (a second panic while the first one is cleaned up, a panic that may not go on, no
+  more memory), and `abort` of the C libraries tells nobody. **What is left:** Windows itself reports a damaged stack or heap, and a crate that calls `abort` on its own would be reported, too; then the memory of the heap stays out of the
+  report (`WerSetFlags`), and the stack does not.
+- **Only Keeper's own hosts** (`keepersecurity.com`, `.eu`, `.com.au`, `.jp`, `.ca`, `govcloud.` and `il5.keepersecurity.us`): the helper checks what is in the token or the configuration, and bssh what
+  is in `vaults.toml`. Only a bssh with `BSSH_TEST_HOME` can be told another server (`BSSH_TEST_KEEPER`), only one on this computer, and without one a test asks nobody.
+- **A token is used by one request.** The SDK would make a second one at once; the helper refuses that one, so that the configuration is saved before anything else. If the answer gets
+  lost, the helper asks once more with the same key, which the SDKs do as well. What is good in the first answer is kept, whatever else is wrong with it: without a usable key of the owner the configuration
+  is good for reading only. If nothing can be made of it, bssh says whether the token is used up, or may be.
+
+**What the source of the SDK says** (18.0.1, git `70cc17e5818013b865fb546fc0d2bb8752bbcd9d`, `sdk/rust/src`):
+
+| Question | Answer | Where | What bssh-ksm does |
+| --- | --- | --- | --- |
+| Is anything written to disk? | Not with `InMemoryKeyValueStorage`. The file storage, the cache and files in records do | `storage.rs:279`; `storage.rs:46`, `cache.rs:152`, `caching.rs:57`, `dto/dtos.rs:1786` | always hands it the storage in memory. Without one and without `KSM_CONFIG` the SDK would make a file (`core/core.rs:566`). The cache is off unless somebody sets it (`core/core.rs:465`) |
+| Is anything logged? | Through the crate `log`, whole requests too (`core/core.rs:1114`, `:1170`) | the feature `tracing-init` writes it | that feature is off, and the compiler leaves out every message (`release_max_level_off`): none is in the program |
+| Which variables does it listen to? | `KSM_CONFIG`, `KSM_SKIP_VERIFY`, `KSM_TOKEN`, `KSM_HOSTNAME`, `KSM_CONFIG_FILE`, `KSM_CACHE_DIR`, `KSM_PROXY_URL`, `KSM_CONFIG_SKIP_MODE`; the library below it to `HTTPS_PROXY` and others, `SSL_CERT_FILE`, `SSL_CERT_DIR` | `core/core.rs:477`, `:554`, `:885`, `helpers.rs:24`, `storage.rs:55`, `cache.rs:152`, `caching.rs:180`, `utils.rs:847` | bssh gives it none of them, and it empties its environment itself before anything else |
+| Are certificates checked? | Yes, against the roots of the system (rustls with its platform verifier) | `core/core.rs:663` | the requests are made by the helper itself, with the same library, only over `https`, without a proxy. So a proxy that a network needs is **not supported** for Keeper yet |
+| Redirects, time, size? | Up to 10 redirects, 30 seconds for each step, no limit for the size | `core/core.rs:1089` | no redirects, the time that bssh gives, 16 MiB |
+| What if there are too many requests? | It sleeps 11, 22, 44, 88 and 176 seconds and tries again | `core/core.rs:113`, `:1462` | no waiting: bssh says that Keeper wants a pause |
+| Can it hang? | It asks again for as long as a server sends other key numbers | `core/core.rs:1427` | at most 8 requests |
+| Does it get along with bad answers? | It panics on some | `core/core.rs:1545`, `dto/dtos.rs:2059` | every answer is taken apart and written anew before the SDK sees it, and a panic is an answer without details |
+| What does it leave out in silence? | Records and folders that it cannot decrypt | `core/core.rs:1606`, `dto/dtos.rs:2121` | counts them, and `test` says how many |
+| What stays in memory? | The SDK wipes nothing and copies the configuration and the records many times | `storage.rs:279` | its memory from the heap is wiped when it is given back. **What is left:** copies on its stack and in registers, until the process ends, some tenths of a second later. Memory that is not locked can go to the swap file: an ordinary user may lock only 8 MiB on most Linux systems, which is not enough for the SDK, so the helper does not try |
+
+**Building it.** `ksm/build.sh FILE` needs Rust 1.88 or newer. `ksm/rust.sh` puts a Rust into `.rust/` of this directory that nothing else uses, `windows/rust.ps1` does the same on Windows. A computer without Rust builds bssh all
+the same, and the packages then say that Keeper is missing. The 203 crates below it are under MIT, Apache-2.0, ISC, BSD, Zlib, Unicode-3.0 or Unlicense, none under a licence that asks for more than its text.
+Those texts are in `ksm/LICENCES.txt` (`ksm/licences.py` writes it, and `ksm/build.sh --test` compares it) and go into the packages as `bssh-ksm-licences.txt`.
+
+| | bssh-ksm | needs |
+| --- | --- | --- |
+| Linux x86_64 | 5.2 MB | glibc 2.34 |
+| Windows x86_64 | 5.0 MB | nothing that does not come with Windows |
+| Windows arm64 | 4.5 MB | the same. **Built, never started:** there is no such computer here |
+
+### 2.9 What the tests show, and what only Keeper can show
+
+`client/keeper_server.py` stands for Keeper, with a P-256 key and a certificate of its own. `ksm/against_sdk.py` tries it with Keeper's official SDK for Python (18.0.0): what one side writes the other can read, both ways, with
+shared folders, folders in them, and Keeper Drive. `ksm/test.py` tries the helper with bad answers, slow ones and long ones, and `client/keeper.py` tries bssh: the cases that Infisical and Vaultwarden have to pass, and those of the token,
+the keychain, and a helper that is missing, hangs, crashes, talks too much, or is one that somebody else could have changed. On Windows x64 `client/keeper.py` ran, too, without the cases that need a keychain, look into another
+process or put a script in the place of the helper, and with one of its own for the rights of files there. `test.sh` runs all of it but `ksm/against_sdk.py`, which needs Keeper's SDK, if the computer has Rust and Python's `cryptography`, and otherwise says that it did not.
+
+**Nothing of this has ever spoken to Keeper.** Only the real service can show:
+
+- that it takes a token from this helper, and what it says about one that is spent, too old, or used from another address. bssh shows its words after a sentence of its own that names the usual reasons;
+- whether a token may be sent again after its answer got lost;
+- whether `isEditable` tells reliably that a folder is only for reading;
+- the change of the server's key: with a key of our own the SDK ignores it, so the tests show only that the helper gives up after 8 requests;
+- how Keeper's own programs show the records, and that `bssh.target` survives when somebody edits them there;
+- where a record goes that bssh deletes, and how long that takes;
+- whether Keeper wants the application or the folder to be set up in another way than section 2.2 says.
+
+**The first try with a real account**, with an application and a shared folder made for it, and nothing else in them:
+
+1. In Keeper: make a shared folder `bssh-test`. Secrets Manager, a new application, share this folder with it, "Can Edit". Add a device and copy the token.
+2. `bssh vault add`, 4, a name, the token. Then the keychain, and the folder. If it fails, the sentence that starts with "It says:" is what we want to know.
+3. `bssh vault test NAME` has to ask for nothing, and to name the folder.
+4. `bssh vault keygen NAME-OF-A-KEY --to NAME --target you@a-test-server`, and look at the record in Keeper: type, host, login, the key pair, `bssh.target`.
+5. `bssh vault save password PROBE --to NAME --target you@a-test-server` with a password that opens nothing, then the same with the same name once more: bssh has to say that there is such a record.
+6. A login to a test server with a password, and `yes` to the key. The next login has to work with the key.
+7. The same token in `bssh vault add` once more, under another name: bssh has to say that a token is good once.
+8. Share the folder only for reading, then `bssh vault test NAME` and a `save`: both have to say so.
+9. Remove the device in Keeper, then `bssh vault test NAME`: "Keeper refuses this device". Then `bssh vault remove NAME`.
 
 ---
 
@@ -556,6 +644,7 @@ Key files: XML v1/v2, 32 raw bytes, 64 hex characters, otherwise SHA-256 of the 
 **Built** (`vault/kdbx/`): KDBX 4.0 and 4.1 with a password, Argon2d, Argon2id and AES-KDF, AES-256 and ChaCha20, with and without gzip. Twofish, KDBX 3 and KDB are refused
 with a sentence that says which setting to change in KeePass. bssh cannot tell a file that also wants a key file or a security key from a wrong password, and says both.
 `KeeAgent.settings` may be UTF-8 or UTF-16. Without it the only attachment that looks like a private key is the one, and `?field=NAME` in the address chooses another.
+The password of an entry with a key is the passphrase of that key, also if bssh cannot read the key or it is a file somewhere else. bssh never sends it to a server as a password.
 References to other entries (`{REF:...}`) are not followed, and neither is a key in a file outside. What is in the recycle bin counts as gone.
 
 ### 4.5 Exposure risks
@@ -675,8 +764,8 @@ Exit status: 0 it is done, 1 it is not, and bssh has said why, 255 the command m
 
 **Built:** bssh reads a strict part of TOML of its own (`vault/base/toml.blood`: tables, texts, whole numbers, true and false, lists of texts), because
 `pkg/toml` would be one more package to fetch. When bssh changes the file it changes only the lines it means, so comments and the order stay.
-In the example `keeper`, `main` and `main_vault` are for later: this version says that it does not know them, and uses nothing of the file. A `kdbx` profile has
-`path` and `login`, nothing else.
+In the example `main` and `main_vault` are for later: this version says that it does not know them, and uses nothing of the file. A `kdbx` profile has
+`path` and `login`, a `keeper` profile `url`, `folder` and `login`, and nothing else.
 
 ```toml
 version = 1
@@ -708,7 +797,8 @@ login      = "keychain"             # keychain | prompt
 
 [vault.work]
 type   = "keeper"
-folder = "<shared-folder-uid>"     # where new records go
+url    = "https://keepersecurity.eu"   # the region; only Keeper's own hosts
+folder = "<shared-folder-uid>"     # where new records go, or a folder in it
 login  = "keychain"
 ```
 
@@ -739,10 +829,10 @@ in place of the file is refused. `ca_file` may also belong to root. On Windows S
 | OS | Store | Notes |
 | --- | --- | --- |
 | macOS | Keychain ([Keychain Services](https://developer.apple.com/documentation/security/keychain-services)) | Access is tied to the calling binary; behaviour for unsigned or rebuilt binaries **unconfirmed** |
-| Windows | Credential Manager, `CredWriteW` | At most 2560 bytes per blob ([CREDENTIALW](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)); a KSM configuration should fit (estimate). DPAPI files only if it ever does not |
+| Windows | Credential Manager, `CredWriteW` | At most 2560 bytes per blob ([CREDENTIALW](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)); a KSM configuration has about 800 |
 | Linux | [Secret Service](https://specifications.freedesktop.org/secret-service-spec/latest/) via libsecret, loaded at run time | Needs a D-Bus session and an unlockable collection |
 
-Keychain entries use service `bssh` and account `<profile>/<secret-name>`, where the name is `client-secret`, `master-password` or `database-password`; on Windows the entry is called
+Keychain entries use service `bssh` and account `<profile>/<secret-name>`, where the name is `client-secret`, `master-password`, `database-password` or `configuration`; on Windows the entry is called
 `bssh:<profile>/<secret-name>`.
 
 **Built** (`client/os/keychain.c`): Linux and Windows, not macOS. On Linux `libsecret-1.so.0` is loaded when it is needed and does not have to be there; bssh asks it only
@@ -848,6 +938,11 @@ Create payload for a legacy shared folder:
   binding; applications made with old clients lack it.
 - `sshKeys` record: `keyPair` = `[{"publicKey","privateKey"}]`, `password` = passphrase. API keys:
   `encryptedNotes`, or `login` with the key in the password field.
+- **Built** as in 8.1, API keys as `login`. A key file with a passphrase is saved as it is, and bssh asks for the passphrase at each login; one that somebody has written into the record is used.
+  After saving, bssh reads the record back and compares it. If the answer to the saving got lost, bssh looks for the title instead of saving twice.
+- **What a record can make bssh do.** A record is one piece of ciphertext, so a server cannot put one text of it into the place of another, as with Vaultwarden (1.4). Whoever may write into the shared folder can write any
+  record, though. So the same rules hold: a password goes only to a login that the record names, in `bssh.target`, or if there is none in the one `host` and the one `login`; a record with a key pair never gives a password, because its
+  `password` is the passphrase; no private key goes out as a password; two fields of the same type are an error and not a guess.
 - Do **not** write through the `ksm` CLI: `ksm secret add field` takes values in argv and `add file` reads
   a plaintext template from disk ([docs](https://docs.keeper.io/en/keeperpam/secrets-manager/secrets-manager-command-line-interface/secret-command)).
 
@@ -949,6 +1044,7 @@ Vault.open(profile, secrets, net)                  -> Vault        // logs in; c
 Vault.read(id, what, net)                          -> Found        // the secret, its targets, and for a key its public half
 Vault.find(name, net)                              -> ids and targets of what has this name
 Vault.probe(net)                                   -> a remark     // may this login look into its place; nothing secret is read
+Vault.folders(net)                                 -> the shared folders, for choosing one (Keeper only)
 Vault.save(name, NewItem, passphrase, left, net)   -> resource_id  // the only way to write
 Vault.delete(id, net)                              -> ()           // only for what bssh itself has just made
 NewItem = { what: Key | Password | ApiKey, secret, public, fingerprint, targets }
@@ -958,6 +1054,7 @@ NewItem = { what: Key | Password | ApiKey, secret, public, fingerprint, targets 
   it, and none has a `create` that the client can reach. `left` tells the caller what stayed in the vault although it did not work.
 - `what` is what the caller expects. An item of another kind is `WrongItemType`, never a guess.
 - `net` sends one request and brings the answer, so the providers know nothing of sockets, and their tests need no network.
+  For Keeper it is one question to `bssh-ksm` instead of a request (`vault/keeper/`). A native version would replace that file and nothing above it.
 - KeePass has `open_file`, `read`, `find` and `logins` (for `link`) only, `save` and `delete` refuse it, and the list of destinations leaves it out by its kind.
 - `Vault` and everything that holds a secret are linear types: the compiler refuses a path on which one is not closed and wiped.
 - Not built: `replace` and `set_targets`, `Totp` and `RecoveryCodes`.
@@ -980,6 +1077,7 @@ Which kind of vault is it?
   1  Infisical
   2  Vaultwarden
   3  KeePass file (KDBX 4), which bssh only reads
+  4  Keeper (Secrets Manager)
 The number: 1
 A short name for it: lab
 Address of the server, as in https://vault.example.com: https://infisical.example.lan
@@ -1001,8 +1099,30 @@ For KeePass it asks only for the file with its whole path and for the `database 
 The file is written only after the login has worked. If it does not, bssh says why and asks everything again, with the old answers in brackets, except for the secrets.
 A login that was put into the keychain is taken out again if the file cannot be written.
 
-Keeper, later: for the shared folder and a one-time token. bssh stores the bound configuration **before** anything else can fail, since the token is spent.
-For an app IP-locked to another machine, binding fails: say so.
+**Keeper** asks for a token and a folder. The token is good once, so bssh tries first whether `bssh-ksm` works and whether the keychain keeps something of that size:
+
+```
+A short name for it: work
+In Keeper: Secrets Manager, your application, Devices, Add Device. The one-time token that it shows is good for this computer only, and once. If "Lock external WAN IP
+Address" stays on there, Keeper lets this computer in only from the address that it has now.
+One-time token, or a configuration in base64:
+bssh makes a configuration out of the token, which uses it up. The configuration opens everything that is shared with the application: whatever runs as you may be able to
+read it in the keychain while that is open. Keep it in the keychain of this computer? (yes/no) [yes]
+Using the token at keepersecurity.eu.
+Which folder do new keys and passwords go into?
+  1  Servers (3 records)
+  2  Servers/Databases (0 records)
+  3  Old ones (12 records, only for reading)
+The number: 1
+The login works, and so does reading. The application sees 15 records. New ones go into the folder "Servers". Whether bssh may save something there shows when it does.
+The vault "work" is registered. New keys go there if you like, and: bssh vault save
+```
+
+Right before the token is used bssh tries whether `vaults.toml` could be written with this vault in it. The configuration goes into the keychain and is read back before anything else happens. If something fails after that, such as a
+folder that is not shared yet, it stays there, and the next `bssh vault add` with the same name goes on with it. Whoever does not want that is asked whether it should be deleted. When `add` ends without a vault it says that the
+configuration is still there, and `bssh vault remove NAME` deletes it. `bssh vault list` does not show it: that reads only `vaults.toml`, and does not open the keychain, which could ask for a password. Without a keychain bssh says before it uses the token that the configuration will be shown once, on a page of its own that is not on the screen any more
+afterwards, that it is saved nowhere, and that it has to be pasted at each login; `no` leaves the token unused. Only a typed `yes` takes the page away, and not Enter or Ctrl-D. The same page comes if the keychain fails after the token is spent.
+A configuration in base64, as Keeper's own programs make it, is taken in place of a token.
 
 **List, test, remove**
 
@@ -1011,6 +1131,7 @@ $ bssh vault list
 NAME    TYPE         LOGIN     ADDRESS
 lab     infisical    keychain  https://infisical.example.lan
 home *  vaultwarden  prompt    https://vw.example.lan
+work    keeper       keychain  https://keepersecurity.eu
 
 * the favourite
 
@@ -1022,7 +1143,7 @@ Remove "lab" from bssh, and its login from the keychain? What is in the vault st
 ```
 
 Write permission often cannot be proven without writing, so bssh does not claim it.
-For Keeper, removing also discards the binding: a new one-time token will be needed.
+For Keeper, removing also discards the configuration, so a new one-time token will be needed. The question says so. The device stays in the application until somebody removes it there.
 
 **Save a key**
 
@@ -1174,6 +1295,7 @@ official client is **unconfirmed**: test it.
 
 The standard `host` and `login` hold the first target for people reading the record; `bssh.target` is the
 full list, so one key can serve different users on different hosts.
+If somebody has made a record by hand and it has no `bssh.target`, its one `host` and one `login` count (port 22 if none is there). A host with an `@` in it is no target.
 
 **Built:** exactly this. Names can be chosen with `[name]` or `--name`; those in the table are what bssh proposes. Targets of an SSH key without the field, or of a login without an address
 that is a target, are simply unknown: only a password needs one (10.1).
@@ -1817,7 +1939,7 @@ Ask the server's administrator to reset it (sudo bssh-server mfa reset <user>), 
 | Infisical | REST | REST | yes | self-hosted URL, CA, identity | keychain | Docker, mock | S to M | value trimming |
 | KeePass | native parser | **none (read-only)** | spec published | path, password, entries written by hand | CBC, keychain | fixtures | M | hostile-file parsing |
 | Vaultwarden | client API | client API | protocol not a contract | API key, master password | CBC, OAEP, keychain (V2: COSE, XAES) | Docker | L | V2 upgrade |
-| Keeper | KSM: native or `bssh-ksm` | same | SDK yes, wire format no | app, shared folder, token | ECDH/ECDSA (shim), keychain | mock | M to L | client identifier |
+| Keeper | `bssh-ksm` (built), later native | same | SDK yes, wire format no | app, shared folder, token | ECDH/ECDSA (shim) for native | mock (built) | M to L | client identifier; not tried with the real service |
 | 1Password | ssh-agent | none | yes | desktop app | Windows pipe | mock agent | S | app must run |
 
 Where each saved field lives:
@@ -1871,7 +1993,8 @@ Rules:
 - Prefer IDs over names; an ambiguous name is an error.
 - A plain path without a scheme means a local file (mind Windows drive letters).
 
-**Built:** `infisical`, `vaultwarden`, `kdbx` with `uuid` and files; `ksm` is understood and refused with `UnsupportedProvider`, and `kdbx` with `path` is refused, since titles are not unique. In
+**Built:** `infisical`, `vaultwarden`, `ksm`, `kdbx` with `uuid` and files; `kdbx` with `path` is refused, since titles are not unique. In `ksm` the selector `?field=` is the label of a field, or its type if no label is the same. Without it a record may have only one field of the type `password` or `keyPair`, among
+its own ones and those that somebody has added; with a key anywhere, or the type `sshKeys`, its password is a passphrase and goes to no server. `?field=password` is the usual one of the two lists. In
 `kdbx` the selector is `?field=`, for a key the name of the attachment. Wherever bssh takes a key file, a `resource_id` works only from hosts.toml, not
 with `-i` or `IdentityFile`: there bssh says that it uses a key in a vault only for the logins that it was saved for, and asks no vault.
 
@@ -1879,7 +2002,7 @@ with `-i` or `IdentityFile`: there bssh says that it uses a key in a vault only 
 
 No variant carries secret bytes, response bodies or tokens. Write-related variants are listed in 7.8.
 
-**Built** (`vault/base/error.blood`): `Why` with the variants that are needed so far, and a sentence for people beside it. Not there: `HelperFailed`, `HostKeyRequired` (there is
+**Built** (`vault/base/error.blood`): `Why` with the variants that are needed so far, and a sentence for people beside it. Not there: `HostKeyRequired` (there is
 always a host key before a login, and bssh asks, 10.1), and the errors of sections 7.8 and 11 that belong to what is not built.
 
 An answer 401 or 403 that is not the vault's own JSON comes from something in front of it, such as a proxy with a login page. It is `Protocol`, and nobody is asked for a secret
@@ -1952,7 +2075,7 @@ The user emails Keeper about a client identifier now (2.3).
 9. KeePass KDBX 4 reader, read-only (benchmark Argon2 first). **Built.**
 10. `scan` and import with the removal offer. **Built.**
 11. Vaultwarden V1 read, then create and target updates; replace last. **Built:** read and create.
-12. Keeper read and write: `bssh-ksm` helper, or native if an identifier has arrived.
+12. Keeper read and write: `bssh-ksm` helper, or native if an identifier has arrived. **Built:** the helper, tried only against a server of our own (2.9).
 13. Main vault.
 14. Vaultwarden V2 (move up if the account is upgraded sooner).
 

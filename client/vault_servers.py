@@ -60,7 +60,7 @@ class Https:
         while len(body) < int(headers.get("content-length", 0)):
             body += t.recv(65536)
         with self.lock:
-            self.asked.append((method, path, headers, body.decode()))
+            self.asked.append((method, path, headers, self.text(body)))
         trick = None
         for x in self.tricks:
             if x[2] != 0 and x[0].search(f"{method} {path}"):
@@ -68,13 +68,16 @@ class Https:
                 trick = x[1]
                 break
         if callable(trick):
-            trick(self, t, method, path, headers, body.decode())
+            trick(self, t, method, path, headers, self.text(body))
         elif trick is not None:
             t.sendall(trick if isinstance(trick, bytes) else answer(*trick))
         else:
             with self.lock:
-                a = self.answer(method, path, headers, body.decode())
+                a = self.answer(method, path, headers, self.text(body))
             t.sendall(answer(*a))
+
+    def text(self, body):
+        return body.decode()
 
     def answer(self, method, path, headers, body):
         return 404, {}
@@ -373,7 +376,8 @@ def certificates(dir):
     dir.mkdir()
     for ca in ("ca", "stranger"):
         ssl_("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", dir / f"{ca}.key", "-out", dir / f"{ca}.pem", "-days", "30", "-subj", f"/CN=Test {ca}", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
-    for name, ca, names, days in (("good", "ca", "IP:127.0.0.1,DNS:localhost", 20), ("othername", "ca", "DNS:vault.example.com", 20), ("unknown", "stranger", "IP:127.0.0.1", 20), ("old", "ca", "IP:127.0.0.1", 0)):
+    for name, ca, names, days in (("good", "ca", "IP:127.0.0.1,DNS:localhost", 20), ("othername", "ca", "DNS:vault.example.com", 20), ("unknown", "stranger", "IP:127.0.0.1", 20), ("old", "ca", "IP:127.0.0.1", 0),
+            ("keeper", "ca", "DNS:keepersecurity.eu,DNS:keepersecurity.com", 20)):
         ssl_("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", dir / f"{name}.key", "-out", dir / f"{name}.csr", "-subj", f"/CN={name}")
         (dir / f"{name}.ext").write_text(f"subjectAltName={names}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\n")
         ssl_("x509", "-req", "-in", dir / f"{name}.csr", "-CA", dir / f"{ca}.pem", "-CAkey", dir / f"{ca}.key", "-set_serial", next(serials), "-days", days, "-extfile", dir / f"{name}.ext", "-out", dir / f"{name}.crt")

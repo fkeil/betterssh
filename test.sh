@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Every check: ./test.sh   Needs blood, clang, gcc, objdump, python3, openssl, OpenSSH with its sshd, git, rsync and
-# setsid. Logs stay in out/.
+# setsid. Logs stay in out/. With Rust (ksm/build.sh) and Python's `cryptography` it tries vaults of Keeper as well.
 cd "$(dirname "$0")" || exit 1
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_NO_RELR=1 # Otherwise a release build needs glibc 2.36.
@@ -58,12 +58,20 @@ for_older() { # PROGRAM: it needs nothing newer than glibc 2.34, so it starts on
     names=$(objdump -p -T "$1") && [[ $names == *GLIBC_2.* ]] || return 1
     ! grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|ABI)' <<<"$names" || { echo "$1 does not start with an older glibc"; return 1; }
 }
+# Keeper: 0 if bssh-ksm lies beside out/bssh and is good, 3 if this computer cannot have it, for the reason that it says.
+helper() {
+    ksm/build.sh --dev out/bssh-ksm; local r=$?
+    [ $r = 0 ] || { rm -f out/bssh-ksm; return $r; }
+    python3 -c 'import cryptography' || { echo "Python has no \`cryptography\` here, so vaults of Keeper are not tried"; return 3; }
+    ksm/build.sh --test && ksm/test.py out/bssh-ksm
+}
 client() { # against sshd, against a small server with bssh's own protocol, and `-G` against that of `ssh`
+    helper >out/ksm.log 2>&1 & local ksm=$!
     blood build bssh.main --dev -o out/bssh && blood build bssh.testserver.main --dev -o out/testserver &&
         blood build ssh2drive.main --release -o out/ssh2drive || return 1
     # Under names of their own: the job `server` builds these meanwhile.
     blood build server.main --dev -o out/server-for-client && blood build nativedrive.main --dev -o out/drive-for-client || return 1
-    local all=() bad=0 p
+    local all=() bad=0 p without=
     for_older out/bssh || bad=1
     export BUILT=yes
     client/against_openssh.py & all+=($!)
@@ -80,8 +88,14 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/vault.py & all+=($!) # against servers of its own that behave like Infisical and Vaultwarden
     client/saved.py & all+=($!) # KeePass, scan, import and saved passwords, with the same servers
     client/compare_config.py out/bssh & all+=($!)
+    wait "$ksm"
+    case $? in
+        0) client/keeper.py & all+=($!) ;; # against a server of its own that stands for Keeper
+        3) without=", WITHOUT Keeper: $(tail -n 1 out/ksm.log)" ;;
+        *) tail -n 30 out/ksm.log; bad=1 ;;
+    esac
     for p in "${all[@]}"; do wait "$p" || bad=1; done
-    [ "$bad" = 0 ] && echo "the client: all good"
+    [ "$bad" = 0 ] && echo "the client: all good$without"
 }
 
 run fixtures fixtures
