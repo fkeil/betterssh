@@ -25,20 +25,21 @@ struct Display {
     on: bool = false
 }
 
-/// The display for programs of this session, if the user wants one and it can be had. Why not, is said.
-priv fn display_for(w: Way, s: bssh.plan.Settings) -> Option<Display> needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Dns, std.sys.Process, Say } {
-    let file = x11_in_file(s)
+/// The display for programs of this session, if the user wants one and it can be had. Why not, is said, and is the second value: a whole
+/// sentence, for the page about the session, which has it for as long as the session lasts. Empty: there is one, or nobody asked for it.
+priv fn display_for(w: Way, s: bssh.plan.Settings) -> (Option<Display>, str) needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Dns, std.sys.Process, Say } {
+    let (file, unread) = x11_in_file(s)
     let wanted = s.x11.wanted(file)
-    if wanted == .Off { return .None }
+    if wanted == .Off { return (.None, unread) }
     let asked = s.x11.on is .Some(a) && a.typed
     let name = std.sys.Env.var("DISPLAY") ?? ""
     if name.len() == 0 {
-        let what = if std.os.windows() { "X11 is off: no X server is known here. When one runs, DISPLAY says where, for example 127.0.0.1:0.0" } else { "X11 is off: DISPLAY is not set here, so there is no display for programs of the server" }
+        let why = if std.os.windows() { NO_X_SERVER } else { "DISPLAY is not set here, so there is no display for programs of the server." }
         // A line in a file is for all the places that it is used from.
-        if asked { info("$what.") } else { debug(what) }
-        return .None
+        if asked { info("X11 is off: $why") } else { debug("X11 is off: $why") }
+        return (.None, why)
     }
-    if !w.hops[w.last()].engine.knows_x11() { info("X11 is off: the bssh-server on ${s.host} is too old for it."); return .None }
+    if !w.hops[w.last()].engine.knows_x11() { return (.None, x11_off("the bssh-server on ${s.host} is too old for it.")) }
     match move try open_display(name, wanted == .Trusted, s) {
         .Ok(d) => {
             if d.trusted && asked && !(s.x11.trusted is .Some(t) && t.typed) {
@@ -46,10 +47,17 @@ priv fn display_for(w: Way, s: bssh.plan.Settings) -> Option<Display> needs { bs
             }
             // The display is the user's own, with its own clipboard. Only one that bssh brings along could keep that away.
             if s.x11.clipboard ?? (wish_in_file(s, "x11_clipboard") ?? false) { debug("x11_clipboard has no effect here: the display is not one of bssh's, and decides itself who uses its clipboard") }
-            .Some(move d)
+            (.Some(move d), "")
         }
-        .Err(e) => { info("X11 is off: ${e.text}"); .None }
+        .Err(e) => (.None, x11_off(e.text)),
     }
+}
+/// Windows has no X server of its own, and this bssh brings none. Somebody who never heard of DISPLAY has to know what to do.
+priv const NO_X_SERVER: str = "bssh needs an X server on this computer to show graphical programs of the server, and Windows has none of its own. Install one and start it, then set DISPLAY to where it takes connections, for example 127.0.0.1:0.0."
+/// Says it, and gives the reason back for whoever keeps it.
+priv fn x11_off(why: str) -> str needs { Say } {
+    info("X11 is off: $why")
+    why.clone()
 }
 /// Why not: whole sentences.
 priv fn open_display(name: str, trusted: bool, s: bssh.plan.Settings) -> Display needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Dns, std.sys.Process, Say } fails { bssh.plan.Wrong } {
@@ -217,7 +225,7 @@ fn Forwards.is_busy(f: Forwards) -> bool { f.plain() + f.windows() > 0 }
 /// The server's answer.
 fn Forwards.x11_is(mut f: Forwards, mut w: Way, why: Option<str>) needs { bssh.os.Os, crypto.Sys, Say } {
     let .Some(d) = std.mem.replace(mut f.display, .None) else { return }
-    if why is .Some(text) { info("X11 is off: $text."); d.end(); return }
+    if why is .Some(text) { f.no_display = x11_off("$text."); d.end(); return }
     d.on = true
     // Or the system would hold a lot of it in front of what is typed.
     for l in w.hops[0].lines { if l.fd >= 0 { bssh.os.Os.send_little(l.fd) } }
@@ -310,7 +318,8 @@ fn Forwards.dialed(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, cryp
     let holds = true
     if std.mem.replace(mut f.display, .None) is .Some(d) { holds = d.holds(); f.display = .Some(move d) }
     if !holds {
-        info("X11 is off now: the display here has ended or begun anew, or does not answer, so nothing says that it still keeps programs of the server to their own windows. A new session asks it again.")
+        f.no_display = "the display here has ended or begun anew, or does not answer, so nothing says that it still keeps programs of the server to their own windows. A new session asks it again."
+        info("X11 is off now: ${f.no_display}")
         bssh.os.Os.close(fd)
         f.pipes[i].fd = -1
         f.end_display()

@@ -1105,6 +1105,224 @@ def with_the_panel_through_a_jump_host():
     in_order(w, "after the end")
 
 
+def lines_of(text):
+    """The lines without those that are empty."""
+    return [x for x in text.split("\n") if x.strip()]
+
+
+def broken(text, cols):
+    """A sentence as a terminal of so many columns shows it: it knows nothing of words."""
+    return [text[i : i + cols] for i in range(0, len(text), cols)]
+
+
+NO_KEY = "/no/such/key"
+NO_DISPLAY = "X11 is off: DISPLAY is not set here, so there is no display for programs of the server."
+
+
+@case
+def what_bssh_says_at_the_start_stands_beside_the_panel():
+    """What bssh says before the session, a person has to be able to read: the panel's picture hid it at once, and whoever had asked for
+    X11 without a display learned nothing until `xclock` failed. (The rig gives the client no DISPLAY.)"""
+    port, _ = real_server()
+    home = home_for(port, more="  DynamicForward 1080\n")
+    said = [f"Warning: Identity file {NO_KEY} not accessible.", f"bssh: {home}/.ssh/config line 6: bssh does not support dynamicforward; the connection is made without it", NO_DISPLAY]
+    start = ("-X", "-i", NO_KEY, "box")
+    shown = lambda cols: [row for line in said for row in broken(line, cols)]
+    # With the panel from the start: the first lines of the shell's part, in the order in which they were said, broken at its width.
+    equal(max(map(len, said)) > 93, True, "one of them is longer than the shell is wide")
+    w = beside(Window(home, "--panel", *start, size=(30, 123)), "X11        off")
+    equal(left(w).split("\n")[: len(shown(93)) + 1], shown(93) + ["$"], "the shell's part at the start")
+    # They are lines of the session like the others: they go up with them, and are what one scrolls back to.
+    beside(w.key("seq 1 40\r").until(lambda: "\n40\n$" in left(w), "the numbers"))
+    equal("X11 is off" in left(w), False, "they went up")
+    stands(w.key(MENU + "\x1b[5~"), "Scrolled back")
+    w.key("\x1b[5~").until(lambda: left(w).split("\n")[: len(shown(93)) + 2] == shown(93) + ["$ seq 1 40", "1"], "the first lines again")
+    beside(w.key(ESC).until(lambda: "Scrolled back" not in panel(w), "the newest lines"))
+    # Away with the panel: the terminal has them once, as bssh wrote them there before its picture came, and the session below them.
+    alone(w.key(MENU + "p"))
+    lines = w.screen.history().split("\n")
+    equal([lines.count(x) for x in shown(123) + ["$ seq 1 40", "1", "40"]], [1] * (len(shown(123)) + 3), "each of them once in the terminal")
+    at = lines.index(shown(123)[0])
+    equal(lines[at : at + len(shown(123)) + 2], shown(123) + ["$ seq 1 40", "1"], "in their order, before the session")
+    w.key("exit\r").end(0)
+
+    # Without the panel nothing is different from before, and when the panel comes later, they are in it.
+    w = Window(home, *start, size=(30, 123)).prompt()
+    equal(lines_of(w.screen.text())[-len(shown(123)) - 1 :], shown(123) + ["$"], "without the panel")
+    beside(w.key(MENU + "p"), "X11        off")
+    equal(lines_of(left(w)), shown(93) + ["$"], "the same lines when the panel comes")
+    alone(w.key(MENU + "p"))
+    equal([w.screen.history().split("\n").count(x) for x in shown(123)], [1] * len(shown(123)), "each of them once after the panel")
+    w.key("exit\r").end(0)
+
+    # A theme paints the panel and not these lines: they are the shell's part.
+    name = "nord"
+    w = beside(Window(home, "--panel", *start, size=(30, 123), env={"BSSH_THEME": name}), "X11        off")
+    panel_ground(w, GROUNDS[name][0][0], name)
+    equal(left(w).split("\n")[: len(shown(93)) + 1], shown(93) + ["$"], f"the shell's part at the start with the theme {name}")
+    equal(len(its_own(w.screen, right=w.screen.cols - PANEL, bottom=len(shown(93)))), 93 * len(shown(93)), "its cells are the terminal's own")
+    w.key("exit\r").end(0)
+    as_before(w, name)
+
+
+@case
+def what_bssh_says_later_stands_beside_the_panel_too():
+    port, _ = real_server()
+    home = home_for(port)
+    here, nobody = free_port(), free_port()
+    w = beside(Window(home, "--panel", "-L", f"{here}:127.0.0.1:{nobody}", "box", size=(30, 123)))
+    beside(w.key("echo it is $((6 * 7))\r").until(lambda: "\nit is 42\n$" in left(w), "a line of the shell"))
+    # Nobody listens where the forwarded connection goes, and bssh says so: in the shell's part, on a line of its own.
+    socket.create_connection(("127.0.0.1", here)).close()
+    w.until(lambda: "a forwarded connection was refused" in left(w), "what bssh says in the session")
+    stands(w)
+    said = next(x for x in left(w).split("\n") if "a forwarded connection" in x)
+    equal(said.startswith("a forwarded connection was refused: "), True, f"on a line of its own: {said!r}")
+    beside(w.key("\r"))
+    alone(w.key(MENU + "p"))
+    equal((w.screen.history().count("a forwarded connection was refused"), w.screen.history().count("it is 42")), (1, 1), "once in the terminal")
+    w.key("exit\r").end(0)
+    # Said while no panel stood: it is in the terminal, and where it was said when the panel comes.
+    here = free_port()
+    w = Window(home, "-L", f"{here}:127.0.0.1:{nobody}", "box", size=(30, 123)).prompt()
+    w.key("echo it is $((6 * 7))\r").see("it is 42").prompt()
+    socket.create_connection(("127.0.0.1", here)).close()
+    w.see("a forwarded connection was refused").key("\r").prompt()
+    before = lines_of(w.screen.text())
+    equal(max(map(len, before)) <= 93, True, "the lines are short")
+    beside(w.key(MENU + "p"))
+    equal(lines_of(left(w)), before, "the shell's part when the panel comes")
+    alone(w.key(MENU + "p"))
+    equal((w.screen.history().count("a forwarded connection was refused"), w.screen.history().count("it is 42")), (1, 1), "once in the terminal after the panel")
+    w.key("exit\r").end(0)
+
+
+@case
+def what_stood_before_a_question_is_not_said_again_beside_the_panel():
+    port, _ = real_server()
+    home = new_home([], config=f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n")
+    w = Window(home, "--panel", "-X", "-i", NO_KEY, "box", size=(30, 123))
+    w.see("Identity file", "Are you sure you want to continue connecting").key("yes\r")
+    beside(w, "X11        off")
+    # The question was answered with what stood before it in sight. What came after it is the start of the shell's part.
+    rows = lines_of(left(w))
+    equal((rows[0].startswith("Warning: Permanently added"), rows[-2:], "Identity file" in left(w), "Are you sure" in left(w)), (True, [NO_DISPLAY, "$"], False, False), f"the shell's part after a question:\n{left(w)}")
+    # The terminal itself has all of it, once.
+    alone(w.key(MENU + "p"))
+    equal([w.screen.history().count(x) for x in ("Identity file", "Are you sure", "Permanently added", NO_DISPLAY)], [1, 1, 1, 1], "in the terminal")
+    w.key("exit\r").end(0)
+
+
+@case
+def what_bssh_says_at_the_start_without_a_terminal_is_as_before_the_panel():
+    """For a script, in a pipe and as `ssh`, nothing is kept and nothing is written a second time."""
+    port, _ = real_server()
+    home = home_for(port)
+    said = f"Warning: Identity file {NO_KEY} not accessible.\n{NO_DISPLAY}\n"
+    out, err, code = run(home, "--panel", "-X", "-i", NO_KEY, "box", "echo plain")
+    equal((out, err, code), ("plain\n", said, 0), "a command")
+    if WINDOWS:
+        return
+    t = Terminal(home, "--panel", "-X", "-i", NO_KEY, "-tt", "box", "echo it is $((6 * 7))", shell='exec "$@" | cat')
+    text = t.end(0)
+    equal(([x for x in OWN if x in text], text.count("it is 42"), text.count("X11 is off"), text.count("Identity file")), ([], 1, 1, 1), "into a pipe")
+    # At a terminal as ssh: the lines once, and no picture.
+    w = Window(home, "--as-ssh", "-X", "-i", NO_KEY, "box", size=(30, 123)).prompt()
+    text = w.key("exit\r").end(0)
+    equal(([x for x in OWN if x in text], text.count("X11 is off"), text.count("Identity file")), ([], 1, 1), "as ssh")
+    # What goes to a file with -E is not at the terminal, so it is not in the picture either.
+    log = home / "log"
+    w = beside(Window(home, "--panel", "-E", log, "-X", "-i", NO_KEY, "box", size=(30, 123)), "X11        off")
+    equal(lines_of(left(w)), ["$"], "the shell's part with -E")
+    w.key("exit\r").end(0)
+    equal(text_of(log).replace("\r", "").startswith(said), True, f"the file of -E: {text_of(log)!r}")
+
+
+def session_page(w):
+    """The words of the page about the session, without its frames."""
+    page(w.key(MENU + "s"), "Session")
+    return " ".join(" ".join(x.split("│")[1] for x in w.screen.text().split("\n") if x.count("│") >= 2).split())
+
+
+@case
+def what_bssh_says_about_x11_in_the_panel_off_and_why():
+    port, _ = real_server()
+    why = NO_DISPLAY.removeprefix("X11 is off: ")
+    # Asked for and not there: one word in the panel, in a window of every size that has one, and the sentence on the page.
+    w = beside(Window(home_for(port), "--panel", "-X", "box", size=(30, 123)), "X11        off")
+    equal(lines_of(left(w)), [NO_DISPLAY, "$"])
+    has(session_page(w), f"X11 off: {why} Beside the shell")
+    beside(w.key(ESC), "X11        off")
+    for rows, cols in ((8, 90), (12, 100), (50, 200)):
+        beside(w.resize(rows, cols), "X11        off")
+    # Where there is no room for the frame about the link beside the page, the page says it once.
+    alone(w.resize(24, 80))
+    text = session_page(w)
+    equal((text.count("X11"), f"X11 off: {why}" in text), (1, True), f"the page at 24x80:\n{w.screen.text()}")
+    shell(w.key(ESC)).key("exit\r").end(0)
+    # A line in a file asks for it everywhere, so bssh says nothing where there is no display. The panel and the page say it all the same.
+    w = beside(Window(home_for(port, more="  ForwardX11 yes\n"), "--panel", "box", size=(30, 123)), "X11        off")
+    equal(lines_of(left(w)), ["$"], "nothing is said for a line in ssh_config")
+    has(session_page(w), f"X11 off: {why} Beside the shell")
+    beside(w.key(ESC)).key("exit\r").end(0)
+    # Nobody asked: nothing about it anywhere.
+    w = beside(Window(home_for(port), "--panel", "box", size=(30, 123)))
+    equal(("X11" in panel(w), "X11" in session_page(w)), (False, False), "without -X")
+    beside(w.key(ESC)).key("exit\r").end(0)
+
+
+@case_if(not WINDOWS and bool(shutil.which("xauth")))
+def what_bssh_says_about_x11_in_the_panel_on_and_how_many():
+    """The display is one of the test's own, a program here that takes its own cookie only (x11parts.py). The user's is never asked."""
+    import x11parts
+
+    xauth = shutil.which("xauth")
+    tmp = dir / "tmp-of-x11"
+    tmp.mkdir(mode=0o700)
+    (dir / "program.py").write_text(x11parts.PROGRAM.replace("XAUTH", xauth))
+    d = x11parts.Display()
+    env = d.env(TMPDIR=str(tmp))
+    port, _ = real_server(f"X11Forwarding yes\nX11DisplayOffset {300 + os.getpid() % 300}\nXAuthLocation {xauth}\n")
+    w = beside(Window(home_for(port), "--panel", "-Y", "box", size=(30, 123), env=env), "X11        trusted")
+    equal(("Programs" in panel(w), "X11 is off" in left(w)), (False, False), "at the start")
+    # A program that shows a window, as far as bssh can know: it has a connection to the display.
+    w.key(f"python3 {dir}/program.py stay\r").until(lambda: "\nhere\n" in left(w), "the program at the display")
+    stands(w, "X11        trusted", "Programs   1 connected")
+    stands(w.resize(8, 90))
+    stands(w.resize(30, 123), "Programs   1 connected")
+    text = session_page(w)
+    equal(("X11        trusted" in w.screen.text(), "Programs   1 connected" in w.screen.text(), "X11" in text), (True, True, False), f"the page:\n{w.screen.text()}")
+    stands(w.key(ESC))
+    beside(w.key("\x03").until(lambda: "Programs" not in panel(w), "the end of the program"), "X11        trusted")
+    w.key("exit 0\r").end(0)
+    equal(os.listdir(tmp), [], "left behind")
+    # The server does not allow it: bssh says so when the session begins, and the panel has the word and the page the sentence.
+    port, _ = real_server()
+    w = beside(Window(home_for(port), "--panel", "-Y", "box", size=(30, 123), env=env), "X11        off")
+    said = [x for x in lines_of(left(w)) if x.startswith("X11 is off: ")]
+    equal(len(said), 1, f"what bssh said about it:\n{left(w)}")
+    has(session_page(w), "X11 off: " + said[0].removeprefix("X11 is off: "))
+    beside(w.key(ESC)).key("exit\r").end(0)
+
+
+@case_if(bool(pictures) and not WINDOWS and "DISPLAY" not in os.environ)
+def pictures_of_what_bssh_says_beside_the_panel():
+    """What somebody sees who asks for X11 where there is no display, for docs/design/cockpit; with BSSH_PROGRAM, how it was before. The
+    account is an invented one, as in the pictures of the themes, and no display is asked: this run has none itself."""
+    port = with_port_file("native-for-notices", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized"])
+    home = new_home([port], config=f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n  User anna\n")
+    for size in ((30, 110), (10, 90)):
+        w = Window(home, "--panel", "-X", "box", size=size)
+        w.until(lambda: "─ Link ─" in panel(w) and "Latency" in panel(w) and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the panel")
+        if shutil.which("xdpyinfo"):
+            w.key("xdpyinfo\r").until(lambda: "unable to open display" in left(w) and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "a program without a display")
+        w.until(lambda: re.search(r"Here for +[1-9]", panel(w)) or "Here for" not in panel(w), "a second").shot("focus-panel-x11-off")
+        if size[0] > 20:
+            page(w.key(MENU + "s"), "Session").shot("focus-session-x11-off")
+            stands(w.key(ESC))
+        w.key("exit 0\r").end(0)
+
+
 WORK = "ls --color -d /usr/*; printf '\\033[32mok\\033[0m  %s\\n' build tests; echo '日本語 ✓'\r"
 
 

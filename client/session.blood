@@ -103,7 +103,9 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         .Some(.Through { host, port }) => { x.ch = w.hops[w.last()].engine.open_tcp(host, port, "127.0.0.1", 65535)? }
         .Some(.Attached { ch, history }) => x.join(mut w, s, ch, history)?,
         .Some(p) => {
-            f.display = display_for(w, s)
+            let (display, why) = display_for(w, s)
+            f.display = move display
+            f.no_display = why
             x.begin(mut w, s, p, match f.display { .Some(d) => .Some(ForX11 { screen: d.screen, cookie: d.ours.clone() }), .None => .None })?
         }
         .None => {}
@@ -275,6 +277,7 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
 fn Session.note_windows(mut x: Session, f: Forwards) needs { Say } {
     let now: Option<(bool, u64)> = match f.display { .Some(d) if d.on => .Some((d.trusted, f.windows())), _ => .None }
     if now != x.focus.x11 { x.focus.x11 = now; x.focus.stale = true }
+    if f.no_display != x.focus.no_x11 { x.focus.no_x11 = f.no_display.clone(); x.focus.stale = true }
     if x.closed && !x.waits && f.windows() > 0 { x.waits = true; info("The session is over, and graphical programs of it are still here. bssh stays for them. Ctrl-C ends them.") }
 }
 /// Whether something can be said in the session.
@@ -287,7 +290,7 @@ fn Session.shut(mut x: Session) needs { bssh.os.Os, Say } {
     if x.me.terminal { x.drain(); bssh.os.Os.restore() }
 }
 /// The other end is there: stdin goes to it.
-fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.run(mut x: Session, mut w: Way, s: bssh.plan.Settings) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     x.running = true
     x.me.reading = !s.no_input
     x.me.escapes.detaches = x.me.terminal && w.hops[w.last()].engine.keeps() > 0
@@ -315,7 +318,7 @@ fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan
     if x.me.terminal && bssh.os.Os.raw(0) == 0 { x.me.reading = !s.no_input }
 }
 /// Goes on with a session that is there already.
-fn Session.join(mut x: Session, mut w: Way, s: bssh.plan.Settings, ch: u32, history: u32) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.join(mut x: Session, mut w: Way, s: bssh.plan.Settings, ch: u32, history: u32) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     x.ch = ch
     x.joined = true
     x.past = bssh.plan.Past.new(history)
@@ -393,6 +396,8 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
     let due = x.due()
     if due == 0 && x.out.len() > 0 { return }
     let had = x.out.len()
+    // What bssh itself has written there since stands before this in the real terminal, and so it does in the shell's.
+    if x.out.keep { x.note_said() }
     let n = if x.side.stands { x.write_beside(w, due) } else { x.out.write_first(x.out_fd, due) }
     if n < 0 {
         if x.out_fd >= 0 { complain(n) }

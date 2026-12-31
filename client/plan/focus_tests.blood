@@ -342,6 +342,52 @@ test "the panel names the way, and says what is true of it when the link drops" 
     assert p[0] == "● No answer, 1 min 15 s" && !std.text.join(p, "\n").contains("Latency") && !std.text.join(p, "\n").contains("First hop")
 }
 
+/// The words of the page about the session in a window of 36 lines.
+priv fn session_words(a: About, cols: u64) -> str { words(std.text.join(rows_of(about_page(a, cols, 36, ROUND)), "\n")) }
+
+test "graphical programs that were asked for and are not there: the panel says so, and the page says why" {
+    let a = about()
+    a.panel = true
+    // Nobody asked: nothing about it.
+    assert !std.text.join(beside(a, 30), "\n").contains("X11") && !session_words(a, 120).contains("X11") && !session_words(a, 80).contains("X11")
+    a.no_x11 = "DISPLAY is not set here, so there is no display for programs of the server."
+    assert inside(a, 30).contains("X11        off") && !std.text.join(inside(a, 30), "\n").contains("DISPLAY")
+    // Beside the page stands the link, with the same word; the page has the sentence.
+    let wide = session_words(a, 120)
+    assert wide.contains("X11 off: DISPLAY is not set here") && wide.contains("programs of the server.") && std.text.split(wide, "X11 off").len() == 3
+    // In one frame it stands there once, whole.
+    let narrow = session_words(a, 80)
+    assert narrow.contains("X11 off: DISPLAY is not set here, so there is no display for programs of the server. Beside the shell") && std.text.split(narrow, "X11 off").len() == 2
+    assert words(std.text.join(rows_of(keys_page(a, 80, 36, ROUND)), "\n")).contains("X11 off Protocol bssh")
+    // The window may be small: the panel keeps the word down to its smallest, and every page is whole.
+    for rows in 3u64..40 {
+        let p = beside(a, rows)
+        assert p.len() >= 3 && p.len() <= rows
+        for line in p { assert cells(line) == 29 }
+        if rows >= 8 { assert std.text.join(p, "\n").contains("X11        off") }
+    }
+    // Also with a long way to the host and a name that needs two rows.
+    let far = about()
+    far.no_x11 = a.no_x11.clone()
+    far.account = "somebody@a-long-name.example port 2222"
+    far.through = ["me@gate"]
+    assert std.text.join(beside(far, 8), "\n").contains("X11        off")
+    for cols in [24u64, 30, 40, 60, 80, 89, 90, 120] {
+        for lines in [7u64, 8, 12, 20, 36] {
+            let page = rows_of(about_page(a, cols, lines, ROUND))
+            assert page.len() < lines && page.len() >= 4 && page[1].starts_with("╭") && page[page.len() - 2].starts_with("╰") && page[page.len() - 2].ends_with("╯")
+            for i in 1..page.len() - 1 { assert cells(page[i]) == cells(page[1]) && cells(page[i]) <= cols }
+            assert std.text.join(page, " ").contains("Ctrl+] d")
+        }
+    }
+    // What a server said about it is text from outside.
+    a.no_x11 = "the server says \x07\x1b]0;mine\x07 no."
+    assert !about_page(a, 120, 36, ROUND).contains("\x07") && !about_page(a, 120, 36, ROUND).contains("\x1b]0;") && session_words(a, 80).contains("X11 off: the server says")
+    // Once there is a display, that is what counts.
+    a.x11 = .Some((false, 1))
+    assert inside(a, 30).contains("X11        untrusted") && !std.text.join(inside(a, 30), "\n").contains("off") && !session_words(a, 80).contains("X11 off")
+}
+
 test "the panel says how to move while the shell is scrolled back, and fits every window that it stands in" {
     let a = about()
     a.panel = true

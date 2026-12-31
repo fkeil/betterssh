@@ -44,6 +44,8 @@ priv fn put_question(mut w: Way, prompt: [u8], how: How) -> Option<Secret> needs
     defer {
         w.mending.asking = false
         if raw { let _ = bssh.os.Os.raw(0) }
+        // Whoever has answered has read what stood before the question; a session's picture begins after it.
+        let _ = Say.said()
     }
     if how.hidden && bssh.os.Os.quiet(tty) != 0 { return .None }
     defer bssh.os.Os.restore()
@@ -75,7 +77,9 @@ fn Way.turn_page(mut w: Way, tty: i32) needs { bssh.os.Os } {
     w.mending.paged = w.mending.on
 }
 /// The screen as it was before.
-fn Way.turn_back(mut w: Way) needs { bssh.os.Os } {
+fn Way.turn_back(mut w: Way) needs { bssh.os.Os, Say } {
+    // What was said on the page went with it.
+    if w.mending.paged { let _ = Say.said() }
     w.mending.paged = false
     if bssh.os.Os.cover(0) == 0 { return }
     let tty = bssh.os.Os.open_terminal()

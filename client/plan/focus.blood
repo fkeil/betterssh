@@ -127,6 +127,8 @@ pub struct About {
     pub packed: Option<(u64, u64)> = .None
     /// Whether graphical programs show their windows here: with full access to the display (`-Y`), and how many connections there are.
     pub x11: Option<(bool, u64)> = .None
+    /// The user asked for that, and it is not so: why, in a sentence of bssh's own or with words of the server in it.
+    pub no_x11: str = ""
     /// The vault that gave the key of this login, if one did.
     pub key: str = ""
     /// How long the last answers of the server took whose time was taken, in ms, the newest last, and how many seconds ago that one came.
@@ -226,6 +228,9 @@ priv fn link(a: About, k: Ink, calm: bool) -> Frame {
     if calm { facts.push(fact("", harmless_line(a.account, 96))) }
     for hop in a.through { facts.push(Fact { label: "", text: "via ${harmless_line(hop, 64)}", tone: .Dim }) }
     facts.push(gap())
+    // Who asked for graphical programs has to see that there are none before one of them says "Can't open display": first of all, so that
+    // the smallest panel has it too. The page about the session says why.
+    if a.x11 is .None && a.no_x11.len() > 0 { facts.push(Fact { label: "X11", text: "off", tone: .Amber }) }
     let (took, differs) = latency(a)
     if took.len() > 0 { facts.push(fact("Latency", took)) }
     if differs.len() > 0 { facts.push(fact("Jitter", differs)) }
@@ -305,6 +310,7 @@ pub fn about_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
     if a.key.len() > 0 { facts.push(fact("Key", "from the vault ${harmless_line(a.key, 32)}")) }
     if a.factor is .Some(f) { facts.push(fact("Second factor", f.words())) }
     if a.sessions is .Some(n) { facts.push(fact("Sessions there", if n <= 1 { "this one" } else { "this one and ${n - 1} more" })) }
+    if a.x11 is .None && a.no_x11.len() > 0 { facts.push(fact("X11", "off: ${harmless_line(a.no_x11, 400)}")) }
     facts.push(Fact { label: "Beside the shell", text: "Ctrl+] p shows the link there, and hides it", extra: true })
     let keys: Vec<(str, str, str)> = if a.keeps > 0 { [("d", "Leave it running", "Leave")] } else { [] }
     keys.push(("?", "Keys", "Keys"))
@@ -562,7 +568,8 @@ priv fn page(a: About, main: Frame, keys: Vec<(str, str, str)>, cols: u64, lines
     if !beside && !main.alone {
         // In one frame, then, and without what the head says already.
         all.push(gap())
-        for f in side.facts.view_of()[1..] { if f.label.len() > 0 { all.push(Fact { label: f.label.clone(), text: f.text.clone(), extra: true }) } }
+        // (And without what the page itself says more about.)
+        for f in side.facts.view_of()[1..] { if f.label.len() > 0 && !main.facts.any({ m => m.label == f.label }) { all.push(Fact { label: f.label.clone(), text: f.text.clone(), extra: true }) } }
         if a.through.len() > 0 || a.keeps == 0 { all.push(Fact { label: "If the link drops", text: if_drops(a), extra: true }) }
     }
     let body = fitted(lines_of(Frame { title: main.title.clone(), labels: main.labels, facts: all }, wide), room)

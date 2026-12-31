@@ -81,7 +81,7 @@ fn Way.begin_mending(mut w: Way, mut me: Person, since: u64, why: str) {
     w.mending.why = why.clone()
     w.mending.person = std.mem.replace(mut me, nobody())
 }
-fn Way.end_mending(mut w: Way, mut me: Person) needs { bssh.os.Os } {
+fn Way.end_mending(mut w: Way, mut me: Person) needs { bssh.os.Os, Say } {
     w.turn_back()
     w.mending.on = false
     me = std.mem.replace(mut w.mending.person, nobody())

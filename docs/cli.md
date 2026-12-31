@@ -849,7 +849,8 @@ about the link), the protocol, the time and the bytes since this
 bssh came into the session, and what the server answers when the page asks it about the second factor (section 12) and the sessions of the
 account. If the key that the server took at this login came out of a vault (section 14), a line `Key` says `from the vault` and its name;
 for a key from a file or the agent, and for a password, there is no such line. With graphical programs (section 17) a line `X11` says `untrusted` or
-`trusted`, and below it `Programs` how many connections of such programs there are; the panel has both too. What is not known is not shown: no line about the second
+`trusted`, and below it `Programs` how many connections of such programs there are; the panel has both too. If you asked for them and there is no display, the line says `off`: first
+in the frame about the link, so that the smallest panel has it too, and on the page about the session with the reason in a sentence, also where bssh said nothing at the start because only a line in a file had asked. What is not known is not shown: no line about the second
 factor from a server that does not say, and no time of an answer before one was taken. Both pages begin with how to leave the session running and how to come back, with the name
 of this session. Where the session cannot be left running, the page says why, and both it and the frame about the link say what happens
 when the network drops: `shell kept for 24 hours` on a bssh server; `the way through user@jump comes back by itself, for up to 24 hours`
@@ -1022,6 +1023,11 @@ panel is open, scrolling back, selecting and copying are done by bssh, and they 
   again.
 - What bssh itself says in the session (`-v`, that a connection is lost and back) stands in the shell's part like output, on lines of
   its own; a question (a password for a jump host, a code) takes the whole window, and the picture comes back after it.
+- What bssh said before the session began is there too, as the first lines of the shell's part, broken at its width, and one scrolls
+  back to them like to any other line: a warning about a file, why X11 or compression is off, that bssh is a newer one now. Not among
+  them are the lines of `-v` and what stood before a question that you answered (a password, a new host key). Those stand in the
+  terminal above the picture, where everything is once the panel goes. With `-E` all of it is in that file, and none of it at the
+  terminal.
 - A server's question to the terminal gets the answer it would get without bssh, in the order of the questions. The real terminal
   answers what it is and can do (its kind, its colours, the keyboard, where bssh has passed the program's setting on first); bssh
   answers what only its own terminal knows while the panel stands: the size, the place of the cursor, the pen, the margins, the
@@ -1287,7 +1293,7 @@ One window gets at most 64 KiB for each time there and back, as with `ssh`: at m
 that are fine in the same house can be slow across a country, whatever carries them. What windows draw is never compressed.
 
 **On Windows** there is no X server unless you installed one, and bssh brings none. If one runs, set `DISPLAY` to where it takes connections, for example
-`127.0.0.1:0.0`, and `XAuthLocation` if it has an `xauth`. Without `DISPLAY` and with `-X` or `-Y` bssh says that X11 is off, and goes on. `-X` needs an `xauth`; `-Y` does without if the X
+`127.0.0.1:0.0`, and `XAuthLocation` if it has an `xauth`. Without `DISPLAY` and with `-X` or `-Y` bssh says that X11 is off because it needs an X server on this computer, and goes on. `-X` needs an `xauth`; `-Y` does without if the X
 server takes programs of this computer without a cookie. Not tried with a real one yet.
 
 **The clipboard on Windows.** A bssh for Windows that brings its own X server is being prepared. There programs of the server will not get to the clipboard of Windows, neither to read nor to set it,
@@ -1296,4 +1302,5 @@ Anything but `true` or `false` counts as `false`. Until then, and with a display
 
 **What stops it.** bssh says one sentence that begins with `X11 is off:`, and the session goes on without:
 the server's settings, the line of your key in `authorized_keys` (`restrict`, `no-X11-forwarding`), no `xauth` there or here, no `DISPLAY` here (only said
-with `-X` or `-Y`), no untrusted access, a display that is somebody else's. An ordinary server gives no reason, so bssh names the usual ones. At most 32 connections of programs are open at a time.
+with `-X` or `-Y`), no untrusted access, a display that is somebody else's. An ordinary server gives no reason, so bssh names the usual ones. With the panel
+(section 15.1) the sentence is among the first lines beside it, the panel says `X11 off` for as long as the session lasts, and `Ctrl+]` `s` says why. At most 32 connections of programs are open at a time.

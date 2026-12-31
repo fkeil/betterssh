@@ -79,7 +79,11 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
             let s = o.settle(if here { "localhost" } else { c.host }, me)?
             if here { s.host = HERE }
             let log = match c.log { .Some(path) => open_log(path)?, .None => 2 }
-            provide { Say.To(s.level, log, if bssh.os.Os.is_terminal(log) != 0 { "\r\n" } else { "\n" }) } {
+            // At a terminal a session may show its own picture of the shell, and what is said here is part of that.
+            let said = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+            defer std.sync.Shared.release_mutex(move said)
+            let at_terminal = bssh.os.Os.is_terminal(log) != 0
+            provide { Say.Noted(s.level, log, if at_terminal { "\r\n" } else { "\n" }, at_terminal, said) } {
                 if has_test_home() { debug("BSSH_TEST_HOME is set, so the home directory is ${me.home}") }
                 for w in c.warnings { info(w) }
                 for w in s.warnings { info("bssh: $w") }

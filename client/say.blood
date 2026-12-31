@@ -5,6 +5,10 @@ pub service Say {
     fn say(level: bssh.plan.Level, text: str)
     /// Whether anybody sees messages of this level.
     fn shows(level: bssh.plan.Level) -> bool
+    /// What was said at the terminal since this was asked the last time, as it was written there: errors, warnings and what else a person is told
+    /// without asking, but no line of `-v`. A session with a picture of its own takes it from here (side.blood), and whoever has dealt with a
+    /// question or a page forgets with it what stood before that.
+    fn said() -> Vec<u8>
 }
 
 /// A raw terminal needs the carriage return, and a file is better off without it.
@@ -16,6 +20,33 @@ pub layer Say.To(most: bssh.plan.Level, fd: i32, end: str): Say needs { bssh.os.
         if bssh.os.Os.aside(fd, all) != 0 { put(fd, all) }
     }
     fn shows(level: bssh.plan.Level) -> bool { level <= most }
+    fn said() -> Vec<u8> { [] }
+}
+/// The same for a session. `kept`: what [[Say.said]] gives the next time, behind a lock because the layer writes to it. `notes`: `fd` is a
+/// terminal, so there is something to keep.
+pub layer Say.Noted(most: bssh.plan.Level, fd: i32, end: str, notes: bool, kept: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>): Say needs { bssh.os.Os } {
+    fn say(level: bssh.plan.Level, text: str) {
+        if level > most { return }
+        let all = "${std.text.replace(text, "\n", end)}$end"
+        if bssh.os.Os.aside(fd, all) == 0 { return }
+        put(fd, all)
+        if notes && level <= .Info { std.sync.Shared.with_mutex(kept, { mut k => note(mut k, all) }) }
+    }
+    fn shows(level: bssh.plan.Level) -> bool { level <= most }
+    fn said() -> Vec<u8> {
+        // Nearly always there is nothing, and that costs nothing.
+        std.sync.Shared.with_mutex(kept, { mut k => if k.len() == 0 { [] } else { std.bytes.Bytes.into_vec(std.mem.replace(mut k, std.bytes.Bytes.new())) } })
+    }
+}
+/// So much is kept for a session that never asks, and of more the newest lines.
+priv const NOTED: u64 = 16384
+priv fn note(mut kept: std.bytes.Bytes, all: [u8]) {
+    kept.push_bytes(all)
+    if kept.len() <= NOTED { return }
+    // From the start of a line on.
+    let from = kept.len() - NOTED
+    let end = std.bytes.find_byte(kept.view_of(), from, kept.len(), '\n')
+    kept.consume(if end < kept.len() { end + 1 } else { from })
 }
 
 priv fn error(text: str) needs { Say } { Say.say(.Error, text) }

@@ -90,20 +90,22 @@ priv fn careful_wish(s: bssh.plan.Settings, key: str, else_on: bool) -> Option<b
         vault.base.wish_for(file, key, s.typed, s.host, s.port)?
     } catch { e => { if else_on { info("$key is off: ${e.text}.") } else { debug(e.text) }; .Some(false) } }
 }
-/// The same for the line `x11 = ...`.
-priv fn x11_in_file(s: bssh.plan.Settings) -> Option<bssh.plan.Graphical> needs { bssh.os.Os, Say } {
+/// The same for the line `x11 = ...`, and why X11 is off if a file that cannot be used turned it off.
+priv fn x11_in_file(s: bssh.plan.Settings) -> (Option<bssh.plan.Graphical>, str) needs { bssh.os.Os, Say } {
     let word = try {
-        let .Some(file) = careful_file(s)? else { return .None }
+        let .Some(file) = careful_file(s)? else { return (.None, "") }
         vault.base.x11_for(file, s.typed, s.host, s.port)?
     } catch { e => {
         // Whatever it was to say, it may have been `false`.
-        if s.x11.on is .Some(a) && a.yes { info("X11 is ${if a.typed { "untrusted, unless -Y says otherwise" } else { "off" }}: ${e.text}.") }
-        return .Some(.Off)
+        let .Some(a) = s.x11.on else { return (.Some(.Off), "") }
+        if !a.yes { return (.Some(.Off), "") }
+        info("X11 is ${if a.typed { "untrusted, unless -Y says otherwise" } else { "off" }}: ${e.text}.")
+        return (.Some(.Off), if a.typed { "" } else { "${e.text}." })
     } }
-    if word.len() == 0 { return .None }
+    if word.len() == 0 { return (.None, "") }
     let found = bssh.plan.graphical_word(word)
     if found is .None { info("${vault.base.HOSTS_FILE}: x11 = \"${bssh.plan.harmless_line(word, 40)}\" means nothing, so that counts as false. It can be true, false or \"trusted\".") }
-    .Some(found ?? .Off)
+    (.Some(found ?? .Off), "")
 }
 /// One word: `open` or `closed`, as the user left the panel with Ctrl+] p.
 priv const PANEL_FILE: str = "panel"
@@ -150,9 +152,10 @@ fn Session.toggle_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.S
 }
 
 /// The panel comes, if it is wanted and there is room.
-fn Session.open_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.open_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     let since = std.mem.replace(mut x.side.opening, 0)
     if x.side.stands || !x.side.wanted || !x.focus.on || !x.me.terminal || x.out_fd < 0 || x.closed || x.focus.page != .None { return }
+    x.note_said()
     let .Some(size) = window() else { return }
     let (cols, rows) = (size.cols.to_u64(), size.rows.to_u64())
     if !bssh.panel.fits(cols, rows) { return }
@@ -185,6 +188,16 @@ fn Session.open_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys
     x.me.escapes.panel = true
     x.tell_size(mut w)?
     x.refresh(w)
+}
+/// What bssh itself said at the terminal while its picture did not stand there: why X11 is off, a warning about a file, that bssh is a newer one
+/// now. The lines stand in the real terminal between those of the server, so the shell's terminal has them there too, and the picture
+/// shows them when it comes: before this, it hid them at once, and nobody knew why `xclock` found no display.
+fn Session.note_said(mut x: Session) needs { Say } {
+    if !x.out.keep { return }
+    let said = Say.said()
+    if said.len() == 0 { return }
+    x.out.note(said)
+    if x.side.shell.len() > 0 { x.watch_shell() }
 }
 /// The panel goes, and the terminal is the program's again.
 fn Session.close_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
@@ -395,8 +408,10 @@ fn Session.pause_panel(mut x: Session) needs { bssh.os.Os } {
     x.settle_panel()
     x.me.elsewhere = true
 }
-fn Session.resume_panel(mut x: Session, w: Way) needs { bssh.os.Os } {
+fn Session.resume_panel(mut x: Session, w: Way) needs { bssh.os.Os, Say } {
     if !x.side.stands { return }
+    // What bssh said meanwhile belonged to the question, and went with it.
+    let _ = Say.said()
     bssh.os.Os.canvas(1)
     x.side.shell[0].mouse_on(true)
     x.damage()
@@ -405,7 +420,7 @@ fn Session.resume_panel(mut x: Session, w: Way) needs { bssh.os.Os } {
 }
 
 /// The window has another size. The panel goes when the shell beside it would be too narrow, and comes back when there is room again.
-fn Session.window_changed(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+fn Session.window_changed(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     x.focus.stale = true
     x.focus.wipe = true
     let .Some(size) = window() else { return }

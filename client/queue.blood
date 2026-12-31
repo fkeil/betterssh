@@ -26,17 +26,25 @@ fn Queue.drop(mut q: Queue, n: u64) {
     if q.shown { q.traces.read(q.b.view_range(q.at, q.at + n)) }
     if q.keep && n > 0 {
         q.past.push_bytes(q.b.view_range(q.at, q.at + n))
-        if q.past.len() >= 2 * PAST {
-            // From the start of a line on.
-            let from = q.past.len() - PAST
-            let end = std.bytes.find_byte(q.past.view_of(), from, q.past.len(), '\n')
-            q.past.consume(if end < q.past.len() { end + 1 } else { from })
-            q.cut = true
-        }
+        q.cut_past()
     }
     if n > 0 { q.last = q.b.view_range(q.at + n - 1, q.at + n)[0] }
     q.at += n
     if q.at == q.b.len() { q.b.clear(); q.at = 0 } else if q.at >= 65536 && q.at >= q.len() { q.b.consume(q.at); q.at = 0 }
+}
+/// What the terminal got from somebody else between what was dropped: bssh's own words. It is part of what is kept, and of nothing else.
+fn Queue.note(mut q: Queue, said: [u8]) {
+    if !q.keep { return }
+    q.past.push_bytes(said)
+    q.cut_past()
+}
+priv fn Queue.cut_past(mut q: Queue) {
+    if q.past.len() < 2 * PAST { return }
+    // From the start of a line on.
+    let from = q.past.len() - PAST
+    let end = std.bytes.find_byte(q.past.view_of(), from, q.past.len(), '\n')
+    q.past.consume(if end < q.past.len() { end + 1 } else { from })
+    q.cut = true
 }
 
 /// Takes back what comes after the last line end, if there is one.

@@ -57,7 +57,16 @@ priv fn listen(f: bssh.plan.Forward, family: bssh.plan.Family, mut out: Vec<List
 }
 
 /// `turn`: who of the graphical programs is served first. `said_wrong` and `said_late`: these were said, and once is enough, as somebody may try all day.
-struct Forwards { listeners: Vec<Listener>, pipes: Vec<Pipe>, display: Option<Display> = .None, turn: u64 = 0, said_wrong: bool = false, said_late: bool = false }
+struct Forwards {
+    listeners: Vec<Listener>
+    pipes: Vec<Pipe>
+    display: Option<Display> = .None
+    /// X11 was asked for and there is none: why, in a sentence (x11.blood).
+    no_display: str = ""
+    turn: u64 = 0
+    said_wrong: bool = false
+    said_late: bool = false
+}
 
 fn Forwards.close(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
     f.end_display()
@@ -92,6 +101,7 @@ fn Forwards.end_display(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
 fn Forwards.plain(f: Forwards) -> u64 { f.pipes.count({ p => !p.graphical }) }
 /// The server has forgotten all of them.
 fn Forwards.lose_all(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
+    if f.display is .Some(d) && d.on { f.no_display = "a lost connection made a new login necessary, and the way of graphical programs to the display here ended with the old one." }
     f.end_display()
     for p in f.pipes { bssh.os.Os.cut(p.fd) }
     f.pipes.clear()
