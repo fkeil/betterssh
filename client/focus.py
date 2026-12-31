@@ -1333,18 +1333,24 @@ def a_theme_on_the_pages_of_a_session():
     shell(w.key(ESC)).key("exit\r").end(0)
 
 
-@case_if(bool(pictures))
+@case_if(bool(pictures) and not WINDOWS)
 def pictures_of_the_themes():
-    """The panel beside a shell in every theme, for docs/design/themes. The account is an invented one."""
-    port, _ = real_server()
-    home = home_for(port)
+    """The panel beside a shell in every theme, for docs/design/themes. The account is an invented one, so the server is the one of the
+    tests that asks no system who that is. `overview.py` puts the small ones together with those of cockpit.py."""
+    port = with_port_file("native-for-pictures", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized"])
+    home = new_home([port], config=f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n  User anna\n")
     looks = [(name, False) for name in THEMES] + [(name, True) for name in THEMES if name == "default" or (name in GROUNDS and GROUNDS[name][1])]
     for name, light in looks:
-        w = Window(home, "--panel", "box", size=(24, 100), env={"BSSH_THEME": f"{name}-light" if light and name != "default" else "light" if light else name}, light=light)
-        w.until(lambda: "─ Link ─" in panel(w) and "Latency" in panel(w) and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the panel")
-        w.key(WORK).until(lambda: "\n日本語 ✓\n$" in left(w), "the lines")
-        w.until(lambda: re.search(r"Here for +[1-9]", panel(w)) or "Here for" not in panel(w), "a second").shot(f"theme-{name}")
-        w.key("exit\r").end(0)
+        env = {"BSSH_THEME": "light" if light and name == "default" else f"{name}-light" if light else name}
+        for size, part in (((30, 110), "theme"), ((17, 90), "small")):
+            w = Window(home, "--panel", "box", size=size, env=env, light=light)
+            w.until(lambda: "─ Link ─" in panel(w) and "Latency" in panel(w) and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the panel")
+            w.key(WORK).until(lambda: "\n日本語 ✓\n$" in left(w), "the lines")
+            w.until(lambda: re.search(r"Here for +[1-9]", panel(w)) or "Here for" not in panel(w), "a second").shot(f"{part}-panel-{name}")
+            if part == "theme":
+                page(w.key(MENU + "s"), "Session").shot(f"{part}-session-{name}")
+                stands(w.key(ESC))
+            w.key("exit\r").end(0)
 
 
 @case_if(bool(os.environ.get("SPEED")) and not WINDOWS)

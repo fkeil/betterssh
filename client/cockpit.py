@@ -956,6 +956,26 @@ def the_users_own_theme():
         w.quit()
 
 
+@case_if(bool(pictures) and not WINDOWS)
+def pictures_of_the_themes():
+    """The list in every theme, on a dark ground and where the theme has a side for it on a light one, for docs/design/themes. The
+    account is an invented one. `overview.py` puts the small ones together with those of focus.py."""
+    home = sample()
+    with open(home / ".ssh" / "config", "a") as f:
+        f.write("Host *\n  User anna\n")
+    looks = [(name, False) for name in THEMES] + [(name, True) for name in THEMES if name == "default" or (name in GROUNDS and GROUNDS[name][1])]
+    for name, light in looks:
+        env = {"BSSH_THEME": "light" if light and name == "default" else f"{name}-light" if light else name}
+        for size, part in (((30, 110), "theme"), ((17, 80), "small")):
+            w = Window(home, size=size, env=env, light=light).in_list().pick("native").key("\x15").see("web1").key("\x14")
+            w.until(lambda: re.search(r"Reachable +yes", w.screen.text()), "the answer of the host").whole().shot(f"{part}-list-{name}")
+            if part == "theme":
+                w.pick("closed", "closed").key("\x15").see("web1").key("\x14").see("Reachable  no").whole().shot(f"{part}-failed-{name}")
+                w.key(THEME_KEY).see("─ Themes ─").whole().shot(f"{part}-chooser-{name}")
+                w.key(ESC).gone("─ Themes ─")
+            w.quit()
+
+
 @case_if(not WINDOWS)
 def a_kill_with_a_theme_leaves_the_terminal_its_colours():
     home = sample()

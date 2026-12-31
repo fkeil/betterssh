@@ -600,10 +600,14 @@ test "the themes: the terminal's ground, BSSH_THEME, hosts.toml and the user's o
         f.theme_var = "light"
         f.load()
         assert theme_name(f) == "gruvbox" && f.look.ground == ground(0xfbf1c7) && f.look_set
-        // A word that names nothing is said on the page of themes, and the next one counts.
+        // A word that names nothing is said in the list, once, and on the page of themes; the next one counts.
         f.theme_var = "pink"
         f.load()
         assert theme_name(f) == "gruvbox" && f.theme_flaw == "BSSH_THEME names no theme that this bssh has"
+        assert f.note.text == "BSSH_THEME names no theme that this bssh has." && f.note.tone == .Bad
+        f.note = Note {}
+        f.load()
+        assert f.note.text == "" && f.theme_flaw.len() > 0
 
         // The user's own colours: a tenth theme. A mistake in the file is named with its line, and the file is not used.
         let _ = Shelf.write("/own/hosts.toml", BOOK_TEXT)
@@ -617,6 +621,7 @@ test "the themes: the terminal's ground, BSSH_THEME, hosts.toml and the user's o
         o.load()
         assert o.themes.len() == 9 && theme_name(o) == "default" && o.look.ground.is_default()
         assert o.theme_flaw == "theme.toml is not used: line 2: a colour is written as \"#rrggbb\", in quotes"
+        assert o.note.text == "theme.toml is not used: line 2: a colour is written as \"#rrggbb\", in quotes."
         let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100, 30)
         let _ = ctrl(mut o, 'y')
         let _ = app.draw({ mut v => draw(mut o, mut v, NOW) })
