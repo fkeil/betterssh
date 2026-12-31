@@ -640,7 +640,8 @@ def beside_the_panel_the_shell_is_what_a_terminal_of_its_width_shows():
     q = Window(home, "box", size=(30, 93)).prompt()
 
     def both(keys, *marks, what, shell=False):
-        """The same keys for both, and then the same picture: with these texts in it, or another one than before; `shell`: with a prompt."""
+        """The same keys for both, and then the same picture: with these texts in it, or another one than before; `shell`: with a prompt,
+        so that the next keys are not typed ahead of it in one of the two."""
         before = left(p), q.screen.text()
         for w in (p, q):
             w.key(keys)
@@ -656,10 +657,10 @@ def beside_the_panel_the_shell_is_what_a_terminal_of_its_width_shows():
         return alike(p, q, what)
 
     # Colours of all three kinds, the ways of writing, signs of two cells and of none, a line that is too long, tabs.
-    both(r"""printf '\033[1;31mred\033[0m \033[48;5;22;4mgreen ground\033[0m \033[38;2;200;100;50;3mof all\033[0m \033[7mturned\033[0m \033[2mfaint\033[0m \033[9mstruck\033[0m\n'; echo fi''rst""" + "\r", "first", what="colours")
-    both("printf 'W\\u4e2d\\u6587|e\\u0301|\\U0001f600|\\tb\\tc\\n%0200d\\n' 5; echo sec''ond\r", "second", what="wide signs and a long line")
-    both("seq 1 100; echo thi''rd\r", "third", what="lines that scroll")
-    both("clear; echo fou''rth\r", "fourth", what="an empty screen")
+    both(r"""printf '\033[1;31mred\033[0m \033[48;5;22;4mgreen ground\033[0m \033[38;2;200;100;50;3mof all\033[0m \033[7mturned\033[0m \033[2mfaint\033[0m \033[9mstruck\033[0m\n'; echo fi''rst""" + "\r", "first", what="colours", shell=True)
+    both("printf 'W\\u4e2d\\u6587|e\\u0301|\\U0001f600|\\tb\\tc\\n%0200d\\n' 5; echo sec''ond\r", "second", what="wide signs and a long line", shell=True)
+    both("seq 1 100; echo thi''rd\r", "third", what="lines that scroll", shell=True)
+    both("clear; echo fou''rth\r", "fourth", what="an empty screen", shell=True)
     # Programs that have the whole screen.
     both("vi -n -u NONE /etc/services\r", "tcpmux", what="vi")
     both("\x06", what="vi, a page on")
@@ -673,7 +674,7 @@ def beside_the_panel_the_shell_is_what_a_terminal_of_its_width_shows():
     both("nano /etc/services\r", "tcpmux", what="nano")
     both("\x16", what="nano, a page on")
     both("\x18", what="after nano", shell=True)
-    both("clear; echo fi''fth\r", "fifth", what="an empty screen")
+    both("clear; echo fi''fth\r", "fifth", what="an empty screen", shell=True)
     # What no program would write, in an order that a number decides. Not in the VM: there the other window is the console of Windows,
     # which reads some of it in its own way (italics, to begin with), and the terminal inside bssh is the same code as here.
     for number in range(1, 1 if WINDOWS else 13):
@@ -685,7 +686,7 @@ def beside_the_panel_the_shell_is_what_a_terminal_of_its_width_shows():
         alike(p, q, f"number {number}")
         for w in (p, q):
             w.key("printf '\\033[?1049l\\033[r\\033[0m\\033[H\\033[2J'; echo cl''ean\r")
-        both("", "clean", what=f"after number {number}")
+        both("", "clean", what=f"after number {number}", shell=True)
     for w in (p, q):
         w.key("exit\r").end(0)
 
