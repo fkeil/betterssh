@@ -835,7 +835,7 @@ def with_the_panel_the_wheel_scrolls_back_and_a_drag_copies():
         mouse(w, 0, 90, 29, down=False).until(lambda: "[Not copied: more than 1 MiB is selected.]" in left(w), "what bssh says about it")
         equal(copied(w, at), [], "a copy of more than 1 MiB")
         beside(w.key("\r"))
-    w.key("exit\r").end(0)
+    w.key("exit\r").end(0, 30)  # All those rows come back at the end, and the rig needs its time to read them.
     equal(w.screen.modes & ITS_MODES, set(), "what is left switched on")
 
 
@@ -1009,7 +1009,7 @@ def with_the_panel_nothing_is_lost_by_closing_it():
     # At the end of the session too.
     beside(w.key("clear\r" + MENU + "p"))
     w.key("seq 1 20000; exit\r")
-    got = numbers_of(w.end(0) and w.screen.history())
+    got = numbers_of(w.end(0, 30) and w.screen.history())
     got = got[got.index(20000) + 1 :]
     equal((got == list(range(got[0], 20001)), len(got) > 4000), (True, True), f"the numbers after the end: {len(got)} from {got[0]} on, of 20000")
     in_order(w, "after the end")
