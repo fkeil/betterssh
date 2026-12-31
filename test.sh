@@ -70,7 +70,10 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/native.py & all+=($!)
     client/attach.py & all+=($!)
     client/cockpit.py & all+=($!)
-    client/focus.py & all+=($!)
+    # In three parts: the screens of one script are read by one processor, and those of the panel are many.
+    client/focus.py '^(?!.*the_panel)' & all+=($!)
+    client/focus.py '^(?!with).*the_panel' & all+=($!)
+    client/focus.py '^with_the_panel' & all+=($!)
     client/here.py & all+=($!)
     client/factor.py & all+=($!)
     client/register.py & all+=($!) # client/passwords.py does this with real accounts, in 60 s

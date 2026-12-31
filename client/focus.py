@@ -897,7 +897,11 @@ def with_the_panel_the_session_is_left_ended_or_killed():
     w.key(MENU + "p").until(lambda: w.screen.other is not None and "Link" not in w.screen.text() and "tcpmux" in w.screen.text() and not (w.screen.modes & {1002, 1006}), "vi with the whole window")
     w.until(lambda: len(w.screen.line(2)) > 93 or "service-names-port-numbers.xhtml ." in w.screen.line(2), "vi in the window's width")
     # (Its last row said what it had read, and says that once.)
-    stands(w.key(MENU + "p")).until(lambda: left(w).split("\n")[:-1] == before.split("\n")[:-1], "vi beside the panel again")
+    try:
+        stands(w.key(MENU + "p")).until(lambda: left(w).split("\n")[:-1] == before.split("\n")[:-1], "vi beside the panel again")
+    except Wrong:
+        rows = [(r, a, b) for r, (a, b) in enumerate(zip(before.split("\n")[:-1], left(w).split("\n")[:-1])) if a != b]
+        raise Wrong(f"vi beside the panel again: row {rows[0][0]} was {rows[0][1]!r} and is {rows[0][2]!r}; {len(rows)} rows differ") from None
     beside(w.key(":q!\r"))
     equal("tcpmux" in left(w), False, "the editor's screen after it")
     if not WINDOWS:
