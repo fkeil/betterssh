@@ -92,7 +92,8 @@ test "a net process that says anything again and again, at any time, costs the h
                 match to {
                     .Key | .Door | .Policy | .Login => h.works(0, to),
                     .Answers => { assert h.asks(0, fds[0], .Dialog { user: "ann" }) }
-                    .Answering => h.refuse(0, "", "", server.os.Os.ms()),
+                    // The time until the answer is random, and once in 500 times there is none: then the no is out already.
+                    .Answering => while h.links[0].step != .Answering { h.refuse(0, "", "", server.os.Os.ms()) },
                     .Turn | .Asked | .Lines => {
                         fds.push(h.settle(1))
                         if to == .Turn { fds.push(h.connect(2)); assert h.asks(1, fds[2], ask_for(1)) }
