@@ -828,6 +828,9 @@ def themes_are_tried_on_the_list_and_kept():
     painted(w.key("\x12").see("Remove a host"), "dracula", what="the question before a host is removed").key(ESC).in_keys("Enter Connect")
     w.key("\x15")
     painted(w.key(TAB).in_keys("Esc Hosts"), "dracula", what="the vaults").key(ESC).in_keys("Enter Connect")
+    # In a window of another size, too: to its last cell.
+    for rows, cols in ((20, 60), (12, 40), (8, 30), (50, 200), (36, 120)):
+        painted(w.resize(rows, cols), "dracula", what=f"at {cols}x{rows}")
     as_before(w.quit() and w, "after quitting")
     equal((text_of(kept), for_the_user_alone(kept)), ("dracula\n", True), "what is kept, and for whom")
     # The next list has it from its first picture: nothing is painted in the look of before.
@@ -920,9 +923,9 @@ def the_users_own_theme():
     file = home / ".config" / "bssh" / "theme.toml"
 
     def own(text):
+        # (For the VM too: a file gets its rights there from the ones it has here when it is first copied.)
         write(file, text)
-        if not WINDOWS:
-            file.chmod(0o600)
+        file.chmod(0o600)
 
     # A few colours under their names; the others are those that bssh came with, for a ground like this one.
     own('# mine\nground = "#101820"\ntext = "#e0e6f0"\naccent = "#ffcc00"\n\n[light]\nground = "#fff8e8"\naccent = "#7a3b00"\n')
