@@ -18,6 +18,8 @@ pub struct ServerConfig {
     pub suites: Vec<crypto.Alg>,
     pub groups: Vec<crypto.Group>,
     pub host_keys: Vec<HostKey>,
+    /// Output may be packed if the client asks for it (section 6.6).
+    pub packs: bool = false,
 }
 
 /// What the net side passes on of a ClientHello that offers a resume: section 8.2, row "ClientHello". It may come
@@ -175,6 +177,8 @@ pub linear struct ServerConn {
     priv finished_frame: Vec<u8>,
     priv sent_at: u64,
     priv round_trip: u64,
+    /// The client offered to unpack output, and the settings allow it.
+    priv packs: bool,
     priv methods_asked: bool,
     priv early_frames: u64,
     priv early_bytes: u64,
@@ -187,7 +191,7 @@ pub fn ServerConn.new(config: ServerConfig, now: u64) -> ServerConn {
     let c = ServerConn {
         link: Link.new(.Server), stage: .FirstByte, accepted_at: now, spoke_at: now, hello: Vec.new<u8>(), transcript: Transcript.new(config.banner),
         alg: .ChaCha20Poly1305, group: .X25519, secrets: .None, pair: .None, session_id: [0u8; 40], random: .None, server_hello: Vec.new<u8>(),
-        state_frame: Vec.new<u8>(), finished_frame: Vec.new<u8>(), sent_at: 0, round_trip: 0, methods_asked: false, early_frames: 0,
+        state_frame: Vec.new<u8>(), finished_frame: Vec.new<u8>(), sent_at: 0, round_trip: 0, packs: false, methods_asked: false, early_frames: 0,
         early_bytes: 0, seen: .None, events: Vec.new<ServerEvent>(),
     }
     c.link.put_line(config.banner)
@@ -387,7 +391,7 @@ pub fn ServerConn.resume_keys(mut c: ServerConn, now: u64, keys: [u8], flight: F
 priv fn ServerConn.put_server_hello(mut c: ServerConn, now: u64, hostkey_alg: u8, resume_index: u8, share: [u8]) needs { crypto.Sys } fails { crypto.Error, Fault } {
     let random: [u8; 32] = [0u8; 32]
     if resume_index == NO_INDEX && c.random is .Some(r) { random = r } else { crypto.random(mut random)? }
-    let b = ServerHello { random, alg: c.alg, hostkey_alg, group: c.group, share, resume_index }.encode() ?? { fail Fault.Internal }
+    let b = ServerHello { random, alg: c.alg, hostkey_alg, group: c.group, share, resume_index, packs: c.packs }.encode() ?? { fail Fault.Internal }
     c.transcript.add("", c.hello)
     c.link.put_handshake(now, mut c.transcript, b)?
     c.server_hello.push_bytes(handshake_header(false, b.len()))
@@ -398,6 +402,7 @@ priv fn ServerConn.put_server_hello(mut c: ServerConn, now: u64, hostkey_alg: u8
 priv fn ServerConn.full(mut c: ServerConn, now: u64, config: ServerConfig) needs { crypto.Sys } {
     let key: Option<u64> = .None
     if ClientHello.decode(c.hello.view_of()[HEADER_LEN..]) is .Some(h) {
+        c.packs = h.packs && config.packs
         for id in h.hostkey_algs { if key is .None { key = config.host_keys.find_index { k => k.alg == id } } }
     }
     let .Some(k) = key else { c.over(now, .NoCommonAlgorithm); return }
@@ -550,6 +555,8 @@ pub linear struct Admitted {
     pub round_trip: u64,
     /// Section 4.7. A key registration signs it (auth.md section A6.3).
     pub session_id: [u8; 40],
+    /// Output may be packed (section 6.6).
+    pub packs: bool = false,
 }
 pub fn Admitted.new(move link: Link, move pair: Pair, grant: AuthSuccess, round_trip: u64, session_id: [u8; 40]) -> Admitted {
     Admitted { link: move link, pair: move pair, grant, round_trip, session_id }
@@ -569,11 +576,11 @@ pub fn Admitted.into_parts(move a: Admitted) -> (Link, Pair) {
 /// answer; the connection is closed then.
 pub fn ServerConn.admit(move c: ServerConn, now: u64, grant: AuthSuccess) -> Option<Admitted> needs { crypto.Sys } {
     if !(c.stage is .Deciding { on: .Login }) || (try c.link.put_auth(now, .Success { grant })) != .Ok(true) { c.close(); return .None }
-    let ServerConn { link, secrets, pair, round_trip, session_id, .. } = move c
+    let ServerConn { link, secrets, pair, round_trip, session_id, packs, .. } = move c
     if move secrets is .Some(s) { s.close() }
     let .Some(p) = move pair else { link.close(); return .None }
     link.open_up()
-    .Some(Admitted { link: move link, pair: move p, grant, round_trip, session_id })
+    .Some(Admitted { link: move link, pair: move p, grant, round_trip, session_id, packs })
 }
 
 // Time (section 11.2).

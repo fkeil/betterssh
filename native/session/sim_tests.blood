@@ -7,6 +7,8 @@ priv linear struct Sim {
     priv rng: std.rand.Rng,
     priv sent_up: Vec<u8>,
     priv sent_down: Vec<u8>,
+    /// The server says pictures, packed, and not only noise.
+    priv packs: bool,
 }
 
 priv fn Sim.close(move s: Sim) needs { crypto.Sys } {
@@ -31,7 +33,7 @@ priv fn Sim.talk(mut s: Sim) {
         let b = text(s.sent_up.len(), n)
         if s.w.say(b) { s.sent_up.push_bytes(b) }
     } else {
-        let b = text(s.sent_down.len(), n)
+        let b = if s.packs { native.drawing(s.rng.next(), s.rng.next(), n) } else { text(s.sent_down.len(), n) }
         if s.w.answer_with(b) { s.sent_down.push_bytes(b) }
     }
 }
@@ -119,8 +121,9 @@ priv fn Sim.step(mut s: Sim, harmful: u64) needs { crypto.Sys } fails { crypto.E
 test "on a bad network with an attacker: every byte once and in order, and no end" (seed: u64) {
     provide { crypto.Sys } {
         for round in 0..4u64 {
-            let w = World.new(client_config(if round % 2 == 0 { .ChaCha20Poly1305 } else { .Aes256Gcm }, .X25519))?
-            let s = Sim { w: move w, rng: std.rand.seeded(seed * 100 + round), sent_up: Vec.new<u8>(), sent_down: Vec.new<u8>() }
+            let packs = (seed + round) % 2 == 0
+            let w = packing(if round % 2 == 0 { .ChaCha20Poly1305 } else { .Aes256Gcm }, packs, packs)?
+            let s = Sim { w: move w, rng: std.rand.seeded(seed * 100 + round), sent_up: Vec.new<u8>(), sent_down: Vec.new<u8>(), packs }
             defer s.close()
             s.w.settle()?
             // From a rough network to a hostile one.
@@ -138,6 +141,7 @@ test "on a bad network with an attacker: every byte once and in order, and no en
             }
             assert std.bytes.eq(s.w.got_by_server, s.sent_up)
             assert std.bytes.eq(s.w.got_by_client, s.sent_down)
+            if s.w.client.packed() is .Some((came, shown)) { assert packs && shown == s.sent_down.len() && came < shown } else { assert !packs }
         }
     }
 }

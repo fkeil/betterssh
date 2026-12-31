@@ -331,7 +331,7 @@ pub fn World.on_session(mut w: World, e: SessionEvent) needs { crypto.Sys } {
             let gone = w.sessions[0].detach(w.now)
             w.abort(gone)
         },
-        .Created => (),
+        .Created => w.sessions[0].mark_program(1),
     }
 }
 

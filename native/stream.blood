@@ -9,6 +9,8 @@ pub const SERVER_REPLAY: u64 = 0x40_0000
 pub const CLIENT_REPLAY: u64 = 0x10_0000
 
 priv const RSEQ_LEN: u64 = 8
+/// In the length of a record: its data are packed. It is kept as it was sent, so a resume sends the same again.
+priv const PACKED: u32 = 0x8000_0000
 /// `msg`, `channel` and body of the largest Data frame.
 priv const MAX_RECORD: u64 = 32808
 priv const ACK_BYTES: u64 = 0x1_0000
@@ -74,11 +76,11 @@ priv fn Stream.put(mut s: Stream, b: [u8]) {
     s.ring.copy_from_slice(0, b, first, b.len() - first)
     s.next_at += b.len()
 }
-/// The length of the record at `at`.
-priv fn Stream.len_at(s: Stream, at: u64) -> u64 {
-    let n: u64 = 0
-    for i in 0..4u64 { n = (n << 8) | s.ring[(at + i) % s.ring.len()].to_u64() }
-    n
+/// The length of the record at `at`, and whether it is packed.
+priv fn Stream.record_at(s: Stream, at: u64) -> (u64, bool) {
+    let n: u32 = 0
+    for i in 0..4u64 { n = (n << 8) | s.ring[(at + i) % s.ring.len()].to_u32() }
+    ((n & (PACKED - 1)).to_u64(), n >= PACKED)
 }
 
 /// Queues a message. False if the replay buffer has no room now or a field breaks a limit; nothing was queued
@@ -87,22 +89,41 @@ pub fn Stream.push(mut s: Stream, channel: u32, m: ChannelMsg) -> bool {
     s.scratch.clear()
     s.scratch.push_u32_be(0)
     if !m.encode(s.role, channel, mut s.scratch) { return false }
+    if s.scratch.len() - 4 > MAX_RECORD || s.scratch.len() > s.free() { return false }
+    s.commit(0)
+    true
+}
+/// The same for output of a program, packed if that makes it shorter. There has to be room for it as it is, so that `p` never
+/// has to take anything back.
+pub fn Stream.push_output(mut s: Stream, channel: u32, stderr: bool, data: [u8], mut p: Packers) -> bool {
+    let .Some(i) = p.find(channel) else { return s.push(channel, .Data { stderr, bytes: data }) }
+    if data.len() == 0 || data.len() > s.room() { return false }
+    s.scratch.clear()
+    s.scratch.push_u32_be(0)
+    head(mut s.scratch, 4, channel)
+    s.scratch.push(bit(stderr))
+    let packed = if p.fast { p.all[i].pass(data); false } else { p.all[i].pack(data, mut s.scratch) }
+    if !packed { s.scratch.push_bytes(data) }
+    s.commit(if packed { PACKED } else { 0 })
+    true
+}
+priv fn Stream.commit(mut s: Stream, flag: u32) {
     let n = s.scratch.len() - 4
-    if n > MAX_RECORD || 4 + n > s.free() { return false }
-    s.scratch.put_u32_be(0, n.to_u32())
+    s.scratch.put_u32_be(0, n.to_u32() | flag)
     let record = std.mem.take(mut s.scratch)
     s.put(record)
     s.scratch = move record
     s.next += 1
-    true
 }
+/// How many bytes of records the peer has.
+pub fn Stream.through(s: Stream) -> u64 { s.kept_at }
 
 /// Seals the next frame into `l`. False if there is none, `l` is full, or its payload would be over `max`.
 pub fn Stream.send_one(mut s: Stream, mut l: Link, now: u64, mut p: Pulse, max: u64) -> bool needs { crypto.Sys } fails { Fault } {
     if s.sent == s.next { return false }
-    let n = s.len_at(s.sent_at)
+    let (n, packed) = s.record_at(s.sent_at)
     if RSEQ_LEN + n + TAG_LEN > max || !l.fits_data(RSEQ_LEN + n) { return false }
-    let flags: u8 = if s.sent < s.high { REPLAY } else { 0 }
+    let flags: u8 = (if s.sent < s.high { REPLAY } else { 0 }) | (if packed { COMP } else { 0 })
     let filling = !s.pressed && s.next_at - s.kept_at > s.ring.len() / 4 * 3
     if p.wants_probe(now) { p.probed(now, .Data { rseq: s.sent }); flags = flags | ACKREQ }
     if filling { s.pressed = true; flags = flags | ACKREQ }
@@ -172,7 +193,7 @@ pub fn Stream.acked(mut s: Stream, upto: u64) fails { Fault } {
 priv fn Stream.forget(mut s: Stream, upto: u64) {
     if upto > s.kept { s.pressed = false }
     while s.kept < upto {
-        s.kept_at += 4 + s.len_at(s.kept_at)
+        s.kept_at += 4 + s.record_at(s.kept_at).0
         s.kept += 1
     }
     // After a resume the peer may know more than it said in its ResumeState (section 7.4).

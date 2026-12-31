@@ -36,6 +36,7 @@ pub linear struct ServerSession {
     pub resumption: Resumption,
     priv link: native.Link,
     priv stream: native.Stream,
+    priv packers: native.Packers,
     priv pulse: native.Pulse,
     priv idle_timeout: u64,
     priv grant: native.AuthSuccess,
@@ -67,10 +68,11 @@ pub linear struct ServerSession {
 /// A connection has logged in. `replay` is the size of the replay buffer in bytes.
 pub fn ServerSession.new(move a: native.Admitted, replay: u64, now: u64) -> ServerSession {
     let (grant, round_trip, session_id) = (a.grant, a.round_trip, a.session_id)
+    let packs = a.packs
     let (link, pair) = a.into_parts()
     let idle_timeout = grant.idle_timeout.to_u64() * 1000
     let s = ServerSession {
-        resumption: Resumption.new(move pair), link: move link, stream: native.Stream.new(.Server, replay),
+        resumption: Resumption.new(move pair), link: move link, stream: native.Stream.new(.Server, replay), packers: native.Packers.new(packs),
         pulse: native.Pulse.new(.Server, now, idle_timeout, 0), idle_timeout, grant, round_trip, session_id,
         stage: if grant.flags & native.LOGIN_ENROL_ONLY != 0 { .EnrolOnly } else { .Select }, since: now, handle: Vec.new<u8>(), seen: .None,
         seen_from: 0, attach: .None, first: Vec.new<u8>(), at_first: false, owes_opened: false,
@@ -80,7 +82,8 @@ pub fn ServerSession.new(move a: native.Admitted, replay: u64, now: u64) -> Serv
     move s
 }
 pub fn ServerSession.close(move s: ServerSession) needs { crypto.Sys } {
-    let ServerSession { resumption, link, stream, first, .. } = move s
+    let ServerSession { resumption, link, stream, packers, first, .. } = move s
+    packers.close()
     resumption.close()
     link.close()
     stream.close()
@@ -138,6 +141,7 @@ pub fn ServerSession.detach(mut s: ServerSession, now: u64) -> Option<Ticket> ne
     if s.stage == .Open { s.link.put_close(now, .Detached, ""); s.let_go(.Detached) }
     // Nobody will ever ask for these frames again.
     s.stream.restart()
+    s.packers.restart(false)
     s.first.truncate_zeroize(0)
     s.resumption.wipe()
 }
@@ -156,6 +160,7 @@ pub fn ServerSession.attach(mut s: ServerSession, move a: native.Admitted, now: 
     s.round_trip = a.round_trip
     s.session_id = a.session_id
     s.idle_timeout = a.grant.idle_timeout.to_u64() * 1000
+    let packs = a.packs
     let (link, pair) = a.into_parts()
     let old = std.mem.replace(mut s.link, move link)
     let before = std.mem.replace(mut s.resumption, Resumption.new(move pair))
@@ -163,6 +168,7 @@ pub fn ServerSession.attach(mut s: ServerSession, move a: native.Admitted, now: 
     s.resumption.serial = before.serial
     before.close()
     s.stream.restart()
+    s.packers.restart(packs)
     s.first.truncate_zeroize(0)
     s.at_first = false
     s.seen = .None
@@ -291,6 +297,7 @@ priv fn ServerSession.frame(mut s: ServerSession, now: u64, f: native.Frame) -> 
             let .Some(upto) = native.decode_ack(b) else { fail .Protocol }
             if s.stage != .Open { fail .Protocol }
             s.stream.acked(upto)?
+            s.packers.measure(now, s.stream.through())
             if !s.owes_attached { s.attached.clear() }
             s.pulse.ack(now, upto)
             .None
@@ -356,8 +363,18 @@ priv fn ServerSession.put_session(mut s: ServerSession, now: u64, m: native.Sess
 /// Queues a channel message, also while no client is connected. False if the replay buffer is full or a field
 /// breaks a limit.
 pub fn ServerSession.send(mut s: ServerSession, channel: u32, m: native.ChannelMsg) -> bool {
-    if s.stage is .Open | .Detached { s.stream.push(channel, m) } else { false }
+    if !(s.stage is .Open | .Detached) { return false }
+    match m {
+        .Data { stderr, bytes } => return s.stream.push_output(channel, stderr, bytes, mut s.packers),
+        .Close | .OpenFail { .. } => s.packers.drop(channel),
+        _ => (),
+    }
+    s.stream.push(channel, m)
 }
+/// A program talks on this channel, so what it says may be packed (section 6.6) if the client agreed.
+pub fn ServerSession.mark_program(mut s: ServerSession, channel: u32) { s.packers.mark(channel) }
+/// Whether output of this channel is packed now: then it pays to gather small pieces.
+pub fn ServerSession.packs(s: ServerSession, channel: u32) -> bool { s.packers.works(channel) }
 /// The most channel data [[ServerSession.send]] takes at once now.
 pub fn ServerSession.send_room(s: ServerSession) -> u64 { s.stream.room() }
 /// Asks for new keys in both directions, or changes only ours. Nothing happens while SessionOpened or SessionAttachOk,

@@ -27,14 +27,17 @@ pub fn attach_request(b: [u8]) -> Option<native.SessionMsg> {
 priv fn open_admitted(b: [u8], granted: native.AuthSuccess, now: u64, skip: u64) -> Option<native.Admitted> needs { crypto.Sys } {
     if b.len() < native.ADMITTED_LEN + skip { return .None }
     if !(native.AuthMsg.decode(b[0..16]) is .Some(.Success { grant }) && grant == granted) { return .None }
-    let round_trip = std.bytes.load_u32_be(b, 16).to_u64()
+    let word = std.bytes.load_u32_be(b, 16).to_u64()
+    let round_trip = word & (native.PACKS - 1)
     if round_trip > native.FINISHED_LIMIT || !std.bytes.starts_with(b[20..60], "bssh-v1\0") { return .None }
     let (session_id, id): ([u8; 40], [u8; 16]) = ([0u8; 40], [0u8; 16])
     let _ = std.slice.copy_bytes(mut session_id[0..], b[20..60])
     let _ = std.slice.copy_bytes(mut id[0..], b[60..76])
     let link = native.Link.restore(b[native.ADMITTED_LEN + skip..], now)
     let .Some(link) = move link else { return .None }
-    .Some(native.Admitted.new(move link, native.Pair.restore(id, b[76..108]), granted, round_trip, session_id))
+    let a = native.Admitted.new(move link, native.Pair.restore(id, b[76..108]), granted, round_trip, session_id)
+    a.packs = word >= native.PACKS
+    .Some(move a)
 }
 
 /// The Attach parcel for the process of the session that this connection asked for, after the helper allowed it.
@@ -42,11 +45,14 @@ priv fn open_admitted(b: [u8], granted: native.AuthSuccess, now: u64, skip: u64)
 pub fn ServerSession.hand_over(move s: ServerSession, now: u64) -> Option<native.Secret> needs { crypto.Sys } {
     let request: Vec<u8> = Vec.new<u8>()
     if s.stage == .Attaching { if s.attach is .Some(f) { request.push_bytes(s.link.body(f)) } }
-    let ServerSession { resumption, link, stream, grant, round_trip, session_id, .. } = move s
+    let ServerSession { resumption, link, stream, packers, grant, round_trip, session_id, .. } = move s
+    let packs = packers.is_on()
+    packers.close()
     stream.close()
     let pair = into_pair(move resumption)
     let .Some(pair) = move pair else { link.close(); return .None }
     let a = native.Admitted.new(move link, move pair, grant, round_trip, session_id)
+    a.packs = packs
     // Refused without a request.
     a.pack_attach(now, request)
 }

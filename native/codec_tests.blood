@@ -24,7 +24,9 @@ test "the header: every type, phase, side, flag and length limit" {
                 let max = limit(p, kind, to)
                 let (enc, min): (u8, u32) = if p == .Clear { (0, 0) } else { (ENC, 16) }
                 for flags in 0..=255u8 {
-                    let free = kind == 3 && flags & 0xF2 == 0 && flags & 1 == enc
+                    // Packed data only come from a server, and not before the login.
+                    let known: u8 = if p == .Open && to == .Client { 0xF0 } else { 0xF2 }
+                    let free = kind == 3 && flags & known == 0 && flags & 1 == enc
                     let got = Header.check(header(kind, flags, min), p, to)
                     assert (got is .Some(_)) == (max > 0 && (flags == enc || free))
                 }
@@ -365,7 +367,7 @@ priv fn samples() -> Vec<Sample> {
     v.push(Sample { codec: .State, bytes: encode_state(5).to_vec() })
     v.push(Sample { codec: .Finished, bytes: encode_finished(MSG_CLIENT_FINISHED, NO_PSK).to_vec() })
     v.push(Sample { codec: .Blob, bytes: encode_blob(MSG_HOST_KEY, "blob") ?? Vec.new<u8>() })
-    v.push(Sample { codec: .ServerHello, bytes: ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX }.encode() ?? Vec.new<u8>() })
+    for packs in [false, true] { v.push(Sample { codec: .ServerHello, bytes: ServerHello { random: NO_PSK, alg: .Aes256Gcm, hostkey_alg: 1, group: .X25519, share: NO_PSK, resume_index: NO_INDEX, packs }.encode() ?? Vec.new<u8>() }) }
     v.push(Sample { codec: .ClientHello, bytes: hello_bytes() })
     move v
 }

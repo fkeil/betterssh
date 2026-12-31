@@ -6,6 +6,8 @@ pub const HEADER_LEN: u64 = 6
 pub const TAG_LEN: u64 = 16
 
 pub const ENC: u8 = 1
+/// The data are packed (section 6.6). Whether the peer may do that at all is for [[Client]] to know.
+pub const COMP: u8 = 2
 pub const REPLAY: u8 = 4
 pub const ACKREQ: u8 = 8
 
@@ -74,7 +76,7 @@ pub fn Header.check(b: [u8], phase: Phase, receiver: Role) -> Option<Header> {
     let len = std.bytes.load_u32_be(b, 2)
     let max = max_len(phase, kind, receiver)?
     let (enc, min) = if phase == .Clear { (0u8, 0u32) } else { (ENC, TAG_LEN.to_u32()) }
-    let free: u8 = if kind == .Data { REPLAY | ACKREQ } else { 0 }
+    let free: u8 = if kind != .Data { 0 } else if phase == .Open && receiver == .Client { REPLAY | ACKREQ | COMP } else { REPLAY | ACKREQ }
     if flags & (0xFF ^ free) != enc || len < min || len > max { return .None }
     .Some(Header { kind, flags, len })
 }

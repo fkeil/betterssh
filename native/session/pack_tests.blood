@@ -1,0 +1,167 @@
+/// Packed output through whole connections (section 6.6): who agrees to it, what becomes of the history, and a server that lies.
+namespace native.session
+
+/// A client that asks for packing or not, and a server that allows it or not.
+priv fn packing(alg: crypto.Alg, asks: bool, allows: bool) -> World needs { crypto.Sys } fails { keys.Error } {
+    let config = client_config(alg, .X25519)
+    config.offers.packs = asks
+    let w = World.new(move config)?
+    w.config.packs = allows
+    move w
+}
+priv fn picture(n: u64) -> Vec<u8> { native.drawing(n, 1000 + n, 2000) }
+
+test "output is packed only if the client asks for it and the server allows it" {
+    provide { crypto.Sys } {
+        for (asks, allows) in [(false, false), (false, true), (true, false), (true, true)] {
+            let w = packing(.ChaCha20Poly1305, asks, allows)?
+            defer w.close()
+            w.settle()?
+            let sent = Vec.new<u8>()
+            for n in 0..5u64 {
+                let b = picture(n)
+                let before = w.peers[0].down.len()
+                assert w.answer_with(b)
+                assert w.sessions[0].next(w.now) is .None
+                w.server_output(0)
+                // What somebody sees who watches the line.
+                assert (w.peers[0].down.len() - before < b.len() * 7 / 10) == (asks && allows)
+                sent.push_bytes(b)
+                w.settle()?
+            }
+            assert std.bytes.eq(w.got_by_client, sent)
+            assert (w.client.packed() is .Some(_)) == (asks && allows)
+            // What is typed never is.
+            assert w.say(sent)
+            w.run_client()
+            assert w.peers[0].up.len() > sent.len()
+            w.settle()?
+            assert std.bytes.eq(w.got_by_server, sent)
+        }
+    }
+}
+
+test "a cut anywhere in a packed piece: a resume brings the same bytes again, and the history goes on" {
+    provide { crypto.Sys } {
+        let place: u64 = 0
+        let cuts: u64 = 0
+        loop {
+            let w = packing(.ChaCha20Poly1305, true, true)?
+            defer w.close()
+            w.settle()?
+            assert w.answer_with(picture(0))
+            w.settle()?
+            // Three pieces on their way, the last of them raw, and only `place` bytes arrive.
+            for b in [picture(1), picture(2), std.bytes.of_str("short")] { assert w.answer_with(b) }
+            w.run_server(0)?
+            let all = w.peers[0].down.len()
+            if place > all { break }
+            w.deliver_down(0, place)
+            w.cut(0)
+            assert w.answer_with(picture(1))
+            let _ = w.redial()?
+            w.settle()?
+            assert w.has(.Resumed)
+            let want = picture(0)
+            for b in [picture(1), picture(2), std.bytes.of_str("short"), picture(1)] { want.push_bytes(b) }
+            assert std.bytes.eq(w.got_by_client, want)
+            // New keys change nothing either.
+            w.sessions[0].rekey(w.now, true)
+            assert w.answer_with(picture(2))
+            w.settle()?
+            want.push_bytes(picture(2))
+            assert std.bytes.eq(w.got_by_client, want)
+            place += 29
+            cuts += 1
+        }
+        assert cuts > 20
+    }
+}
+
+test "after an attach the history is empty, and what the new client agreed on counts" {
+    provide { crypto.Sys } {
+        for (before, after) in [(false, true), (true, false), (true, true)] {
+            let w = asking_for(after)?
+            defer w.close()
+            let old = packing(.ChaCha20Poly1305, before, before)?
+            defer old.close()
+            old.settle()?
+            for n in 0..3u64 { assert old.answer_with(picture(n)) }
+            old.settle()?
+            let s = old.sessions.pop_linear()?
+            let link = w.moves_to(move s)
+            if move link is .Some(l) { l.close() }
+            // With the history of the old client the new one could not read this.
+            let want = Vec.new<u8>()
+            for n in 0..3u64 { assert w.answer_with(picture(n)); want.push_bytes(picture(n)); w.settle()? }
+            assert std.bytes.eq(w.got_by_client, want)
+            if w.client.packed() is .Some((came, shown)) { assert after && came < shown * 7 / 10 && shown == want.len() } else { assert !after }
+            w.cut(0)
+            assert w.answer_with(picture(1))
+            let _ = w.redial()?
+            w.settle()?
+            want.push_bytes(picture(1))
+            assert std.bytes.eq(w.got_by_client, want)
+        }
+    }
+}
+
+/// A Data frame as only a broken or hostile server makes one.
+priv fn World.forge(mut w: World, flags: u8, body: [u8]) needs { crypto.Sys } fails { native.Fault } {
+    let b = Vec.new<u8>()
+    // Number 0 was the answer to the CH_OPEN.
+    b.push_u64_be(1)
+    b.push_bytes(body)
+    w.sessions[0].link.put(w.now, .Data, flags, b)?
+    w.server_output(0)
+    w.down(0)
+}
+
+test "a server that packs without being asked, or nonsense, or on another channel, loses the session" {
+    provide { crypto.Sys } {
+        let good: Vec<u8> = [4, 0, 0, 0, 1, 0]
+        {
+            let p = native.Packer.new(1)
+            defer p.close()
+            assert p.pack(picture(0), mut good)
+        }
+        let other = good.clone()
+        other[4] = 2
+        let not_data = good.clone()
+        not_data[0] = 5
+        let stream = good.clone()
+        stream[5] = 2
+        let cut = good.clone()
+        cut.truncate(good.len() / 2)
+        let large = good.clone()
+        large[6] = 0x80
+        large[7] = 1
+        for (asks, flags, fine) in [(true, native.COMP, true), (true, native.COMP | native.ACKREQ, true), (false, native.COMP, false)] { forged(asks, flags, good, fine)? }
+        for body in [other, not_data, stream, cut, large] { forged(true, native.COMP, body, false)? }
+    }
+}
+priv fn forged(asks: bool, flags: u8, body: [u8], fine: bool) needs { crypto.Sys, std.test.Asserts } fails { native.Fault, crypto.Error, keys.Error } {
+    let w = packing(.ChaCha20Poly1305, asks, true)?
+    defer w.close()
+    w.settle()?
+    w.forge(flags, body)?
+    assert w.has(.Ended { why: .Closed { code: .ProtocolError } }) == !fine
+    if fine { assert std.bytes.eq(w.got_by_client, picture(0)) } else { assert w.got_by_client.len() == 0 }
+}
+
+test "packing stops while the network is fast, and comes back" {
+    let p = native.Packers.new(true)
+    defer p.close()
+    p.mark(1)
+    p.measure(1000, 0)
+    assert p.works(1) && !p.works(2)
+    // 10 Mbit/s, also in lumps.
+    for i in 1..20u64 { p.measure(1000 + i * 50, i * 62_500); assert p.works(1) }
+    p.measure(2010, 19 * 62_500 + 900_000)
+    assert !p.works(1)
+    p.measure(2100, 30_000_000)
+    assert !p.works(1)
+    p.measure(2300, 30_000_100)
+    p.measure(2400, 30_000_200)
+    assert p.works(1)
+}

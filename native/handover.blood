@@ -140,8 +140,10 @@ priv fn Pen.done(move p: Pen) -> Option<Secret> needs { crypto.Sys } {
 
 // Login and Attach.
 
-/// Grant, round trip, `session_id`, `resume_id`, `resume_psk`.
+/// Grant, round trip, `session_id`, `resume_id`, `resume_psk`. The highest bit of the round trip says that output may be packed:
+/// so nothing changes for a session process from before that, except that it refuses such a connection.
 pub const ADMITTED_LEN: u64 = 108
+pub const PACKS: u64 = 0x8000_0000
 /// Of a SessionAttach.
 pub const ATTACH_LEN: u64 = 30
 /// What [[Link.write]] writes besides the bytes on their way.
@@ -220,7 +222,7 @@ priv fn pack_admitted(move a: Admitted, now: u64, kind: Parcel, request: [u8]) -
     let said = AuthMsg.Success { grant: a.grant }
     if !said.encode(mut grant) { p.good = false }
     p.put(grant)
-    p.u32(std.num.min(a.round_trip, FINISHED_LIMIT))
+    p.u32(std.num.min(a.round_trip, FINISHED_LIMIT) | (if a.packs { PACKS } else { 0 }))
     p.put(a.session_id)
     p.put(a.pair.id)
     p.put(a.pair.psk())

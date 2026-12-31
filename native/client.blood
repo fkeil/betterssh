@@ -140,6 +140,7 @@ pub linear struct Client {
     priv ids: u32,
     priv creds: Credentials,
     priv stream: Stream,
+    priv unpackers: Unpackers,
     priv pulse: Pulse,
     priv calm: Calm,
     priv backoff: Backoff,
@@ -147,6 +148,8 @@ pub linear struct Client {
     /// Where [[Client.body]] is.
     priv seen: Option<Frame>,
     priv seen_from: u64,
+    /// It was packed, and this unpacker has it.
+    priv unpacked: Option<u64>,
     priv greeting: (u64, u64),
     priv answer: Option<HostAnswer>,
     /// The key of the last verified full handshake.
@@ -187,8 +190,8 @@ pub fn Client.new(move config: ClientConfig, now: u64) -> Client {
     let seed = config.seed
     let c = Client {
         config: move config, main: Dial.new(1, now), race: Dial.none(), going: Dial.none(), ids: 1, creds: Credentials.none(),
-        stream: Stream.new(.Client, replay), pulse: Pulse.new(.Client, now, IDLE_PING, MIN_FLOOR), calm: Calm.new(now),
-        backoff: Backoff.new(seed), events: std.VecDeque.new<ClientEvent>(), seen: .None, seen_from: 0, greeting: (0, 0), answer: .None,
+        stream: Stream.new(.Client, replay), unpackers: Unpackers.new(false), pulse: Pulse.new(.Client, now, IDLE_PING, MIN_FLOOR), calm: Calm.new(now),
+        backoff: Backoff.new(seed), events: std.VecDeque.new<ClientEvent>(), seen: .None, seen_from: 0, unpacked: .None, greeting: (0, 0), answer: .None,
         host: Vec.new<u8>(), asked: .Nothing, methods_asked: false, rounds: 0, early: false, early_frames: 0, early_bytes: 0, attach: .None, detach: .None,
         unopened: false, grant, resumable: false, no_race: false, carried_since: 0, lost_at: 0, retry_at: .None, tried_at: now, last_words: Vec.new<u8>(), paused: false, ended: false,
     }
@@ -197,7 +200,8 @@ pub fn Client.new(move config: ClientConfig, now: u64) -> Client {
 }
 /// Wipes everything. Safe at any time.
 pub fn Client.close(move c: Client) needs { crypto.Sys } {
-    let Client { main, race, going, creds, stream, .. } = move c
+    let Client { main, race, going, creds, stream, unpackers, .. } = move c
+    unpackers.close()
     main.close()
     race.close()
     going.close()
@@ -208,9 +212,12 @@ pub fn Client.close(move c: Client) needs { crypto.Sys } {
 // What the caller reads after an event.
 
 pub fn Client.body(c: Client) -> [u8] from { c } {
+    if c.unpacked is .Some(i) { return c.unpackers.all[i].message() }
     if c.seen is .Some(f) { return c.main.link.body(f)[c.seen_from..] }
     ""
 }
+/// If the server may pack output: how many bytes of it came, and how many that was unpacked.
+pub fn Client.packed(c: Client) -> Option<(u64, u64)> { if c.unpackers.on { .Some((c.unpackers.came, c.unpackers.shown)) } else { .None } }
 pub fn Client.host_key(c: Client) -> [u8] from { c } { c.main.host_key }
 /// The host's signature over [[Client.session_id]]. An ssh-agent may want it before it signs (section 5.4).
 pub fn Client.host_signature(c: Client) -> [u8] from { c } { c.main.host_signature }
@@ -393,6 +400,7 @@ pub fn Client.leave(mut c: Client, now: u64, code: Code) needs { crypto.Sys } {
 /// The next thing to do, `.None` when there is nothing before more bytes or time.
 pub fn Client.next(mut c: Client, now: u64) -> Option<ClientEvent> needs { crypto.Sys } {
     c.seen = .None
+    c.unpacked = .None
     loop {
         if c.events.len() > 0 { return c.events.pop_front() }
         if c.ended { return .None }
@@ -460,7 +468,10 @@ priv fn Client.verified(mut c: Client, now: u64) needs { crypto.Sys } {
     if session_lost {
         let old = std.mem.replace(mut c.stream, Stream.new(.Client, c.config.replay))
         old.close()
+        let gone = std.mem.replace(mut c.unpackers, Unpackers.new(false))
+        gone.close()
     }
+    c.unpackers.on = c.main.packs
     c.host = c.main.host_key.clone()
     c.main.step = .Login
     c.asked = .Nothing
@@ -593,7 +604,17 @@ priv fn Client.frame(mut c: Client, now: u64, f: Frame) -> Option<ClientEvent> n
         .Data => {
             if c.main.step != .Open || c.unopened { fail .Protocol }
             let .Some(m) = c.stream.accept(now, f.flags, b)? else { return .None }
-            if ChannelMsg.decode(.Server, m) is .None { fail .Protocol }
+            if f.flags & COMP != 0 {
+                let .Some(i) = c.unpackers.unpack(m) else { fail .Protocol }
+                c.unpacked = .Some(i)
+            } else {
+                match ChannelMsg.decode(.Server, m) {
+                    .Some((id, .Data { bytes, .. })) => c.unpackers.pass(id, bytes),
+                    .Some((id, .Close)) | .Some((id, .OpenFail { .. })) => c.unpackers.drop(id),
+                    .Some(_) => (),
+                    .None => fail .Protocol,
+                }
+            }
             c.attach = .None
             c.seen_from = b.len() - m.len()
             .Some(.Channel)
@@ -653,10 +674,10 @@ priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
         (.EnrolOnly, _) => m.is_mfa(),
         (.Select, .Opened { .. }) => { let good = c.unopened; c.unopened = false; c.session_began(); good }
         (.Open, .Opened { .. }) => { let good = c.unopened; c.unopened = false; good }
-        (.Select, .AttachOk { .. }) => { c.session_began(); c.attach_answered() }
+        (.Select, .AttachOk { ptys, .. }) => { c.session_began(); c.mark_all(ptys); c.attach_answered() }
         // 5 is for an attach on the server's own machine (section 8.8.8), the only connection without a pair. 4 is not used.
         (.Select, .AttachFail { reason }) => { let good = c.attach == .Asked && (reason <= 3 || (reason == 5 && c.creds.len() == 0)); c.attach = .None; c.resumable = false; good }
-        (.Open, .AttachOk { .. }) => !c.unopened && c.attach_answered(),
+        (.Open, .AttachOk { ptys, .. }) => { c.mark_all(ptys); !c.unopened && c.attach_answered() }
         (.Open, .AttachFail { .. }) => false,
         (.Select, _) | (.Open, _) => c.main.step is .Select || !c.unopened,
         _ => false,
@@ -666,6 +687,11 @@ priv fn Client.takes_session(mut c: Client, m: SessionMsg) -> bool {
 /// From now on the server has a session for the pair of this connection. A race that was declined before asked too early.
 priv fn Client.session_began(mut c: Client) { c.main.step = .Open; c.no_race = false }
 
+/// The terminals of a session that this client attached to.
+priv fn Client.mark_all(mut c: Client, ptys: List) {
+    let at: u64 = 0
+    while ptys.pty(mut at) is .Some(p) { c.unpackers.mark(p.channel) }
+}
 priv fn Client.attach_answered(mut c: Client) -> bool {
     let good = c.attach == .Asked
     c.attach = .Answered
@@ -737,7 +763,10 @@ priv fn Client.put_session(mut c: Client, now: u64, m: SessionMsg) -> bool needs
 pub fn Client.send(mut c: Client, channel: u32, m: ChannelMsg) -> bool {
     if c.ended || c.detach != .None || (c.attach == .Asked && c.main.step != .Open) { return false }
     if c.stream.next == 0 && !(m is .OpenSession { .. } | .OpenTcp { .. }) && c.main.step != .Open { return false }
-    c.stream.push(channel, m)
+    let queued = c.stream.push(channel, m)
+    // What programs write may come packed.
+    if queued && m is .OpenSession { mode: 1 | 2, .. } { c.unpackers.mark(channel) }
+    queued
 }
 /// The most channel data [[Client.send]] takes at once now.
 pub fn Client.send_room(c: Client) -> u64 { c.stream.room() }

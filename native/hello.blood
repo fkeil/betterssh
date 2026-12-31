@@ -3,6 +3,12 @@ namespace native
 
 priv const MAGIC: str = "BSSH"
 priv const EXT_RESUME: u16 = 1
+/// Which ways of packing output the client can undo, one byte for each, and in the answer the one that the server took.
+priv const EXT_PACK: u16 = 2
+/// That of section 6.6.
+priv const PRESS: u8 = 1
+/// The answer.
+priv const PACK_ANSWER: [u8; 5] = [0, 2, 0, 1, PRESS]
 priv const IDENTITY_LEN: u64 = 20
 pub const NO_INDEX: u8 = 0xFF
 
@@ -48,6 +54,8 @@ pub struct ClientHello {
     pub x25519: Option<[u8]>,
     pub hybrid: Option<[u8]>,
     pub resume: Option<ResumeOffer>,
+    /// The client can undo the packing of section 6.6 and wants it.
+    pub packs: bool,
 }
 
 pub fn ClientHello.decode(b: [u8]) -> Option<ClientHello> {
@@ -76,14 +84,16 @@ pub fn ClientHello.decode(b: [u8]) -> Option<ClientHello> {
     let ext_len = u16_at(b, mut at)?
     if ext_len.to_u64() != b.len() - at { return .None }
     let resume: Option<ResumeOffer> = .None
+    let packs: Option<[u8]> = .None
     while at < b.len() {
         // The resume extension has to be the last one (section 4.7).
         if resume is .Some(_) { return .None }
         let kind = u16_at(b, mut at)?
         let data = read16(b, mut at)?
         if kind == EXT_RESUME { resume = .Some(read_offer(data, at - data.len())?) }
+        if kind == EXT_PACK { if data.len() == 0 || packs is .Some(_) { return .None }; packs = .Some(data) }
     }
-    .Some(ClientHello { versions, random, suites, hostkey_algs, x25519, hybrid, resume })
+    .Some(ClientHello { versions, random, suites, hostkey_algs, x25519, hybrid, resume, packs: std.bytes.find_byte_opt(packs ?? "", PRESS) is .Some(_) })
 }
 priv fn read_u16s(b: [u8], mut at: u64) -> Option<[u8]> from { b } {
     let n = u8_at(b, mut at)?
@@ -116,6 +126,8 @@ pub struct ServerHello {
     pub share: [u8],
     /// [[NO_INDEX]] for none.
     pub resume_index: u8,
+    /// The server may pack output. Never in the answer to a resume: that goes on as the login began.
+    pub packs: bool = false,
 }
 
 /// What does not follow version 1 to the letter, extensions included, is refused.
@@ -128,9 +140,12 @@ pub fn ServerHello.decode(b: [u8]) -> Option<ServerHello> {
     let group = group_of(u16_at(b, mut at)?)?
     let share = read16(b, mut at)?
     let resume_index = u8_at(b, mut at)?
-    if u16_at(b, mut at)? != 0 || at != b.len() || share.len() != group.server_share_len() { return .None }
+    let ext = read16(b, mut at)?
+    let packs = ext.len() > 0
+    if packs && (resume_index != NO_INDEX || !std.bytes.eq(ext, PACK_ANSWER)) { return .None }
+    if at != b.len() || share.len() != group.server_share_len() { return .None }
     if (resume_index == NO_INDEX) == (hostkey_alg == 0) { return .None }
-    .Some(ServerHello { random, alg, hostkey_alg, group, share, resume_index })
+    .Some(ServerHello { random, alg, hostkey_alg, group, share, resume_index, packs })
 }
 pub fn ServerHello.encode(h: ServerHello) -> Option<Vec<u8>> {
     let out: Vec<u8> = Vec.with_capacity<u8>(48 + h.share.len())
@@ -142,7 +157,7 @@ pub fn ServerHello.encode(h: ServerHello) -> Option<Vec<u8>> {
     out.push_u16_be(group_id(h.group)?)
     let _ = push16(mut out, h.share)
     out.push(h.resume_index)
-    out.push_u16_be(0)
+    let _ = if h.packs { push16(mut out, PACK_ANSWER) } else { push16(mut out, "") }
     .Some(move out)
 }
 

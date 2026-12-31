@@ -3,8 +3,9 @@
 namespace native.session
 
 /// A client that has logged in and asks for a session. Its connection waits in `sessions[0]`.
-priv fn asking() -> World needs { crypto.Sys } fails { crypto.Error, keys.Error } {
-    let w = World.new(client_config(.ChaCha20Poly1305, .X25519))?
+priv fn asking() -> World needs { crypto.Sys } fails { crypto.Error, keys.Error } { asking_for(false)? }
+priv fn asking_for(packs: bool) -> World needs { crypto.Sys } fails { crypto.Error, keys.Error } {
+    let w = packing(.ChaCha20Poly1305, packs, packs)?
     errdefer w.close()
     w.auto = false
     w.settle()?

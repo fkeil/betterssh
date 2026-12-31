@@ -1,0 +1,168 @@
+/// Packed output by itself (section 6.6): what comes out, what its length tells, and what a peer can send instead.
+namespace native
+
+priv const SMALL: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Something like the output of a program that draws. The first seed says where what stands, the second which letters.
+pub fn drawing(layout_seed: u64, words_seed: u64, size: u64) -> Vec<u8> {
+    let layout = std.rand.seeded(layout_seed)
+    let words = std.rand.seeded(words_seed)
+    let out = Vec.new<u8>()
+    while out.len() < size {
+        match layout.below(9) {
+            0 => out.push_str("\x1b[${layout.below(40)};${layout.below(120)}H"),
+            1 => out.push_str("\x1b[0m\x1b[3${layout.below(8)}m"),
+            2 => { for _ in 0..layout.below(60) { out.push(' ') } }
+            3 => { for _ in 0..layout.below(20) { out.push_str("\u{2500}") } }
+            4 => out.push_str("\r\n"),
+            5 => { for _ in 0..layout.below(12) { out.push(words.below(26).to_u8() + 'A') } }
+            6 => out.push_str("\x1b(B\x1b]0;"),
+            7 => { let x = words.below(36); for _ in 0..layout.below(30) { out.push(SMALL.byte(x)) } }
+            _ => { for _ in 0..layout.below(30) { out.push(SMALL.byte(words.below(36))) } }
+        }
+    }
+    out.truncate(size)
+    out
+}
+
+/// A CH_DATA message on channel 1 with the packed form of `data`, or an empty one if it goes as it is.
+priv fn packed(mut p: Packer, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [4, 0, 0, 0, 1, 0]
+    if !p.pack(data, mut out) { out.clear() }
+    out
+}
+priv fn plain(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [4, 0, 0, 0, 1, 0]
+    out.push_bytes(data)
+    out
+}
+
+test "packed output comes out as it went in, whatever it is and however it is cut" (seed: u64) {
+    provide { crypto.Sys } {
+        let d = std.rand.seeded(seed)
+        let p = Packer.new(1)
+        defer p.close()
+        let u = Unpacker.new(1)
+        defer u.close()
+        let (as_is, short) = (0u64, 0u64)
+        for round in 0..300u64 {
+            let size = 1 + d.below(match d.below(6) { 0 => 40, 1 => 5000, 2 => MAX_DATA, _ => 600 })
+            let data = if d.below(8) == 0 { let b = Vec.new<u8>(); for _ in 0..size { b.push(d.below(256).to_u8()) }; b }
+                else { drawing(d.next(), d.next(), size) }
+            if d.below(10) == 0 { p.pass(data); u.pass(data); continue }
+            let m = packed(mut p, data)
+            if m.len() == 0 { u.pass(data); as_is += 1; continue }
+            short += 1
+            assert m.len() < 6 + data.len()
+            assert u.unpack(m) && std.bytes.eq(u.message(), plain(data))
+        }
+        assert as_is > 10 && short > 100
+    }
+}
+
+test "the length tells nothing about whether one text is the same as another" (seed: u64) {
+    provide { crypto.Sys } {
+        let p = Packer.new(1)
+        defer p.close()
+        let q = Packer.new(1)
+        defer q.close()
+        let d = std.rand.seeded(seed)
+        let packs: u64 = 0
+        for round in 0..200u64 {
+            let size = 1 + d.below(3000)
+            let layout = d.below(1 << 30)
+            // The same picture with other letters: everything new, or one and the same text again and again.
+            let a = packed(mut p, drawing(layout, d.below(1 << 30), size))
+            let b = packed(mut q, drawing(layout, 7, size))
+            assert a.len() == b.len()
+            if a.len() > 0 { packs += 1 }
+        }
+        assert packs > 100
+        // A secret on the screen, and a guess beside it.
+        let text = "\x1b[1;1H\x1b[0mtoken=5f1c9ab27740de\x1b[2;1H\x1b[0mtoken="
+        let sizes: Vec<u64> = []
+        for guess in ["5f1c9ab27740de", "5f1c9ab0000000", "00000000000000", "zyxwvutsrqponm"] {
+            let one = Packer.new(1)
+            defer one.close()
+            sizes.push(packed(mut one, "$text$guess\x1b[3;1H\x1b[0m").len())
+        }
+        assert sizes[0] > 0
+        for n in sizes { assert n == sizes[0] }
+    }
+}
+
+test "what repeats and is no text gets short, and the window ends after 4096 bytes" {
+    provide { crypto.Sys } {
+        let p = Packer.new(1)
+        defer p.close()
+        let u = Unpacker.new(1)
+        defer u.close()
+        let blanks = Vec.filled<u8>(MAX_DATA, ' ')
+        let m = packed(mut p, blanks)
+        assert m.len() < 200 && u.unpack(m) && std.bytes.eq(u.message(), plain(blanks))
+        // The same letters again are not shorter.
+        let x = Vec.filled<u8>(1000, 'x')
+        assert packed(mut p, x).len() == 6 + 2 + 750
+        // As it stands in appendix D.
+        let line = "\x1b[1;32mok\x1b[0m   12  \x1b[1;32mok\x1b[0m   \r\n"
+        let q = Packer.new(1)
+        defer q.close()
+        let hex = std.enc.hex_str(packed(mut q, line))
+        assert hex == "0400000001000026ebb67e9041345d76ce0003d003a61cd174c3cb90"
+    }
+}
+
+test "packing and unpacking cost no allocation" {
+    provide { crypto.Sys } {
+        let p = Packer.new(1)
+        defer p.close()
+        let u = Unpacker.new(1)
+        defer u.close()
+        let out = Vec.with_capacity<u8>(MAX_RECORD + 64)
+        let data = drawing(1, 2, MAX_DATA)
+        let noise = Vec.new<u8>()
+        let d = std.rand.seeded(3)
+        for _ in 0..MAX_DATA { noise.push(d.below(256).to_u8()) }
+        let before = std.perf.heap_allocs()
+        for size in [1u64, 31, 32, 300, 5000, MAX_DATA] {
+            for b in [data.view_of()[0..size], noise.view_of()[0..size]] {
+                out.clear()
+                out.push_bytes("\x04\x00\x00\x00\x01\x00")
+                if p.pack(b, mut out) { assert u.unpack(out) } else { u.pass(b) }
+            }
+        }
+        assert std.perf.heap_allocs() == before
+    }
+}
+
+test "a peer that lies gets an error, and never more than it said, nor what was not there" (seed: u64) {
+    provide { crypto.Sys } {
+        let d = std.rand.seeded(seed)
+        let p = Packer.new(1)
+        defer p.close()
+        let good = packed(mut p, drawing(1, 2, 700))
+        let refused: u64 = 0
+        for _ in 0..3000u64 {
+            let u = Unpacker.new(1)
+            defer u.close()
+            let m = good.clone()
+            match d.below(4) {
+                0 => { let i = 6 + d.below(m.len() - 6); m[i] = m[i] ^ (1u8 << d.below(8).to_u8()) }
+                1 => m.truncate(d.below(m.len())),
+                2 => m.push(d.below(2).to_u8()),
+                _ => { m.truncate(6); for _ in 0..d.below(200) { m.push(d.below(256).to_u8()) } }
+            }
+            if u.unpack(m) {
+                assert u.message().len() == 6 + std.bytes.load_u16_be(m, 6).to_u64()
+            } else { refused += 1; assert u.message().len() == 6 }
+        }
+        assert refused > 1500
+        // Sizes that are none, and a reference to before the beginning.
+        let lies: Vec<Vec<u8>> = [[], [4, 0, 0, 0, 1, 0], [4, 0, 0, 0, 1, 0, 0, 0, 0], [4, 0, 0, 0, 1, 0, 0x80, 1, 0]]
+        for m in lies {
+            let u = Unpacker.new(1)
+            defer u.close()
+            assert !u.unpack(m)
+        }
+    }
+}
