@@ -122,7 +122,7 @@ Select-String -SimpleMatch (Get-FileHash bssh-windows-x86_64.zip).Hash bssh-rele
 If a line that begins with `download` appears, the archive came whole and is the one that the list means. It does **not** say who wrote the list.
 
 **What GitHub learns.** Each look is three HTTPS requests: `github.com` sends bssh from "the newest release" to the release with its number, this one sends it to `release-assets.githubusercontent.com` (or `objects.githubusercontent.com`, as in earlier years), and there is the list. An update is two more, for the package: one to `github.com`, and one to where that sends it.
-bssh asks no other server, whatever it is told. This is how GitHub does it for other projects, and the tests have servers that do the same. With releases of this project on GitHub itself nobody has tried it yet, because there are none.
+bssh asks no other server, whatever it is told. The tests have servers that do the same. With the first release, 0.2.0, it was tried on GitHub itself: an update from an older bssh on Linux, and a look from Windows.
 GitHub sees your address on the network, the time, which file it is (so with an update also the kind of computer), and the word `bssh` for the program. There is no number of the version, no name, no cookie and no token in it. Whoever does not want that writes `update = "off"`.
 
 bssh uses the certificates that the system trusts, and no proxy. In a network that only lets a proxy out, the update does not work.
