@@ -589,15 +589,31 @@ def two_at_once():
     equal([v for v in versions(home) if v.startswith(".")], [])
 
 
+@case
+def an_update_that_comes_too_late():
+    hub = Hub().publish("0.2.0")
+    home = bare(world(hub), "0.1.0")
+    with (home / "world").open("a") as f:
+        f.write("stop decided\n")
+    p = subprocess.Popen([link(home), "update"], env=home_env(home), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    wait_for((home / "world.stopped").exists, "the first one")
+    has(run(home, "install", program=package(home, "0.3.0"))[1], "0.3.0 is installed")
+    world(hub, home)
+    has(p.communicate(timeout=30)[1], "another bssh has installed bssh 0.3.0")
+    equal((p.returncode, counts(home)), (0, "0.3.0"))
+
+
 # --- the bssh that people get ---
 
 
 @case
 def the_real_one_knows_nothing_of_this():
     home = world(Hub())
-    out, err, code = run(home, "update")
-    equal(code, 255)
-    has(err, "built without a key", "https://github.com/fkeil/betterssh/releases") if not real_keys() else None
+    # With a key it would ask the real place.
+    if not real_keys():
+        out, err, code = run(home, "update")
+        equal(code, 255)
+        has(err, "built without a key", "https://github.com/fkeil/betterssh/releases")
     text = pathlib.Path(bssh).read_bytes()
     for word in (b"BSSH_TEST_UPDATE", b"BSSH-TRIED", public["one"].encode(), b"latest/download"):
         equal(word in text, word == b"latest/download", word)

@@ -129,7 +129,16 @@ priv fn update_command(me: bssh.plan.Local, only_look: bool) -> u8 needs { bssh.
     info("bssh: there is bssh ${r.version.text()} of ${r.date}, and this is ${here.text()}.")
     if !installed { info("bssh: this copy was not put here by `bssh install`, so it does not replace itself. The new one is at $PROJECT/releases"); return 1 }
     if only_look { info("bssh: to install it: bssh update"); return 1 }
+    Source.step("decided")
     let l = lock_place(me)?
+    // Another bssh may have installed one while this one asked. Then an old list must not bring an older one back.
+    let still = try r.may_follow(newest_here(me), read_looked(root).seen)
+    if !(still is .Ok(true)) {
+        l.release()
+        let _ = still?
+        info("bssh: another bssh has installed bssh ${newest_here(me).text()} in the meantime.")
+        return 0
+    }
     let got = try take_release(me, r, "quiet")
     if got is .Ok(_) { write_looked(root, Looked { at: today(), seen: .Some(r.version) }); note_app(me, r.version) }
     l.release()

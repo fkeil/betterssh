@@ -36,9 +36,10 @@ priv layer Source.Tried: bssh.Source needs { std.sys.Env, std.sys.Fs, bssh.os.Os
     fn registry(what: str) -> str { "${one("registry")}$what" }
     fn step(done: str) {
         if one("stop") != done { return }
+        // Until it is killed, or the file says something else.
         std.sys.Fs.write_atomic("${std.sys.Env.var("BSSH_TEST_UPDATE") ?? ""}.stopped", "$done\n") ?? ()
         let none: Vec<i32> = []
-        while true { bssh.os.Os.poll([], mut none, 1000) }
+        while one("stop") == done { bssh.os.Os.poll([], mut none, 100) }
     }
 }
 
