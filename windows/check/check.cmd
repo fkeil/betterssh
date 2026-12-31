@@ -13,6 +13,14 @@ echo cryptography and protocols, exit status %ERRORLEVEL%:>>bssh-check.txt
 findstr /v Hardened check\crypto.txt >>bssh-check.txt
 findstr /v Hardened check\crypto.txt
 del check\crypto.txt
+rem The program for vaults of Keeper says its version and ends with 2. It asks nobody anything.
+if not exist "bssh-ksm.exe" goto checked
+"bssh-ksm.exe" version >nul 2>nul
+set keeper=%ERRORLEVEL%
+if %keeper%==2 (set keeper=ok   the program for Keeper starts) else (set keeper=FAIL the program for Keeper does not start, %keeper%& set result=1)
+echo %keeper%>>bssh-check.txt
+echo %keeper%
+:checked
 echo.
 if %result%==0 (echo Everything works.) else (echo Something does not work.)
 echo The file bssh-check.txt is what to send back.
