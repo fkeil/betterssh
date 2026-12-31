@@ -68,6 +68,10 @@ SAME = [
     ("KexAlgorithms -diffie*", "foo"), ("KexAlgorithms x", "foo"), ("HostKeyAlgorithms ^ssh-ed25519,rsa*", "foo"), ("MACs +hmac-sha1", "foo"), ("MACs +x", "foo"), ("ForwardAgent no\nForwardX11 no\nTunnel no", "foo"),
     ("ServerAliveInterval 10\nCompression yes\nGSSAPIAuthentication yes\nUseRoaming no", "foo"), ("ExitOnForwardFailure yes", "foo"), ("StdinNull yes", "foo"), ("CanonicalizeHostname no\nKnownHostsCommand none\nForkAfterAuthentication no", "foo"),
     ("RefuseConnection \"go away\"", "foo"), ("Host bar\nRefuseConnection \"go away\"", "foo"), ("RevokedHostKeys /x", "foo"), ("Host bar\nProxyCommand nc %h %p", "foo"),
+    # Graphical programs
+    ("", "-X foo"), ("", "-Y foo"), ("", "-X -x foo"), ("", "-x -X foo"), ("", "-Y -x foo"), ("", "-YX foo"), ("ForwardX11 no", "-X foo"), ("ForwardX11 yes", "-x foo"), ("ForwardX11 yes\nForwardX11Trusted no", "foo"),
+    ("ForwardX11Trusted yes", "-X foo"), ("ForwardX11Trusted no", "-Y foo"), ("", "-oForwardX11=no -X foo"), ("", "-X -oForwardX11=no foo"), ("ForwardX11 maybe", "foo"), ("ForwardX11Trusted", "foo"),
+    ("ForwardX11Timeout 5m\nXAuthLocation /opt/x/xauth", "foo"), ("ForwardX11Timeout 0", "foo"), ("ForwardX11Timeout x", "foo"), ("ForwardX11Timeout 1h30m", "foo"), ("XAuthLocation \"/a b/xauth\"", "foo"), ("XAuthLocation /a b", "foo"),
     ("", "-x -a -k -C foo"), ("Compression no", "-C foo"), ("Compression no\nCompression yes", "foo"), ("Compression yes", "-o Compression=no foo"), ("Compression delayed", "foo"), ("", "-xoPermitLocalCommand=no -oClearAllForwardings=yes -oRemoteCommand=none -oRequestTTY=no -oControlMaster=no -oForwardAgent=no -p 22 -l user -s -- host sftp"),
     ("", "-o SendEnv=GIT_PROTOCOL -p 2222 git@host"), ("", "-l user host rsync --server -vlogDtpre.iLsfxCIvu . x"), ("", "-o bogus=1 foo"), ("", "-o Host=x foo"), ("", "-o foo"), ("", "-Z foo"), ("", ""), ("", "-p 5"),
 ]
@@ -78,7 +82,7 @@ STOPS = [
     ("CanonicalizeHostname yes", "foo", "canonicalizehostname"), ("KnownHostsCommand /bin/x", "foo", "knownhostscommand"), ("BindInterface lo", "foo", "bindinterface"), ("ForkAfterAuthentication yes", "foo", "forkafterauthentication"),
     ("SetupTimeOut 5", "foo", "setuptimeout"), ("LocalForward /a /b", "foo", "socket file"), ("Ciphers 3des-cbc", "foo", "no cipher"), ("KexAlgorithms sntrup761x25519-sha512", "foo", "no key exchange"), ("HostKeyAlgorithms ssh-rsa", "foo", "no key algorithm"),
     ("IdentityFile ~root/x", "foo", "write the whole path"), ("", "-A foo", "-A"), ("", "-NfL 1:a:1 foo", "-f"), ("", "-R 1:a:1 foo", "-R"), ("", "-D 1 foo", "-D"), ("", "-M foo", "-M"), ("", "-O exit foo", "-O"),
-    ("", "-c aes256-ctr foo", "-c"), ("", "-m x foo", "-m"), ("", "-y foo", "-y"), ("", "-Q cipher", "-Q"), ("", "-X foo", "-X"),
+    ("", "-c aes256-ctr foo", "-c"), ("", "-m x foo", "-m"), ("", "-y foo", "-y"), ("", "-Q cipher", "-Q"),
 ]
 # Goes on, without the feature: the message must have these words, and nothing else may be said.
 WARNS = [
@@ -127,6 +131,8 @@ def same(job):
     theirs, ours = settings(a[1]), settings(b[1])
     # Debian's own default for BatchMode.
     if theirs.get("batchmode") == ["yes"] and "alive" not in config.lower() and "debian" in open("/etc/os-release").read(): theirs["serveraliveinterval"] = ["0"]
+    # Debian's ssh goes on with a trusted display where OpenSSH's own takes an untrusted one, and so does bssh.
+    if theirs.get("forwardx11trusted") == ["yes"] and "forwardx11trusted" not in f"{config} {line}".lower() and "-Y" not in line: theirs["forwardx11trusted"] = ["no"]
     # `ssh -C` compresses, but -G has no name for the number that -C sets (ssh.c and readconf.c of 10.2p1).
     if theirs.get("compression") == ["UNKNOWN"] and " -C " in f" {line} ": theirs["compression"] = ["yes"]
     wrong = [f"{k}: ssh {theirs.get(k)}, bssh {ours[k]}" for k in ours if k not in OWN and theirs.get(k) != ours[k]]

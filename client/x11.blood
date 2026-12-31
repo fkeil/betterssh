@@ -77,7 +77,7 @@ priv fn untrusted_cookie(name: str, s: bssh.plan.Settings) -> Vec<u8> needs { bs
 /// What `xauth` prints. Fails with why it did not work.
 priv fn ask_xauth(s: bssh.plan.Settings, args: Vec<str>) -> str needs { std.sys.Process } fails { bssh.plan.Wrong } {
     if s.x11.xauth.len() == 0 { fail wrong("there is no program xauth here, and XAuthLocation names none") }
-    let c = std.sys.Command { program: s.x11.xauth.clone(), args: args.clone(), cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 60000000000 }
+    let c = std.sys.Command { program: s.x11.xauth.clone(), args: args.clone(), cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 20000000000 }
     match try std.sys.Process.run_status(c) {
         .Ok(o) => {
             if o.status == .Code(0) { return o.stdout.clone() }

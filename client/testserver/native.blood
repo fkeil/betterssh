@@ -3,10 +3,10 @@
 /// `password=`, `code=` (asked for after the password), `resume=` (seconds that a session outlives its connection, 3600), `replay=` (bytes),
 /// `flags=` (what a login may do, 0), `log=` (a file that gets the requests about keys), `register=` (what to say to them: see [[Srv.on_keys]]),
 /// `factor=` (a second factor for the key logins: see [[Srv.on_factor]]), `failed=` (a number of failed logins to tell), `channels=` (how many there may be at a time, 64), `keys=` (a file that gets the secrets of every login, for the search in the client's
-/// memory), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
+/// memory), `x11=no` (as a server from before X11 was there), and `bad=`, a way to misbehave: see [[Srv.misbehave]].
 namespace bssh.testserver
 
-struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64, channels: u64, flags: u64, register: str, log: str, factor: str }
+struct Setup { authorized: Vec<Vec<u8>>, password: str, code: str, bad: str, keys: str, resume: u64, replay: u64, failed: u64, channels: u64, flags: u64, register: str, log: str, factor: str, no_x11: bool }
 
 /// A channel with a process or a connection behind it.
 struct Task {
@@ -73,6 +73,7 @@ fn run_native(listener: i32, move setup: Setup, move host: keys.PrivateKey) need
     let config = native.ServerConfig {
         banner: native.banner("0.1") ?? [], suites: [crypto.Alg.ChaCha20Poly1305, crypto.Alg.Aes256Gcm], groups: [crypto.Group.X25519, crypto.Group.X25519MlKem768],
         host_keys: [native.HostKey { alg: 1, blob: host.public().blob().to_vec() }],
+        x11: !setup.no_x11,
     }
     let enrolled = (setup.factor is "on" | "unsure")
     let v = Srv { enrolled, setup, config, host: move host, peers: Vec.new_linear<Peer>(), lives: Vec.new_linear<Life>(), ids: 0 }
@@ -431,7 +432,7 @@ fn Srv.on_channel(mut v: Srv, k: u64, now: u64) needs { bssh.os.Os, ssh2drive.os
     let open: u64 = 0
     for t in v.lives[k].tasks { if !t.left || !t.said_close { open += 1 } }
     match m {
-        .OpenSession { window, mode, command, pty, env } => {
+        .OpenSession { window, mode, command, pty, env, .. } => {
             if v.misbehave(k, ch, now) { return }
             let t = Task { ch, input: std.bytes.Bytes.new(), credit: window.to_u64(), terminal: pty is .Some(_) }
             let line = ""
@@ -495,12 +496,21 @@ fn Srv.misbehave(mut v: Srv, k: u64, ch: u32, now: u64) -> bool needs { crypto.S
             let _ = v.lives[k].s.send(ch, .Exit { signalled: false, status: 4, signal: "", core: false, text: "" })
             let _ = v.lives[k].s.send(ch, .Close)
         }
+        // Channels for graphical programs that nobody asked for, or not yet, or not so many, or not for that session.
+        "x11" => { let _ = v.lives[k].s.send(ch, ok); v.graphical(1, 1, ch) }
+        "x11-early" => { let _ = v.lives[k].s.send(ch, ok); v.graphical(1, 1, ch); let _ = v.lives[k].s.send(ch, .X11 { status: 0 }) }
+        "x11-many" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, .X11 { status: 0 }); v.graphical(1, 33, ch) }
+        "x11-other" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, .X11 { status: 0 }); v.graphical(1, 1, ch + 1) }
+        "x11-again" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, .X11 { status: 0 }); v.graphical(2, 1, ch); v.graphical(1, 1, ch) }
         "kill" => { let _ = v.lives[k].s.send(ch, ok); let _ = v.lives[k].s.send(ch, .Data { stderr: false, bytes: "one\n" }); v.lives[k].s.end(now, .AdminKill) }
         _ => { return false }
     }
     true
 }
 
+priv fn Srv.graphical(mut v: Srv, from: u32, n: u32, session: u32) {
+    for i in 0..n { for k in 0..v.lives.len_linear() { let _ = v.lives[k].s.send(native.FROM_SERVER + from + i, .OpenX11 { window: 65536, session }) } }
+}
 /// Moves data between the channel and what is behind it.
 priv fn work(mut s: native.session.ServerSession, mut t: Task) needs { bssh.os.Os, ssh2drive.os.Os } {
     if !t.said_open {
@@ -611,7 +621,7 @@ fn setup_from(args: Vec<str>) -> Setup needs { std.sys.Fs } {
         if (try keys.UserKey.from_text(std.bytes.of_str(words[0]), std.bytes.of_str(words[1]))) is .Ok(k) { authorized.push(k.blob().to_vec()) }
     }
     Setup {
-        authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), keys: value(args, "keys"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
+        authorized, password: value(args, "password"), code: value(args, "code"), bad: value(args, "bad"), no_x11: value(args, "x11") == "no", keys: value(args, "keys"), resume: std.text.parse_u64(value(args, "resume")) ?? 3600,
         replay: std.text.parse_u64(value(args, "replay")) ?? 1048576, failed: std.text.parse_u64(value(args, "failed")) ?? 0,
         channels: std.text.parse_u64(value(args, "channels")) ?? 64, flags: std.text.parse_u64(value(args, "flags")) ?? 0, register: value(args, "register"), log: value(args, "log"), factor: value(args, "factor"),
     }

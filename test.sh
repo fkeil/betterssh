@@ -78,6 +78,7 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/against_openssh.py & all+=($!)
     client/native.py & all+=($!)
     client/attach.py & all+=($!)
+    client/x11.py & all+=($!)
     # In parts: the screens of one script are read by one processor, and those of the panel and of the themes are many.
     client/cockpit.py '^(?!.*theme)' & all+=($!)
     client/cockpit.py 'theme' & all+=($!)

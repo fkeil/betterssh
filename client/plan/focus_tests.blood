@@ -109,6 +109,19 @@ test "what came over the line stands there if output comes compressed" {
     assert page[6].contains("Shown      142 kB") && page[7].contains("Received   61 kB") && page[8].contains("Typed      38 bytes")
 }
 
+test "graphical programs stand there, and that they do not outlive the session here" {
+    let a = about()
+    a.x11 = .Some((false, 0))
+    assert rows_of(about_page(a, 120, 36, ROUND))[5].contains("X11        untrusted")
+    a.x11 = .Some((true, 3))
+    let page = rows_of(about_page(a, 120, 36, ROUND))
+    assert page[5].contains("X11        trusted") && page[6].contains("Programs   3 connected")
+    assert std.text.join(page, " ").contains("Graphical") && leave_warning("h", 60, Ending { forwards: 1, windows: 2 }).contains("The forwarded connection ends. Graphical programs lose their windows here for good")
+    assert !(Ending {}).is_something() && (Ending { windows: 1 }).is_something() && !leave_warning("h", 60, Ending { forwards: 1 }).contains("Graphical")
+    // Beside the shell, too.
+    assert std.text.join(side_panel(a, 30, ROUND), "").contains("3 connected")
+}
+
 test "the page about the session says what is known" {
     let page = rows_of(about_page(about(), 120, 36, ROUND))
     assert page[0] == " ● bssh  box${std.text.repeat(" ", 78)}Connected"

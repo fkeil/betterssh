@@ -213,8 +213,6 @@ priv fn if_drops(a: About) -> str {
     if a.way_keeps > 0 { return "the way through ${harmless_line(a.way_name, 64)} comes back by itself, for up to ${duration(a.way_keeps)}" }
     "the session ends"
 }
-/// Every program that shows windows has a connection, and some have more than one.
-priv fn x11_words(trusted: bool, n: u64) -> str { "${if trusted { "trusted" } else { "untrusted" }}, $n open" }
 /// The time of the last answer of the first server on the way. Empty: there is none, or the way is silent.
 priv fn way_latency(a: About) -> str { if a.way_trips.len() == 0 || a.silent is .Some(_) { "" } else { ms_words(a.way_trips[a.way_trips.len() - 1]) } }
 
@@ -235,7 +233,11 @@ priv fn link(a: About, k: Ink, calm: bool) -> Frame {
     // Of the first server on the way only: the time above is the whole way.
     if first.len() > 0 { facts.push(fact("First hop", first)) }
     facts.push(fact("Protocol", if a.native { "bssh" } else { "SSH" }))
-    if a.x11 is .Some((trusted, n)) { facts.push(fact("X11", x11_words(trusted, n))) }
+    if a.x11 is .Some((trusted, n)) {
+        facts.push(fact("X11", if trusted { "trusted" } else { "untrusted" }))
+        // Every program that shows windows has a connection, and some have more than one.
+        if n > 0 { facts.push(fact("Programs", "$n connected")) }
+    }
     facts.push(fact("Here for", if calm && a.here >= 60 { if a.here < 3600 { "${a.here / 60} min" } else { "${a.here / 3600} h ${two(a.here / 60 % 60)} min" } } else { clock(a.here) }))
     // Beside the shell, how to come back counts for more than these two.
     facts.push(Fact { label: "Shown", text: amount(a.shown), extra: calm })
