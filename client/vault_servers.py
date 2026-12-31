@@ -384,6 +384,8 @@ def certificates(dir):
         (dir / name).write_text((dir / f"{name}.crt").read_text() + (dir / f"{name}.key").read_text())
     for f in dir.iterdir():
         f.chmod(0o600)
+    if "FAR_PORT" in os.environ:
+        time.sleep(3)  # The clock of the Windows VM may be a little behind, and a certificate of this very second is not valid yet there.
 
 
 serials = itertools.count(1000)

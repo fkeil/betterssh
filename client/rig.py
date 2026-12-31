@@ -410,9 +410,13 @@ class Terminal:
 OWN_TITLE = re.compile(r"\x1b\[2[23];2t|\x1b\][02];([^\x1b\x07]* - bssh[^\x1b\x07]*)?(\x1b\\|\x07)")
 
 
+# The console of Windows paints a line that comes right behind an empty one by going to its row, with the cursor hidden meanwhile.
+ITS_PAINT = re.compile(r"\x1b\[\?25[lh]|\x1b\[\d+;1H") if "FAR_PORT" in os.environ else re.compile("(?!)")
+
+
 def clean(text):
     """No character that a terminal acts on, except what bssh itself needs."""
-    for c in OWN_TITLE.sub("", text):
+    for c in ITS_PAINT.sub("", OWN_TITLE.sub("", text)):
         if ord(c) < 32 and c not in "\r\n\t" or 0x7F <= ord(c) < 0xA0 or 0x202A <= ord(c) <= 0x202E:
             raise Wrong(f"{c!r} reached the terminal: {text!r}")
 
