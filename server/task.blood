@@ -52,6 +52,8 @@ pub struct Task {
     ended: Option<u64> = .None
     how: u32 = 0
     said_end: bool = false
+    /// Its output was over at this time, and it was still there.
+    silent: Option<u64> = .None
     /// Its end is told after its last output (protocol.md 6.5), and not at once, as sshd does it.
     end_last: bool = false
     environment: Vec<(str, Vec<u8>)> = []
@@ -131,6 +133,15 @@ fn Task.resize(mut t: Task, cols: u32, rows: u32, width: u32, height: u32) needs
 fn Task.signal(t: Task, name: str) needs { server.os.Os } {
     let sig: i32 = match name { "HUP" => 1, "INT" => 2, "QUIT" => 3, "KILL" => 9, "USR1" => 10, "USR2" => 12, "TERM" => 15, _ => 0 }
     if sig != 0 && t.pid > 0 && t.ended is .None && t.chosen { server.os.Os.kill_group(t.pid, sig) }
+}
+/// The output of a program is over a moment before the program is. A client that hears of the first may close the channel at once, as ssh does with
+/// ControlMaster if there is no input, and then its exit status can no longer be told.
+/// So the news of the first waits for the second, but not long: some programs go on without output.
+priv fn Task.waits_for_end(mut t: Task, now: u64) -> bool {
+    if t.pid <= 0 || t.ended is .Some(_) { return false }
+    let since = t.silent ?? now
+    t.silent = .Some(since)
+    now < since + 1000
 }
 priv fn signal_name(n: u32) -> str {
     match n {
@@ -212,6 +223,7 @@ fn Task.next(mut t: Task, room: u64, mut buffer: Vec<u8>, now: u64) -> Word need
     }
     if t.fds[1] >= 0 || t.fds[2] >= 0 || t.ring.behind > 0 { return .Nothing }
     if t.ended is .Some(_) && !t.said_end { t.said_end = true; return .Ended(t.how) }
+    if !t.said_eof && t.waits_for_end(now) { return .Nothing }
     if !t.said_eof { t.said_eof = true; return .Eof }
     // A connection is over once both directions are: after its end from the client, or when nobody takes what the client sends.
     if if t.pid == 0 { t.fds[0] >= 0 } else { t.ended is .None } { return .Nothing }

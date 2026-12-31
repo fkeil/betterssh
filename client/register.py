@@ -592,7 +592,8 @@ def at_any_time_with_sshd():
     old = (dir / "user-ed25519.pub").read_text()
     (there / ".ssh/authorized_keys").write_text(old)
     # sshd takes the first value it gets.
-    conf = (dir / "enrol.conf").read_text().replace(f"AuthorizedKeysFile {dir}/authorized\n", "").replace(f"SetEnv HOME={dir}/remote HISTFILE=/dev/null\n", "")
+    conf = (dir / "enrol.conf").read_text().replace(f"AuthorizedKeysFile {dir}/authorized\n", "")
+    conf = re.sub(f"SetEnv HOME={dir}/remote .*\n", "", conf)
     (dir / "enrol2.conf").write_text(conf.replace(f":{port}\n", f":{(port := free_port())}\n"))
     start("enrol2", [shutil.which("sshd") or "/usr/sbin/sshd", "-e", "-D", "-f", dir / "enrol2.conf"])
     wait_for(lambda: listens(port), "sshd")

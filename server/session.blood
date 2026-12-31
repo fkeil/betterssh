@@ -170,6 +170,7 @@ fn Session.watch_task(mut x: Session, i: u64, room: u64, now: u64, soon: u64) ->
     if t.gathers && now < t.rests { end = std.num.min(end, t.rests - now); reads = false }
     let (a, b, d) = (t.fds[0], t.fds[1], t.fds[2])
     if t.ended is .Some(_) && t.terminal is .Some(_) && !t.done && !t.closed { end = std.num.min(end, 50) }
+    if t.silent is .Some(since) && !t.said_eof { end = std.num.min(end, (since + 1000).saturating_sub(now)) }
     x.watch(a, if writes { 2 } else { 0 })
     x.watch(if t.finder >= 0 { t.finder } else { b }, if reads || t.finder >= 0 { 1 } else { 0 })
     x.watch(d, if reads { 1 } else { 0 })

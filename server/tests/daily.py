@@ -313,6 +313,9 @@ class Daily:
         for t in threads: t.start()
         for t in threads: t.join()
         check("ten commands on one connection", out == [True] * 10, out)
+        # Its output is over before it is, and there is no input: ssh closes such a channel when it hears of that.
+        late = self.ssh("exec >&- 2>&-; sleep 0.3; exit 7", input=b"", options=more)
+        check("the status of a program that ends after its output", late == (7, b"", b""), late)
         waiting = [subprocess.Popen(self.client("-tt", "echo ready; read x", options=more), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
         for w in waiting:
             w.stdout.readline()
