@@ -366,6 +366,24 @@ static void uncover(void) {
     if (InterlockedExchange(&covered, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?1049l", 8, &n, NULL);
 }
 void bssh_os_canvas(int32_t on) { InterlockedExchange(&canvas, on != 0); }
+/* What bssh says while its picture stands would be written into the picture. It waits here until the session shows it in the shell's
+   part. */
+static char aside[16384];
+static size_t aside_len;
+int64_t bssh_os_aside(int32_t fd, const uint8_t *text, size_t n) {
+    if (!canvas || !bssh_os_is_terminal(fd)) return FAILED;
+    if (n > sizeof aside - aside_len) n = sizeof aside - aside_len;
+    memcpy(aside + aside_len, text, n);
+    aside_len += n;
+    return 0;
+}
+int64_t bssh_os_asides(uint8_t *out, size_t n) {
+    size_t k = aside_len < n ? aside_len : n;
+    memcpy(out, aside, k);
+    memmove(aside, aside + k, aside_len - k);
+    aside_len -= k;
+    return (int64_t)k;
+}
 /* What was selected beside the panel goes to the clipboard of Windows itself: a console without a terminal around it knows no `OSC 52`. */
 int64_t bssh_os_copy(const uint8_t *text, size_t n) {
     if (n > INT_MAX) return FAILED;

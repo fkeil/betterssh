@@ -837,6 +837,17 @@ def with_the_panel_the_connection_is_lost_and_back():
     equal((w.screen.history().count("\none\n"), w.screen.history().count("\ntwo\n"), "bssh: " in w.screen.history()), (1, 1, False), "the history after it")
     w.key("exit\r").end(0)
     in_order(w, "after the end")
+    # What bssh itself says meanwhile (here with -v, about a connection that broke) stands in the shell, on lines of its own, and not across
+    # the picture.
+    w = beside(Window(home_for(net.port), "--panel", "-v", "box", size=(30, 123)))
+    w.key("echo half")
+    w.until(lambda: left(w).rstrip().endswith("$ echo half"), "what was typed")
+    net.cut()
+    w.until(lambda: re.search(r"\$ echo half\nThe connection to \S+ is lost\. Reconnecting\.\ndebug: connecting to [^\n]* again\nThe connection to \S+ is back\.\n", left(w) + "\n"), "what bssh says, in the shell", 15)
+    beside(w.key("\r"), "● Connected").until(lambda: left(w).rstrip().endswith("\nhalf\n$"), "the shell after it", 15)
+    equal([x for x in w.screen.text().split("\n") if re.match(r"debug: |The connection ", x) and "│" not in x], [], "a line of bssh across the panel")
+    w.key("exit\r").end(0)
+    in_order(w, "after the end")
 
 
 @case
@@ -882,6 +893,12 @@ def with_the_panel_the_session_is_left_ended_or_killed():
         w.p.send_signal(signal.SIGTERM)
         w.end(255)
         equal((w.screen.other is None, w.screen.modes & (PICTURE | {1003}), 25 in w.screen.modes), (True, set(), True), "the terminal after a kill")
+        # The same after a crash, with the terminal's settings of before (which `end` looks at).
+        w = beside(Window(home, "--panel", "box", size=(30, 123)))
+        w.p.send_signal(signal.SIGSEGV)
+        # (Blood says where it happened, and ends the program with 128 and the signal.)
+        has(w.end(128 + signal.SIGSEGV), "backtrace:")
+        equal((w.screen.other is None, w.screen.modes & (PICTURE | {1003}), 25 in w.screen.modes), (True, set(), True), "the terminal after a crash")
         # Stopped with ~ Ctrl+Z and continued by the shell: the terminal is the shell's meanwhile, and the picture is there again.
         w = beside(Window(home, "--panel", "box", size=(30, 123), shell='set -m; "$@"; echo stop''ped; fg; echo "=$?"'))
         w.key("echo st''ay\r").until(lambda: "\nstay\n" in left(w), "a line")

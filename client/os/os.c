@@ -69,9 +69,18 @@ static void to_terminal(const char *text, size_t n) {
     if (write(fd, text, n) < 0) {}
     close(fd);
 }
+/* What bssh says while its picture stands would be written into the picture. It waits here until the session shows it in the shell's
+   part, or until the picture goes. */
+static char aside[16384];
+static volatile size_t aside_len;
 /* What was on the screen comes back, and what a question or the picture beside the panel has shown is gone. */
 static void uncover(void) {
-    if (canvas) to_terminal(canvas_off, sizeof canvas_off - 1);
+    if (canvas) {
+        to_terminal(canvas_off, sizeof canvas_off - 1);
+        /* Nobody will show it any more. */
+        if (aside_len > 0) to_terminal(aside, aside_len);
+        aside_len = 0;
+    }
     if (!covered) return;
     covered = 0;
     to_terminal("\033[?1049l", 8);
@@ -89,12 +98,59 @@ static void at_exit(void) {
     canvas = 0;
     put_back();
 }
-static void let_happen(int sig);
-static void on_crash(int sig) {
+/* A crash: the terminal first, then whoever had the signal before, which may be Blood with its report. */
+static const int CRASH[] = {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL};
+enum { CRASHES = sizeof CRASH / sizeof *CRASH };
+static struct sigaction crash_was[CRASHES];
+static volatile sig_atomic_t crash_caught;
+static void on_crash(int sig, siginfo_t *about, void *more) {
     at_exit();
-    let_happen(sig);
+    for (size_t i = 0; i < CRASHES; i++) {
+        if (CRASH[i] != sig) continue;
+        sigaction(sig, &crash_was[i], NULL);
+        if (crash_was[i].sa_flags & SA_SIGINFO) { crash_was[i].sa_sigaction(sig, about, more); return; }
+        if (crash_was[i].sa_handler != SIG_DFL && crash_was[i].sa_handler != SIG_IGN) { crash_was[i].sa_handler(sig); return; }
+    }
+    {
+        sigset_t one;
+        signal(sig, SIG_DFL);
+        raise(sig);
+        sigemptyset(&one);
+        sigaddset(&one, sig);
+        sigprocmask(SIG_UNBLOCK, &one, NULL);
+    }
+}
+static void catch_crashes(void) {
+    struct sigaction a;
+    if (crash_caught) return;
+    crash_caught = 1;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = on_crash;
+    a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigfillset(&a.sa_mask);
+    for (size_t i = 0; i < CRASHES; i++) sigaction(CRASH[i], &a, &crash_was[i]);
+}
+/* For the list of hosts, where the library that paints it has the terminal (client/cockpit/run.c). */
+void bssh_os_crash_as_before(void) {
+    if (!crash_caught) return;
+    crash_caught = 0;
+    for (size_t i = 0; i < CRASHES; i++) sigaction(CRASH[i], &crash_was[i], NULL);
 }
 void bssh_os_canvas(int32_t on) { canvas = on != 0; }
+int64_t bssh_os_aside(int32_t fd, const uint8_t *text, size_t n) {
+    if (!canvas || !isatty(fd)) return FAILED;
+    if (n > sizeof aside - aside_len) n = sizeof aside - aside_len;
+    memcpy(aside + aside_len, text, n);
+    aside_len += n;
+    return 0;
+}
+int64_t bssh_os_asides(uint8_t *out, size_t n) {
+    size_t k = aside_len < n ? aside_len : n;
+    memcpy(out, aside, k);
+    memmove(aside, aside + k, aside_len - k);
+    aside_len -= k;
+    return (int64_t)k;
+}
 int32_t bssh_os_cover(int32_t on) {
     int was = covered;
     covered = on != 0;
@@ -166,11 +222,7 @@ void bssh_os_start(void) {
     listen_for(SIGHUP, on_deadly);
     listen_for(SIGQUIT, on_deadly);
     listen_for(SIGTSTP, on_stop);
-    listen_for(SIGSEGV, on_crash);
-    listen_for(SIGBUS, on_crash);
-    listen_for(SIGABRT, on_crash);
-    listen_for(SIGFPE, on_crash);
-    listen_for(SIGILL, on_crash);
+    catch_crashes();
     atexit(at_exit);
 }
 void bssh_os_catch(void) {

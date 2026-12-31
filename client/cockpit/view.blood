@@ -471,7 +471,7 @@ priv fn summary(s: State, mut v: tui.View<Msg>, k: Look, w: u16, high: u16, now:
 }
 
 /// The help: a key and what it does. Without a key the text is a sentence of its own; without text the line is free.
-priv const KEYS: [(str, str); 32] = [
+priv const KEYS: [(str, str); 33] = [
     ("letters", "search by name, address, user, group or tag"),
     ("Up Down PgUp PgDn", "choose a host; the wheel scrolls"),
     ("Enter", "connect, like `bssh host`; so does a double click"),
@@ -496,6 +496,7 @@ priv const KEYS: [(str, str); 32] = [
     ("", "In a session on a bssh server, not here:"),
     ("Ctrl+] d", "leave it running, and bssh says how to come back. Also Enter ~ d."),
     ("Ctrl+] s", "what the session is, and how to come back to it"),
+    ("Ctrl+] p", "the link in a panel beside the shell, or away; it stays as you left it"),
     ("Ctrl+] ?", "the keys of a session"),
     ("", "Ctrl+5 is Ctrl+] too, where ] is hard to reach."),
     ("Ctrl+D", "log out: the session ends, nothing is kept"),

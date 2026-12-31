@@ -91,3 +91,17 @@ test "hosts.toml: which vault has the password of a host" {
     assert n.key == .Some(key) && n.password == .Some(word) && n.host_keys == [print]
     assert read_book("version = 1\n[host.a]\nauth = \"prompt\"\ncredential = \"infisical://lab/p/prod/ssh/KEY_2\"\n")?.hosts[0].in_vaults() == (.None, .None)
 }
+
+test "hosts.toml: the panel beside the shell, for all hosts and for one, stays where the user wrote it" {
+    let text = "version = 1\npanel = true\n\n[host.web1]\naddress = \"web1.example.lan\"\npanel = false\n\n[host.db]\nport = 2222\n"
+    let b = read_book(text)?
+    assert b.header == ["panel = true"] && b.hosts[0].rest == ["panel = false"]
+    // The list writes the file anew when a host changes: both lines are in it afterwards, and say the same to a session.
+    b.hosts[1].user = "anna"
+    let after = b.text()
+    assert vault.base.panel_for(after, "web1", "", 22)? == .Some(false)
+    assert vault.base.panel_for(after, "db", "", 22)? == .Some(true)
+    assert read_book(after)?.text() == after
+    // Only a yes or a no.
+    assert flaw("version = 1\npanel = 1\n").line == 2 && flaw("version = 1\npanel = \"true\"\n").line == 2
+}

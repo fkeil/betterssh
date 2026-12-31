@@ -128,6 +128,7 @@ fn Session.close_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sy
 /// The same without telling the server. Waits until the terminal has all of it.
 fn Session.leave_panel(mut x: Session) needs { bssh.os.Os } {
     if !x.side.stands { return }
+    x.take_aside()
     x.side.shell[0].close()
     put(x.out_fd, x.side.shell[0].out.view_range(x.side.sent, x.side.shell[0].out.len()))
     x.side.shell[0].out.clear()
@@ -236,10 +237,20 @@ priv fn Session.pass_back(mut x: Session) {
         x.side.shell[0].out.push_bytes(if ours.len() > 0 { ours } else { "\x1b]2;${bssh.plan.harmless_line(title, 256)}\x1b\\" })
     }
 }
-/// What bssh said to the person meanwhile stands in the shell, like what the server writes.
-fn Session.take_aside(mut x: Session) {
+/// What bssh said to the person meanwhile stands in the shell, like what the server writes: the answers to its keys, and its messages.
+fn Session.take_aside(mut x: Session) needs { bssh.os.Os } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let first = true
+    loop {
+        let n = bssh.os.Os.asides(mut buf)
+        if n <= 0 { break }
+        // On a line of their own.
+        if first && x.side.stands && x.me.aside.len() == 0 && x.side.shell[0].t.cursor().col != 0 { x.me.aside.push_bytes("\r\n") }
+        first = false
+        x.me.aside.push_bytes(buf[0..n.to_u64()])
+    }
     if x.me.aside.len() == 0 { return }
-    if x.side.stands { x.side.shell[0].say(x.me.aside.view_of()) }
+    if x.side.stands { x.side.shell[0].say(x.me.aside.view_of()) } else { put(x.me.err_fd, x.me.aside.view_of()) }
     x.me.aside.clear()
 }
 /// A text of bssh's own goes to the terminal: after the picture, or at once.

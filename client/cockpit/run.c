@@ -13,6 +13,7 @@
 /* The client catches the signals that end a program, to put back the terminal settings it changed. The list changes nothing through the
    client, and the library that paints it leaves a signal alone that somebody else catches: a kill would leave the list on the screen and
    the mouse switched on. So the usual action comes back, and the library takes over from there. */
+void bssh_os_crash_as_before(void);
 void bssh_cockpit_plain_signals(void) {
     static const int all[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP};
     struct sigaction usual, now;
@@ -20,6 +21,8 @@ void bssh_cockpit_plain_signals(void) {
     usual.sa_handler = SIG_DFL;
     for (size_t i = 0; i < sizeof all / sizeof *all; i++)
         if (sigaction(all[i], NULL, &now) == 0 && now.sa_handler != SIG_IGN) sigaction(all[i], &usual, NULL);
+    /* And a crash is whose it was before the client caught it for the picture beside its panel. */
+    bssh_os_crash_as_before();
 }
 
 /* The title of the window says `bssh` while the list is shown. The terminal puts the one from before aside and takes it out again, as in a
