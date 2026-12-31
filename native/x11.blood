@@ -1,0 +1,27 @@
+/// The first message of a graphical program, which has to bring the session's false cookie: docs/protocol.md section 6.8. The server looks at it
+/// before it opens a channel, and the client once more before anything reaches the display.
+namespace native
+
+pub const COOKIE_NAME: str = "MIT-MAGIC-COOKIE-1"
+/// The order of the bytes, 0, two numbers for the version, the lengths of name and data, 0, 0. Then the two, each filled up to a multiple of 4.
+pub const X11_HEAD: u64 = 12
+priv const NAME_ROOM: u64 = 20
+/// The head, the name and the cookie.
+pub const X11_HELLO: u64 = X11_HEAD + NAME_ROOM + COOKIE_LEN
+
+@derive(Copy, Eq, Show)
+pub enum Knock { Wait, Wrong, Right }
+
+/// What the first bytes of a connection come to. [[X11_HELLO]] of them are always enough, and what cannot be right any more is known as soon as it can be.
+pub fn knock(b: [u8], cookie: [u8]) -> Knock needs { crypto.Sys } {
+    if b.len() == 0 { return .Wait }
+    let low_first = b[0] == 'l'
+    if !low_first && b[0] != 'B' { return .Wrong }
+    if b.len() < X11_HEAD { return .Wait }
+    if two_bytes(b, 6, low_first) != COOKIE_NAME.len() || two_bytes(b, 8, low_first) != COOKIE_LEN { return .Wrong }
+    if b.len() < X11_HELLO { return .Wait }
+    let name: [u8] = COOKIE_NAME
+    let at = X11_HEAD + NAME_ROOM
+    if std.bytes.eq(b[X11_HEAD..X11_HEAD + name.len()], name) && crypto.ct_eq(b[at..at + COOKIE_LEN], cookie) { .Right } else { .Wrong }
+}
+priv fn two_bytes(b: [u8], at: u64, low_first: bool) -> u64 { let (x, y) = (b[at].to_u64(), b[at + 1].to_u64()); if low_first { x | y << 8 } else { x << 8 | y } }

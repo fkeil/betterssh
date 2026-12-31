@@ -133,6 +133,65 @@ test "the form adds, changes and removes in hosts.toml, and leaves the rest of t
     }
 }
 
+test "the form has graphical programs, and on Windows their clipboard" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let more = "x11 = true  # drawings\n# a note\ncredential = \"infisical://lab/x/prod/ssh/KEY\"\nx11_clipboard = true\npanel = true\n"
+        assert Shelf.write("/own/hosts.toml", "$BOOK_TEXT$more")
+        let s = State.new(me(), places())
+        s.windows = false
+        s.load()
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        assert s.fields() == 8 && !picture(mut s, 120, 36).contains("Clipboard") && picture(mut s, 120, 36).contains("X11        limited: they see only their own windows")
+        // Saved without a change, every line stays as it was.
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert text_of_book() == "$BOOK_TEXT$more"
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        go_to(mut s, 7)
+        // Not a field for typing.
+        typed(mut s, "xyz")
+        let _ = key(mut s, terminal.KEY_RIGHT, 0)
+        assert picture(mut s, 120, 36).contains("trusted: they can read your keys and your screen")
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert text_of_book() == "$BOOK_TEXT${std.text.replace(more, "x11 = true  #", "x11 = \"trusted\"  #")}"
+        // On Windows.
+        s.windows = true
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        assert s.fields() == 9 && picture(mut s, 120, 36).contains("Clipboard  graphical programs can read and set it")
+        go_to(mut s, 7)
+        for _ in 0..2u32 { let _ = key(mut s, terminal.KEY_LEFT, 0) }
+        let _ = key(mut s, terminal.KEY_TAB, 0)
+        let _ = key(mut s, terminal.KEY_LEFT, 0)
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert text_of_book() == "$BOOK_TEXT${std.text.replace(std.text.replace(more, "x11 = true", "x11 = false"), "clipboard = true", "clipboard = false")}"
+        // Back to what is for all hosts: the line goes, and the note stays.
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        assert on_msg(mut s, .Field(7)) == .Redraw && s.form.at == 7
+        let _ = key(mut s, terminal.KEY_LEFT, 0)
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert text_of_book().contains("tags = [\"eu\"]\n# drawings\n# a note\ncredential")
+        // A new host, with the mouse.
+        let _ = key(mut s, 'a', terminal.MOD_CTRL)
+        typed(mut s, "cad")
+        for _ in 0..3u32 { assert on_msg(mut s, .Field(7)) == .Redraw }
+        for _ in 0..2u32 { assert on_msg(mut s, .Field(8)) == .Redraw }
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert text_of_book().ends_with("\n[host.cad]\nx11 = true\nx11_clipboard = false\n")
+        // A word that bssh does not know is shown as what it counts for, and stays if nobody chooses another one.
+        assert Shelf.write("/own/hosts.toml", "$BOOK_TEXT${"x11 = 'no'\n"}")
+        s.load()
+        let _ = key(mut s, 'u', terminal.MOD_CTRL)
+        typed(mut s, "web1")
+        let _ = key(mut s, 'e', terminal.MOD_CTRL)
+        assert picture(mut s, 120, 36).contains("\"no\", which means nothing and counts as off")
+        let _ = key(mut s, terminal.KEY_ENTER, 0)
+        assert text_of_book() == "$BOOK_TEXT${"x11 = 'no'\n"}"
+    }
+}
+priv fn go_to(mut s: State, field: u64) needs { bssh.plan.Place, Shelf, Reach, crypto.Sys } { while s.form.at != field { let _ = key(mut s, terminal.KEY_TAB, 0) } }
+priv fn text_of_book() -> str needs { Shelf } { match Shelf.read("/own/hosts.toml") { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "" } }
+
 test "a test of a host happens when the key asks for it" {
     let own = std.sync.Shared.new_mutex(own_files())
     defer std.sync.Shared.release_mutex(move own)

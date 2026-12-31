@@ -200,7 +200,7 @@ priv fn check(d: Duo, mut m: Model) needs { std.test.Asserts } {
 }
 
 priv fn kept_small(all: Vec<Channel>) needs { std.test.Asserts } {
-    assert all.count({ x => x.life != .Free && !x.x11 }) <= 4 && all.count({ x => x.life != .Free && x.x11 }) <= X11_MOST
+    assert all.count({ x => x.life != .Free && !x.x11 }) <= 4 && all.count({ x => x.life != .Free && x.x11 }) <= X11_ROOM
     for x in all { assert x.room.to_u64() + x.used.to_u64() <= if x.x11 { 65536 } else { 6000 } }
 }
 

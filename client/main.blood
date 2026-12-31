@@ -143,6 +143,7 @@ priv fn route_to(c: bssh.plan.Command, move target: bssh.plan.Settings, me: bssh
 priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.plan.Local) -> u8
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, Source, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads, std.sys.Clock, std.sys.Process } fails { bssh.plan.Wrong }
 {
+    s.x11.clipboard = c.x11_clipboard
     let program: Option<bssh.plan.Program> = .None
     let terminal = c.task is .Attach(_)
     if terminal {

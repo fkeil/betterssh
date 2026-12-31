@@ -14,11 +14,15 @@ priv fn entry_for(tables: Vec<Table>, user: str, host: str, port: u16) -> Option
 /// 15), or `compression` (section 3.1). `panel = true` or `false` in the entry of this host, or else in front of the first entry, for all
 /// hosts. `.None`: the file does not say. The entry is the one with this name, as for
 /// everything else that `bssh NAME` takes from the file; only for a host that was not called by a name of the file it is the first one
-/// with its address and port.
+/// with its address and port. Fails if the line that counts says something else than yes or no: what stands behind it is not asked then.
 pub fn wish_for(file: [u8], key: str, name: str, host: str, port: u16) -> Option<bool> fails { Error } {
     let tables = read_toml(HOSTS_FILE, file)?
-    if entry_called(tables, name, host, port) is .Some(i) { if tables[i].get(key) is .Some(.Bool(wanted)) { return .Some(wanted) } }
-    if tables[0].name.len() == 0 { if tables[0].get(key) is .Some(.Bool(wanted)) { return .Some(wanted) } }
+    let places: Vec<u64> = []
+    if entry_called(tables, name, host, port) is .Some(i) { places.push(i) }
+    if tables[0].name.len() == 0 { places.push(0) }
+    for i in places {
+        match tables[i].get(key) { .Some(.Bool(wanted)) => { return .Some(wanted) }, .Some(_) => fail trouble(.ConfigInvalid, "$HOSTS_FILE: $key can only be true or false"), .None => {} }
+    }
     .None
 }
 /// The word of the line `x11 = ...` (docs/cli.md section 17), found as for [[wish_for]]: `true`, `false`, or what stands there in quotes. Empty: the

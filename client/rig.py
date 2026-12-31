@@ -283,7 +283,7 @@ class Net:
 
 
 def home_env(home, **more):
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "USER", "LOGNAME", "LANG")}
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "USER", "LOGNAME", "LANG", "TMPDIR")}
     if "FAR_PORT" in os.environ:
         env |= {k: v for k, v in os.environ.items() if k.startswith("FAR_")} | {"FAR_DIR": str(dir)}
     return {**env, "HOME": str(home), "BSSH_TEST_HOME": str(home), "HISTFILE": "/dev/null", "TERM": "xterm-test", **homes.get(home, {}), **more}

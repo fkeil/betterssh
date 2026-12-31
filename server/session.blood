@@ -62,6 +62,10 @@ struct Session {
     wire: Wire
     tasks: Vec<Task>
     displays: Vec<Display> = []
+    /// Who has connected to one of them and is not known yet. The channel of the display where one of them did not have the cookie, and whether the client knows.
+    callers: Vec<Caller> = []
+    stranger: Option<u32> = .None
+    said_stranger: bool = false
     /// Where they begin in `fds`, and which window is asked first in the next round.
     doors_at: u64 = 0
     first: u64 = 0
@@ -78,6 +82,7 @@ struct Session {
 fn Session.end(mut x: Session) needs { server.os.Os, crypto.Sys } {
     for i in 0u64..x.tasks.len() { x.tasks[i].stop(); x.tasks[i].forget() }
     for i in 0u64..x.displays.len() { x.displays[i].close() }
+    for i in 0u64..x.callers.len() { x.callers[i].close() }
     crypto.cleanse(mut x.scratch)
     crypto.cleanse(mut x.wire.input)
 }

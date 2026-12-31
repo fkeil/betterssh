@@ -10,7 +10,7 @@ struct Pipe {
     open: bool
     /// The server closed the channel, so the number may be another one's by now. What is in the queue still goes to `fd`.
     gone: bool
-    /// When something was last written after that.
+    /// When something was last written after that. At the gate: when it came.
     since: u64
     /// On their way to `fd`.
     out: Queue
@@ -84,12 +84,12 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys
     f.pipes.push(Pipe { fd, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
 }
 fn Forwards.find(f: Forwards, ch: u32) -> Option<u64> { f.pipes.find_index({ p => p.ch == ch && !p.gone }) }
-fn Forwards.end_display(mut f: Forwards) needs { crypto.Sys } {
+fn Forwards.end_display(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
     for i in 0..f.pipes.len() { crypto.cleanse(mut f.pipes[i].hello) }
     if std.mem.replace(mut f.display, .None) is .Some(d) { d.end() }
 }
 /// The forwarded connections without the graphical programs.
-fn Forwards.plain(f: Forwards) -> u64 { f.pipes.len() - f.windows() }
+fn Forwards.plain(f: Forwards) -> u64 { f.pipes.count({ p => !p.graphical }) }
 /// The server has forgotten all of them.
 fn Forwards.lose_all(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
     f.end_display()
@@ -105,6 +105,7 @@ fn Forwards.handle(mut f: Forwards, mut w: Way, e: Event) needs { bssh.os.Os, cr
         .Opened(ch) => { if f.find(ch) is .Some(i) { f.pipes[i].open = true } }
         .Refused { ch, why } => { if f.find(ch) is .Some(i) { info("a forwarded connection was refused: $why"); f.end(mut w, i)? } }
         .X11Is(why) => f.x11_is(mut w, why),
+        .Stranger => f.meet_stranger(),
         .OpenX11(ch) => f.let_in(mut w, ch)?,
         .Data { ch, .. } => {
             let .Some(i) = f.find(ch) else { return }
@@ -130,7 +131,7 @@ fn Forwards.end(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.
 fn Forwards.patience(f: Forwards) -> Option<u64> needs { bssh.os.Os } {
     let least: Option<u64> = .None
     let time = now()
-    for p in f.pipes { if p.gone { let end = p.since + PATIENCE; let left = end - std.num.min(end, time); least = .Some(std.num.min(least ?? left, left)) } }
+    for p in f.pipes { if p.gone || p.gate is .Some(_) { let end = p.since + if p.gone { PATIENCE } else { GATE_TIME }; let left = end - std.num.min(end, time); least = .Some(std.num.min(least ?? left, left)) } }
     least
 }
 /// Moves what came from the server on.
@@ -200,6 +201,7 @@ fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs 
         bssh.os.Os.cut(f.pipes[i].fd)
         f.pipes[i].fd = -1
     }
+    f.close_gates(mut w)?
     f.sweep()
     // Several listeners may be ready at once.
     for l in 0..f.listeners.len() { if events[at + l] != 0 && f.has_room(w) { take(mut f, mut w, l) } }

@@ -88,7 +88,7 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     }
     for i in 0u64..x.tasks.len() { if x.tasks[i].over { x.tasks[i].forget() } }
     x.tasks.retain { t => !t.over }
-    x.drop_displays()
+    x.drop_displays(now)
     // What the tasks have said goes out now. If the client has said something meanwhile, the tasks have more to do.
     let .Some(busy) = x.pump(mut c, mut h, now) else { return false }
     if c.owed.len() > OWED { c.s.end(now, .ProtocolError); let _ = x.pump(mut c, mut h, now); return false }
@@ -120,13 +120,13 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     let soon = end.saturating_sub(now)
     for i in 0u64..x.tasks.len() { soon = x.watch_task(i, c.room(x.tasks[i].ch), now, soon) }
     for l in h.leaving { x.watch(l.fd, if l.at < l.rest.len() { 3 } else { 1 }) }
-    x.watch_displays()
+    soon = x.watch_displays(now, soon)
     if h.keeper is .Some(k) { x.watch(k.fd, 1); soon = std.num.min(soon, k.until.saturating_sub(now)) }
     if c.s.deadline() is .Some(t) { soon = std.num.min(soon, t.saturating_sub(now)) }
     if server.os.Os.poll(x.fds, mut x.ready, soon.to_i64()) < 0 { return false }
 
     x.reap()
-    x.offer_windows(mut c)
+    x.offer_windows(mut c, now)
     if x.ready[0] & 1 != 0 { pull(mut c, h.wire) }
     if x.ready[3] != 0 { x.on_guest(mut c, mut h) }
     if x.ready[2] != 0 { if !x.on_net(mut c, mut h) { h.drop_coming() } }

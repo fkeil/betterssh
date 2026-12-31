@@ -24,6 +24,8 @@ priv const MAX_ENVS: u32 = 128
 
 /// Of X11 channels: how many there may be besides the others, and what may come on one ahead of [[Conn.consumed]] (section 6.8).
 pub const X11_MOST: u64 = 32
+/// A client that turns one away to make room for another has both for a moment, until the server has closed the first.
+priv const X11_ROOM: u64 = 64
 priv const X11_WINDOW: u32 = 65536
 
 /// RFC 4254 section 5.1.
@@ -140,7 +142,7 @@ priv fn send_number(mut c: Conn, number: u8, ch: u64) needs { crypto.Sys } fails
 /// A free number, or `.None` if the limit for channels of this kind is reached.
 priv fn free_slot(mut c: Conn, x11: bool) -> Option<u64> {
     let used = c.channels.count { x => x.life != .Free && x.x11 == x11 }
-    if used >= if x11 { X11_MOST } else { c.limits.channels } { return .None }
+    if used >= if x11 { if c.server { X11_MOST } else { X11_ROOM } } else { c.limits.channels } { return .None }
     if c.channels.find_index({ x => x.life == .Free }) is .Some(i) { return .Some(i) }
     c.channels.push(Channel {})
     .Some(c.channels.len() - 1)

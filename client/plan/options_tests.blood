@@ -57,7 +57,11 @@ test "the panel is asked for in front of everything, and only of bssh" {
         assert call("bssh", "box --panel")? is .Usage(_)
         assert call("bssh", "-p 22 --panel box")? is .Usage(_)
         assert call("ssh", "--panel box")? is .Usage(_)
-        assert USAGE.contains("usage: bssh [--panel | --no-panel]")
+        assert USAGE.contains("usage: bssh [--panel | --no-panel] [--x11-clipboard | --no-x11-clipboard]")
+        // The clipboard, in any order with the panel.
+        assert connect("--x11-clipboard box")?.x11_clipboard == .Some(true) && connect("--no-x11-clipboard box")?.x11_clipboard == .Some(false) && connect("box")?.x11_clipboard is .None
+        for words in ["--x11-clipboard --no-panel -X box", "--no-panel --x11-clipboard -X box"] { let c = connect(words)?; assert c.x11_clipboard == .Some(true) && c.panel == .Some(false) && c.host == "box" }
+        assert call("bssh", "box --x11-clipboard")? is .Usage(_) && call("ssh", "--x11-clipboard box")? is .Usage(_) && call("bssh", "--x11-clipboards box")? is .Usage(_)
     }
 }
 

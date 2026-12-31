@@ -37,6 +37,8 @@ pub struct Command {
     pub as_ssh: bool = false
     /// `--panel` and `--no-panel`: the panel beside the shell from the start, or not, whatever the settings say.
     pub panel: Option<bool> = .None
+    /// `--x11-clipboard` and `--no-x11-clipboard`: the clipboard of Windows for graphical programs of the server, or not (docs/cli.md section 17).
+    pub x11_clipboard: Option<bool> = .None
 }
 
 /// What to do on the server.
@@ -64,7 +66,7 @@ priv const FOR_RUNNING: str = "GNnstTWXY"
 priv const FOR_THE_WAY: str = "46FJbilop"
 
 pub const USAGE: str = """
-    usage: bssh [--panel | --no-panel]
+    usage: bssh [--panel | --no-panel] [--x11-clipboard | --no-x11-clipboard]
                 [-46aCGkNnqsTtVvXxY] [-b bind_address] [-E log_file] [-e escape_char]
                 [-F configfile] [-i identity_file] [-J destination] [-L address]
                 [-l login_name] [-o option] [-p port] [-W host:port]
@@ -84,8 +86,20 @@ pub fn read_arguments(name: str, given: Vec<Vec<u8>>, local: Local) -> Call need
     let as_ssh = is_called_ssh(name)
     let task: Task = .Run
     // bssh's own words come before everything that `ssh` knows.
-    let panel: Option<bool> = if as_ssh || given.len() == 0 { .None } else if std.bytes.eq(given[0], "--panel") { .Some(true) } else if std.bytes.eq(given[0], "--no-panel") { .Some(false) } else { .None }
-    let args: Vec<Vec<u8>> = if panel is .Some(_) { given.view_of()[1..].to_vec() } else { given.clone() }
+    let panel: Option<bool> = .None
+    let clipboard: Option<bool> = .None
+    let own: u64 = 0
+    while !as_ssh && own < given.len() {
+        match std.text.from_utf8_lossy(given[own]) {
+            "--panel" => { panel = .Some(true) }
+            "--no-panel" => { panel = .Some(false) }
+            "--x11-clipboard" => { clipboard = .Some(true) }
+            "--no-x11-clipboard" => { clipboard = .Some(false) }
+            _ => { break }
+        }
+        own += 1
+    }
+    let args: Vec<Vec<u8>> = given.view_of()[own..].to_vec()
     if args.len() > 0 && std.bytes.eq(args[0], "--as-ssh") { as_ssh = true; i = 1 }
     if i == args.len() { return if as_ssh { .Usage("") } else { .HostList } }
     if !as_ssh {
@@ -112,6 +126,7 @@ pub fn read_arguments(name: str, given: Vec<Vec<u8>>, local: Local) -> Call need
     let c = Command { options: Options.new(), file: .None, host: "", command: .None, print: false, log: .None, through: .None, task: .Run, way: [], warnings: [] }
     c.as_ssh = as_ssh
     c.panel = panel
+    c.x11_clipboard = clipboard
     let ended = false
     while i < args.len() {
         let arg = args[i].clone()

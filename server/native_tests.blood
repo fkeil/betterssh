@@ -102,7 +102,7 @@ test "a native session's data allocates nothing: to a program and back" {
         // The same for a graphical program: what it draws comes to the client, and nothing is lost.
         let (program, display) = wires()
         s.last_x11 += 1
-        x.add_window(s.last_x11, display.fd)
+        x.add_window(s.last_x11, Caller { fd: display.fd, ch: 1, until: 0 })
         s.offer_x11(s.last_x11, 1)
         let start = m.back
         sent = 0
@@ -118,6 +118,62 @@ test "a native session's data allocates nothing: to a program and back" {
         assert std.perf.heap_allocs() <= before + 4
         for t in x.tasks { t.stop() }
         server.os.close_all([near.fd, far.fd, helper, its, program.fd])
+    }
+}
+
+/// One round for the displays: the poll, and the programs that are let in, which are closed again.
+priv fn let_in(mut x: Session, now: u64) -> u64 needs { server.os.Os, crypto.Sys } {
+    x.drop_displays(now)
+    x.fds.clear()
+    x.ready.clear()
+    let _ = x.watch_displays(now, 0)
+    assert server.os.Os.poll(x.fds, mut x.ready, 0) >= 0
+    let new = x.new_windows(now)
+    for a in mut new { a.close() }
+    new.len()
+}
+/// Somebody at the display's port. The kernel has put the connection in the queue when this returns, or a moment later.
+priv fn come(number: u32) -> i32 needs { server.os.Os } { let fd = server.os.Os.dial("127.0.0.1", 6000 + number); assert fd >= 0 && server.os.Os.wait_for(fd, 2, 5000) == 1; fd }
+test "the client hears of nobody at the display's port who has not shown the cookie, and those have little time and little room" {
+    provide { server.os.Os, crypto.Sys } {
+        server.os.Os.begin()
+        let (wire, other) = wires()
+        let x = a_session(wire.fd)?
+        let doors: [i32; 2] = [-1; 2]
+        let number = server.os.Os.listen_x11(21000, mut doors).to_u32()
+        let cookie = Vec.filled<u8>(16, 7)
+        x.displays.push(Display { ch: 1, doors, number, screen: 0, cookie: cookie.clone() })
+        x.tasks.push(Task.new(1))
+        let hello: Vec<u8> = b"l\x00\x0b\x00\x00\x00\x12\x00\x10\x00\x00\x00MIT-MAGIC-COOKIE-1\x00\x00".to_vec()
+        hello.push_bytes(cookie)
+        // Nobody says anything, or all but the last byte. That is quiet: the wait has an end and nothing is ready.
+        let all: Vec<i32> = [come(number), come(number)]
+        assert server.os.Os.write(all[1], hello[0..47]) == 47
+        for _ in 0..3u32 { assert let_in(mut x, 1000) == 0 }
+        assert x.callers.len() == 2 && x.stranger is .None
+        x.fds.clear()
+        x.ready.clear()
+        assert x.watch_displays(3000, 60000) == 8000 && server.os.Os.poll(x.fds, mut x.ready, 0) == 0 && x.ready.all({ r => r == 0 })
+        // The last byte, and what comes behind it stays in the socket.
+        assert server.os.Os.write(all[1], [7u8, 1, 2]) == 3 && let_in(mut x, 2000) == 1 && x.callers.len() == 1 && x.stranger is .None
+        // The other one's time is over.
+        assert let_in(mut x, 10999) == 0 && x.callers.len() == 1 && let_in(mut x, 11000) == 0 && x.callers.len() == 0 && x.stranger == .Some(1)
+        // Wrong from the first byte on.
+        x.stranger = .None
+        all.push(come(number))
+        assert server.os.Os.write(all[2], "G") == 1 && let_in(mut x, 12000) == 0 && x.callers.len() == 0 && x.stranger == .Some(1)
+        // More than there is room for: the one that waits longest goes, and a program of the session gets in.
+        x.stranger = .None
+        for i in 0..CALLERS { all.push(come(number)); assert let_in(mut x, 13000 + i) == 0 }
+        assert x.callers.len() == CALLERS && x.stranger is .None
+        all.push(come(number))
+        assert server.os.Os.write(all[all.len() - 1], hello) == 48 && let_in(mut x, 14000) == 1
+        assert x.callers.len() == CALLERS - 1 && x.callers[0].until == 13001 + CALL_TIME && x.stranger == .Some(1)
+        // The program of the display is over.
+        x.tasks[0].over = true
+        assert let_in(mut x, 14001) == 0 && x.callers.len() == 0 && x.displays.len() == 0
+        server.os.close_all(all)
+        server.os.close_all([wire.fd, other.fd])
     }
 }
 

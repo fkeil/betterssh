@@ -163,6 +163,22 @@ test "a server opens a channel only for X11 that was asked for and granted" {
     assert is_foul(try c.take(id, .X11 { status: 0 }))
 }
 
+test "the server says once that somebody without the cookie was there, and only on a session that has X11" {
+    let c = graphical_session()?
+    assert c.take(1, .X11 { status: 5 })? is .Some(.Stranger)
+    assert is_foul(try c.take(1, .X11 { status: 5 }))
+    let c = graphical_session()?
+    assert is_foul(try c.take(1, .X11 { status: 6 })) && is_foul(try c.take(1, .X11 { status: 1 }))
+    // Not where X11 was refused, or nobody asked.
+    let c = opened(100)?
+    assert is_foul(try c.take(1, .X11 { status: 5 }))
+    let c = Channels.new()
+    let id = c.add(true)
+    c.wish_x11(id)
+    let _ = c.take(id, .OpenOk { window: 100 })?
+    assert c.take(id, .X11 { status: 5 })? is .Some(.X11(5)) && is_foul(try c.take(id, .X11 { status: 5 }))
+}
+
 test "a channel for X11 belongs to a session that has it, and has a number that was never there" {
     let c = graphical_session()?
     let other = c.add(true)

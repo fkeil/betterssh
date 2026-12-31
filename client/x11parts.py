@@ -66,6 +66,12 @@ elif what == "bulk":
     print("begun", flush=True)
     threading.Thread(target=lambda: s.sendall(data), daemon=True).start()
     print(whole(s, n) == data, flush=True)
+elif what == "hold":
+    # Of somebody who has no cookie: half of them say nothing, half say nearly all of it.
+    held = [dial() for _ in range(int(args[0]))]
+    for s in held[::2]: s.sendall(hello(data=bytes(16))[:47])
+    print("held", flush=True)
+    time.sleep(float(args[1]))
 elif what == "many":
     all = [dial() for _ in range(int(args[0]))]
     for s in all:
@@ -76,10 +82,10 @@ elif what == "many":
 
 
 class Display:
-    """It takes the real cookie only, and says back what comes after that."""
+    """It takes the real cookie only, and says back what comes after that. A `limited` one says as an X server does that programs with this cookie may do little."""
 
-    def __init__(self, cookie=True, closed=False):
-        self.real, self.hellos, self.closed = os.urandom(16), [], closed
+    def __init__(self, cookie=True, closed=False, limited=False):
+        self.real, self.hellos, self.closed, self.limited = os.urandom(16), [], closed, limited
         self.port, self.count = raw_server(self.serve)
         self.name, self.file = f"{AT}:{self.port - 6000}", tempfile.mktemp(dir=dir, prefix="xauth-")
         if cookie:
@@ -107,6 +113,10 @@ class Display:
             return
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         while got := c.recv(65536):
+            if got == b"\x6e\0\1\0" and self.limited:
+                # bssh itself, which asks for the list of hosts: a welcome without anything in it, and BadAccess.
+                self.hellos.pop()
+                got = b"\1\0" + struct.pack("<HHH", 11, 0, 0) + b"\0\x0a" + bytes(8) + b"\x6e" + bytes(21)
             c.sendall(got)
         c.close()
 

@@ -6,7 +6,7 @@ namespace bssh.plan
 pub const WINDOW: u32 = 2097152
 /// The same for a program that shows its windows here, and how many of these there may be at a time (protocol.md section 6.8).
 pub const X11_WINDOW: u32 = 65536
-priv const X11_MOST: u64 = 32
+pub const X11_MOST: u64 = 32
 
 /// What a message of the server comes to. The bytes of `Data` stay in the engine.
 pub enum News {
@@ -20,6 +20,8 @@ pub enum News {
     Eof(u32),
     /// Whether graphical programs of the channel can show their windows here: 0, or why not.
     X11(u8),
+    /// The server has turned somebody away who did not have the cookie of the session. It says so once.
+    Stranger,
     /// One wants to: [[Channels.accept]] or [[Channels.refuse]]. `session`: the channel that it belongs to.
     OpenX11 { ch: u32, session: u32 },
     /// The channel is gone.
@@ -61,6 +63,8 @@ priv struct Channel {
     /// Of a session: the server was asked for X11 and has not answered yet, and it has said yes.
     asked: bool = false
     shows: bool = false
+    /// The server has said that somebody without the cookie was there.
+    warned: bool = false
 }
 priv fn window_of(c: Channel) -> u32 { if c.graphical { X11_WINDOW } else { WINDOW } }
 
@@ -208,7 +212,9 @@ pub fn Channels.take(mut c: Channels, id: u32, m: native.ChannelMsg) -> Option<N
         .Exit { signalled, status, signal, .. } if session => .Some(if signalled { News.Killed(signal.to_vec()) } else { News.Exited(status) }),
         .Gap { lost } if session => .Some(.Gap(lost)),
         .X11 { status } if c.all[i].asked => { c.all[i].asked = false; c.all[i].shows = status == 0; .Some(.X11(status)) }
+        .X11 { status: STRANGER } if c.all[i].shows && !c.all[i].warned => { c.all[i].warned = true; .Some(.Stranger) }
         _ => fail Foul {}
     }
 }
+priv const STRANGER: u8 = 5
 priv fn Channels.forget(mut c: Channels, id: u32) { c.all.retain { x => x.id != id } }

@@ -984,6 +984,7 @@ int32_t bssh_os_agent(const uint8_t *path, size_t n) {
     if (!DuplicateHandle(self, h, self, &twin, 0, FALSE, DUPLICATE_SAME_ACCESS)) { CloseHandle(h); return FAILED; }
     return keep(new_flow(h), new_flow(twin));
 }
+int32_t bssh_os_display(const uint8_t *path, size_t n) { (void)path, (void)n; return MISSING; }
 int32_t bssh_os_local_server(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
     (void)path, (void)pn, (void)out, (void)n;
     return MISSING;

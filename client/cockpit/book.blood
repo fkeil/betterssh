@@ -18,7 +18,7 @@ pub struct Book {
 }
 
 /// Keys that the list does not show. Their lines stay as they are.
-priv const KEPT: [str; 13] = ["protocol", "auth", "credential", "passphrase", "password_fallback", "suggest_key", "totp", "totp_fill", "secret_host_keys", "panel", "theme", "compression", "x11"]
+priv const KEPT: [str; 14] = ["protocol", "auth", "credential", "passphrase", "password_fallback", "suggest_key", "totp", "totp_fill", "secret_host_keys", "panel", "theme", "compression", "x11", "x11_clipboard"]
 
 priv fn skip_blanks(b: [u8], mut at: u64) { while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 } }
 priv fn is_bare(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
@@ -133,8 +133,8 @@ pub fn read_book(text: [u8]) -> Book fails { Flaw } {
         if last == 0 {
             // For all hosts: the panel beside the shell of a session (docs/cli.md section 15), and compression (section 3.1). The lines stay
             // as they are.
-            if (key == "panel" || key == "compression") && truth_value(b, v) { book.header.push(line.clone()); continue }
-            // Whether graphical programs show their windows here (section 18).
+            if (key == "panel" || key == "compression" || key == "x11_clipboard") && truth_value(b, v) { book.header.push(line.clone()); continue }
+            // Whether graphical programs show their windows here (section 17).
             if key == "x11" && (truth_value(b, v) || string_value(b, v) == .Some("trusted")) { book.header.push(line.clone()); continue }
             // The colour theme, the same way (section 16). Whether the word names one is seen where it is used.
             if key == "theme" {
@@ -171,6 +171,43 @@ pub fn read_book(text: [u8]) -> Book fails { Flaw } {
     }
     if book.hosts.len() > 0 && !versioned { fail Flaw { line: 0, why: "`version = 1` is missing" } }
     book
+}
+
+/// Where a line `key = value` has its key and its value: the end of the one, and both ends of the other. A comment is no such line.
+priv fn parts_of(l: str) -> Option<(u64, u64, u64)> {
+    let b: [u8] = l
+    let k: u64 = 0
+    while k < b.len() && is_bare(b[k]) { k += 1 }
+    let from = k
+    skip_blanks(b, mut from)
+    if k == 0 || from == b.len() || b[from] != '=' { return .None }
+    from += 1
+    skip_blanks(b, mut from)
+    let to = from
+    if to < b.len() && (b[to] == '"' || b[to] == '\'') { let _ = read_string(b, mut to) } else { while to < b.len() && !(b[to] is ' ' | '\t' | '#') { to += 1 } }
+    .Some((k, from, to))
+}
+/// What the kept line for `key` says, as it stands there. Empty: there is none.
+pub fn Host.kept(h: Host, key: str) -> str {
+    for l in h.rest { if parts_of(l) is .Some((k, from, to)) && l[0..k] == key { return l[from..to].clone() } }
+    ""
+}
+/// The kept lines with this one for `key`, or without one if `value` is empty. Every other line stays, and what somebody noted behind this one too.
+pub fn Host.rest_with(h: Host, key: str, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = false
+    for l in h.rest {
+        let .Some((k, _, to)) = parts_of(l) else { out.push(l.clone()); continue }
+        if l[0..k] != key { out.push(l.clone()); continue }
+        let note = std.text.trim(l[to..l.len()])
+        if value.len() > 0 && !found { out.push(if note.len() > 0 { "$key = $value  $note" } else { "$key = $value" }) } else if note.len() > 0 { out.push(note.clone()) }
+        found = true
+    }
+    if found || value.len() == 0 { return out }
+    // In front, as comments at the end are often about the next host.
+    let all = ["$key = $value"]
+    all.append_cloned(out)
+    all
 }
 
 /// The vaults that have the key and the password of this host, as its entry says.

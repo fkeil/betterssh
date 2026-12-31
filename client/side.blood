@@ -72,13 +72,23 @@ priv fn wish_in_file(s: bssh.plan.Settings, key: str) -> Option<bool> needs { bs
     let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
     vault.base.wish_for(file, key, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); .None } }
 }
+/// The same for a wish of which `false` is the safer half: what bssh does not understand there means that, and never that ssh_config decides.
+priv fn careful_wish(s: bssh.plan.Settings, key: str, else_on: bool) -> Option<bool> needs { bssh.os.Os, Say } {
+    let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
+    vault.base.wish_for(file, key, s.typed, s.host, s.port) catch { e => { if else_on { info("$key is off: ${e.text}.") } else { debug(e.text) }; .Some(false) } }
+}
 /// The same for the line `x11 = ...`.
 priv fn x11_in_file(s: bssh.plan.Settings) -> Option<bssh.plan.Graphical> needs { bssh.os.Os, Say } {
     let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
-    let word = vault.base.x11_for(file, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); "" } }
+    let word = vault.base.x11_for(file, s.typed, s.host, s.port) catch { e => {
+        // Whatever it was to say, it may have been `false`.
+        if s.x11.on is .Some(a) && a.yes { info("X11 is ${if a.typed { "untrusted, unless -Y says otherwise" } else { "off" }}: ${e.text}.") }
+        return .Some(.Off)
+    } }
+    if word.len() == 0 { return .None }
     let found = bssh.plan.graphical_word(word)
-    if word.len() > 0 && found is .None { info("bssh: ${vault.base.HOSTS_FILE}: x11 = \"${bssh.plan.harmless_line(word, 40)}\" means nothing. It can be true, false or \"trusted\".") }
-    found
+    if found is .None { info("${vault.base.HOSTS_FILE}: x11 = \"${bssh.plan.harmless_line(word, 40)}\" means nothing, so that counts as false. It can be true, false or \"trusted\".") }
+    .Some(found ?? .Off)
 }
 /// One word: `open` or `closed`, as the user left the panel with Ctrl+] p.
 priv const PANEL_FILE: str = "panel"

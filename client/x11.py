@@ -10,22 +10,35 @@ from x11parts import *
 # --- the way through ---
 
 
-@case
-def a_real_x_server():
-    if not shutil.which("Xvfb") or not shutil.which("xdpyinfo"):
-        print("     without Xvfb and xdpyinfo: left out")
-        return
-    file = dir / "xauth-of-xvfb"
-    for n in range(90, 200):
+def xvfb(n=None):
+    """A real X server with a file of cookies of its own: its number, the program, the file, and the cookie. `n`: that one again."""
+    for n in range(90, 200) if n is None else [n]:
+        file = dir / f"xauth-of-xvfb{n}"
         if os.path.exists(f"/tmp/.X11-unix/X{n}") or os.path.exists(f"/tmp/.X{n}-lock"):
             continue
+        file.unlink(missing_ok=True)
         real = os.urandom(16).hex()
         sh(XAUTH, "-q", "-f", file, "add", f":{n}", ".", real)
         # Without -noreset it forgets what it promised when its last client leaves.
         p = start(f"xvfb{n}", ["Xvfb", f":{n}", "-auth", file, "-nolisten", "tcp", "-noreset", "-screen", "0", "640x480x24"])
         wait_for(lambda: os.path.exists(f"/tmp/.X11-unix/X{n}") or p.poll() is not None, "Xvfb")
         if p.poll() is None:
-            break
+            return n, p, file, real
+    raise Wrong("no Xvfb")
+
+
+def without(*programs):
+    missing = [p for p in programs if not shutil.which(p)]
+    if missing:
+        print(f"     without {' and '.join(missing)}: left out")
+    return bool(missing)
+
+
+@case
+def a_real_x_server():
+    if without("Xvfb", "xdpyinfo"):
+        return
+    n, p, file, real = xvfb()
     env = {"DISPLAY": f":{n}", "XAUTHORITY": str(file)}
     ask = "xdpyinfo | grep -E 'dimensions|SECURITY'; echo $DISPLAY; " + XAUTH + " list"
     for kind, port in servers():
@@ -39,6 +52,29 @@ def a_real_x_server():
         equal((code, "640x480" in out), (0, True), f"behind a jump host\n{out}{err}")
     # What was made for that is gone.
     equal([f for f in os.listdir(dir / "tmp") if f.startswith("bssh-x11")], [], "left behind")
+
+
+@case
+def a_display_that_begins_anew():
+    """Many desktops let their user's programs in without a cookie, and bssh is one. An X server that was started again does not know the cookie of the untrusted
+    session any more. A program of the server that comes then must not get in as one of the user's."""
+    if without("Xvfb", "xdpyinfo", "xhost"):
+        return
+    n, p, file, real = xvfb()
+    env = {"DISPLAY": f":{n}", "XAUTHORITY": str(file)}
+    open_to_me = lambda: subprocess.run(["xhost", f"+si:localuser:{me}"], env=home_env(dir, **env), check=True, capture_output=True)
+    open_to_me()
+    # SECURITY is in the list for trusted programs only.
+    ask = "xdpyinfo >/dev/null 2>&1 && echo limited:$(xdpyinfo | grep -c dimensions):$(xdpyinfo | grep -c SECURITY) || echo no dis''play"
+    t = Terminal(new_home([x.good]), "-X", "-p", x.good, AT, env=TERM | env, size=(30, 110)).expect("$ ")
+    t.send(ask + "\r").expect("limited:1:0").expect("$ ")
+    p.kill()
+    p.wait()
+    for left in (f"/tmp/.X11-unix/X{n}", f"/tmp/.X{n}-lock"):
+        pathlib.Path(left).unlink(missing_ok=True)
+    xvfb(n)
+    open_to_me()
+    t.send(ask + "\r").expect("X11 is off now").expect("no display").send("exit\r").end(0)
 
 
 @case
@@ -65,6 +101,18 @@ def who_does_not_have_the_cookie():
         equal((len(lines), {l.split(": ")[1] for l in lines[:-1]}), (10, {"b''"}), f"{kind}\n{out}")
         equal((len(d.count), d.hellos), (1, [("<", NAME, d.real)]), f"{kind}: what the display saw")
         equal(err.count("wrong authentication"), 1, f"{kind}\n{err}")
+
+
+@case
+def who_only_holds_the_places():
+    """Another account of the server needs no more than the number of the port to connect as often as it likes."""
+    for kind, port in servers():
+        d = Display()
+        hold = f"python3 {dir}/program.py hold 70 60 >{dir}/held-{port} & until grep -q held {dir}/held-{port}; do sleep 0.05; done; {program('talk')}; {program('many', 32)}; kill $!"
+        out, err, code = run(new_home([port]), "-Y", "-p", port, AT, hold, env=d.env(), timeout=40)
+        equal((out, code), ("ping b''\n" * 2 + "32 32\n", 0), f"{kind}\n{err}")
+        equal(err.count("wrong authentication"), 1, f"{kind}\n{err}")
+        equal(len(d.hellos), 34, f"{kind}: what the display saw")
 
 
 @case
@@ -143,6 +191,19 @@ def off():
         out, err, code = run(home, "-Y", "-p", port, AT, program("stay"), env={"DISPLAY": f"{AT}:{free_port() - 6000}"})
         equal((out, code), ("\nended\n", 0), err)
         has(err, "the display here does not answer")
+    # A display whose queue is full, which would hold up whoever waits for it.
+    full = f"{dir}/full:0"
+    with socket.socket(socket.AF_UNIX) as l, contextlib.ExitStack() as after:
+        l.bind(full)
+        l.listen(0)
+        for _ in range(3):
+            c = after.enter_context(socket.socket(socket.AF_UNIX))
+            c.setblocking(False)
+            with contextlib.suppress(BlockingIOError):
+                c.connect(full)
+        out, err, code = run(home, "-Y", "-p", port, AT, program("stay"), env={"DISPLAY": full}, timeout=20)
+        equal((out, code), ("\nended\n", 0), err)
+        has(err, "the display here does not answer")
 
 
 @case
@@ -192,6 +253,32 @@ def where_it_is_written():
         equal((out.startswith("d=localhost:"), code, err if not want else ""), (want, 0, ""), f"{file} {options}\n{out}{err}")
     home = new_home([port], config="ForwardX11 yes\nForwardX11Trusted yes\n")
     has(run(home, "-p", port, AT, "echo d=$DISPLAY", env=d.env())[0], "d=localhost:")
+    # A word that bssh does not know, or a line that it cannot read, is less than what ssh_config says and never more.
+    for line in ('x11 = "no"', 'x11 = "untrusted"', "x11 = 0", 'x11 = "trusted'):
+        (home / ".config/bssh").mkdir(mode=0o700, parents=True, exist_ok=True)
+        (home / ".config").chmod(0o700)
+        (home / ".config/bssh/hosts.toml").write_text(f"version = 1\n{line}\n")
+        (home / ".config/bssh/hosts.toml").chmod(0o600)
+        out, err, code = run(home, "-p", port, AT, "echo d=$DISPLAY", env=d.env())
+        equal((out, code), ("d=\n", 0), f"{line}\n{err}")
+        has(err, "hosts.toml")
+    # -X that is not what it says.
+    for config, file, options, said in (("ForwardX11Trusted yes\n", "", ["-X"], "ForwardX11Trusted is yes in ssh_config"), ("", 'x11 = "trusted"\n', ["-X"], 'hosts.toml says x11 = "trusted"'),
+                                        ("ForwardX11Trusted yes\n", "", ["-Y"], None), ("", "", ["-X", "-oForwardX11Trusted=yes"], "after -o"), ("ForwardX11Trusted yes\n", "", ["-oForwardX11=yes"], None)):
+        home = new_home([port], config=config)
+        (home / ".config/bssh").mkdir(mode=0o700, parents=True)
+        (home / ".config").chmod(0o700)
+        (home / ".config/bssh/hosts.toml").write_text(f"version = 1\n{file}")
+        (home / ".config/bssh/hosts.toml").chmod(0o600)
+        out, err, code = run(home, *options, "-p", port, AT, program("talk"), env=d.env())
+        equal((out, err == ""), ("ping b''\n" * 2, said is None), f"{config}{file}{options}\n{err}")
+        has(err, *(["-X gives full access here", said] if said else []))
+    # The clipboard of Windows is for the display that bssh brings along there. Here it is the user's own.
+    for option, file, count in (("--x11-clipboard", "", 1), ("--no-x11-clipboard", "x11_clipboard = true\n", 0), ("--", "x11_clipboard = true\n", 1), ("--", "", 0)):
+        (home / ".config/bssh/hosts.toml").write_text(f"version = 1\n{file}")
+        err = run(home, *([] if option == "--" else [option]), "-v", "-Y", "-p", port, AT, "true", env=d.env())[1]
+        equal(err.count("x11_clipboard has no effect here"), count, f"{option} {file}\n{err}")
+    home = new_home([port], config="ForwardX11 yes\nForwardX11Trusted yes\n")
     # For all the computers where there is no display, that file says nothing.
     equal(run(home, "-p", port, AT, "echo d=$DISPLAY"), ("d=\n", "", 0))
     for word in ("sessions", "attach"):
@@ -201,7 +288,7 @@ def where_it_is_written():
 @case
 def an_untrusted_display_closes():
     """The cookie of an untrusted display comes from a program that stands for xauth here."""
-    d = Display()
+    d = Display(limited=True)
     fake = dir / "xauth-that-gives"
     fake.write_text(f'#!/bin/sh\necho "$@" >>{dir}/xauth-asked\ncase "$3" in list) echo "x:0  MIT-MAGIC-COOKIE-1  {d.real.hex()}";; esac\n')
     fake.chmod(0o755)
@@ -212,6 +299,17 @@ def an_untrusted_display_closes():
         equal(err.count("ForwardX11Timeout"), 1, err)
     said = (dir / "xauth-asked").read_text().split("\n")
     has(said[0], f"generate {d.name}.0 MIT-MAGIC-COOKIE-1 untrusted timeout 62")
+    # Without an end, the display must not have one either: from the word that is missing it would take a minute, and then let programs in as its own user's.
+    (dir / "xauth-asked").unlink()
+    ask = lambda d: run(new_home([x.good]), "-X", "-oForwardX11Timeout=0", f"-oXAuthLocation={fake}", "-p", x.good, AT, program("talk"), env=d.env())
+    equal(ask(d)[0], "ping b''\n" * 2)
+    has((dir / "xauth-asked").read_text().split("\n")[0], "untrusted timeout 0")
+    # A display that takes the cookie and does not say that it limits anything.
+    d = Display()
+    fake.write_text(f'#!/bin/sh\ncase "$3" in list) echo "x:0  MIT-MAGIC-COOKIE-1  {d.real.hex()}";; esac\n')
+    out, err, code = ask(d)
+    has(err, "X11 is off: this display gives no untrusted access", "-Y asks for that")
+    equal(len(d.hellos), 1, "what the display saw: only bssh itself")
 
 
 # --- dropouts, leaving, coming back ---
@@ -276,11 +374,19 @@ def after_the_end_of_the_shell():
         t = Terminal(new_home([port]), "-Y", "-p", port, AT, env=TERM | d.env()).expect("$ ")
         t.send(f"trap '' HUP; {program('stay')} >{dir}/stay-{port} 2>&1 & \r").expect("$ ")
         wait_for(lambda: d.hellos, "the program")
-        # Somebody who only holds a connection is not waited for.
         t.send("exit\r").expect("bssh stays for them")
         equal(t.p.poll(), None, kind)
         t.p.send_signal(signal.SIGINT)
         t.end()
+        # Somebody who only holds connections is not waited for, and is no program that is connected.
+        t = Terminal(new_home([port]), "-Y", "-p", port, AT, env=TERM | d.env(), size=(30, 110)).expect("$ ")
+        t.send(f"trap '' HUP; {program('hold', 5, 60)} >{dir}/held-{port} 2>&1 & \r").expect("$ ")
+        wait_for(lambda: "held" in (dir / f"held-{port}").read_text(), "who holds them")
+        t.send("echo se''en\r").expect("seen")
+        t.send("\x1ds").expect("X11").expect("trusted")
+        t.send("q").expect("\x1b[?1049l")
+        equal(b"1 connected" in t.out or b"5 connected" in t.out, False, kind)
+        t.send("exit\r").end(0)
 
 
 if not XAUTH:

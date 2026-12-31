@@ -65,7 +65,8 @@ priv const DEFAULT_COMPRESSION: bool = false
 /// Whether to ask the server for that (docs/cli.md section 3.1): the command line first, then hosts.toml, then ssh_config.
 fn wants_compression(s: bssh.plan.Settings) -> bool needs { bssh.os.Os, Say } {
     if s.compression is .Some(c) { if c.typed { return c.yes } }
-    wish_in_file(s, "compression") ?? (if s.compression is .Some(c) { c.yes } else { DEFAULT_COMPRESSION })
+    let usual = if s.compression is .Some(c) { c.yes } else { DEFAULT_COMPRESSION }
+    careful_wish(s, "compression", usual) ?? usual
 }
 priv fn client_config(mode: native.Mode) -> native.ClientConfig needs { bssh.os.Os } { native.ClientConfig.default(mode, now() ^ (bssh.os.Os.uid().to_u64() << 32)) }
 priv fn native_with(move client: native.Client, user: str, lacking: str) -> Native {
@@ -275,6 +276,7 @@ fn Native.takes(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, c
         .Exited(code) => .Exited(code),
         .Killed(signal) => .Killed(bssh.plan.harmless_line(signal, 64)),
         .X11(status) => .X11Is(x11_refusal(status, name)),
+        .Stranger => .Stranger,
         .OpenX11 { ch: id, .. } => .OpenX11(id),
         .Eof(id) => .Eof(id),
         .Closed(id) => .Closed(id),

@@ -229,6 +229,22 @@ def displays(s):
         door = [l.split() for l in lines[6:] if ":177A" in l]
         check("displays: the port is the account's, for " + client, door and door[0][1] == "0100007F:177A" and door[0][7] == uid, r)
         os.unlink("/home/eve/xauth-said")
+    # The client is root's here. A display whose socket is eve's could be anybody's who was quicker than the X server, and gets neither the cookie nor a window.
+    for user, words in (("eve", b"belongs to another account"), ("root", b"")):
+        at = "/tmp/display-of-%s:0" % user
+        pid = os.fork()
+        if pid == 0:
+            os.setuid(pwd.getpwnam(user).pw_uid)
+            door = socket.socket(socket.AF_UNIX)
+            door.bind(at)
+            door.listen(5)
+            time.sleep(60)
+            os._exit(0)
+        eventually(lambda: os.path.exists(at))
+        r = x.ssh("echo d=$DISPLAY", user="eve", options=["-Y"], env={**os.environ, "DISPLAY": at, "BSSH_TEST_HOME": "/srv"})
+        check("displays: the socket of a display that is of " + user, (r[1] == b"d=\n", words in r[2]) == (user == "eve", True), r)
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
     x.stop()
 
 

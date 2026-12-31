@@ -424,6 +424,12 @@ test "X11: the server may open such a channel only after a request that was gran
             assert d.s.room(theirs) == 65536 && d.c.room(mine.to_u32()) == 65536 && i < 32
         }
         assert (try d.s.open_x11("127.0.0.1", 5000)) is .Err(.Misuse)
+        // Another server may offer more: the client can let one in while the one that has to go for it is not closed yet, and that has an end too.
+        for i in X11_MOST..X11_ROOM {
+            inject(mut d.s, msg(CHANNEL_OPEN, [st("x11"), n32(100 + i.to_u32()), n32(1), n32(1), st("127.0.0.1"), n32(5)]))?
+            talk(mut d)?
+            assert heard(mut d).starts_with("c OpenX11 ")
+        }
         inject(mut d.s, msg(CHANNEL_OPEN, [st("x11"), n32(40), n32(1), n32(1), st("127.0.0.1"), n32(5)]))?
         while d.s.channels.len() < 41 { d.s.channels.push(Channel {}) }
         d.s.channels[40].life = .Asked

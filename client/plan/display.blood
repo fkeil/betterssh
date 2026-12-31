@@ -14,12 +14,14 @@ pub struct X11 {
     pub timeout: u64 = 1200000
     /// The program that knows the cookies. Empty: none.
     pub xauth: str = ""
+    /// `--x11-clipboard` and `--no-x11-clipboard`: whether programs of the server may use the clipboard of Windows.
+    pub clipboard: Option<bool> = .None
 }
 /// `file`: what hosts.toml says, `.None` for nothing. Each of the two questions, whether and how much, goes to the first who says something: the
 /// command line, hosts.toml, ssh_config.
 pub fn X11.wanted(x: X11, file: Option<Graphical>) -> Graphical {
     let on = first_word(x.on, match file { .Some(g) => .Some(g != .Off), .None => .None })
-    let trusted = first_word(x.trusted, match file { .Some(.Trusted) => .Some(true), .Some(.Untrusted) => .Some(false), _ => .None })
+    let trusted = first_word(x.trusted, match file { .Some(g) => .Some(g == .Trusted), .None => .None })
     if !on { .Off } else if trusted { .Trusted } else { .Untrusted }
 }
 priv fn first_word(a: Option<Asked>, own: Option<bool>) -> bool { match a { .Some(t) if t.typed => t.yes, .Some(t) => own ?? t.yes, .None => own ?? false } }
@@ -56,12 +58,11 @@ pub fn read_display(text: str, sockets: bool) -> Option<Place11> {
     .Some(Place11 { door, name, screen: screen.to_u16() })
 }
 
-priv const COOKIE_NAME: str = "MIT-MAGIC-COOKIE-1"
 /// The first cookie in what `xauth list` says: lines of a display, the kind of its key, and the key in hexadecimal digits.
 pub fn cookie_in(said: [u8]) -> Option<Vec<u8>> {
     for line in std.text.split(std.text.from_utf8_lossy(said), "\n") {
         let words = [w.clone() for w in std.text.split(std.text.replace(std.text.trim(line), "\t", " "), " ") if w.len() > 0]
-        if words.len() != 3 || words[1] != COOKIE_NAME || words[2].len() != 2 * native.COOKIE_LEN { continue }
+        if words.len() != 3 || words[1] != native.COOKIE_NAME || words[2].len() != 2 * native.COOKIE_LEN { continue }
         let raw = std.enc.hex_decode_vec(words[2]) ?? []
         if raw.len() == native.COOKIE_LEN { return .Some(raw) }
     }
@@ -79,42 +80,61 @@ pub enum Verdict {
     /// This goes to the display, and then everything from byte `used` on of what [[Gate.take]] got.
     Right { hello: Vec<u8>, used: u64 },
 }
-/// The message that every X11 connection begins with: the order of the bytes, 0, two numbers for the version, the lengths of name and data,
-/// 0, 0, and then the two, each filled up to a multiple of 4.
-priv const HEAD: u64 = 12
-priv const NAME_ROOM: u64 = 20
-priv const WHOLE: u64 = HEAD + NAME_ROOM + native.COOKIE_LEN
-
 /// `ours`: the cookie that the server was given. `real`: that of the display, or nothing if it has none.
 pub fn Gate.take(mut g: Gate, bytes: [u8], ours: [u8], real: [u8]) -> Verdict needs { crypto.Sys } {
-    let used = std.num.min(WHOLE - g.held.len(), bytes.len())
+    let used = std.num.min(native.X11_HELLO - g.held.len(), bytes.len())
     g.held.push_bytes(bytes[0..used])
-    if g.held.len() == 0 { return .Wait }
-    let low_first = g.held[0] == 'l'
-    if !low_first && g.held[0] != 'B' { return g.no() }
-    if g.held.len() < HEAD { return .Wait }
-    let b = g.held.view_of()
-    if two_bytes(b, 6, low_first) != COOKIE_NAME.len() || two_bytes(b, 8, low_first) != native.COOKIE_LEN { return g.no() }
-    if b.len() < WHOLE { return .Wait }
-    let name: [u8] = COOKIE_NAME
-    if !std.bytes.eq(b[HEAD..HEAD + name.len()], name) || !crypto.ct_eq(b[HEAD + NAME_ROOM..WHOLE], ours) { return g.no() }
-    let hello = b[0..if real.len() == native.COOKIE_LEN { WHOLE } else { HEAD }].to_vec()
-    // Nothing that the server can fill in as it likes.
-    hello[1] = 0
-    hello[10] = 0
-    hello[11] = 0
-    if hello.len() == WHOLE {
-        hello[HEAD + name.len()] = 0
-        hello[HEAD + name.len() + 1] = 0
-        for i in 0..real.len() { hello[HEAD + NAME_ROOM + i] = real[i] }
-    } else {
-        for i in 6..10u64 { hello[i] = 0 }
+    match native.knock(g.held, ours) {
+        .Wait => { return .Wait }
+        .Wrong => { crypto.cleanse(mut g.held); g.held = []; return .Wrong }
+        .Right => {}
     }
+    let hello = hello_with(real, g.held[0] == 'l')
+    // The program's own version of X11, which is the only thing that is taken from what it said.
+    for i in 2..6u64 { hello[i] = g.held[i] }
     crypto.cleanse(mut g.held)
     g.held = []
     .Right { hello, used }
 }
-priv fn two_bytes(b: [u8], at: u64, low_first: bool) -> u64 { let (x, y) = (b[at].to_u64(), b[at + 1].to_u64()); if low_first { x | y << 8 } else { x << 8 | y } }
-priv fn Gate.no(mut g: Gate) -> Verdict needs { crypto.Sys } { crypto.cleanse(mut g.held); g.held = []; .Wrong }
+/// The first message to a display, with the cookie that opens it, or without one.
+priv fn hello_with(real: [u8], low_first: bool) -> Vec<u8> {
+    let has = real.len() == native.COOKIE_LEN
+    let b: Vec<u8> = [if low_first { 'l' } else { 'B' }, 0]
+    for n in [11u64, 0, if has { native.COOKIE_NAME.len() } else { 0 }, if has { native.COOKIE_LEN } else { 0 }, 0] {
+        if low_first { b.push((n & 255).to_u8()); b.push((n >> 8).to_u8()) } else { b.push((n >> 8).to_u8()); b.push((n & 255).to_u8()) }
+    }
+    if has { b.push_bytes(native.COOKIE_NAME); b.push(0); b.push(0); b.push_bytes(real) }
+    b
+}
 /// How many bytes were held back and are no part of what went on.
-pub fn swallowed(hello: [u8]) -> u64 { WHOLE - hello.len() }
+pub fn swallowed(hello: [u8]) -> u64 { native.X11_HELLO - hello.len() }
+
+/// What bssh asks an untrusted display on a connection of its own: the first message with the untrusted cookie, and behind it for the list of the hosts that need no cookie.
+/// Only programs with full access get that list (`Xext/security.c` of the X server), and nothing changes by it.
+pub fn proof_question(real: [u8]) -> Vec<u8> { let b = hello_with(real, true); b.push_bytes([LIST_HOSTS, 0, 1, 0]); b }
+priv const LIST_HOSTS: u8 = 110
+priv const BAD_ACCESS: u8 = 10
+
+@derive(Copy, Eq, Show)
+pub enum Proof {
+    /// More has to come.
+    Wait,
+    /// It was refused, so programs with this cookie are kept to their own windows.
+    Limited,
+    /// It was not, so they are not.
+    Full,
+    /// The display does not take the cookie, or this is none.
+    None,
+}
+/// What the answer comes to, from its first byte on.
+pub fn proof(b: [u8]) -> Proof {
+    if b.len() == 0 { return .Wait }
+    if b[0] != 1 { return .None }
+    if b.len() < 8 { return .Wait }
+    let at = 8 + 4 * (b[6].to_u64() | b[7].to_u64() << 8)
+    if b.len() < at + 32 { return .Wait }
+    // An error, about the one request. Anything else is no proof.
+    if b[at] == 0 && b[at + 1] == BAD_ACCESS && b[at + 10] == LIST_HOSTS { .Limited } else if b[at] == 1 { .Full } else { .None }
+}
+/// No answer of a display is longer than that.
+pub const PROOF_MOST: u64 = 8 + 4 * 65535 + 32

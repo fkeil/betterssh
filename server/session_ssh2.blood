@@ -24,7 +24,7 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
     }
     for i in 0u64..x.tasks.len() { if x.tasks[i].over { x.tasks[i].forget() } }
     x.tasks.retain { t => !t.over }
-    x.drop_displays()
+    x.drop_displays(now)
     if !x.wire.push(mut c) { return false }
 
     x.fds.clear()
@@ -34,10 +34,10 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
     // The network has taken now what it did not take above, so the engine may have something to go on with.
     let soon = if was_full && c.output().len() == 0 { 0 } else { most }
     for i in 0u64..x.tasks.len() { soon = x.watch_task(i, room(x.tasks[i], c), now, soon) }
-    x.watch_displays()
+    soon = x.watch_displays(now, soon)
     if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return false }
     x.reap()
-    x.open_windows(mut c)?
+    x.open_windows(mut c, now)?
     if x.ready[1] != 0 {
         match move hear(x.signer, mut none) {
             .Msg(.Signature { bytes }) if c.is_deciding() => c.host_signature(bytes)?,

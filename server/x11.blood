@@ -1,16 +1,17 @@
 /// X11 (protocol.md 6.8): the displays that programs of this session get, and the connections that they make there. A display is a
-/// port on this machine. What comes in goes to the client as a channel, and the client decides by the cookie.
+/// port on this machine. What comes in with the cookie goes to the client as a channel, and the client looks at the cookie once more.
 namespace server
 
 /// How many displays a session may have.
 priv const DISPLAYS: u64 = 8
-priv const COOKIE: str = "MIT-MAGIC-COOKIE-1"
 /// Why there is none: `status` of protocol.md 6.8.
 priv const X11_ON: u8 = 0
 priv const X11_OFF: u8 = 1
 priv const X11_KEY: u8 = 2
 priv const X11_NO_XAUTH: u8 = 3
 priv const X11_FULL: u8 = 4
+/// Later, and once: somebody without the cookie was turned away.
+priv const X11_STRANGER: u8 = 5
 
 struct Display {
     /// The channel whose program it is for.
@@ -44,14 +45,29 @@ fn Session.cookie_script(x: Session, ch: u32) -> Vec<u8> {
     let .Some(i) = x.displays.find_index({ d => d.ch == ch }) else { return [] }
     let d: view Display = x.displays[i]
     let name = "unix:${d.number}.${d.screen}"
-    std.bytes.of_str("remove $name\nadd $name $COOKIE ${std.enc.hex_str(d.cookie)}\n")
+    std.bytes.of_str("remove $name\nadd $name ${native.COOKIE_NAME} ${std.enc.hex_str(d.cookie)}\n")
 }
 fn Display.close(mut d: Display) needs { server.os.Os, crypto.Sys } {
     server.os.close_all(d.doors)
     crypto.cleanse(mut d.cookie)
 }
-/// The displays of programs that are over.
-fn Session.drop_displays(mut x: Session) needs { server.os.Os, crypto.Sys } {
+/// A program that has connected to a display and has not shown its cookie yet. The client hears of it only then: everybody on this machine can connect.
+struct Caller {
+    fd: i32
+    /// That of the display.
+    ch: u32
+    until: u64
+    /// What it has said, up to the end of the cookie.
+    said: [u8; 48] = [0u8; 48]
+    n: u64 = 0
+}
+/// So many may be there, and so long. A program shows its cookie at once.
+priv const CALLERS: u64 = 64
+priv const CALL_TIME: u64 = 10000
+
+fn Caller.close(mut a: Caller) needs { server.os.Os, crypto.Sys } { server.os.Os.close(a.fd); crypto.cleanse(mut a.said) }
+/// The displays of programs that are over, and who has taken too long to say who they are.
+fn Session.drop_displays(mut x: Session, now: u64) needs { server.os.Os, crypto.Sys } {
     let some = false
     for i in 0u64..x.displays.len() {
         let ch = x.displays[i].ch
@@ -63,37 +79,93 @@ fn Session.drop_displays(mut x: Session) needs { server.os.Os, crypto.Sys } {
         some = true
     }
     if some { x.displays.retain { d => d.doors[0] >= 0 } }
+    let i: u64 = 0
+    while i < x.callers.len() {
+        let ch = x.callers[i].ch
+        if !x.displays.any({ d => d.ch == ch && !d.dead }) { x.drop_caller(i); continue }
+        if now >= x.callers[i].until { x.meet_stranger(ch); x.drop_caller(i); continue }
+        i += 1
+    }
 }
 /// The client is gone, or another one is here. Its windows are closed by [[Session.keep_terminals]].
-fn Session.shut_displays(mut x: Session) { for i in 0u64..x.displays.len() { x.displays[i].dead = true } }
+fn Session.shut_displays(mut x: Session) {
+    for i in 0u64..x.displays.len() { x.displays[i].dead = true }
+    x.stranger = .None
+    x.said_stranger = false
+}
 
-/// Remembers where in the list of a poll the displays begin.
-fn Session.watch_displays(mut x: Session) {
+/// Remembers where in the list of a poll the displays begin. Answers when to look again at the latest, at most `soon` ms from now.
+fn Session.watch_displays(mut x: Session, now: u64, soon: u64) -> u64 {
     x.doors_at = x.fds.len()
     for i in 0u64..x.displays.len() { for fd in x.displays[i].doors { x.watch(fd, 1) } }
+    let end = soon
+    for i in 0u64..x.callers.len() {
+        x.watch(x.callers[i].fd, 1)
+        end = std.num.min(end, x.callers[i].until.saturating_sub(now))
+    }
+    end
 }
-/// The next program that has connected to a display after a poll, and the channel of that display.
-fn Session.next_window(mut x: Session) -> Option<(i32, u32)> needs { server.os.Os } {
+/// The programs that have shown the cookie since that poll.
+fn Session.new_windows(mut x: Session, now: u64) -> Vec<Caller> needs { server.os.Os, crypto.Sys } {
+    let good: Vec<Caller> = []
+    let first = x.doors_at + 2 * x.displays.len()
+    let n = x.callers.len()
+    // From the last one, as those that go make the list shorter.
+    for k in 0u64..n { if x.ready[first + n - 1 - k] != 0 { x.hear_caller(n - 1 - k, mut good) } }
     for i in 0u64..x.displays.len() {
         for k in 0u64..2 {
-            while x.ready[x.doors_at + 2 * i + k] != 0 {
+            if x.ready[x.doors_at + 2 * i + k] == 0 { continue }
+            // Whoever connects without end does not hold up the session.
+            for _ in 0u64..CALLERS {
                 let fd = server.os.Os.accept(x.displays[i].doors[k])
-                if fd < 0 { x.ready[x.doors_at + 2 * i + k] = 0; break }
-                let mine = x.tasks.count { t => t.x11 && !t.closed }
-                // The others have been closed by the client, and their program has not read all of it yet.
-                let all = x.tasks.count { t => t.x11 }
-                if x.displays[i].dead || mine >= ssh2.X11_MOST || all >= 2 * ssh2.X11_MOST { server.os.Os.close(fd); continue }
-                if x.displays[i].single { x.displays[i].dead = true }
-                return .Some((fd, x.displays[i].ch))
+                if fd < 0 { break }
+                if x.displays[i].dead { server.os.Os.close(fd); continue }
+                let ch = x.displays[i].ch
+                if x.callers.len() >= CALLERS { x.meet_stranger(ch); x.drop_caller(0) }
+                x.callers.push(Caller { fd, ch, until: now + CALL_TIME })
+                x.hear_caller(x.callers.len() - 1, mut good)
             }
         }
     }
-    .None
+    good
 }
-/// The connection `fd` as channel `ch`. It is not read before the client has said yes.
-fn Session.add_window(mut x: Session, ch: u32, fd: i32) needs { server.os.Os } {
+/// What a caller has said. It goes to `good` with the right cookie, and away with a wrong one.
+priv fn Session.hear_caller(mut x: Session, i: u64, mut good: Vec<Caller>) needs { server.os.Os, crypto.Sys } {
+    let ch = x.callers[i].ch
+    let .Some(d) = x.displays.find_index({ d => d.ch == ch && !d.dead }) else { return x.drop_caller(i) }
+    loop {
+        let at = x.callers[i].n
+        let n = server.os.Os.read(x.callers[i].fd, mut x.callers[i].said[at..])
+        if n == server.os.BLOCKED { return }
+        if n <= 0 { return x.drop_caller(i) }
+        x.callers[i].n = at + n.to_u64()
+        match native.knock(x.callers[i].said[0..x.callers[i].n], x.displays[d].cookie) {
+            .Wait => {}
+            .Wrong => { x.meet_stranger(ch); return x.drop_caller(i) }
+            .Right => {
+                if x.displays[d].single { x.displays[d].dead = true }
+                match try x.callers.remove(i) { .Ok(a) => good.push(a), .Err(_) => {} }
+                return
+            }
+        }
+    }
+}
+priv fn Session.drop_caller(mut x: Session, i: u64) needs { server.os.Os, crypto.Sys } { match move try x.callers.remove(i) { .Ok(a) => { let gone = a; gone.close() }, .Err(_) => {} } }
+/// Somebody without the cookie wanted to the display of channel `ch`. The client hears it once.
+priv fn Session.meet_stranger(mut x: Session, ch: u32) { if !x.said_stranger { x.stranger = .Some(ch) } }
+/// Whether one more may show windows.
+priv fn Session.has_place(x: Session) -> bool {
+    let mine = x.tasks.count { t => t.x11 && !t.closed }
+    // The others have been closed by the client, and their program has not read all of it yet.
+    let all = x.tasks.count { t => t.x11 }
+    mine < ssh2.X11_MOST && all < 2 * ssh2.X11_MOST
+}
+/// The connection of `a` as channel `ch`. It is not read any further before the client has said yes.
+fn Session.add_window(mut x: Session, ch: u32, a: Caller) needs { server.os.Os } {
     let t = Task { x11: true, ..Task.new(ch) }
-    t.fds = [fd, server.os.Os.dup(fd), -1]
+    t.fds = [a.fd, server.os.Os.dup(a.fd), -1]
+    // What it has said comes first.
+    t.ring = Ring { b: a.said[0..a.n].to_vec(), total: a.n, behind: a.n }
     x.tasks.push(move t)
 }
 /// The client's answer to that.
@@ -102,27 +174,34 @@ fn Session.on_window(mut x: Session, ch: u32, good: bool) needs { server.os.Os }
     if good { x.tasks[i].started = true } else { x.tasks[i].stop(); x.tasks[i].over = true }
 }
 
-/// A native client's wish. The channel has said that it is open, unless the program did not start.
-fn Session.offer_windows(mut x: Session, mut c: Channels) needs { server.os.Os } {
-    while x.next_window() is .Some((fd, session)) {
-        if c.last_x11 >= 0xffff_fffe { server.os.Os.close(fd); continue }
+/// New windows for a native client. The channel of the display has said that it is open, unless the program did not start.
+fn Session.offer_windows(mut x: Session, mut c: Channels, now: u64) needs { server.os.Os, crypto.Sys } {
+    let new = x.new_windows(now)
+    for a in mut new {
+        if !x.has_place() || c.last_x11 >= 0xffff_fffe { a.close(); continue }
         c.last_x11 += 1
-        x.add_window(c.last_x11, fd)
-        c.offer_x11(c.last_x11, session)
+        x.add_window(c.last_x11, a)
+        c.offer_x11(c.last_x11, a.ch)
+        crypto.cleanse(mut a.said)
     }
+    if x.stranger is .Some(ch) && !x.said_stranger && c.all.any({ k => k.id == ch && !k.closed }) { x.said_stranger = true; c.owe(ch, .X11(X11_STRANGER)) }
 }
 /// The same over SSH-2.
-fn Session.open_windows(mut x: Session, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
-    while x.next_window() is .Some((fd, _)) {
-        let ch = c.open_x11("127.0.0.1", 0) catch { e => { server.os.Os.close(fd); fail e } }
-        x.add_window(ch, fd)
+fn Session.open_windows(mut x: Session, mut c: ssh2.Conn, now: u64) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let new = x.new_windows(now)
+    for a in mut new {
+        if !x.has_place() { a.close(); continue }
+        let ch = c.open_x11("127.0.0.1", 0) catch { e => { a.close(); fail e } }
+        x.add_window(ch, a)
+        crypto.cleanse(mut a.said)
     }
+    if x.stranger is .Some(_) && !x.said_stranger { x.said_stranger = true; c.remark("X11: somebody without this session's cookie was turned away.")? }
 }
 /// A request of an SSH-2 client. It has no reason in its answer, so that goes beside it.
 fn Session.on_x11_request(mut x: Session, mut c: ssh2.Conn, ch: u32, single: bool, protocol: str, cookie: Vec<u8>, screen: u32) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     let raw: Vec<u8> = if cookie.len() == 2 * native.COOKIE_LEN { std.enc.hex_decode_vec(std.text.from_utf8_lossy(cookie)) ?? [] } else { [] }
-    if protocol != COOKIE || raw.len() != native.COOKIE_LEN || screen > 400 {
-        c.remark("X11: only $COOKIE with 16 bytes is possible here.")?
+    if protocol != native.COOKIE_NAME || raw.len() != native.COOKIE_LEN || screen > 400 {
+        c.remark("X11: only ${native.COOKIE_NAME} with 16 bytes is possible here.")?
         return c.reply(false)?
     }
     let status = x.give_display(ch, raw, screen, single)

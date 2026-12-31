@@ -36,6 +36,13 @@ priv fn field_text(mut v: tui.View<Msg>, k: Look, text: str, hint: str, active: 
     }
 }
 
+/// A field with a few words to choose from.
+priv fn choice(mut v: tui.View<Msg>, k: Look, word: str, active: bool) {
+    if active { v.text("${sign(k, "◂", "◄", "<")} ", bold: true, foreground: k.accent) }
+    v.text_untrusted(word, foreground: if active { k.strong } else { k.text })
+    if active { v.text(" ${sign(k, "▸", "►", ">")}", bold: true, foreground: k.accent) }
+}
+
 /// A key and what it does, for the last line: the key bold, the word dim.
 priv fn hint(mut v: tui.View<Msg>, k: Look, key: str, label: str, msg: Msg) {
     v.row(gap: 1) { mut v =>
@@ -170,7 +177,7 @@ priv fn keys(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
         }
         .Form => {
             hint(mut v, k, "Enter", "Save", .Save)
-            hint(mut v, k, "Tab", "Next field", .Field((s.form.at + 1) % FIELDS.len()))
+            hint(mut v, k, "Tab", "Next field", .Field((s.form.at + 1) % s.fields()))
             hint(mut v, k, "Esc", "Cancel", .Close)
         }
         .Type => {
@@ -637,13 +644,13 @@ priv fn themes(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
 priv fn form(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
     frame(mut v, k, "form", if s.form.old.len() > 0 { "Change a host in hosts.toml" } else { "Add a host to hosts.toml" }, "", false, k.accent, w, h) { mut v =>
         let hints: [str; 7] = ["as you want to call it", "its name or address, if not the same", "empty: as ssh_config says, or your own", "empty: 22, or what ssh_config says", "[user@]host[:port]", "", "words"]
-        for i in 0..FIELDS.len() {
+        for i in 0..s.fields() {
             let at = i == s.form.at
             v.indexed(i) { mut v =>
                 v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
                     v.text(if at { mark(k) } else { " " }, bold: true, foreground: k.accent)
                     v.text(FIELDS[i], width: .fixed(10), bold: at, foreground: if at { k.strong } else { k.dim }, dim: k.faint && !at)
-                    field_text(mut v, k, s.form.fields[i], hints[i], at)
+                    if i < TYPED { field_text(mut v, k, s.form.fields[i], hints[i], at) } else { choice(mut v, k, s.form.word(i - TYPED), at) }
                 }
                 v.on_click(.Field(i))
             }

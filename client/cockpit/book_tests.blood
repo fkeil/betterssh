@@ -112,6 +112,23 @@ test "hosts.toml: the panel beside the shell, for all hosts and for one, stays w
     assert flaw("version = 1\npanel = truely\n").line == 2 && flaw("version = 1\npanel = true false\n").line == 2
 }
 
+priv const REST: str = "# about the vault|credential = \"infisical://lab/x/prod/ssh/KEY\"|x11_clipboard = true|# the next one"
+priv fn joined(l: Vec<str>) -> str { std.text.join(l, "|") }
+test "hosts.toml: one kept line is changed, and every other stays" {
+    let text = "version = 1\nx11 = true\nx11_clipboard = false\n\n[host.a]\nx11 = \"trusted\"   # for the drawings\n# about the vault\ncredential = \"infisical://lab/x/prod/ssh/KEY\"\nx11_clipboard = true\n\n# the next one\n[host.b]\n"
+    let b = read_book(text)?
+    assert b.header == ["x11 = true", "x11_clipboard = false"] && read_book(b.text())?.hosts[0].rest == b.hosts[0].rest
+    let h: view Host = b.hosts[0]
+    assert h.kept("x11") == "\"trusted\"" && h.kept("x11_clipboard") == "true" && h.kept("theme") == "" && h.kept("# about") == ""
+    assert joined(h.rest_with("x11", "false")) == "x11 = false  # for the drawings|$REST" && joined(h.rest_with("x11", "")) == "# for the drawings|$REST"
+    assert joined(h.rest_with("x11_clipboard", "")) == "${h.rest[0]}|${std.text.replace(REST, "x11_clipboard = true|", "")}"
+    assert joined(b.hosts[1].rest_with("x11", "true")) == "x11 = true" && b.hosts[1].rest_with("x11", "").len() == 0
+    // A new line does not come between a comment and the host behind it.
+    assert joined(h.rest_with("theme", "\"nord\"")) == "theme = \"nord\"|${h.rest[0]}|$REST"
+    // What is not on or off there is not taken.
+    assert flaw("version = 1\nx11_clipboard = \"no\"\n").line == 2
+}
+
 test "hosts.toml: the theme, for all hosts and for one, stays where the user wrote it" {
     let text = "version = 1\ntheme = \"nord\" # mine\n\n[host.web1]\naddress = \"web1.example.lan\"\ntheme = \"dracula\"\n\n[host.db]\nport = 2222\n"
     let b = read_book(text)?

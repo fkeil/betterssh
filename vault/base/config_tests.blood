@@ -192,8 +192,11 @@ test "hosts.toml: the panel beside the shell, for one host before all hosts" {
     // By the name of the entry, in any case of letters, or by its address and port.
     assert panel(file, "web1", "web1.example.lan", 22) == "false" && panel(file, "WEB1", "x", 1) == "false" && panel(file, "x", "Web1.Example.Lan", 22) == "false"
     assert panel(file, "x", "web1.example.lan", 2022) == "true"
-    // An entry that does not say it, a host without an entry, and a value that is no yes or no: what stands for all hosts.
-    assert panel(file, "db", "10.0.0.7", 2222) == "true" && panel(file, "nobody", "example.org", 22) == "true" && panel(file, "odd", "odd", 22) == "true"
+    // An entry that does not say it, and a host without an entry: what stands for all hosts.
+    assert panel(file, "db", "10.0.0.7", 2222) == "true" && panel(file, "nobody", "example.org", 22) == "true"
+    // A value that is no yes or no was meant to say something else than the line for all hosts, so it is an error, and the caller takes the careful side.
+    assert panel(file, "odd", "odd", 22) == "Why.ConfigInvalid" && panel("version = 1\npanel = \"no\"\n", "x", "y", 22) == "Why.ConfigInvalid"
+    assert panel("version = 1\npanel = 1\n[host.a]\npanel = false\n", "a", "a", 22) == "false"
     // Nothing for all hosts: the file does not say, and what the person did last counts.
     let quiet = "version = 1\n\n[host.web1]\npanel = true\n\n[host.db]\n"
     assert panel(quiet, "web1", "web1", 22) == "true" && panel(quiet, "db", "db", 22) == "none" && panel(quiet, "x", "y", 22) == "none"

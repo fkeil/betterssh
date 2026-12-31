@@ -26,6 +26,8 @@ test "the command line comes before hosts.toml, and that before ssh_config" {
     assert none.wanted(.None) == .Off && none.wanted(.Some(.Untrusted)) == .Untrusted && none.wanted(.Some(.Trusted)) == .Trusted
     // ssh_config says yes, or yes and trusted.
     let file = X11 { on: say(true, false) }
+    // `false` there and -X: what ssh_config says about trust does not count, as the file did not say `trusted`.
+    assert (X11 { on: say(true, true), trusted: say(true, false) }).wanted(.Some(.Off)) == .Untrusted && (X11 { on: say(true, true), trusted: say(true, false) }).wanted(.None) == .Trusted
     assert file.wanted(.None) == .Untrusted && file.wanted(.Some(.Off)) == .Off && file.wanted(.Some(.Trusted)) == .Trusted
     let full = X11 { on: say(true, false), trusted: say(true, false) }
     assert full.wanted(.None) == .Trusted && full.wanted(.Some(.Untrusted)) == .Untrusted
@@ -76,6 +78,39 @@ test "the false cookie opens the gate, and the real one goes on in the same orde
             assert g.take(more[47..more.len()], OURS, REAL) is .Right { used: 1, .. }
         }
     }
+}
+test "the version of X11 is the program's own, and nothing else of its first message is" {
+    provide { crypto.Sys } {
+        let sent = hello(true, "MIT-MAGIC-COOKIE-1", OURS)
+        for i in [1u64, 2, 3, 4, 5, 10, 11, 30, 31] { sent[i] = 0xee }
+        let .Right { hello: went, .. } = at_once(sent, REAL) else { assert false; return }
+        let want = hello(true, "MIT-MAGIC-COOKIE-1", REAL)
+        for i in 2..6u64 { want[i] = 0xee }
+        assert went == want
+    }
+}
+/// What a display says to the first message, `words` words of it, and then `answer`.
+priv fn reply(words: u64, answer: Vec<u8>) -> Vec<u8> {
+    let b: Vec<u8> = [1, 0, 11, 0, 0, 0, (words & 255).to_u8(), (words >> 8).to_u8()]
+    for _ in 0..4 * words { b.push(7) }
+    b.push_bytes(answer)
+    while b.len() < 8 + 4 * words + 32 { b.push(0) }
+    b
+}
+test "only a display that refuses a trusted program's question limits the others" {
+    let ask = proof_question(REAL)
+    assert ask.len() == 52 && std.bytes.eq(ask[0..48], hello(true, "MIT-MAGIC-COOKIE-1", REAL)) && std.bytes.eq(ask[48..52], [110u8, 0, 1, 0])
+    let refused: Vec<u8> = [0, 10, 1, 0, 0, 0, 0, 0, 0, 0, 110]
+    for words in [0u64, 1, 300, 65535] {
+        let b = reply(words, refused.clone())
+        assert b.len() <= PROOF_MOST && proof(b) == .Limited && proof(b[0..b.len() - 1]) == .Wait
+        // The list itself: this program has full access.
+        assert proof(reply(words, [1])) == .Full
+    }
+    // Another error, one about something else, an event: that proves nothing.
+    for other in [[0u8, 2, 1, 0, 0, 0, 0, 0, 0, 0, 110], [0u8, 10, 1, 0, 0, 0, 0, 0, 0, 0, 111], [34u8, 10, 1, 0, 0, 0, 0, 0, 0, 0, 110]] { assert proof(reply(3, other.to_vec())) == .None }
+    // It does not take the cookie, or wants more.
+    assert proof([0u8]) == .None && proof([2u8, 0]) == .None && proof([]) == .Wait && proof([1u8, 0, 11]) == .Wait
 }
 test "everything else stays outside, as soon as it can be known" {
     provide { crypto.Sys } {

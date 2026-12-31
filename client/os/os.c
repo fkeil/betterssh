@@ -702,6 +702,29 @@ int32_t bssh_os_agent(const uint8_t *path, size_t n) {
     fcntl(fd, F_SETFL, O_NONBLOCK);
     return fd;
 }
+int32_t bssh_os_display(const uint8_t *path, size_t n) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    uid_t uid;
+    if (n == 0 || n >= sizeof a.sun_path || memchr(path, 0, n)) return MISSING;
+    memcpy(a.sun_path, path, n);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return FAILED;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    /* One that hangs takes nobody more after a while, and nobody waits for that. */
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return MISSING; }
+#ifdef __linux__
+    struct ucred who;
+    socklen_t size = sizeof who;
+    int bad = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size);
+    uid = who.uid;
+#else
+    gid_t gid;
+    int bad = getpeereid(fd, &uid, &gid);
+#endif
+    if (bad || (uid != 0 && uid != geteuid())) { close(fd); return INSECURE; }
+    return fd;
+}
 int32_t bssh_os_local_server(const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
 #ifdef __linux__
     struct sockaddr_un a = {.sun_family = AF_UNIX};

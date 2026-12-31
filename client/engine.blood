@@ -48,6 +48,8 @@ enum Event {
     Gap(u64),
     /// The answer to a wish for X11. `.None`: graphical programs of the session can show their windows here. Else why not.
     X11Is(Option<str>),
+    /// The server has turned somebody away who wanted to the display without the cookie.
+    Stranger,
     /// One of them wants to: [[Engine.accept_x11]] or [[Engine.refuse_x11]].
     OpenX11(u32),
     Eof(u32),
