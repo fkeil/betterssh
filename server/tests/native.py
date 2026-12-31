@@ -540,22 +540,26 @@ def kills():
             # A net process in the middle of a resume: the client tries again.
             way.stalls = True
             for i, there in enumerate((0, 700, 1700, 2100, 2700)):
-                way.budgets = [there]
-                n = len(way.pairs)
-                way.cut()
-                d.do("wake")
-                eventually(lambda: len(way.pairs) > n)
-                eventually(lambda: s.role("=net"))
-                # So far that the bytes are through.
-                time.sleep(0.3)
-                # One that has just ended by itself is not one that was killed.
-                hit = []
-                for p in s.role("=net"):
-                    try:
-                        os.kill(p, signal.SIGKILL)
-                        hit.append(p)
-                    except ProcessLookupError:
-                        pass
+                # Again when it had ended by itself before it could be killed.
+                for _ in range(5):
+                    way.budgets = [there]
+                    n = len(way.pairs)
+                    way.cut()
+                    d.do("wake")
+                    eventually(lambda: len(way.pairs) > n)
+                    eventually(lambda: s.role("=net"))
+                    # So far that the bytes are through.
+                    time.sleep(0.3)
+                    # One that has just ended by itself is not one that was killed.
+                    hit = []
+                    for p in s.role("=net"):
+                        try:
+                            os.kill(p, signal.SIGKILL)
+                            hit.append(p)
+                        except ProcessLookupError:
+                            pass
+                    if hit:
+                        break
                 way.cut()
                 d.do("wake")
                 d.type(1, "<%d>" % i)
