@@ -2421,7 +2421,7 @@ OpenSSH uses the reply as its liveness check.
 
 - `x11-req` comes before `shell`, `exec` or `subsystem`, once for a channel; a second one is refused. `single connection` is honoured by the server and never asked for by the client. The server takes
   only `MIT-MAGIC-COOKIE-1` with a cookie of 16 bytes.
-- Who has not shown the cookie at the bssh server's display gets no channel, as in §6.8; that somebody was turned away goes in an `SSH_MSG_DEBUG`, once. Of an ordinary server the client takes up to 64 channels `x11` at a time,
+- Who has not shown the cookie at the bssh server's display gets no channel, as in §6.8; that somebody was turned away goes in an `SSH_MSG_DEBUG`, once. Of an ordinary server the client has up to 1024 channels `x11` at a time,
   32 of them for programs: the others are those that it has closed to make room and that the server has not closed yet.
 - A refusal has no reason on the wire. The bssh server sends one beside it in an `SSH_MSG_DEBUG`, which `ssh -v` shows; the bssh client says what the usual ones are.
 - The client takes a CHANNEL_OPEN `x11` only after its own `x11-req` was granted, and refuses it otherwise with reason 1, as every other channel that a server wants to open. OpenSSH does the same.

@@ -10,9 +10,13 @@ from x11parts import *
 # --- the way through ---
 
 
+# No two cases get the same number, and two runs at a time hardly ever.
+numbers = itertools.count(100 + os.getpid() % 90 * 10)
+
+
 def xvfb(n=None):
     """A real X server with a file of cookies of its own: its number, the program, the file, and the cookie. `n`: that one again."""
-    for n in range(90, 200) if n is None else [n]:
+    for n in itertools.islice(numbers, 50) if n is None else [n]:
         file = dir / f"xauth-of-xvfb{n}"
         if os.path.exists(f"/tmp/.X11-unix/X{n}") or os.path.exists(f"/tmp/.X{n}-lock"):
             continue
@@ -106,11 +110,13 @@ def who_does_not_have_the_cookie():
 @case
 def who_only_holds_the_places():
     """Another account of the server needs no more than the number of the port to connect as often as it likes."""
-    for kind, port in servers():
+    # Also 200 within one time there and back, when most of those that made room are not closed yet.
+    for (kind, port), n in itertools.product(servers(), (70, 200)):
         d = Display()
-        hold = f"python3 {dir}/program.py hold 70 60 >{dir}/held-{port} & until grep -q held {dir}/held-{port}; do sleep 0.05; done; {program('talk')}; {program('many', 32)}; kill $!"
+        port = port if n == 70 else Net(port, delay=0.05).port
+        hold = f"python3 {dir}/program.py hold {n} 60 >{dir}/held-{port}-{n} & until grep -q held {dir}/held-{port}-{n}; do sleep 0.05; done; {program('talk')}; {program('many', 32)}; kill $!"
         out, err, code = run(new_home([port]), "-Y", "-p", port, AT, hold, env=d.env(), timeout=40)
-        equal((out, code), ("ping b''\n" * 2 + "32 32\n", 0), f"{kind}\n{err}")
+        equal((out, code), ("ping b''\n" * 2 + "32 32\n", 0), f"{kind} {n}\n{err}")
         equal(err.count("wrong authentication"), 1, f"{kind}\n{err}")
         equal(len(d.hellos), 34, f"{kind}: what the display saw")
 

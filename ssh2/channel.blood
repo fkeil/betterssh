@@ -24,8 +24,9 @@ priv const MAX_ENVS: u32 = 128
 
 /// Of X11 channels: how many there may be besides the others, and what may come on one ahead of [[Conn.consumed]] (section 6.8).
 pub const X11_MOST: u64 = 32
-/// A client that turns one away to make room for another has both for a moment, until the server has closed the first.
-priv const X11_ROOM: u64 = 64
+/// A client that turns one away to make room for another has both for a moment, until the server has closed the first. Somebody who connects very often
+/// within one time there and back must not fill that as well: then the session's own programs would be refused. One that closes takes no more than its entry.
+priv const X11_ROOM: u64 = 1024
 priv const X11_WINDOW: u32 = 65536
 
 /// RFC 4254 section 5.1.
