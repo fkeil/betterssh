@@ -13,7 +13,7 @@ Package {
                 "vendor/openssh/bcrypt_pbkdf.c", "vendor/openssh/blowfish.c",
             ]
             include_dirs: ["c", "vendor/compat", "vendor/openssh"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-DOPENSSL_NO_FILENAMES"]
         }
         linux: Link { libs: ["crypto"] }
         macos: Link {

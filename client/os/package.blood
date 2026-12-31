@@ -10,7 +10,7 @@ Package {
     deps: [Dep { name: "keys", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["bssh_os_*"]
-        common: Link { c_sources: ["os.c", "windows.c", "sockets.c", "tls.c", "keychain.c", "install.c"], include_dirs: ["."], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+        common: Link { c_sources: ["os.c", "windows.c", "sockets.c", "tls.c", "keychain.c", "install.c"], include_dirs: ["."], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-DOPENSSL_NO_FILENAMES"] }
         linux: Link { libs: ["crypto"] }
         macos: Link {
             c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]
