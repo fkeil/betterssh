@@ -79,9 +79,16 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     h.see_off(now)
     let .Some(_) = x.pump(mut c, mut h, now) else { return false }
     c.pay()
-    for i in 0u64..x.tasks.len() { serve_native(mut x.tasks[i], mut c, mut x.scratch, now) }
+    for i in 0u64..x.tasks.len() { if !x.tasks[i].x11 { serve_native(mut x.tasks[i], mut c, mut x.scratch, now) } }
+    // Windows after all that, and each in turn first.
+    x.first += 1
+    for k in 0u64..x.tasks.len() {
+        let i = (k + x.first) % x.tasks.len()
+        if x.tasks[i].x11 { serve_native(mut x.tasks[i], mut c, mut x.scratch, now) }
+    }
     for i in 0u64..x.tasks.len() { if x.tasks[i].over { x.tasks[i].forget() } }
     x.tasks.retain { t => !t.over }
+    x.drop_displays()
     // What the tasks have said goes out now. If the client has said something meanwhile, the tasks have more to do.
     let .Some(busy) = x.pump(mut c, mut h, now) else { return false }
     if c.owed.len() > OWED { c.s.end(now, .ProtocolError); let _ = x.pump(mut c, mut h, now); return false }
@@ -113,11 +120,13 @@ fn Session.round(mut x: Session, mut c: Channels, mut h: Stay, most: u64) -> boo
     let soon = end.saturating_sub(now)
     for i in 0u64..x.tasks.len() { soon = x.watch_task(i, c.room(x.tasks[i].ch), now, soon) }
     for l in h.leaving { x.watch(l.fd, if l.at < l.rest.len() { 3 } else { 1 }) }
+    x.watch_displays()
     if h.keeper is .Some(k) { x.watch(k.fd, 1); soon = std.num.min(soon, k.until.saturating_sub(now)) }
     if c.s.deadline() is .Some(t) { soon = std.num.min(soon, t.saturating_sub(now)) }
     if server.os.Os.poll(x.fds, mut x.ready, soon.to_i64()) < 0 { return false }
 
     x.reap()
+    x.offer_windows(mut c)
     if x.ready[0] & 1 != 0 { pull(mut c, h.wire) }
     if x.ready[3] != 0 { x.on_guest(mut c, mut h) }
     if x.ready[2] != 0 { if !x.on_net(mut c, mut h) { h.drop_coming() } }
@@ -197,7 +206,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
         }
     }
     match m {
-        .OpenSession { mode, command, pty, env, .. } => {
+        .OpenSession { mode, command, pty, env, x11, .. } => {
             let t = Task { end_last: true, ..Task.new(id) }
             let at: u64 = 0
             while env.env(mut at) is .Some((name, value)) {
@@ -208,7 +217,8 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
                 size = .Some((std.text.from_utf8_lossy(p.term), ssh2.Size { cols: p.cols.to_u32(), rows: p.rows.to_u32(), width: p.xpixel.to_u32(), height: p.ypixel.to_u32() }, p.modes.to_vec()))
             }
             let what = command.to_vec()
-            x.open(mut c, mut h, move t, mode, what, size)
+            let display: Option<(u32, Vec<u8>)> = if x11 is .Some(w) { .Some((w.screen.to_u32(), w.cookie.to_vec())) } else { .None }
+            x.open(mut c, mut h, move t, mode, what, size, display)
         }
         .OpenTcp { host, port, .. } => {
             let name = std.text.from_utf8_lossy(host)
@@ -223,6 +233,7 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
         }
         .Resize { cols, rows, xpixel, ypixel } => { if x.find(id) is .Some(i) { x.tasks[i].resize(cols.to_u32(), rows.to_u32(), xpixel.to_u32(), ypixel.to_u32()) } }
         .Signal { name } => { if x.find(id) is .Some(i) { x.tasks[i].signal(std.text.from_utf8_lossy(name)) } }
+        .OpenOk { .. } | .OpenFail { .. } => x.on_window(id, m is .OpenOk { .. }),
         .Eof => { if x.find(id) is .Some(i) { x.tasks[i].input_over = true } }
         .Close => { if x.find(id) is .Some(i) {
                 // It may have been told of the end once, before somebody else attached (protocol.md 8.8.4 item 6).
@@ -235,8 +246,8 @@ fn Session.on_channel(mut x: Session, mut c: Channels, mut h: Stay) -> bool need
     }
     true
 }
-/// A new channel for a program, which says at once whether it runs.
-fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode: u8, command: Vec<u8>, terminal: Option<(str, ssh2.Size, Vec<u8>)>) needs { server.os.Os, crypto.Sys } {
+/// A new channel for a program, which says at once whether it runs. `display`: the screen and the cookie of a wish for X11.
+fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode: u8, command: Vec<u8>, terminal: Option<(str, ssh2.Size, Vec<u8>)>, display: Option<(u32, Vec<u8>)>) needs { server.os.Os, crypto.Sys } {
     let id = t.ch
     // 4: resource shortage. 1: not allowed.
     if !h.opens { return c.say(id, .Refuse(1)) }
@@ -250,6 +261,7 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
     x.tasks.push(move t)
     let i = x.tasks.len() - 1
     if terminal is .Some(p) { if !x.give_terminal(i, p.0, p.1, p.2) { x.tasks.truncate(i); return c.say(id, .Refuse(1)) }; x.tasks[i].keep(x.s.history) }
+    let status: Option<u8> = if display is .Some(d) { .Some(x.give_display(id, d.1, d.0, false)) } else { .None }
     if !x.start(i, program, mode == 3) {
         x.tasks[i].stop()
         x.tasks.truncate(i)
@@ -258,6 +270,7 @@ fn Session.open(mut x: Session, mut c: Channels, mut h: Stay, move t: Task, mode
     // Not of a subsystem: files go as they are.
     if mode != 3 { c.s.mark_program(id) }
     c.say(id, .Open)
+    if status is .Some(s) { c.owe(id, .X11(s)) }
     let text = x.greeting()
     let n = std.num.min(text.len(), c.room(id))
     if n > 0 { c.send_data(id, false, std.bytes.of_str(text)[0..n]); x.tasks[i].ring.add(std.bytes.of_str(text)[0..n]) }

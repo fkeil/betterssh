@@ -1,0 +1,139 @@
+/// X11 (protocol.md 6.8): the displays that programs of this session get, and the connections that they make there. A display is a
+/// port on this machine. What comes in goes to the client as a channel, and the client decides by the cookie.
+namespace server
+
+/// How many displays a session may have.
+priv const DISPLAYS: u64 = 8
+priv const COOKIE: str = "MIT-MAGIC-COOKIE-1"
+/// Why there is none: `status` of protocol.md 6.8.
+priv const X11_ON: u8 = 0
+priv const X11_OFF: u8 = 1
+priv const X11_KEY: u8 = 2
+priv const X11_NO_XAUTH: u8 = 3
+priv const X11_FULL: u8 = 4
+
+struct Display {
+    /// The channel whose program it is for.
+    ch: u32
+    /// For IPv4 and IPv6, -1 where the machine has none.
+    doors: [i32; 2]
+    number: u32
+    screen: u32
+    /// The false cookie. Whoever has it can show windows at the client.
+    cookie: Vec<u8>
+    /// Only for the first program that connects.
+    single: bool = false
+    /// Its client is gone. The port stays taken, so that nobody else can listen there for what the programs would show.
+    dead: bool = false
+}
+
+/// A display for a channel whose program does not run yet. Answers a `status`.
+fn Session.give_display(mut x: Session, ch: u32, cookie: [u8], screen: u32, single: bool) -> u8 needs { server.os.Os } {
+    if !x.s.x11_forwarding { return X11_OFF }
+    if !x.u.grant.x11_forwarding { return X11_KEY }
+    if x.s.xauth.len() == 0 || server.os.Os.is_program(x.s.xauth) != 1 { return X11_NO_XAUTH }
+    if x.displays.len() >= DISPLAYS || x.displays.any({ d => d.ch == ch }) { return X11_FULL }
+    let doors: [i32; 2] = [-1; 2]
+    let number = server.os.Os.listen_x11(x.s.x11_offset, mut doors)
+    if number < 0 { return X11_FULL }
+    x.displays.push(Display { ch, doors, number: number.to_u32(), screen, cookie: cookie.to_vec(), single })
+    X11_ON
+}
+/// What `xauth` has to do before the program of this channel starts, as in OpenSSH. Empty if there is no display.
+fn Session.cookie_script(x: Session, ch: u32) -> Vec<u8> {
+    let .Some(i) = x.displays.find_index({ d => d.ch == ch }) else { return [] }
+    let d: view Display = x.displays[i]
+    let name = "unix:${d.number}.${d.screen}"
+    std.bytes.of_str("remove $name\nadd $name $COOKIE ${std.enc.hex_str(d.cookie)}\n")
+}
+fn Display.close(mut d: Display) needs { server.os.Os, crypto.Sys } {
+    server.os.close_all(d.doors)
+    crypto.cleanse(mut d.cookie)
+}
+/// The displays of programs that are over.
+fn Session.drop_displays(mut x: Session) needs { server.os.Os, crypto.Sys } {
+    let some = false
+    for i in 0u64..x.displays.len() {
+        let ch = x.displays[i].ch
+        if x.tasks.any({ t => t.ch == ch && !t.x11 && !t.done && !t.closed && !t.over }) { continue }
+        x.displays[i].close()
+        x.displays[i].ch = 0
+        x.displays[i].doors = [-1; 2]
+        x.displays[i].dead = true
+        some = true
+    }
+    if some { x.displays.retain { d => d.doors[0] >= 0 } }
+}
+/// The client is gone, or another one is here. Its windows are closed by [[Session.keep_terminals]].
+fn Session.shut_displays(mut x: Session) { for i in 0u64..x.displays.len() { x.displays[i].dead = true } }
+
+/// Remembers where in the list of a poll the displays begin.
+fn Session.watch_displays(mut x: Session) {
+    x.doors_at = x.fds.len()
+    for i in 0u64..x.displays.len() { for fd in x.displays[i].doors { x.watch(fd, 1) } }
+}
+/// The next program that has connected to a display after a poll, and the channel of that display.
+fn Session.next_window(mut x: Session) -> Option<(i32, u32)> needs { server.os.Os } {
+    for i in 0u64..x.displays.len() {
+        for k in 0u64..2 {
+            while x.ready[x.doors_at + 2 * i + k] != 0 {
+                let fd = server.os.Os.accept(x.displays[i].doors[k])
+                if fd < 0 { x.ready[x.doors_at + 2 * i + k] = 0; break }
+                let mine = x.tasks.count { t => t.x11 && !t.closed }
+                // The others have been closed by the client, and their program has not read all of it yet.
+                let all = x.tasks.count { t => t.x11 }
+                if x.displays[i].dead || mine >= ssh2.X11_MOST || all >= 2 * ssh2.X11_MOST { server.os.Os.close(fd); continue }
+                if x.displays[i].single { x.displays[i].dead = true }
+                return .Some((fd, x.displays[i].ch))
+            }
+        }
+    }
+    .None
+}
+/// The connection `fd` as channel `ch`. It is not read before the client has said yes.
+fn Session.add_window(mut x: Session, ch: u32, fd: i32) needs { server.os.Os } {
+    let t = Task { x11: true, ..Task.new(ch) }
+    t.fds = [fd, server.os.Os.dup(fd), -1]
+    x.tasks.push(move t)
+}
+/// The client's answer to that.
+fn Session.on_window(mut x: Session, ch: u32, good: bool) needs { server.os.Os } {
+    let .Some(i) = x.find(ch) else { return }
+    if good { x.tasks[i].started = true } else { x.tasks[i].stop(); x.tasks[i].over = true }
+}
+
+/// A native client's wish. The channel has said that it is open, unless the program did not start.
+fn Session.offer_windows(mut x: Session, mut c: Channels) needs { server.os.Os } {
+    while x.next_window() is .Some((fd, session)) {
+        if c.last_x11 >= 0xffff_fffe { server.os.Os.close(fd); continue }
+        c.last_x11 += 1
+        x.add_window(c.last_x11, fd)
+        c.offer_x11(c.last_x11, session)
+    }
+}
+/// The same over SSH-2.
+fn Session.open_windows(mut x: Session, mut c: ssh2.Conn) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    while x.next_window() is .Some((fd, _)) {
+        let ch = c.open_x11("127.0.0.1", 0) catch { e => { server.os.Os.close(fd); fail e } }
+        x.add_window(ch, fd)
+    }
+}
+/// A request of an SSH-2 client. It has no reason in its answer, so that goes beside it.
+fn Session.on_x11_request(mut x: Session, mut c: ssh2.Conn, ch: u32, single: bool, protocol: str, cookie: Vec<u8>, screen: u32) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
+    let raw: Vec<u8> = if cookie.len() == 2 * native.COOKIE_LEN { std.enc.hex_decode_vec(std.text.from_utf8_lossy(cookie)) ?? [] } else { [] }
+    if protocol != COOKIE || raw.len() != native.COOKIE_LEN || screen > 400 {
+        c.remark("X11: only $COOKIE with 16 bytes is possible here.")?
+        return c.reply(false)?
+    }
+    let status = x.give_display(ch, raw, screen, single)
+    crypto.cleanse(mut raw)
+    let why = match status {
+        X11_ON => "",
+        X11_OFF => "X11 is off: the line \"X11Forwarding yes\" is missing in the server's settings.",
+        X11_KEY => "X11 is off: the key's line in authorized_keys does not allow it.",
+        X11_NO_XAUTH => "X11 is off: the server has no xauth (XAuthLocation).",
+        _ => "X11 is off: no display is free.",
+    }
+    if status == X11_ON { server.os.Os.send_little(x.wire.fd) } else { c.remark(why)? }
+    c.reply(status == X11_ON)?
+}

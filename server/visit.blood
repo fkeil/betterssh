@@ -59,6 +59,7 @@ fn Session.detach(mut x: Session, mut c: Channels, mut h: Stay, now: u64) needs 
 fn Session.keep_terminals(mut x: Session, mut c: Channels) needs { server.os.Os, crypto.Sys } {
     for i in 0u64..x.tasks.len() { if !x.tasks[i].keeps && !x.tasks[i].closed { x.tasks[i].stop(); x.tasks[i].forget(); x.tasks[i].over = true } }
     x.tasks.retain { t => !t.over || t.keeps }
+    x.shut_displays()
     c.all.retain { ch => x.find(ch.id) is .Some(_) }
     for _ in 0u64..c.owed.len() { if c.owed.pop_front() is .Some(o) { if x.find(o.0) is .Some(_) { c.owed.push_back(o) } } }
 }

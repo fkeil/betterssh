@@ -169,7 +169,7 @@ priv fn local_main() -> i32 needs { server.os.Os, crypto.Sys } {
     crypto.cleanse(mut hello)
     if sent != hello.len().to_i64() { m.close(); return 1 }
     let nowhere = server.os.Place { address: .V4(std.sys.Ipv4Addr.LOCALHOST), port: 0 }
-    let none = hostfiles.Grant { command: .None, pty: false, port_forwarding: false, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
+    let none = hostfiles.Grant { command: .None, pty: false, port_forwarding: false, x11_forwarding: false, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
     let c = Channels.new(native.session.ServerSession.new(move m, granted.replay_buffer.to_u64(), server.os.Os.ms()))
     let x = Session { s: s.settings, u: User { account: a, grant: none, client: nowhere, here: nowhere, environment: [], texts: "" }, signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
     let h = Stay { helper: FIRST, settings: FIRST + 2, wire: FIRST + 1, resume_ms: 0, opens: false }

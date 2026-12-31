@@ -76,6 +76,8 @@ pub struct Task {
     // A connection. While `dialing`, `finder` leads to the process that looks up the name, until `found_by`; after that one
     // address after the other is tried, and `tried` counts them.
     dialing: bool = false
+    /// A program that has connected to one of the session's displays, see `server/x11.blood`.
+    x11: bool = false
     port: u16 = 0
     finder: i32 = -1
     finder_pid: i32 = 0

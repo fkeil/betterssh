@@ -38,6 +38,7 @@ pub struct Grant {
     pub command: Option<Vec<u8>>
     pub pty: bool
     pub port_forwarding: bool
+    pub x11_forwarding: bool
     /// The only targets to forward to. Empty: any.
     pub permit_open: Vec<OpenTarget>
     pub environment: Vec<EnvVar>
@@ -99,7 +100,7 @@ priv fn parse_rule(line: [u8]) -> Option<Rule> needs { std.sys.Clock } {
     let at: u64 = 0
     let o = Options {
         grant: Grant {
-            command: .None, pty: true, port_forwarding: true, permit_open: Vec.new<OpenTarget>(),
+            command: .None, pty: true, port_forwarding: true, x11_forwarding: true, permit_open: Vec.new<OpenTarget>(),
             environment: Vec.new<EnvVar>(), touch_required: true, verify_required: false, options: Vec.new<u8>(), comment: Vec.new<u8>(),
         },
         from: .None, expires: .None,
@@ -161,6 +162,7 @@ priv fn set_flag(mut g: Grant, name: [u8]) -> bool {
     if std.bytes.eq(name, "restrict") {
         g.pty = false
         g.port_forwarding = false
+        g.x11_forwarding = false
         return true
     }
     if std.bytes.eq(name, "no-touch-required") { g.touch_required = false; return true }
@@ -169,8 +171,9 @@ priv fn set_flag(mut g: Grant, name: [u8]) -> bool {
     let what = if no { name[3..] } else { name }
     if std.bytes.eq(what, "pty") { g.pty = !no; return true }
     if std.bytes.eq(what, "port-forwarding") { g.port_forwarding = !no; return true }
+    if std.bytes.eq(what, "x11-forwarding") { g.x11_forwarding = !no; return true }
     // bssh has none of these, so there is nothing to allow or forbid.
-    std.bytes.eq(what, "agent-forwarding") || std.bytes.eq(what, "x11-forwarding") || std.bytes.eq(what, "user-rc")
+    std.bytes.eq(what, "agent-forwarding") || std.bytes.eq(what, "user-rc")
 }
 
 priv fn set_value(mut o: Options, name: [u8], value: Vec<u8>) -> bool needs { std.sys.Clock } {

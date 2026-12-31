@@ -60,7 +60,7 @@ priv fn admit(mut m: Mate, mut c: native.Client, wire: i32) -> Option<native.Adm
 priv fn a_session(wire: i32) -> Session needs { server.os.Os } fails { server.rules.Mistake, std.NotFound } {
     let me = server.os.account_of(server.os.Os.uid()) ?? { fail std.NotFound {} }
     let place = server.os.place(wire, true) ?? { fail std.NotFound {} }
-    let grant = hostfiles.Grant { command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
+    let grant = hostfiles.Grant { command: .None, pty: true, port_forwarding: true, x11_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [] }
     let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
     Session { s: server.rules.Settings.parse("")?, u, signer: -1, wire: new_wire(-1), tasks: [], scratch: Vec.filled<u8>(65536, 0) }
 }

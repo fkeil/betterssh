@@ -4,6 +4,8 @@ namespace server
 
 /// What a client may send on one channel before it has to wait (protocol.md 6.4).
 priv const WINDOW: u32 = 1048576
+/// On an X11 channel (protocol.md 6.8).
+priv const X11_WINDOW: u32 = 65536
 /// What may wait for room in the replay buffer. A client that asks on and on without taking the answers gets no further.
 priv const OWED: u64 = 512
 
@@ -17,6 +19,7 @@ struct Channel {
     /// What the client takes now, what it may send, and what of that was dealt with but not given back yet.
     credit: u32
     grant: u32 = WINDOW
+    window: u32 = WINDOW
     used: u32 = 0
     their_eof: bool = false
     /// This side has closed it, and waits for the client to do the same.
@@ -24,9 +27,9 @@ struct Channel {
 }
 /// Something that has to be said, whether there is room for it now or not.
 @derive(Copy)
-priv enum Owed { Open, Refuse(u32), Window(u32), Gap(u64), Ended(u32), Eof, Close }
+priv enum Owed { Open, X11(u8), OfferX11(u32), Refuse(u32), Window(u32), Gap(u64), Ended(u32), Eof, Close }
 
-linear struct Channels { s: native.session.ServerSession, all: Vec<Channel> = [], last: u32 = 0, owed: std.VecDeque<(u32, Owed)> }
+linear struct Channels { s: native.session.ServerSession, all: Vec<Channel> = [], last: u32 = 0, last_x11: u32 = native.FROM_SERVER, owed: std.VecDeque<(u32, Owed)> }
 
 fn Channels.new(move s: native.session.ServerSession) -> Channels { Channels { s: move s, owed: std.VecDeque.new<(u32, Owed)>() } }
 fn Channels.close(move c: Channels) needs { crypto.Sys } { let Channels { s, .. } = move c; s.close() }
@@ -38,7 +41,7 @@ fn Channels.find(c: Channels, id: u32) -> Option<u64> { c.all.find_index { x => 
 fn Channels.room(c: Channels, id: u32) -> u64 {
     let .Some(i) = c.find(id) else { return 0 }
     if !c.all[i].open || c.all[i].closed || c.owed.len() > 0 { return 0 }
-    std.num.min(c.all[i].credit.to_u64(), c.s.send_room())
+    std.num.min(c.all[i].credit.to_u64(), if id >= native.FROM_SERVER { c.s.x11_room() } else { c.s.send_room() })
 }
 /// At most as much as there is room for.
 fn Channels.send_data(mut c: Channels, id: u32, stderr: bool, bytes: [u8]) {
@@ -53,7 +56,7 @@ fn Channels.say(mut c: Channels, id: u32, w: Word) {
         .Refuse(why) => .Refuse(why),
         .Took(n) => {
             c.all[i].used += n.to_u32()
-            if c.all[i].used < WINDOW / 2 || c.all[i].their_eof || c.all[i].closed { return }
+            if c.all[i].used < c.all[i].window / 2 || c.all[i].their_eof || c.all[i].closed { return }
             let used = c.all[i].used
             c.all[i].grant += used
             c.all[i].used = 0
@@ -68,10 +71,17 @@ fn Channels.say(mut c: Channels, id: u32, w: Word) {
     if w is .Refuse(_) { c.all.retain { x => x.id != id } }
     c.owe(id, what)
 }
+/// A program has connected to the display of the program on channel `session`.
+fn Channels.offer_x11(mut c: Channels, id: u32, session: u32) {
+    c.all.push(Channel { id, program: false, credit: 0, grant: X11_WINDOW, window: X11_WINDOW })
+    c.owe(id, .OfferX11(session))
+}
 fn Channels.owe(mut c: Channels, id: u32, what: Owed) { if c.owed.len() > 0 || !c.put(id, what) { c.owed.push_back((id, what)) } }
 priv fn Channels.put(mut c: Channels, id: u32, what: Owed) -> bool {
     match what {
         .Open => c.s.send(id, .OpenOk { window: WINDOW }),
+        .X11(status) => c.s.send(id, .X11 { status }),
+        .OfferX11(session) => c.s.send(id, .OpenX11 { window: X11_WINDOW, session }),
         .Refuse(why) => c.s.send(id, .OpenFail { reason: why.to_u16(), text: "" }),
         .Window(add) => c.s.send(id, .Window { add }),
         .Gap(lost) => c.s.send(id, .Gap { lost }),
@@ -107,12 +117,15 @@ priv fn take(mut all: Vec<Channel>, mut last: u32, id: u32, m: native.ChannelMsg
     let opens: Option<(u32, bool)> = match m { .OpenSession { window, .. } => .Some((window, true)), .OpenTcp { window, .. } => .Some((window, false)), _ => .None }
     if opens is .Some(o) {
         // Numbers only go up, so none is used twice, and there is always a next one to tell somebody who attaches.
-        if id <= last || id == 0xffff_ffff { return .Foul }
+        if id <= last { return .Foul }
         last = id
         all.push(Channel { id, credit: o.0, program: o.1 })
         return .New
     }
     let .Some(i) = all.find_index({ x => x.id == id }) else { return .Foul }
+    // Only for what this side has opened, says [[native.ChannelMsg.decode]].
+    if m is .OpenOk { window } { if all[i].open { return .Foul }; all[i].open = true; all[i].credit = window; return .Known }
+    if m is .OpenFail { .. } { if all[i].open { return .Foul }; all.retain { x => x.id != id }; return .Known }
     if !all[i].open { return .Foul }
     if m is .Close {
         let answers = all[i].closed

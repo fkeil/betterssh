@@ -49,19 +49,53 @@ test "a channel: whole messages, descriptors that come along, and the end" {
 test "programs: pipes, status, signals, the environment and the directory" {
     provide { Os } {
         let fds: [i32; 3] = [-1; 3]
-        let pid = Os.start("/bin/sh\0sh\0-c\0read x; echo \"$$x $$A $$PWD\"; echo err >&2; exit 5\0", "A=b c\0", "/", "", mut fds)
+        let pid = Os.start("/bin/sh\0sh\0-c\0read x; echo \"$$x $$A $$PWD\"; echo err >&2; exit 5\0", "A=b c\0", "/", "", "", "", mut fds)
         assert pid > 0 && Os.write(fds[0], "word\n") == 5
         assert read_all(fds[1]) == "word b c /\n" && read_all(fds[2]) == "err\n" && ended(pid) == 5
         close_all(fds)
-        let pid = Os.start("/bin/sh\0sh\0-c\0echo $$PPID; kill -9 $$$$\0", "A=\0", "/not/there", "", mut fds)
+        let pid = Os.start("/bin/sh\0sh\0-c\0echo $$PPID; kill -9 $$$$\0", "A=\0", "/not/there", "", "", "", mut fds)
         let said = read_all(fds[1])
         assert said.len() > 1 && std.text.contains(read_all(fds[2]), "Could not chdir to home directory /not/there") && ended(pid) == 256 + 9
         close_all(fds)
-        let pid = Os.start("/not/there\0x\0", "A=\0", "/", "", mut fds)
+        let pid = Os.start("/not/there\0x\0", "A=\0", "/", "", "", "", mut fds)
         assert ended(pid) == 1 && std.text.contains(read_all(fds[2]), "/not/there")
         close_all(fds)
         // No list of strings.
-        assert Os.start("/bin/sh", "", "/", "", mut fds) < 0 && Os.start("/bin/sh\0sh\0", "A=b", "/", "", mut fds) < 0 && Os.start("", "", "/", "", mut fds) < 0
+        assert Os.start("/bin/sh", "", "/", "", "", "", mut fds) < 0 && Os.start("/bin/sh\0sh\0", "A=b", "/", "", "", "", mut fds) < 0 && Os.start("", "", "/", "", "", "", mut fds) < 0
+    }
+}
+
+test "a program that gets a display: xauth reads its lines first, and has no more part in it than that" {
+    provide { Os } {
+        let fds: [i32; 3] = [-1; 3]
+        for (xauth, said) in [("/bin/cat", "add x\nran A\n"), ("/not/there", "ran A\n")] {
+            let pid = Os.start("/bin/sh\0sh\0-c\0read x; echo ran $$x\0", "A=\0", "/", "", xauth, "add x\n", mut fds)
+            // cat refuses the option for xauth, so what it reads stays unread. The program has its own input all the same.
+            assert pid > 0 && Os.write(fds[0], "A\n") == 2
+            assert std.text.ends_with(said, read_all(fds[1])) && read_all(fds[2]).len() > 0 && ended(pid) == 0
+            close_all(fds)
+        }
+    }
+}
+
+test "displays: both ports or none, and the next number if one is taken" {
+    provide { Os } {
+        let a: [i32; 2] = [-1; 2]
+        let b: [i32; 2] = [-1; 2]
+        let n = Os.listen_x11(20000, mut a)
+        assert n >= 20000 && a[0] >= 0
+        let m = Os.listen_x11(20000, mut b)
+        assert m > n && b[0] >= 0
+        close_all(b)
+        // Only one of the two is taken.
+        if a[1] >= 0 {
+            Os.close(a[0])
+            let k = Os.listen_x11(n.to_u32(), mut b)
+            assert k > n
+            close_all(b)
+            Os.close(a[1])
+        } else { Os.close(a[0]) }
+        assert Os.listen_x11(59536, mut b) < 0 && b[0] == -1 && b[1] == -1
     }
 }
 
@@ -71,7 +105,7 @@ test "a terminal has its modes and size, and is there until its program ends" {
         let t = terminal([1, 0, 0, 0, 24, 53, 0, 0, 0, 0, 0, 51, 0, 0, 0, 0]).get()?
         Os.resize(t.fd, 101, 33, 0, 0)
         let fds: [i32; 3] = [-1; 3]
-        let pid = Os.start("/bin/sh\0sh\0-c\0sleep 0.1; stty size; stty -a; tty\0", "PATH=/usr/bin:/bin\0", "/", t.path, mut fds)
+        let pid = Os.start("/bin/sh\0sh\0-c\0sleep 0.1; stty size; stty -a; tty\0", "PATH=/usr/bin:/bin\0", "/", t.path, "", "", mut fds)
         let said = read_all(t.fd)
         assert ended(pid) == 0 && fds[0] == -1 && std.text.contains(said, "33 101")
         assert std.text.contains(said, "intr = ^X") && std.text.contains(said, "-echo ") && std.text.contains(said, " icanon") && std.text.contains(said, t.path)
@@ -107,7 +141,7 @@ priv fn holds(f: KeyFile, what: [u8]) -> bool needs { Os } { if f.read(100) is .
 /// What a shell says, without the last line end.
 priv fn sh(command: str) -> str needs { Os } {
     let fds: [i32; 3] = [-1; 3]
-    let pid = Os.start("/bin/sh\0sh\0-c\0$command\0", "PATH=/usr/bin:/bin\0", "/", "", mut fds)
+    let pid = Os.start("/bin/sh\0sh\0-c\0$command\0", "PATH=/usr/bin:/bin\0", "/", "", "", "", mut fds)
     let said = read_all(fds[1])
     close_all(fds)
     if ended(pid) != 0 { return "failed" }

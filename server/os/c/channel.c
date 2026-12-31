@@ -142,6 +142,28 @@ int32_t bssh_os_accept(int32_t s) {
     prompt(fd);
     return fd;
 }
+/* An X11 display for programs of this machine: port 6000 + its number on 127.0.0.1 and ::1. Both must be free, or a program could
+   end up at somebody else's. A machine without IPv6 has only the first. */
+int32_t bssh_os_listen_x11(uint32_t from, int32_t *doors, size_t n) {
+    if (n != 2) return GONE;
+    for (uint32_t i = from; i < from + 1000 && 6000 + i <= 65535; i++) {
+        doors[1] = -1;
+        if ((doors[0] = bssh_os_listen((const uint8_t *)"127.0.0.1", 9, 6000 + i)) < 0) {
+            if (errno == EADDRINUSE) continue;
+            break;
+        }
+        if ((doors[1] = bssh_os_listen((const uint8_t *)"::1", 3, 6000 + i)) >= 0 || errno == EAFNOSUPPORT || errno == EADDRNOTAVAIL) return (int32_t)i;
+        close(doors[0]);
+        if (errno != EADDRINUSE) break;
+    }
+    doors[0] = doors[1] = -1;
+    return GONE;
+}
+/* What waits in the kernel cannot be overtaken any more, not even by the echo of a key. */
+void bssh_os_send_little(int32_t s) {
+    int most = 65536;
+    setsockopt(s, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &most, sizeof most);
+}
 /* A socket for the programs of this machine. Everybody may connect; who may do what is decided for each connection. Its directory is
    made if it is missing, and must belong to root or to this account alone. What is left of a server that has ended is removed.
    -2 and EADDRINUSE: another server listens there. */

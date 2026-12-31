@@ -2,6 +2,7 @@
 #include "os.h"
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 
 void bssh_old_limits(void);
@@ -75,13 +76,32 @@ static void complain(const char *a, const char *b) {
     for (size_t i = 0; i < sizeof part / sizeof part[0]; i++)
         if (part[i] && write(2, part[i], strlen(part[i])) < 0) return;
 }
+/* In the new process, before the program: `xauth` reads `script`, which is short enough for a pipe. Without it the program finds the
+   display, but not the cookie, so its failure only gets a line. */
+static void run_xauth(const char *path, const uint8_t *script, size_t n, char **envp) {
+    int p[2], status;
+    char *argv[] = {"xauth", "-q", "-", NULL};
+    if (n > 4096 || pipe(p) != 0) return;
+    ssize_t written = write(p[1], script, n);
+    close(p[1]);
+    pid_t pid = written == (ssize_t)n ? fork() : -1;
+    if (pid == 0) {
+        if (dup2(p[0], 0) < 0) _exit(1);
+        close(p[0]);
+        execve(path, argv, envp);
+        complain("", path);
+        _exit(1);
+    }
+    close(p[0]);
+    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
 /* Runs a program: `command` is its path and then its arguments, `env` the whole environment, each with a zero byte behind it.
-   `tty` is a terminal's path, or empty for pipes, whose ends come back in `fds`: to the program, from it, and its stderr. */
+   `tty` is a terminal's path, or empty for pipes, whose ends come back in `fds`: to the program, from it, and its stderr. For `xauth` and `script` see above. */
 int32_t bssh_os_start(const uint8_t *command, size_t cn, const uint8_t *env, size_t en, const uint8_t *home, size_t hn,
-                      const uint8_t *tty, size_t tn, int32_t *fds, size_t nf) {
+                      const uint8_t *tty, size_t tn, const uint8_t *xauth, size_t xn, const uint8_t *script, size_t sn, int32_t *fds, size_t nf) {
     int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
-    char dir[4096], name[256];
-    if (nf != 3 || !text(dir, sizeof dir, home, hn) || !text(name, sizeof name, tty, tn)) return GONE;
+    char dir[4096], name[256], cookies[4096];
+    if (nf != 3 || !text(cookies, sizeof cookies, xauth, xn) || !text(dir, sizeof dir, home, hn) || !text(name, sizeof name, tty, tn)) return GONE;
     char **argv = split(command, cn), **envp = split(env, en);
     pid_t pid = -1;
     /* Opened before the fork: as long as nobody has this side open, reading at the other says that all is over. */
@@ -103,6 +123,7 @@ int32_t bssh_os_start(const uint8_t *command, size_t cn, const uint8_t *env, siz
             complain("Could not chdir to home directory ", dir);
             if (chdir("/") != 0) _exit(1);
         }
+        if (sn > 0) run_xauth(cookies, script, sn, envp);
         execve(argv[0], argv + 1, envp);
         complain("", argv[0]);
         _exit(1);

@@ -69,6 +69,10 @@ pub extern service Os {
     fn wait_for(fd: i32, what: i32, ms: i64) -> i32 = "bssh_os_wait_for"
     fn listen(address: [u8], port: u32) -> i32 = "bssh_os_listen"
     fn accept(s: i32) -> i32 = "bssh_os_accept"
+    /// The ports of an X11 display that only this machine can reach. Its number, the first free one from `from` up, or -1.
+    fn listen_x11(from: u32, mut doors: [i32]) -> i32 = "bssh_os_listen_x11"
+    /// From now on the kernel takes only little ahead of what the network has taken.
+    fn send_little(fd: i32) = "bssh_os_send_little"
     /// For the programs of this machine, see `channel.c`.
     fn listen_local(path: [u8]) -> i32 = "bssh_os_listen_local"
     fn remove_socket(path: [u8]) = "bssh_os_remove_socket"
@@ -84,7 +88,8 @@ pub extern service Os {
     /// Asks the program in front of this terminal to paint its screen again.
     fn repaint(fd: i32) = "bssh_os_repaint"
     fn resize(fd: i32, cols: u32, rows: u32, width: u32, height: u32) = "bssh_os_resize"
-    fn start(command: [u8], env: [u8], home: [u8], tty: [u8], mut fds: [i32]) -> i32 = "bssh_os_start"
+    /// `script` is what the program `xauth` gets to read before that; none if it is empty.
+    fn start(command: [u8], env: [u8], home: [u8], tty: [u8], xauth: [u8], script: [u8], mut fds: [i32]) -> i32 = "bssh_os_start"
 }
 
 pub extern service Pam {

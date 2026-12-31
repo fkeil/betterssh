@@ -43,7 +43,7 @@ priv fn who(s: Shared, account: server.os.Account, m: server.rules.Msg) -> Optio
     let .Some(here) = server.os.place(FIRST + 1, true) else { return .None }
     // A password allows everything the account may do.
     let grant = hostfiles.Grant {
-        command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
+        command: .None, pty: true, port_forwarding: true, x11_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
     }
     if blob.len() > 0 {
         // The checker's line again, by the same reader, so that nothing of it gets lost on the way.
@@ -61,6 +61,10 @@ struct Session {
     signer: i32
     wire: Wire
     tasks: Vec<Task>
+    displays: Vec<Display> = []
+    /// Where they begin in `fds`, and which window is asked first in the next round.
+    doors_at: u64 = 0
+    first: u64 = 0
     /// What PAM had to say was shown, or is to be shown now.
     greeted: bool = false
     greets: bool = false
@@ -73,6 +77,7 @@ struct Session {
 /// Nothing of what was typed or shown stays in this process, which may take a while to go.
 fn Session.end(mut x: Session) needs { server.os.Os, crypto.Sys } {
     for i in 0u64..x.tasks.len() { x.tasks[i].stop(); x.tasks[i].forget() }
+    for i in 0u64..x.displays.len() { x.displays[i].close() }
     crypto.cleanse(mut x.scratch)
     crypto.cleanse(mut x.wire.input)
 }
@@ -80,12 +85,12 @@ fn Session.find(x: Session, ch: u32) -> Option<u64> { x.tasks.find_index { t => 
 
 /// Whether there may be no other channel now.
 fn Session.is_full(x: Session) -> bool {
-    let gone = x.tasks.count { t => t.closed }
-    x.tasks.len() - gone >= TASKS || gone >= LEFTOVERS
+    let gone = x.tasks.count { t => t.closed && !t.x11 }
+    x.tasks.count { t => !t.x11 } - gone >= TASKS || gone >= LEFTOVERS
 }
 
 /// Runs a shell for an empty `command`, otherwise that, unless the key's line has its own. False if it does not start.
-fn Session.start(mut x: Session, i: u64, command: [u8], subsystem: bool) -> bool needs { server.os.Os } {
+fn Session.start(mut x: Session, i: u64, command: [u8], subsystem: bool) -> bool needs { server.os.Os, crypto.Sys } {
     if x.tasks[i].started || x.tasks[i].dialing { return false }
     let env = x.environment(x.tasks[i])
     let run = command.to_vec()
@@ -107,7 +112,9 @@ fn Session.start(mut x: Session, i: u64, command: [u8], subsystem: bool) -> bool
     let fds: [i32; 3] = [-1; 3]
     let reader: i32 = -1
     if x.tasks[i].terminal is .Some(t) { reader = server.os.Os.dup(t.fd); if reader < 0 { return false } }
-    let pid = server.os.Os.start(words, joined(env), x.u.account.home, tty, mut fds)
+    let script = x.cookie_script(x.tasks[i].ch)
+    let pid = server.os.Os.start(words, joined(env), x.u.account.home, tty, x.s.xauth, script, mut fds)
+    crypto.cleanse(mut script)
     if pid < 0 { server.os.Os.close(reader); return false }
     if x.tasks[i].terminal is .Some(t) { fds = [t.fd, reader, -1] }
     x.tasks[i].pid = pid
@@ -200,6 +207,8 @@ fn Session.environment(x: Session, t: Task) -> Vec<(str, Vec<u8>)> {
     set(mut env, "SSH_CLIENT", "$from ${u.here.port}")
     set(mut env, "SSH_CONNECTION", "$from ${u.here.address.text()} ${u.here.port}")
     if t.terminal is .Some(p) { set(mut env, "SSH_TTY", p.path) }
+    let ch = t.ch
+    if x.displays.find_index({ d => d.ch == ch }) is .Some(i) { set(mut env, "DISPLAY", "localhost:${x.displays[i].number}.${x.displays[i].screen}") }
     // Where a bssh that runs in here finds this server and not another one.
     if x.s.native && x.s.local_attach.len() > 0 { set(mut env, "BSSH_ATTACH", x.s.local_attach) }
     env

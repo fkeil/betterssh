@@ -12,9 +12,19 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
         match x.wire.go_on(mut c) { .Again => {}, .Done => break, .Gone => return false }
     }
     let was_full = c.output().len() > 0
-    for i in 0u64..x.tasks.len() { serve(mut x.tasks[i], mut c, mut x.scratch, now)? }
+    for i in 0u64..x.tasks.len() { if !x.tasks[i].x11 { serve(mut x.tasks[i], mut c, mut x.scratch, now)? } }
+    if x.tasks.any({ t => t.x11 }) {
+        // Windows after all that, and each in turn first.
+        if !x.wire.push(mut c) { return false }
+        x.first += 1
+        for k in 0u64..x.tasks.len() {
+            let i = (k + x.first) % x.tasks.len()
+            if x.tasks[i].x11 { serve(mut x.tasks[i], mut c, mut x.scratch, now)? }
+        }
+    }
     for i in 0u64..x.tasks.len() { if x.tasks[i].over { x.tasks[i].forget() } }
     x.tasks.retain { t => !t.over }
+    x.drop_displays()
     if !x.wire.push(mut c) { return false }
 
     x.fds.clear()
@@ -23,9 +33,11 @@ priv fn turn(mut x: Session, mut c: ssh2.Conn, most: u64) -> bool needs { server
     x.watch(x.signer, 1)
     // The network has taken now what it did not take above, so the engine may have something to go on with.
     let soon = if was_full && c.output().len() == 0 { 0 } else { most }
-    for i in 0u64..x.tasks.len() { soon = x.watch_task(i, c.room(x.tasks[i].ch), now, soon) }
+    for i in 0u64..x.tasks.len() { soon = x.watch_task(i, room(x.tasks[i], c), now, soon) }
+    x.watch_displays()
     if server.os.Os.poll(x.fds, mut x.ready, wait_ms(c, now, soon)) < 0 { return false }
     x.reap()
+    x.open_windows(mut c)?
     if x.ready[1] != 0 {
         match move hear(x.signer, mut none) {
             .Msg(.Signature { bytes }) if c.is_deciding() => c.host_signature(bytes)?,
@@ -62,6 +74,9 @@ fn Session.on(mut x: Session, mut c: ssh2.Conn, move e: ssh2.Event) needs { serv
             if good { x.tasks[i].environment.push((name, value)) }
             c.reply(good)?
         }
+        .X11 { ch, single, protocol, cookie, screen } => x.on_x11_request(mut c, ch, single, protocol, cookie, screen)?,
+        .Opened { ch } => x.on_window(ch, true),
+        .OpenRefused { ch, .. } => x.on_window(ch, false),
         .Shell { ch } => x.run_on(mut c, ch, [], false)?,
         .Exec { ch, command } => x.run_on(mut c, ch, command, false)?,
         .Subsystem { ch, name } => {
@@ -83,10 +98,12 @@ fn Session.run_on(mut x: Session, mut c: ssh2.Conn, ch: u32, command: [u8], subs
     let text = x.greeting()
     if text.len() > 0 { let _ = c.send_data(ch, false, text)? }
 }
+/// How much a task may say now. A window only gets what nobody else has any use for.
+priv fn room(t: Task, c: ssh2.Conn) -> u64 { if t.x11 && c.output().len() > 0 { 0 } else { c.room(t.ch) } }
 /// Says what a task has to say.
 priv fn serve(mut t: Task, mut c: ssh2.Conn, mut buffer: Vec<u8>, now: u64) needs { server.os.Os, crypto.Sys } fails { ssh2.Error } {
     loop {
-        match t.next(c.room(t.ch), mut buffer, now) {
+        match t.next(room(t, c), mut buffer, now) {
             .Nothing => return,
             // Only for clients that come back.
             .Gap(_) => {}

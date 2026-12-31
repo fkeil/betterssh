@@ -51,6 +51,11 @@ pub struct Settings {
     pub key_environment: bool
     pub tcp_forwarding: bool
     pub terminals: bool
+    /// Graphical programs may show their windows at the client (protocol.md 6.8). The first number of a display that is tried, and the
+    /// program that writes the cookie into the user's file; empty: there is none.
+    pub x11_forwarding: bool
+    pub x11_offset: u32
+    pub xauth: str
     /// bssh's own protocol, next to SSH-2 on the same port.
     pub native: bool
     /// Whether that may pack the output of programs for a client that asks for it (protocol.md 6.6).
@@ -74,7 +79,7 @@ pub fn Settings.standard() -> Settings {
         authorized_keys: [".ssh/authorized_keys", ".ssh/authorized_keys2"], root_login: .WithoutPassword, password_login: .UntilKey,
         password_login_privileged: false, password_change: true, use_pam: true, pam_service: "bssh", net_user: "bssh", home: "", login_ms: 120000,
         attempts: 6, mfa: [], mfa_after: [], mfa_sk_verified: true, mfa_max_age_ms: 0, mfa_store: "/var/lib/bssh/mfa", startups: Startups { begin: 10, rate: 30, full: 100 }, per_source: 8, penalties: true, accept_env: ["LANG", "LC_*"],
-        key_environment: false, tcp_forwarding: true, terminals: true, native: true, compression: true, resume_ms: 86400000, history: 262144, local_attach: LOCAL_SOCKET, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
+        key_environment: false, tcp_forwarding: true, terminals: true, x11_forwarding: false, x11_offset: 10, xauth: "/usr/bin/xauth", native: true, compression: true, resume_ms: 86400000, history: 262144, local_attach: LOCAL_SOCKET, sftp: "/usr/lib/openssh/sftp-server", has_host_key: false,
     }
 }
 
@@ -223,6 +228,13 @@ priv fn set(mut s: Settings, mut ports: Vec<u32>, mut addresses: Vec<Listen>, na
         // Any other word is a list of names for sshd, also `YES`.
         "permituserenvironment" => { s.key_environment = match value { "yes" => true, "no" => false, _ => fail wrong("yes or no, in small letters") } }
         "allowtcpforwarding" => { s.tcp_forwarding = match std.text.ascii_lower_str(value) { "yes" | "all" | "local" => true, "no" => false, _ => fail wrong("yes, local or no; there is no remote forwarding yet") } }
+        "x11forwarding" => { s.x11_forwarding = yes(value)? }
+        // The ports are 6000 and that number, and up to a thousand are tried.
+        "x11displayoffset" => { s.x11_offset = whole(value, 0, 58000)? }
+        "x11uselocalhost" => { if !yes(value)? { fail wrong("displays can only be reached from this machine; leave this out") } }
+        "xauthlocation" => {
+            if is_word(value, "none") { s.xauth = "" } else if std.text.starts_with(value, "/") { s.xauth = value.clone() } else { fail wrong("a path from the root is needed, or none") }
+        }
         "permittty" => { s.terminals = yes(value)? }
         "subsystem" => {
             if value != "sftp" { fail wrong("only sftp") }

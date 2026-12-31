@@ -77,7 +77,7 @@ priv fn try_session(course: Course) needs { server.os.Os, crypto.Sys } fails { s
     let .Some(place) = server.os.place(far.fd, true) else { assert false; return }
     let .Some((signer, its)) = server.os.pair() else { assert false; return }
     let grant = hostfiles.Grant {
-        command: .None, pty: true, port_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
+        command: .None, pty: true, port_forwarding: true, x11_forwarding: true, permit_open: [], environment: [], touch_required: false, verify_required: false, options: [], comment: [],
     }
     let u = User { account: server.os.Account { home: "/", shell: "/bin/sh", ..me }, grant, client: place, here: place, environment: [], texts: "" }
     let x = Session { s: server.rules.Settings.parse("")?, u, signer: its, wire: move far, tasks: [], scratch: Vec.filled<u8>(65536, 0) }
