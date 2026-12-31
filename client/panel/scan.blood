@@ -104,6 +104,11 @@ pub fn Scanner.leave(mut s: Scanner) -> Vec<u8> {
     s.searched = 0
     rest
 }
+/// At the end: what waited is overwritten.
+pub fn Scanner.wipe(mut s: Scanner) {
+    s.b.zeroize()
+    let _ = s.leave()
+}
 /// The pieces are dealt with. What was not whole stays for the next time.
 pub fn Scanner.done(mut s: Scanner) {
     s.pieces.clear()

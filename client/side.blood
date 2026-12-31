@@ -122,7 +122,7 @@ fn Session.open_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys
     if !bssh.panel.fits(cols, rows) { return }
     // What the server has begun and not ended, an order or a sign of several bytes, would be broken off by bssh's own orders. Its end
     // is on the way as a rule, and the panel waits a moment for it, as a page does ([[Session.write_out]] comes back here).
-    let half = !x.out.traces.is_whole() || (if x.side.shell.len() > 0 { x.side.shell[0].mid_sign() } else { bssh.panel.ends_in_half(x.out.past.view_of()) })
+    let half = !x.out.traces.is_whole() || (if x.side.shell.len() > 0 { x.side.shell[0].mid_order() } else { bssh.panel.ends_in_half(x.out.past.view_of()) })
     let time = now()
     if half && time < (if since > 0 { since } else { time }) + HALF_OPEN {
         x.side.opening = if since > 0 { since } else { time }
@@ -177,6 +177,12 @@ fn Session.leave_panel(mut x: Session) needs { bssh.os.Os } {
     x.out.cut = false
     // The title is what the last program made it, with bssh's words.
     x.focus.named = x.out.traces.titles()
+}
+/// What programs showed is in the output that is kept for the panel and in the cells of the shell's terminal, and may be a secret. When
+/// the session is over both are overwritten.
+fn Session.forget_shown(mut x: Session) {
+    x.out.past.zeroize()
+    if x.side.shell.len() > 0 { x.side.shell[0].wipe() }
 }
 /// At the end of the session: everything that the server still sent is in the picture before it goes.
 fn Session.end_panel(mut x: Session) needs { bssh.os.Os } {

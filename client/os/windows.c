@@ -360,17 +360,24 @@ static BOOL the_keyboard(void) {
 }
 /* What was on the screen comes back, and what a question or the picture beside the panel (client/panel) has shown is gone. */
 static volatile LONG covered, canvas;
+/* What bssh says while its picture stands would be written into the picture. It waits here until the session shows it in the shell's
+   part, or until the picture goes. */
+static char aside[16384];
+static size_t aside_len;
 static void uncover(void) {
     DWORD n;
-    if (InterlockedExchange(&canvas, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l", 50, &n, NULL);
+    if (InterlockedExchange(&canvas, 0) && screen) {
+        WriteConsoleW(screen->file, L"\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l", 50, &n, NULL);
+        /* Nobody will show it any more. */
+        static wchar_t said[sizeof aside];
+        int k = aside_len > 0 ? MultiByteToWideChar(CP_UTF8, 0, aside, (int)aside_len, said, (int)(sizeof said / sizeof *said)) : 0;
+        if (k > 0) WriteConsoleW(screen->file, said, (DWORD)k, &n, NULL);
+        aside_len = 0;
+    }
     if (InterlockedExchange(&covered, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?1049l", 8, &n, NULL);
 }
 static int asides_wait;
 void bssh_os_canvas(int32_t on) { InterlockedExchange(&canvas, on != 0); asides_wait = on == 1; }
-/* What bssh says while its picture stands would be written into the picture. It waits here until the session shows it in the shell's
-   part. */
-static char aside[16384];
-static size_t aside_len;
 int32_t bssh_os_is_terminal(int32_t fd);
 int64_t bssh_os_aside(int32_t fd, const uint8_t *text, size_t n) {
     if (!canvas || !asides_wait || !bssh_os_is_terminal(fd)) return FAILED;

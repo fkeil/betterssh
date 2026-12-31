@@ -400,8 +400,9 @@ pub fn Beside.unmarked(mut b: Beside) -> u64 {
     b.held.clear()
     n
 }
-/// A sign of several bytes that the server has begun is under way in this terminal.
-pub fn Beside.mid_sign(b: Beside) -> bool { b.t.parser.utf8_need != 0 }
+/// An order or a sign of several bytes that the server has begun is under way in this terminal: while the panel is closed it reads what
+/// the real terminal gets, also the start of an order that the panel left to it when it went, so the real one is in the middle of it too.
+pub fn Beside.mid_order(b: Beside) -> bool { !(b.t.parser.state is .Ground) || b.t.parser.utf8_need != 0 }
 /// Text of bssh's own, which stands in the shell like what the server writes.
 pub fn Beside.say(mut b: Beside, text: [u8]) {
     b.order(text)
@@ -578,6 +579,31 @@ pub fn Beside.close(mut b: Beside) {
     let rest = b.scan.leave()
     b.out.push_bytes(rest)
     b.watch(rest)
+    // The real terminal has the lines now, and no more of them are kept here than while the panel stood.
+    b.t.primary.max_bytes = HISTORY
+}
+
+/// What programs showed is in the cells of this terminal, and may be a secret. At the end of the session they are overwritten, as far as
+/// this program still has them: what went back to the system before, after a new size or as the oldest lines, is not. The terminal is
+/// good for nothing afterwards.
+pub fn Beside.wipe(mut b: Beside) {
+    wipe_pages(mut b.t.primary.pages)
+    wipe_pages(mut b.t.alt.pages)
+    b.scan.wipe()
+    b.out.zeroize()
+    b.back.zeroize()
+    for i in 0..b.held.len() { b.held[i].zeroize() }
+}
+priv fn wipe_pages(mut l: vt.PageList) {
+    for i in 0..l.pages.len() {
+        for k in 0..l.pages[i].cells.len() { l.pages[i].cells[k] = 0 }
+        for k in 0..l.pages[i].graphemes.scalars.len() { l.pages[i].graphemes.scalars[k] = 0 }
+        // Rows that were packed to save room.
+        match move std.mem.replace(mut l.pages[i].storage, .Live) {
+            .Cold(cold) => { let vt.ColdPage { data, .. } = move cold; data.zeroize() }
+            _ => {}
+        }
+    }
 }
 
 /// What the program has set in its terminal, for the real one. `above`: so many rows higher than here everything stands there.

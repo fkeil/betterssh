@@ -188,14 +188,17 @@ class Screen:
         if kind == b"[":
             m = re.compile(rb"\x1b\[([\x30-\x3f]*)([\x20-\x2f]*)([\x40-\x7e])").match(data, i)
             if not m:
+                # CAN and SUB break off whatever was begun, as in every terminal.
+                if broken := re.compile(rb"\x1b\[[\x20-\x3f]*[\x18\x1a]").match(data, i):
+                    return broken.end() - i
                 return 0 if re.compile(rb"\x1b\[[\x20-\x3f]*$").match(data, i) else 2
             self.csi(m.group(1).decode(), m.group(2).decode(), m.group(3).decode())
             return m.end() - i
         if kind in (b"]", b"P", b"_", b"^", b"X"):
-            m = re.compile(rb"\x1b[\]P_^X](.*?)(\x07|\x1b\\)", re.S).match(data, i)
+            m = re.compile(rb"\x1b[\]P_^X](.*?)(\x07|\x1b\\|\x18|\x1a)", re.S).match(data, i)
             if not m:
                 return 0
-            if kind == b"]":
+            if kind == b"]" and m.group(2) not in (b"\x18", b"\x1a"):
                 self.osc(m.group(1).decode(errors="replace"))
             return m.end() - i
         if kind in (b"(", b")", b"#", b" "):
@@ -312,6 +315,9 @@ class Screen:
             self.answers += b"\x1b[?62;22c"
         elif end == "n" and numbers == [6]:
             self.answers += f"\x1b[{self.r + 1};{self.c + 1}R".encode()
+        elif end == "n" and numbers == [5] and self.status:
+            # "I work", which every terminal says when it is asked.
+            self.answers += b"\x1b[0n"
         elif end == "t" and numbers[:1] in ([22], [23]) and self.keeps_titles:
             # The title that was there is kept, and comes back.
             if numbers[0] == 22:
@@ -324,6 +330,7 @@ class Screen:
             self.r, self.c = self.saved
 
     kitty = False
+    status = True
     keeps_titles = True  # Not every terminal has a place for a title that was put aside.
 
     def erase_screen(self, how):

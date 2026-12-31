@@ -92,6 +92,7 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     bssh.os.Os.catch_signals()
     // Whatever happens, the terminal is as it was, and what the server sent is shown.
     defer bssh.os.Os.restore()
+    defer x.forget_shown()
     match program {
         .Some(.Through { host, port }) => { x.ch = w.hops[w.last()].engine.open_tcp(host, port, "127.0.0.1", 65535)? }
         .Some(.Attached { ch, history }) => x.join(mut w, s, ch, history)?,

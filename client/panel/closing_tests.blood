@@ -218,3 +218,23 @@ test "closing in the middle of an order or of a sign loses nothing: the real ter
         assert same_picture(b, real, SIDE) == "" && part(real, b.t.cursor().row - 1, 0, S) == "tick 3"
     }
 }
+
+test "at the end nothing that programs showed is left in the cells that are still there" {
+    let b = opened("", false)
+    for n in 0..20000 { b.take("line $n of what a program showed, e\u{301}\r\n") }
+    b.take("\x1b[?1049hon the other screen e\u{301}\x1b[?1049l\x1b]52;c;aGFsZg")
+    assert b.t.primary.scrollback_len() > 1000
+    b.close()
+    b.wipe()
+    let left: u64 = 0
+    let cold: u64 = 0
+    for l in [b.t.primary.pages, b.t.alt.pages] {
+        for p in l.pages {
+            for k in 0..p.cells.len() { if p.cells[k] != 0 { left += 1 } }
+            for k in 0..p.graphemes.scalars.len() { if p.graphemes.scalars[k] != 0 { left += 1 } }
+            if p.storage is .Cold(_) { cold += 1 }
+        }
+    }
+    assert left == 0 && cold == 0 && b.scan.waiting() == 0
+    for c in b.out.view_of() { assert c == 0 }
+}

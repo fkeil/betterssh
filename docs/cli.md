@@ -807,6 +807,18 @@ Through jump hosts, `Latency` is the time of the target, through the whole way. 
 server on the way, which is the part that the network of this computer decides: measured in that connection as the table says, and
 asked every five seconds too if that server speaks ordinary SSH.
 
+An ordinary server says nothing by itself, so that question is also how the panel and the pages know that it still answers. When
+its answer is three seconds late and nothing else has come from the server meanwhile, the first line says `No answer` and for how
+long, in amber, and no time of before; a server that is busy sending is not called silent. With the answer it is `Connected` again.
+
+**What the question costs.** A session with an ordinary server in which nothing is sent outlives any pause of the network, because
+neither side notices it. A question that is under way does not: the system tries to deliver it, and gives the connection up when
+that fails for too long (on Linux after about 15 minutes by default, on Windows in well under a minute). That is so for every key
+typed during the pause and for `ServerAliveInterval` too, and with the panel open it is so every five seconds. Whoever needs an idle
+session with an ordinary server to outlive long pauses closes the panel there (`panel = false` for that host), or reaches it
+through a bssh server, which brings its connection back by itself (section 6). bssh does not hold the question back while the line
+is idle: then the panel would say `Connected` on a way that it has not heard from, which is what it is there to prevent.
+
 The clock counts whole milliseconds, so a faster answer is `under 1 ms`. An answer that is a minute old or more stands with its age
 (`38 ms, 14 min ago`): after a page was closed and no panel is open, with ordinary SSH and without `ServerAliveInterval`.
 **Jitter** is by how much one answer differed from the one before it, on average over the last eight at most. It is there from four
@@ -880,15 +892,18 @@ The panel has the lines of the frame on the page, and the same rules: only value
 line for a key from a vault, no time while the server is silent (the first line says `No answer` and for how long, in amber). Below them
 it says what to type; a window with few rows loses the hints first, then the lines that are only good to know. It is 30 columns wide,
 with the free column before it. It is painted again only when one of its lines says something else: the time counts seconds in the first
-minute and while the server is silent, and minutes after that. Nothing that the server writes can draw there or change a value: the
-shell's part ends before the panel, and the panel is painted by bssh after every change.
+minute and while the server is silent, and minutes after that. Nothing that the server writes can stay there or change a value: the
+shell's part ends before the panel, and bssh paints the panel. One thing can reach into it for the moment of one frame: a cell with
+many signs in the shell's last columns (letters with marks, emoji sequences) in a terminal that draws them side by side and not as
+one. bssh writes no more signs of such a cell than stay in that row of the terminal, and paints the panel's line anew behind every
+row that has one, in the same frame. Signs that turn the direction of writing (U+202E and its kind) are not passed on.
 
 **Off unless you want it.** In this order, the first that says something counts:
 
 | Where | What |
 | --- | --- |
 | `bssh --panel ...`, `bssh --no-panel ...` | for this call. bssh's own, so it stands in front of everything else: `bssh --panel -p 2222 server`. Not with `--as-ssh` or as `ssh` |
-| `panel = true` or `false` in the entry of the host in `hosts.toml` | for that host, found by the name of the entry, or by its address and port |
+| `panel = true` or `false` in the entry of the host in `hosts.toml` | for that host: the entry with the name that was called, or else the first one with its address and port |
 | `panel = true` or `false` in `hosts.toml` in front of the first entry | for all hosts |
 | what you did last with `Ctrl+]` `p` | whoever opened it has it in the next session, on every host, until the same key closes it |
 | | off |
@@ -911,11 +926,11 @@ panel is open, scrolling back, selecting and copying are done by bssh, and they 
 
 | | With the panel open |
 | --- | --- |
-| Scrolling back | The wheel, three rows a step. `Ctrl+]` `PgUp` (or `Ctrl+]` `Up`) goes a page back; from then on PgUp, PgDn, the arrows, Home and End move, Esc or `q` returns to the newest lines, and any other key returns and is typed. The panel says by how many rows the shell is scrolled back. New output does not move what you are reading. |
-| Selecting | Drag with the left button: only the shell's part is selected, never the panel's text, and whole lines of a long command come without the break at the shell's edge. A double click takes a word, a triple click a row. Dragging past the first or last row scrolls. |
-| Copying | On release, what was selected is copied: on Linux and macOS through the terminal (`OSC 52`), in bssh.exe into the Windows clipboard directly. Spaces at the end of a row are not copied. At most 1 MiB. |
+| Scrolling back | The wheel, three rows a step. `Ctrl+]` `PgUp` (or `Ctrl+]` `Up`) goes a page back; from then on PgUp, PgDn, the arrows, Home and End move, Esc or `q` returns to the newest lines, and any other key returns and is typed. (Esc and `q` only as a key by itself: text that begins with one, and whatever the terminal marks as pasted, is typed whole.) The panel says by how many rows the shell is scrolled back. New output does not move what you are reading. |
+| Selecting | Drag with the left button: only the shell's part is selected, never the panel's text, and whole lines of a long command come without the break at the shell's edge. A double click takes a word, also one that the end of a row has broken, a triple click a row. Dragging past the first or last row scrolls. |
+| Copying | On release, what was selected is copied: on Linux and macOS through the terminal (`OSC 52`), in bssh.exe into the Windows clipboard directly. Spaces at the end of a row are not copied. At most 1 MiB: a larger selection is not copied, and bssh says so in the shell. |
 | Pasting | As always, by the terminal's keys (Ctrl+Shift+V, Shift+Insert, Ctrl+V in Windows Terminal), with its marks around it where the program asked for them (bracketed paste). The mouse is bssh's meanwhile: bssh.exe pastes the Windows clipboard at a click of the right button, as the console does; the middle button of X11 pastes with Shift held. |
-| Programs that use the mouse | get it, as without the panel, with the same coordinates: the shell is on the left. In such a program the wheel and a drag are the program's (in `vim` with `mouse=a`, `htop`, `tmux` with the mouse on). In a full-screen program that did not ask for the mouse, the wheel sends three arrow keys up or down, which is what terminals do there (`less`, `man`). |
+| Programs that use the mouse | get it, as without the panel, with the same coordinates: the shell is on the left. In such a program the wheel and a drag are the program's (in `vim` with `mouse=a`, `htop`, `tmux` with the mouse on); a button that went down in the shell and comes up over the panel comes up for the program at the shell's last column. In a full-screen program that did not ask for the mouse, the wheel sends three arrow keys up or down, which is what terminals do there (`less`, `man`). |
 | The terminal's own selection | With Shift held, the mouse is your terminal's, as in every program that uses the mouse. It selects what the window shows, which includes the panel's column. |
 | After the panel is closed | The lines that scrolled away meanwhile are in your terminal's own scrollback, each once, long lines in one piece, and the screen is as the program left it. |
 | The end of the session, `Ctrl+]` `d`, a kill, a crash | The terminal is back on its usual screen with its mouse, its cursor and its settings, and has the lines of the session. |
@@ -923,8 +938,8 @@ panel is open, scrolling back, selecting and copying are done by bssh, and they 
 **What does not work with the panel open**, and works again as soon as it is closed:
 
 - Your terminal's own scrollback, search and selection do not reach into the session while the panel stands: its other screen has no
-  history. What scrolled away is in bssh (up to 8 MiB of it, then the oldest lines go), and is given to the terminal when the panel
-  closes. After `kill -9` of bssh, or when the computer goes down, the terminal is left on the other screen with the mouse switched on
+  history. What scrolled away is in bssh (up to 8 MiB of it, then the oldest lines go: about 11,000 rows in a window of 123 columns,
+  6,000 in one of 200), and all that is kept is given to the terminal when the panel closes or the session ends. After `kill -9` of bssh, or when the computer goes down, the terminal is left on the other screen with the mouse switched on
   (`reset` puts it right) and those lines are lost, as with any program that is killed on that screen.
 - Copying needs a terminal that lets programs set the clipboard (`OSC 52`): Windows Terminal, kitty, WezTerm, foot, iTerm2, Alacritty,
   xterm with `allowWindowOps`, tmux with `set-clipboard on`. GNOME Terminal and Konsole do not; there select with Shift, or close the
@@ -939,13 +954,32 @@ panel is open, scrolling back, selecting and copying are done by bssh, and they 
   again.
 - What bssh itself says in the session (`-v`, that a connection is lost and back) stands in the shell's part like output, on lines of
   its own; a question (a password for a jump host, a code) takes the whole window, and the picture comes back after it.
-- A server's question to the terminal gets the answer it would get without bssh: the real terminal answers what it is (its kind, its
-  colours); bssh answers only where the answer depends on the size or the place of the cursor, which are the shell's. `OSC 52` from
-  the server is treated as without the panel: it goes to the terminal, which decides.
+- A server's question to the terminal gets the answer it would get without bssh, in the order of the questions. The real terminal
+  answers what it is and can do (its kind, its colours, the keyboard, where bssh has passed the program's setting on first); bssh
+  answers what only its own terminal knows while the panel stands: the size, the place of the cursor, the pen, the margins, the
+  modes of the screen. So that an answer of bssh's does not overtake one of the terminal's, bssh puts a question of its own behind
+  each one that it passes on (`CSI 5n`, which every terminal answers) and holds its later answers until the answer to that has
+  come. A terminal that does not answer it delays them by a second, and no longer. To a program that asks without end and reads
+  nothing, no more than 8 KiB of answers wait. `OSC 52` from the server is treated as without the panel: it goes to the terminal,
+  which decides.
+- An order that the server has begun and not ended when the panel is opened is waited for, for 0.3 s; after that the terminal is
+  told to drop its start, and its end is read by bssh only (a title or a copy to the clipboard that was cut in two there is lost).
+  When the panel is closed in the middle of one, the terminal gets its start then and reads the end itself.
+- Of kitty's keyboard protocol the terminal has the flags that the program has in force, on both of its screens, also after the panel
+  is closed. Flags that a program put aside while the panel stood (its stack) are not put aside in the terminal.
+- A line so long that it began above the first row of the window when the panel came is in two pieces afterwards: bssh knows only
+  the rows that the window showed. When the window gets another size while the cursor's row has a coloured ground to its end, that row loses the colour behind its
+  last sign.
 
 **Speed.** With the panel, what the server writes is read by bssh's terminal first, and the picture is painted at most every 16 ms,
 however much comes. A `cat` of 21 MB took 2.4 s without the panel and 2.0 s with it on the computer where this was measured (the
 picture skips what nobody could read); while nothing happens the panel costs a repaint of one line a second in the first minute and
-one a minute after that, and no processor time between them. Until the panel is opened for the first time in a session, bssh's
-terminal does not exist; bssh only keeps the last 512 KiB that the server wrote, to begin the picture with.
+one a minute after that, and no processor time between them.
+
+**What bssh keeps in memory for it.** Until the panel is opened for the first time in a session, bssh's terminal does not exist;
+bssh only keeps the last of what the server wrote, to begin the picture with: at least 512 KiB of it and at most 1 MiB. From the
+first opening on, that terminal stays until the session ends, also while the panel is closed, with its history of up to 8 MiB; where
+this was measured bssh had 22 MB without it and 30 to 32 MB with it. Both hold what programs showed, like the scrollback of your
+terminal, and that can be a secret that a program printed. When the session ends bssh overwrites them, as far as it still has them:
+not what went back to the system before, with the oldest lines or after a new size of the window. bssh writes no core dumps.
 

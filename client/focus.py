@@ -733,6 +733,15 @@ def with_the_panel_the_wheel_scrolls_back_and_a_drag_copies():
     w.key(MENU + UP).until(lambda: top() == "143", "a page back with the arrow")
     stands(w, "Scrolled back 29 rows")
     w.key(ESC).until(lambda: top() == "172", "back with Esc")
+    # Only as keys by themselves: text that begins with one, as from a paste into a terminal that does not mark it, is typed whole, and
+    # what a terminal marks as pasted is passed on untouched, whatever is in it.
+    w.key(MENU + PAGE_UP).until(lambda: top() == "143", "a page back with the key")
+    w.key("quota -v").until(lambda: top() == "172" and left(w).rstrip().endswith("$ quota -v"), "text that begins with q")
+    w.key("\x15" + MENU + PAGE_UP).until(lambda: top() == "143", "a page back with the key")
+    at = len(w.out)
+    w.key("\x1b[200~q\x1b[<0;5;5M#\x1b[201~").until(lambda: top() == "172" and left(w).rstrip().endswith("$ q^[[<0;5;5M#"), "what was pasted")
+    equal(copied(w, at), [], "the mouse in what was pasted")
+    beside(w.key("\x15"))
     # What the server writes meanwhile does not move what is read, and is all there afterwards. Any other key leads back and is typed.
     w.key("sleep 0.3; seq 201 230\r")
     mouse(w, 64, 10, 5).until(lambda: "Scrolled back" in panel(w) and top() in ("169", "170"), "back while it runs")
@@ -805,6 +814,26 @@ def with_the_panel_the_wheel_scrolls_back_and_a_drag_copies():
     mouse(w, 65, 10, 5).until(lambda: left(w).split("\n")[0] == "4", "the wheel in less")
     mouse(w, 64, 10, 5).until(lambda: left(w).split("\n")[0] == "1", "the wheel back in less")
     beside(w.key("q"))
+    if not WINDOWS:
+        # A word that the end of a row has broken is one word to two clicks, in either of its rows.
+        beside(w.key("clear; echo " + "w" * 100 + " x\r").until(lambda: left(w).rstrip().endswith("w x\n$"), "a long word"))
+        for row in (1, 2):
+            at = len(w.out)
+            for _ in range(2):
+                mouse(w, 0, 3, row)
+                mouse(w, 0, 3, row, down=False)
+            w.until(lambda: copied(w, at) == ["w" * 100], f"the whole word from row {row}, not {copied(w, at)!r}")
+        # More than 1 MiB is not copied, and bssh says so: here 5000 rows from the first one to the last.
+        w.key("clear; l=$(printf '─%.0s' $(seq 1 90)); yes \"$l\" | head -5000\r").until(lambda: left(w).rstrip().endswith("─\n$"), "many rows", 30)
+        w.key(MENU + PAGE_UP).until(lambda: "Scrolled back" in panel(w), "a page back")
+        w.key(HOME).until(lambda: (m := re.search(r"Scrolled back (\d+) rows", panel(w))) and int(m[1]) > 4900, "the beginning")
+        at = len(w.out)
+        mouse(w, 0, 1, 2)
+        w.key(END).until(lambda: "Scrolled back" not in panel(w), "the end")
+        mouse(w, 32, 90, 29)
+        mouse(w, 0, 90, 29, down=False).until(lambda: "[Not copied: more than 1 MiB is selected.]" in left(w), "what bssh says about it")
+        equal(copied(w, at), [], "a copy of more than 1 MiB")
+        beside(w.key("\r"))
     w.key("exit\r").end(0)
     equal(w.screen.modes & ITS_MODES, set(), "what is left switched on")
 
@@ -941,6 +970,79 @@ def with_the_panel_the_session_is_left_ended_or_killed():
         w.key("exit\r")
         has(w.end(0), "=0")
         equal((w.screen.other is None, w.screen.modes & ITS_MODES, 25 in w.screen.modes), (True, set(), True), "the terminal after a stop")
+
+
+def numbers_of(text):
+    return [int(x) for x in re.findall(r"^\d+$", text, re.M)]
+
+
+@case
+def with_the_panel_nothing_is_lost_by_closing_it():
+    """What is kept of a long output goes to the terminal when the panel goes or the session ends, and so does an order of the server
+    that was not at its end then."""
+    port, there = real_server()
+    w = beside(Window(home_for(port), "--panel", "box", size=(30, 123)))
+    # More than bssh keeps: the oldest lines are gone, and every other one is in the terminal once.
+    w.key("seq 1 20000\r").until(lambda: "\n20000\n$" in left(w), "the numbers", 30)
+    alone(w.key(MENU + "p"))
+    got = numbers_of(w.screen.history())
+    equal((got == list(range(got[0], 20001)), len(got) > 4000), (True, True), f"the numbers after closing: {len(got)} from {got[0]} on, of 20000")
+    # An order that the server has begun: the terminal gets its start when the panel goes, and reads its end itself.
+    (there / "half.sh").write_text("stty -echo; printf 'A\\033]52;c;QUJD'; read x; stty echo; printf 'REVG\\007B\\n'; for i in 1 2 3 4 5 6 7 8; do echo tick $i; done; echo e''nd\n")
+    ticks = "".join(f"tick {i}\n" for i in range(1, 9)) + "end\n$"
+    gone = lambda: w.screen.other is None and "╭─ Link ─" not in w.screen.text()
+    beside(w.key("clear\r" + MENU + "p"))
+    at = len(w.out)
+    w.key("sh half.sh\r").until(lambda: left(w).rstrip().endswith("\nA"), "the start of the order")
+    w.key(MENU + "p").until(gone, "the terminal without the panel")
+    w.key("\r").until(lambda: ("\nAB\n" + ticks) in w.screen.text(), "the rest, in the terminal")
+    equal(copied(w, at), ["ABCDEF"], "the order whose start came with the panel and whose end came without it")
+    # Closed in the middle of it and opened again before its end comes: the shell's terminal reads on where it was, and loses nothing.
+    beside(w.key("clear\r" + MENU + "p"))
+    w.key("sh half.sh\r").until(lambda: left(w).rstrip().endswith("\nA"), "the start of the order")
+    w.key(MENU + "p").until(gone, "the terminal without the panel")
+    stands(w.key(MENU + "p"))
+    beside(w.key("\r")).until(lambda: ("\nAB\n" + ticks) in left(w), "the rest, beside the panel")
+    alone(w.key(MENU + "p"))
+    equal([w.screen.history().count(f"\ntick {i}\n") for i in range(1, 9)], [2] * 8, "each line once for each run")
+    # At the end of the session too.
+    beside(w.key("clear\r" + MENU + "p"))
+    w.key("seq 1 20000; exit\r")
+    got = numbers_of(w.end(0) and w.screen.history())
+    got = got[got.index(20000) + 1 :]
+    equal((got == list(range(got[0], 20001)), len(got) > 4000), (True, True), f"the numbers after the end: {len(got)} from {got[0]} on, of 20000")
+    in_order(w, "after the end")
+
+
+@case
+def with_the_panel_the_answers_to_a_program_are_few_and_in_order():
+    port, there = real_server()
+    if not WINDOWS:
+        # A program that asks without end and reads nothing: no more answers wait for it than a few. Here five million questions to an
+        # ordinary server, which stops taking the answers after its first megabytes of them; bssh is no larger afterwards, and the
+        # keys get through.
+        rss = lambda: int(re.search(r"VmRSS:\s+(\d+)", pathlib.Path(f"/proc/{w.p.pid}/status").read_text())[1])
+        w = beside(Window(home_for(plain), "--panel", "box", size=(30, 123)))
+        before = rss()
+        w.key("stty -icanon -echo; yes \"$(printf '\\033[6n')\" | tr -d '\\n' | head -c 20000000; echo; echo as''ked; sleep 60\r")
+        w.until(lambda: "\nasked\n" in left(w) + "\n", "the questions", 50)
+        equal(rss() - before < 8192, True, f"bssh grew from {before} to {rss()} KiB with answers that nobody reads")
+        page(w.key(MENU + "s"), "Session")
+        stands(w.key(ESC))
+        w.key("\r~.").end(255)
+        in_order(w, "after the end")
+    # The answers come in the order of the questions, whoever gives them: the colour of the ground is the terminal's to tell and the
+    # place of the cursor bssh's, and a program that takes the second answer for the end of the answers must have got the first.
+    (there / "two.sh").write_text("stty -icanon -echo min 0 time 20; printf '\\033]11;?\\033\\\\\\033[6n'; a=$(dd bs=1 count=31 2>/dev/null | tr '\\033' E); stty sane; echo \"got $a.\"\n")
+    for status in (True, False):
+        w = beside(Window(home_for(port), "--panel", "box", size=(30, 123)))
+        # (A terminal that does not say that it works: bssh waits a second for it, and no longer.)
+        w.screen.status = status
+        w.key("clear; sh two.sh\r").until(lambda: re.search(r"got .*\.\n", left(w)), "the answers")
+        has(left(w), "got E]11;rgb:0f0f/1111/1717E\\E[1;1R.\n")
+        # Nothing of it was left for the shell to read as typed.
+        beside(w).key("exit\r").end(0)
+        in_order(w, "after the end")
 
 
 @case
