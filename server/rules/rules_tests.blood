@@ -408,6 +408,7 @@ test "how long a session waits for its client" {
     assert Settings.parse("")?.resume_ms == 86400000 && Settings.parse("ResumeTimeout 0")?.resume_ms == 0 && Settings.parse("ResumeTimeout 7d")?.resume_ms == 604800000
     assert (try Settings.parse("ResumeTimeout 8d")) is .Err(_) && (try Settings.parse("LoginGraceTime 0")) is .Err(_) && (try Settings.parse("LoginGraceTime 2d")) is .Err(_)
     assert Settings.parse("")?.native && !Settings.parse("NativeProtocol no")?.native
+    assert Settings.parse("")?.compression && Settings.parse("Compression delayed")?.compression && !Settings.parse("compression No")?.compression && (try Settings.parse("Compression 6")) is .Err(_)
 }
 
 test "logins without a session: a restricted key has a small share, and the others always find a place" {

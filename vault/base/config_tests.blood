@@ -202,6 +202,9 @@ test "hosts.toml: the panel beside the shell, for one host before all hosts" {
     let twice = "version = 1\n[host.web-root]\naddress = \"10.0.0.1\"\nuser = \"root\"\npanel = false\n[host.web]\naddress = \"10.0.0.1\"\npanel = true\n"
     assert panel(twice, "web", "10.0.0.1", 22) == "true" && panel(twice, "web-root", "10.0.0.1", 22) == "false" && panel(twice, "10.0.0.1", "10.0.0.1", 22) == "false"
     assert panel("panel = true # always\nversion = 1\n", "web", "10.0.0.1", 22) == "true"
+    // Another wish is a line of its own.
+    let both = "version = 1\npanel = true\ncompression = false\n[host.web]\ncompression = true\n"
+    assert (try wish_for(both, "compression", "web", "web", 22)) is .Ok(.Some(true)) && (try wish_for(both, "compression", "db", "db", 22)) is .Ok(.Some(false)) && panel(both, "web", "web", 22) == "true"
     // A file that is no TOML is not half read.
     assert panel("version = 1\npanel = true\n[host.web1\n", "web1", "y", 22) != "true"
 }

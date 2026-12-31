@@ -102,6 +102,13 @@ priv fn about() -> About {
 }
 priv const ROUND: Ink = Ink { colours: 3, signs: 2 }
 
+test "what came over the line stands there if output comes compressed" {
+    let a = about()
+    a.packed = .Some((61_300, 142_800))
+    let page = rows_of(about_page(a, 120, 36, ROUND))
+    assert page[6].contains("Shown      142 kB") && page[7].contains("Received   61 kB") && page[8].contains("Typed      38 bytes")
+}
+
 test "the page about the session says what is known" {
     let page = rows_of(about_page(about(), 120, 36, ROUND))
     assert page[0] == " ● bssh  box${std.text.repeat(" ", 78)}Connected"

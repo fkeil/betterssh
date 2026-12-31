@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`htop` for a minute over `ssh` and over `bssh`, on the same network at the same time: bench/htop.py PACKAGE [RUNS]
+"""`htop` for a minute over `ssh` and over `bssh`, each also with compression (`-C`), on the same network at the same time: bench/htop.py PACKAGE [RUNS]
 
 What it counts is what the network cards see: every packet and byte in both directions. Everything runs in a small virtual machine
 (server/tests/machine.py). For each case and each program it has two computers with a cable of their own between them, and the kernel's netem
@@ -18,6 +18,8 @@ NETS = {
     "bad": "delay 100ms 40ms rate 5mbit loss 5%",
 }
 CASES = [*NETS, "plain-keys", "outage", "moved"]
+# What runs in a case. Compression changes nothing about the keys of plain-keys.
+PROGRAMS = {case: ("ssh", "bssh") if case == "plain-keys" else ("ssh", "ssh-C", "bssh", "bssh-C") for case in CASES}
 OUTAGE = 20
 
 
@@ -69,10 +71,10 @@ def table(runs):
     """The middle one of all runs."""
     print(f"\nThe middle of {len(runs)} runs\n")
     for case in CASES:
-        for who in ("ssh", "bssh"):
+        for who in PROGRAMS[case]:
             rows = [r[case][who] for r in runs]
             keys = [k for k in rows[0] if k != "pictures_at"]
-            print(f"{case:11} {who:5}", "  ".join(f"{k} {'never' if any(r[k] is None for r in rows) else round(statistics.median(r[k] for r in rows), 1)}" for k in keys))
+            print(f"{case:11} {who:6}", "  ".join(f"{k} {'never' if any(r[k] is None for r in rows) else round(statistics.median(r[k] for r in rows), 1)}" for k in keys))
 
 
 # --- in the machine ---
@@ -121,7 +123,7 @@ def setting():
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/home/anna/.ssh/id_ed25519")
     shutil.copy("/home/anna/.ssh/id_ed25519.pub", "/home/anna/.ssh/authorized_keys")
     host = open("/etc/ssh/host.pub").read()
-    write("/home/anna/.ssh/known_hosts", "".join(f"10.{n}.0.1 {host}" for n in range(1, 2 * len(CASES) + 1)))
+    write("/home/anna/.ssh/known_hosts", "".join(f"10.{n}.0.1 {host}" for n in range(1, sum(map(len, PROGRAMS.values())) + 1)))
     run("chown", "-R", "anna:anna", "/home/anna")
     os.chmod("/home/anna", 0o700)
 
@@ -144,6 +146,7 @@ def netem(ns, net, how="change"):
 
 
 def server(n, who):
+    who = who.removesuffix("-C")
     write(f"/etc/{who}{n}", f"Port 22\nListenAddress 10.{n}.0.1\nHostKey /etc/ssh/host\nUsePAM no\n" + ("LocalAttach no\n" if who == "bssh" else "PidFile none\n"))
     log = open(f"/var/log/{who}{n}", "wb")
     argv = ["/usr/sbin/bssh-server", "-f"] if who == "bssh" else ["/usr/sbin/sshd", "-D", "-e", "-f"]
@@ -151,12 +154,14 @@ def server(n, who):
 
 
 class Session:
-    """htop, looked at over one of the two."""
+    """htop, looked at over one of them."""
 
     def __init__(self, n, who, more=()):
         import fcntl, pty, struct
         import vt
         self.n, self.screen, self.at, self.updates, self.uptime = n, vt.Screen(ROWS, COLS), [], [], ""
+        if who.endswith("-C"):
+            who, more = who[:-2], ["-C", *more]
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             time.sleep(0.3)
@@ -253,7 +258,7 @@ def one(n, case, who, results):
 def inside():
     setting()
     results, threads, n = {c: {} for c in CASES}, [], 0
-    plan = [(case, who) for case in CASES for who in ("ssh", "bssh")]
+    plan = [(case, who) for case in CASES for who in PROGRAMS[case]]
     for n, (case, who) in enumerate(plan, 1):
         cable(n, NETS.get(case, NETS["mobile"]))
         server(n, who)

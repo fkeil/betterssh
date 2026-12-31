@@ -62,7 +62,7 @@ priv fn new_native(s: bssh.plan.Settings, algorithms: ssh2.Algorithms, mode: nat
 /// Whether output is packed without a word from the user. Its length tells a little more about it then than without: docs/protocol.md
 /// section 6.6.
 priv const DEFAULT_COMPRESSION: bool = false
-/// Whether to ask the server for that (docs/cli.md section 2): the command line first, then hosts.toml, then ssh_config.
+/// Whether to ask the server for that (docs/cli.md section 3.1): the command line first, then hosts.toml, then ssh_config.
 fn wants_compression(s: bssh.plan.Settings) -> bool needs { bssh.os.Os, Say } {
     if s.compression is .Some(c) { if c.typed { return c.yes } }
     wish_in_file(s, "compression") ?? (if s.compression is .Some(c) { c.yes } else { DEFAULT_COMPRESSION })

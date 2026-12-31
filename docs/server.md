@@ -107,6 +107,7 @@ setting that is silently ignored may be the one that was meant to protect someth
 | `MfaMaxAge` | `0` | After this time a session of bssh's own protocol does not come back to its client without a new login with a second factor; its terminals stay. Accounts that need none are not concerned. `0`: never. |
 | `MfaStore` | `/var/lib/bssh/mfa` | A directory of root's with mode 0700, below directories that nobody else can write to. The server does not make it. |
 | `NativeProtocol` | `yes` | Whether the server announces and speaks bssh's own protocol. SSH-2 is always there. |
+| `Compression` | `yes` | Whether bssh's own protocol may compress what programs write, for a client that asks for it, which none does by itself. `no` forbids it for everybody. `delayed` means `yes`. protocol.md 6.6 says what somebody who watches the line learns more then. |
 | `LocalAttach` | `yes` | Whether programs in a login on this server may list and attach to the sessions of their account (section 3.2). `no`, or another path for the socket than `/run/bssh/attach.sock`. A server without root needs a path. |
 | `ResumeTimeout` | `1d` | How long a session of bssh's own protocol waits for its client after the connection is lost. Its programs run on meanwhile. At most a week; `0`: it ends with its connection. |
 | `TerminalHistory` | 262144 | How many bytes of its newest output each terminal of such a session keeps, for a client that comes back later. At most 4194304; `0`: none. |
@@ -193,6 +194,7 @@ Without root all of them run as the one account, and are confined just the same.
 - A session without a connection keeps what its programs say until 4 MB are full. Then those without a terminal wait, as they
   would for a slow client. Those with one never do: the newest 256 KB of each terminal are kept, and the client hears how much is
   lost. With at most 8 terminals this takes at most 6 MB for each session and 192 MB for each user.
+- A session that compresses takes 88 KB more for each program that writes something, at most 704 KB. That is wiped when the program ends, and when the client goes or another comes.
 - What a program without a client says is in the memory of its session only, and is wiped there when the terminal ends. The two
   buffers through which all of a session's data goes, sent or not, keep the newest 4 MB until something else takes their place
   or the session ends.
@@ -245,7 +247,7 @@ Without root all of them run as the one account, and are confined just the same.
 - How often somebody else has failed to log in, in the greeting of bssh's own protocol.
 - `Match`, `AllowUsers`, `AllowGroups`, `DenyUsers`, `Include`; PAM can restrict accounts (`pam_access`, `pam_succeed_if`).
 - Remote forwarding (`-R`), forwarding of Unix sockets, the agent and X11.
-- Host names in `from=`, certificates, GSSAPI, host-based login, compression.
+- Host names in `from=`, certificates, GSSAPI, host-based login, compression over SSH-2 (bssh's own protocol has it).
 - A server for sftp of its own: for now OpenSSH's `sftp-server` has to be installed.
 - Reloading the settings, a log level, syslog.
 - Addresses from which somebody has logged in, and all counters, are forgotten at a restart.
@@ -255,10 +257,11 @@ Without root all of them run as the one account, and are confined just the same.
 
 | | |
 | --- | --- |
-| `./test.sh` | Includes the next eight, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
+| `./test.sh` | Includes the next nine, as an ordinary user on 127.0.0.1, with throwaway keys and a throwaway home. With `KEEP=1` a test leaves its directory in `/tmp`. |
 | `server/tests/daily.py out/bssh-server` | What people do every day, with OpenSSH's tools. `--client out/bssh` takes our client as the `ssh` of all of them, with `--ssh2` without bssh's own protocol. |
 | `server/tests/native.py out/bssh-server out/bssh out/nativedrive` | Sessions that outlive their connection: cuts at every step, a frozen connection, two clients with one session, crowds, limits, and processes that get killed. |
 | `server/tests/attach.py out/bssh-server out/bssh out/nativedrive` | Terminals that nobody looks at, detaching, lists, attaching, who may have what, and two who want the same at the same time. |
+| `server/tests/pack.py out/bssh-server out/bssh out/nativedrive` | Compressed output: every place that switches it, cuts in the middle of a piece, attaching, and that the bytes are the same with and without. |
 | `server/tests/local.py out/bssh-server out/bssh out/nativedrive` | The same from a login on the server itself: with `ssh` and with `bssh`, one session in another, programs that are in no login, restricted keys, limits, and the socket. |
 | `server/tests/register.py out/bssh-server out/bssh out/nativedrive` | Registering a key: who may, wrong proofs, files that are not as they should be, many at the same time, and `ssh-copy-id`. |
 | `server/tests/factor.py out/bssh-server out/bssh out/nativedrive` | The second factor after a key: enrolment, codes that are used, wrong or typed at the same time, the policy, sessions, a damaged store, root's commands, and FIDO keys, played by a library. |

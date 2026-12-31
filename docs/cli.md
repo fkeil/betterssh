@@ -64,7 +64,7 @@ read after the host name, up to the command.
 | `-p` `-l` `-i` `-F` `-o` `-L` `-N` `-n` `-t` `-tt` `-T` `-s` `-e` `-E` `-q` `-v` `-4` `-6` `-b` `-G` `-V` | As in OpenSSH. `-V` prints bssh's own version. |
 | `ssh://user@host:port` | Accepted |
 | `-a` `-x` `-k` | Accepted. They switch off things bssh does not have. |
-| `-C` | Accepted, one line with `-v`: v1 does not compress (protocol.md Q1) |
+| `-C` | Compression of what programs write, see section 3.1 |
 | `-J [user@]host[:port][,...]` | As in OpenSSH, see section 6 |
 | `-W host:port` | As in OpenSSH: stdin and stdout go to that place, as the server reaches it, and no program is started. Implies `-N`, `-T`, `ExitOnForwardFailure` and `ClearAllForwardings`. Good for a `ProxyCommand` of another program. A socket file instead of `host:port` is refused. |
 | `-A` `-X` `-Y` `-R` `-D` `-w` `-f` `-g` `-M` `-S` `-O` `-I` `-K` `-c` `-m` `-B` `-P` `-Q` | Stop with exit 255 and name the option |
@@ -74,6 +74,32 @@ Escape keys after Enter are OpenSSH's: `~.` disconnects, `~?` lists them, `~~` s
 server keeps no sessions, `~d` goes to the program like any other key, and `~?` does not list it. At a terminal bssh has `Ctrl+]` as a
 second key of its own, which works anywhere in a line (section 15); `-e none` switches both off.
 
+### 3.1 Compression
+
+bssh can have what programs write compressed on its way from the server. **It is off unless you ask for it.** The first of these that says something counts:
+
+| | |
+| --- | --- |
+| `-C`, or `-o Compression=yes` or `no` | for this call |
+| `compression = true` or `false` in the entry of the host in `hosts.toml` | for that host: the entry with the name that was called, or else the first one with its address and port |
+| `compression = true` or `false` in `hosts.toml` in front of the first entry | for all hosts |
+| `Compression yes` or `no` in ssh_config | as there |
+
+**What you get:** less traffic. With `htop` about half of it, with most other programs a quarter to a half less. That pays on a slow line, or one where you pay for
+volume. On a fast network it changes nothing that you would notice, and bssh stops it there by itself.
+
+**Why it is off:** somebody who watches the line sees how long each piece of output is, never what is in it. Of compressed output the length says a
+little more. With the usual ways of compressing, such as `ssh -C`, it can be enough to find out a password or a token that is on your screen, for
+somebody who watches the line and also gets text of their own onto the same screen, by a line in a log for example. bssh compresses in a way that does not allow
+that: it never compares one text with another, only colours, movements of the cursor, blanks and boxes. That is why it saves less than `ssh -C` with plain text; with full-screen programs it is about even.
+What is left is small. Somebody who watches the line learns that you asked for compression, roughly how many capitals and signs are among the letters, and more about
+the layout of what you see: whether a picture looks like the one before. [protocol.md](protocol.md) 6.6 has it exactly, with measurements. If you do not need less
+traffic, there is no reason to tell anybody even that.
+
+What you type is never compressed, nor are files (`scp`, `sftp`) and forwarded connections. It works only with a bssh server, and only if its administrator
+has not forbidden it. `-v` says whether output comes compressed, and why not. With an ordinary SSH server bssh never compresses. On the page of `Ctrl+] s` and
+in the panel a line `Received` then says how much of that came over the line, beside `Shown`.
+
 ## 4. ssh_config
 
 A `ProxyCommand` or `Match` somewhere in the file is no reason to stop.
@@ -82,7 +108,7 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 
 | Option that applies to the host | bssh |
 | --- | --- |
-| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` `NumberOfPasswordPrompts` `ConnectionAttempts` `ExitOnForwardFailure` `SessionType` `StdinNull` `RekeyLimit` `RefuseConnection` `RequiredRSASize` `ServerAliveInterval` `ServerAliveCountMax` | Honoured. The two `ServerAlive` options have no effect on the native protocol, which has probes of its own (protocol.md 7.3). `RequiredRSASize` below 2048 counts as 2048. |
+| `HostName` `Port` `User` `IdentityFile` `IdentitiesOnly` `IdentityAgent` `UserKnownHostsFile` `GlobalKnownHostsFile` `HostKeyAlias` `StrictHostKeyChecking` `BatchMode` `ConnectTimeout` `AddressFamily` `BindAddress` `Compression` `LocalForward` `ClearAllForwardings` `RequestTTY` `RemoteCommand` `SendEnv` `SetEnv` `EscapeChar` `LogLevel` `HashKnownHosts` `PreferredAuthentications` `PubkeyAuthentication` `PasswordAuthentication` `KbdInteractiveAuthentication` `NumberOfPasswordPrompts` `ConnectionAttempts` `ExitOnForwardFailure` `SessionType` `StdinNull` `RekeyLimit` `RefuseConnection` `RequiredRSASize` `ServerAliveInterval` `ServerAliveCountMax` | Honoured. The two `ServerAlive` options have no effect on the native protocol, which has probes of its own (protocol.md 7.3). `RequiredRSASize` below 2048 counts as 2048. |
 | `RevokedHostKeys` | Honoured for a file with public keys, for both protocols. A binary revocation list (KRL), or a file that cannot be read: stop. |
 | `Match` with `all`, `host`, `originalhost`, `user`, `localuser` | Evaluated |
 | `Match` with anything else | Stop, name the line: bssh cannot know whether it applies |
@@ -92,7 +118,7 @@ value wins, `Include`, patterns) and then looks only at what **applies to this h
 | Algorithm lists (`Ciphers`, `KexAlgorithms`, `MACs`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`) | Honoured, see below |
 | `CanonicalizeHostname` other than `no`, `KnownHostsCommand` other than `none`, `BindInterface`, `ForkAfterAuthentication yes` | Stop: they decide which host is meant, which key is right or which way the connection goes |
 | Options for something bssh lacks: `ForwardAgent` `ForwardX11` `ForwardX11Trusted` `RemoteForward` `DynamicForward` `Tunnel` `LocalCommand` with `PermitLocalCommand yes` `CertificateFile` `PKCS11Provider` `SecurityKeyProvider` `CheckHostIP yes` `ObscureKeystrokeTiming` other than `no` | The connection is made without it, with one line on stderr |
-| `GSSAPI*` `Control*` `TCPKeepAlive` `Compression` `IPQoS` `AddKeysToAgent` `UpdateHostKeys` `VisualHostKey` `VerifyHostKeyDNS` `FingerprintHash` `NoHostAuthenticationForLocalhost` `Hostbased*` `EnableSSHKeysign` `KbdInteractiveDevices` `CASignatureAlgorithms` `SyslogFacility` `LogVerbose` `WarnWeakCrypto` `VersionAddendum` `ChannelTimeout` `EnableEscapeCommandline` `ProxyUseFdpass` `StreamLocalBind*` `TunnelDevice` `GatewayPorts` `PermitRemoteOpen` `XAuthLocation` `ForwardX11Timeout` `Tag`, the other `Canonical*` options, and everything OpenSSH itself ignores as deprecated or unsupported | No effect on where or how safely the connection goes: ignored, one line with `-v` |
+| `GSSAPI*` `Control*` `TCPKeepAlive` `IPQoS` `AddKeysToAgent` `UpdateHostKeys` `VisualHostKey` `VerifyHostKeyDNS` `FingerprintHash` `NoHostAuthenticationForLocalhost` `Hostbased*` `EnableSSHKeysign` `KbdInteractiveDevices` `CASignatureAlgorithms` `SyslogFacility` `LogVerbose` `WarnWeakCrypto` `VersionAddendum` `ChannelTimeout` `EnableEscapeCommandline` `ProxyUseFdpass` `StreamLocalBind*` `TunnelDevice` `GatewayPorts` `PermitRemoteOpen` `XAuthLocation` `ForwardX11Timeout` `Tag`, the other `Canonical*` options, and everything OpenSSH itself ignores as deprecated or unsupported | No effect on where or how safely the connection goes: ignored, one line with `-v` |
 | An option OpenSSH knows that is in no row of this table | Stop and name it. A new OpenSSH option is never taken for harmless. |
 | An option OpenSSH does not know | Error with file and line, unless `IgnoreUnknown` covers it |
 

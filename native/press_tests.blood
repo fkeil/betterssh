@@ -103,7 +103,7 @@ test "what repeats and is no text gets short, and the window ends after 4096 byt
         // The same letters again are not shorter.
         let x = Vec.filled<u8>(1000, 'x')
         assert packed(mut p, x).len() == 6 + 2 + 750
-        // As it stands in appendix D.
+        // As it stands in the appendix of protocol.md.
         let line = "\x1b[1;32mok\x1b[0m   12  \x1b[1;32mok\x1b[0m   \r\n"
         let q = Packer.new(1)
         defer q.close()

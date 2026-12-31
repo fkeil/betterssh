@@ -1402,7 +1402,7 @@ The list of hosts (`bssh` without arguments, [cli.md](cli.md) section 13) reads 
 keys more, all optional: `group = "prod"` and `tags = ["eu", "db"]` to find hosts by, and `jump = "[user@]host[:port]"`, which is `-J` for
 this host. It writes `address`, `port`, `user`, `jump`, `group`, `tags` and `aliases`, and keeps every other line of an entry as it is, comments
 too. `panel = true` or `false` in an entry, or in front of the first entry for all hosts, says whether a session there begins with the
-panel beside its shell ([cli.md](cli.md) section 15.1); the list keeps both lines. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
+panel beside its shell ([cli.md](cli.md) section 15.1); `compression = true` or `false` in the same two places says whether output comes compressed ([cli.md](cli.md) section 3.1). The list keeps these lines. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
 `%APPDATA%\bssh`. A file that cannot be understood is not used and never written over: the list names the line.
 
 `secret_host_keys` is written when a password or code seed is saved after a login, with the key that server showed. At most the last eight stay.

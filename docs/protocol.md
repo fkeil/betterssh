@@ -94,7 +94,7 @@ any number of connections, and replay old traffic. The attacker may also:
 
 - **Frame lengths and timing.** The native header is in clear, so an observer sees the exact length of
   each frame (for example single keystrokes). SSH with `chacha20-poly1305@openssh.com` hides lengths;
-  bssh native v1 does not. See open question Q2.
+  bssh native v1 does not. See open question Q2. If the user switches compression on, lengths say a little more: §6.6 has what.
 - **Denial of service by an on-path attacker.** Anyone who can drop packets can stop a connection. The
   design only ensures this never ends the session: the client can resume.
 - **A compromised endpoint.** An attacker who reads client memory gets the live keys and the resume
@@ -231,7 +231,7 @@ Every native message is one frame:
 | Flag bit | Name | Meaning |
 | --- | --- | --- |
 | `0x01` | ENC | Payload is AEAD-protected. **Descriptive, never controlling**: the receiver knows from its state whether a frame must be encrypted. A frame whose ENC bit differs from the expected value is a header failure (below). ENC is 0 only on `ClientHello`, `ServerHello` and a `Close` sent before handshake keys exist. |
-| `0x02` | COMP | Reserved for compression. MUST be 0 in v1 (Q1). |
+| `0x02` | COMP | The data of this CH_DATA are packed (§6.6). Only from the server, only on Data frames after `AuthSuccess`, and only if the hello messages of the login or attach that this connection carries on agreed on it (§4.7). |
 | `0x04` | REPLAY | This Data frame is a retransmission after a resume. The receiver uses it for one thing: a frame it already has is dropped if REPLAY is set and is an error if not (§7.2). |
 | `0x08` | ACKREQ | The receiver MUST answer this Data frame with an Ack at once. Used as a liveness probe (§7.3) and when the sender's replay buffer is nearly full. |
 | `0xF0` | | Reserved. MUST be 0. Non-zero is a header failure (below). |
@@ -243,7 +243,8 @@ hello frames it is hashed into the transcript.
 
 1. Read exactly 6 bytes.
 2. Check PacketType is known and has a row in §11.1 for the connection's current phase.
-3. Check Flags: reserved bits zero, COMP zero, ENC as expected, REPLAY and ACKREQ only on Data frames.
+3. Check Flags: reserved bits zero, ENC as expected, REPLAY and ACKREQ only on Data frames, COMP only on Data
+   frames that the client receives after `AuthSuccess`.
 4. Check PayloadLength against the limit for this type and state (§11.1). For encrypted frames it MUST
    be at least 16.
 5. Only then read the payload into a contiguous region of the preallocated receive buffer.
@@ -260,7 +261,7 @@ failed:
 | Failed check | Outcome |
 | --- | --- |
 | PacketType unknown, or without a row in §11.1 for this phase | header failure |
-| A reserved flag or COMP set, ENC not as expected | header failure |
+| A reserved flag set, COMP where it cannot be, ENC not as expected | header failure |
 | PayloadLength over the limit, or below 16 | header failure |
 | The stream ends inside a frame | header failure |
 | Wrong tag | header failure |
@@ -425,6 +426,14 @@ Extension `0x0001` **resume**, which MUST be the last extension:
 | identities | n × { id 16 bytes, attempt u32 } | `resume_id` and its attempt counter (§8.1) |
 | binders | n × 32 bytes | One per identity, see §8.2 |
 
+Extension `0x0002` **pack**: the ways of packing output that the client can undo (§6.6), one byte each. `1`: the one of the appendix, the
+only one so far. A client sends it only if its user asked for compression, on every connection, also before the extension of a resume. A server
+that packs answers with the same extension and the one byte that it chose. Without the answer nothing is packed; that is what an older server
+and one with `Compression no` do. When it accepts a resume it never answers: what the login or the attach agreed on goes on (§6.6). An answer
+that was not asked for, that comes with an accepted resume, or that chooses something else, ends the connection attempt. Both hello
+messages are in the transcript, so nobody on the way can add the offer or take it away without the handshake failing. That a client asks for
+compression can be seen on the wire.
+
 **ServerHello** (type `0x02`, clear)
 
 | Field | Type | Notes |
@@ -436,7 +445,7 @@ Extension `0x0001` **resume**, which MUST be the last extension:
 | hostkey_alg | u8 | Chosen algorithm, `0` when a resume identity was accepted |
 | share | { group u16, key opaque16 } | |
 | resume_index | u8 | Index of the accepted identity, `0xFF` for none |
-| extensions | u16 total length, ... | Empty in v1 |
+| extensions | u16 total length, ... | Only answers to what the client offered |
 
 **HostKey** (type `0x03`): `blob opaque16`, the host public key in SSH wire format (RFC 4253 §6.6,
 RFC 8709, RFC 5656).
@@ -849,7 +858,92 @@ others on the single TCP connection.
   `Close(NORMAL)`. A detached session with no channel left ends at once (a channel is left until
   both sides have sent CH_CLOSE).
 
-### 6.6 SFTP and scp
+### 6.6 Packed output
+
+**Off unless the user asks for it.** The server can compress what programs write, terminals and commands, on the way to the client. The length
+of compressed data says something about the data, and lengths are what an observer sees (§2.3). So this is a trade: less traffic for a little more
+that somebody on the line can learn. Somebody has to want that, and for most connections there is nothing to gain: a network that is not slow
+and not paid by volume. `bssh -C`, `Compression yes` in ssh_config or a line in `hosts.toml` switch it on (cli.md 3.1), and `Compression no` in the
+server's settings forbids it for everybody.
+
+What is **never** packed: anything before the login is through, anything from the client (what is typed), sftp and other subsystems, forwarded
+connections, and everything on a local attach (§8.8.8).
+
+**The danger.** Usual compression replaces what it has seen before by a short reference. Somebody who sees the lengths **and** can get text of
+their own onto the same screen as a secret (a line in a log, a message in a chat, the name of a file) can then guess: text that repeats a part of the
+secret makes the output shorter. One character after the other, this finds the whole secret, as CRIME and BREACH did in TLS. Two usual remedies do
+not help: a history that begins anew with each piece, because the secret and the guess are in the same picture, and lengths that go
+up in steps, because the attacker can add noise to find where a step ends. `bench/guess.py` does the attack. Size is of the pictures that it draws,
+found is how many characters of a secret it gets right one by one; by chance it is 3 %:
+
+| | Size | Found, rest of the screen quiet | Found, clock and table moving |
+| --- | --- | --- | --- |
+| Not compressed | 100 % | 3 % | 3 % |
+| Deflate, one history for the stream | 14 % | 68 % | 96 % |
+| Deflate, each piece alone | 31 % | 71 % | 88 % |
+| One history, lengths in steps of 64 | 16 % | 52 % | 73 % |
+| Each piece alone, steps of 64 | 33 % | 32 % | 47 % |
+| The format below, but with references to text too | 19 % | 36 % | 60 % |
+| **The format below** | 51 % | 3 % | 3 % |
+
+**What bssh does instead.** The packing knows terminals. It makes references only to what is **no text**: control characters, escape sequences, runs
+of two and more blanks, and the characters for lines and boxes (U+2500 to U+25BF). Every byte of text is written by itself, with a number of bits that a
+fixed table gives it, and all of `a-z0-9` have the same number, as have all of `A-Z`. So the length does not depend on whether a text on the
+screen is the same as another. The price is that text itself gets only a quarter smaller. With recordings of real programs in a terminal of 120x40,
+in percent of the bytes that they wrote:
+
+| | `htop` | `top` | `less` | `nano` | shell | `ls -lR` | long text | `git log --stat` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Deflate, one history of 32 KiB | 19 | 7 | 32 | 20 | 29 | 14 | 35 | 20 |
+| Deflate, each piece alone | 32 | 20 | 45 | 36 | 31 | 16 | 38 | 30 |
+| **bssh** | 48 | 37 | 70 | 50 | 61 | 71 | 72 | 63 |
+
+**What an observer can learn more than without it**, if it is on:
+
+- That the user asked for it, and which frames are packed. Both are in clear.
+- About the text of a piece, one number: the sum of the lengths that the table gives to its bytes. For a password, a hash or a token of small letters
+  and digits, that is only its length, which could be seen before. With capitals or signs it says about how many of them there are, not which
+  and not where: for a random base64 token of 40 characters about 3 bits.
+- About what is no text, everything that usual compression tells: whether colours, columns and blanks repeat those of the 4 KiB before. So a picture that
+  looks like the one before can be told from one with another layout, better than by its plain length. A secret that is drawn as blanks, colours
+  or blocks (a QR code) is not protected.
+- Other alphabets than Latin mostly go as they are, because their bytes have long codes, and one learns nothing new about them.
+
+**Messages.** A CH_DATA with the flag COMP has, after `channel` and `stream`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| size | u16 | Length of the data, 1 to 32768 |
+| bits | rest | See the appendix |
+
+- A piece of fewer than 32 bytes (an echo, a prompt), and one that would not get shorter, goes as a usual CH_DATA. It becomes part of the history too.
+- The **history** is the last 4096 bytes of output on this channel, stdout and stderr as they come. There is one for each channel,
+  never one for two channels or two sessions.
+- Windows (§6.4) and `history` (§8.8.4) count the data as they are after unpacking.
+- **Resume.** The history goes on. The replay buffer has the packed messages, and a retransmission is the same message again under a new key. It
+  must not be packed anew: the client may have it already and drops it by its `rseq`, and what comes next refers to one history only. Both sides have
+  the same one because both have handled the same messages in the same order. Whether there is packing
+  is not asked again at a resume: it is part of the session until an attach. The client offers it again nevertheless, because a declined resume
+  (§8.4) goes on as a full handshake.
+- **Attach.** All histories begin empty, as the reliable stream does (§8.8.4 step 3). Whether output is packed is what the
+  hello messages of the attaching connection say. The server's own history ring (§8.8.6) has plain output and is packed on its way.
+- **Rekeying** changes nothing.
+
+**A client trusts nothing in it.** It has one buffer of 36 KiB for each channel of a program that it opened or was given, made when the first output
+comes and never larger. `size` is checked before anything else; so one frame makes at most 32768 bytes, however short it is. A reference that goes back
+further than there is history or 4096, data that end too early or are more than `size` says, remaining bits that are not zero, a `size` of 0 or above
+32768, a message that is no CH_DATA, another channel, a flag that was not agreed on: PROTOCOL_ERROR, and the session ends.
+
+**The server's memory** is 88 KiB for each channel that packs, made with the first output, for at most 8 channels of a session (704 KiB); what further
+channels say goes as it is. It is wiped when the channel ends, at a detach and at an attach. The packing runs in the session process, as the
+account, after the login; the process that talks to strangers has only the few lines that read the offer.
+
+**Fast networks.** The server stops packing while the client acknowledges more than 800 000 bytes in 100 ms (64 Mbit/s), and starts again below that.
+
+**Gathering.** Programs write a picture in several pieces, and each would become a frame. While packing, the server sends the first
+piece at once, and if it has 64 bytes or more, it reads this terminal again only 3 ms later. An echo never waits.
+
+### 6.7 SFTP and scp
 
 SFTP is the subsystem `sftp`, protocol version 3 (`draft-ietf-secsh-filexfer-02`), the version
 OpenSSH speaks. `bssh scp` uses SFTP, as OpenSSH's `scp` does by default since 9.0. For old `scp`
@@ -875,7 +969,7 @@ frame on an authenticated connection that has none (§8.8.1).
   REPLAY (this happens after a racing resume, §7.4) and is a protocol error otherwise. Within one
   connection the number is redundant over TCP. It is carried as a consistency check, for duplicate
   detection after a resume, and for the later UDP transport.
-- The sender keeps every Data frame (as plaintext) in its replay buffer until it is acknowledged.
+- The sender keeps every Data frame (as plaintext, packed if it was sent packed, §6.6) in its replay buffer until it is acknowledged.
 - **Ack** frame (PacketType `0x06`): `recv_next u64`. It acknowledges all Data frames with
   `rseq < recv_next`. The value MUST NOT decrease and MUST NOT exceed what was sent.
 - Acknowledged means: accepted into the receiver's session state. From then on the receiver is
@@ -1574,7 +1668,7 @@ Otherwise it does all of the following as one step:
    takes its room, and CH_WINDOW follows when it is read. The terminal size is set to
    the request's.
 6. It sends `SessionAttachOk`, then on each pty channel the history as described in §8.8.6, then
-   live output. A pty channel on which the server has sent CH_CLOSE that no client answered (its
+   live output. Packing (§6.6) begins with empty histories, if this connection agreed on it. A pty channel on which the server has sent CH_CLOSE that no client answered (its
    program ended while the session was detached, or just before) is still in the session and is
    listed in the reply. The CH_EXIT, CH_EOF and CH_CLOSE that told of its end were in the replay
    buffer that step 3 emptied, so the server sends them **again, after that channel's history**. The
@@ -2309,7 +2403,8 @@ libcrypto offers both pieces (`EVP_chacha20`, `EVP_MAC` "POLY1305"), as OpenSSH 
 - **Send queue.** Keep the kernel send buffer small (for example `TCP_NOTSENT_LOWAT` where it exists),
   so that probes and keystrokes are not queued behind megabytes of bulk data and so that a dead
   connection is not handed much output that then has to be retransmitted.
-- **History rings** are allocated when a pty channel opens, never on the output path.
+- **History rings** are allocated when a pty channel opens, never on the output path. A packer or unpacker (§6.6) is made with the first output of its
+  channel; after that packing allocates nothing.
 - The server keeps host private keys in a separate process that only signs, and checks passwords and
   reads `authorized_keys` in another one (auth.md §A4). These are MUSTs once password login is enabled.
 
@@ -2320,7 +2415,7 @@ These were given as fixed. They are safe as specified here, with these condition
 | Decision | Risk | How this document handles it |
 | --- | --- | --- |
 | Flags byte carries "encryption state" | A flag that can switch encryption off is a downgrade | ENC only describes; the state machine decides; a mismatch ends the connection, never the session (§4.1) |
-| Flags byte carries "compression" | Compression before encryption leaks content through length (CRIME-style), and decompression conflicts with fixed buffers and in-place processing | Bit reserved, MUST be 0 in v1 (Q1) |
+| Flags byte carries "compression" | Compression before encryption leaks content through length (CRIME-style), and decompression conflicts with fixed buffers and in-place processing | Off unless the user asks; only output of programs; a format that never compares text with text; fixed buffers (§6.6) |
 | Flat clear header with length | Frame lengths are visible; SSH's ChaCha mode hides them | Accepted and documented (§2.3, Q2) |
 | Payload decrypted in place | OpenSSL hands out plaintext before the tag is verified | Rule 7 of §4.1 |
 | Resume without the private key | The resume secret is a bearer secret in client memory | Never sent, never stored, ratcheted, bound to a fresh key exchange, access re-checked (§8). Attach from a new process uses a fresh login instead (§8.8). |
@@ -2333,7 +2428,7 @@ These were given as fixed. They are safe as specified here, with these condition
 
 | # | Question | Recommendation |
 | --- | --- | --- |
-| Q1 | Should v1 have compression (COMP flag)? | No. Keep the bit reserved. If added later: negotiated in the hello, never before authentication, never for pty channels. |
+| Q1 | (Decided: there is compression for the output of programs, off unless the user asks for it, §6.6.) Remaining: should there be a second way that also refers to text, for hosts where nobody else can get text onto the screen? | Not now. It would need no other format and half the bytes again, but nobody can say for sure of which hosts that is true. |
 | Q2 | Should frame lengths be hidden or padded (keystroke timing)? | Accept the leak in v1. Later: a negotiated padding rule for small pty frames, as OpenSSH 9.5 did with `ObscureKeystrokeTiming`. Encrypting the length would break the "validate length before reading" rule unless done as in `chacha20-poly1305@openssh.com`. |
 | Q3 | Require the hybrid post-quantum group? | Offer it whenever libcrypto has ML-KEM, prefer it on both sides, do not require it in v1. Add a client option to require it. |
 | Q4 | Default for pty output when the replay buffer overflows while detached: keep only the newest output (history ring) with a gap marker, or block the program? | Keep newest with marker (§8.6): "the shell stays alive" should mean jobs keep running. Make `block` a per-server and per-session option. Uncertain. |
@@ -2367,3 +2462,46 @@ These were given as fixed. They are safe as specified here, with these condition
 | Q32 | A resume's key exchange and `Finished` checks run in the session process so that the net process never holds `resume_psk` or a `Finished` key (§8.2). Is the cost (four local messages, more code in the session process) acceptable? | Yes. The alternative, the secret in the root helper or in the parsing process, is worse. Prototype it early. |
 | Q33 | After a program ends in a detached session, the session stays until someone collects the exit status or it expires (§6.5). Should such a session end sooner when it has no pty channel? | No: the result of a long command must survive a laptop's sleep. Such sessions give way when a limit needs room (§8.6, §11.3). |
 | Q34 | `KeyRegister` and the `bssh-new:` tag write to an open descriptor (auth.md §A6.4). An editor that replaces the file by rename leaves that descriptor on the old file. And `KeyRemove` must take out a line that may not be the last, under "never rewrite, rename or truncate". | Decided, see auth.md §A6.4. After a write the key is looked up through the path; if that leads to another file by now, the server starts again there, three times at most. A pending line goes by truncating when it is the last line, otherwise it is overwritten in place with a comment line of the same length. |
+
+## Appendix. The packed form
+
+What `bits` of §6.6 are. The highest bit of each byte comes first. They say one symbol after the other until `size` bytes are there; the rest of the last
+byte is zero.
+
+- **Three codes.** TEXT and CONTROL have 276 symbols: 0 to 255 are a byte that stands for itself, the others are a reference with a length class of
+  symbol - 256. DISTANCE has 24. Each code is given by the number of bits of each symbol, one hexadecimal digit for each, in the order of the symbols.
+  The codes follow from that as in RFC 1951 §3.2.2: shorter ones first, and among those of one length smaller symbols first. All three are
+  complete, so every sequence of bits means something.
+- **Which code.** The state is `text` at the start of each piece, and follows each byte of output, also those of references. After the byte `0x1B`
+  it is `escape`, whatever it was. In `escape`, `[` leads to `sequence`, one of `( ) * +` to `one more`, everything else to `text`. In `sequence`
+  the bytes `0x20` to `0x3F` stay there, everything else leads to `text`. In `one more` every byte leads to `text`. The next byte or the length class of a
+  reference comes in TEXT if the state is `text`, otherwise in CONTROL.
+- **Reference.** A length class, its further bits, a distance class in DISTANCE, its further bits. It copies `length` bytes from `distance` bytes back, one by
+  one, so the two may overlap. `length` is 3 to `size` minus what is there; `distance` is at most 4096 and does not go back before the first byte of the channel.
+- **Classes.** A length class `c` below 8 is the length `c + 3`. From 8 on take `v = c - 2`: `length = ((2 + v mod 2) << (v / 2 - 1)) + (v / 2 - 1 further bits) + 3`.
+  A distance class `d` below 4 is the distance `d + 1`. From 4 on: `distance = ((2 + d mod 2) << (d / 2 - 1)) + (d / 2 - 1 further bits) + 1`.
+
+What a sender refers to is not a matter of the format, but it MUST keep to this: a reference covers and copies only bytes that are no text. These are
+the ones that come in the state `escape`, `sequence` or `one more`; bytes below `0x20` and `0x7F`; a blank with another blank beside it; and the three bytes of a
+character from U+2500 to U+25BF. A sender that does otherwise loses the protection of §6.6, and the client cannot see it.
+
+```
+TEXT        0  ccccccccb97cc7cccccccccccccacccc3c8bbaca7796755666666666667a988b
+           64  aaaaaaaaaaaaaaaaaaaaaaaaaaa9aac7866666666666666666666666666a7acc
+          128  cccccccccccccccccccccccccccccccccccccccbccccccccccccccccccccbccc
+          192  ccb9cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+          256  7777989979aabcbccccc
+CONTROL     0  cccccccccccccccccccccccccccccccccccccccccccccccc5545554566c6cbc9
+           64  ccccccc76cc9cbccbcccccccbcc6cbcccccc6ccc8ccc83ccccbcbccccccccccc
+          128  cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+          192  cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+          256  34655567558abccccccc
+DISTANCE    0  488645563544343556566766
+```
+
+An example, the first message on channel 1 (`04 00000001 00`, then `size` 38 and the bits):
+
+```
+output:   ESC[1;32mok ESC[0m 3 blanks 12 2 blanks ESC[1;32mok ESC[0m 3 blanks CR LF        (blanks here only where they are named)
+message:  04 00000001 00 0026 ebb67e9041345d76ce0003d003a61cd174c3cb90
+```

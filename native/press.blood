@@ -15,7 +15,7 @@ priv const MAX_MATCH: u64 = 514
 priv const TRIES: u64 = 4
 priv const HASHES: u64 = 2048
 
-// The code lengths of appendix D, a hexadecimal digit for each symbol: 256 bytes, then 20 lengths of a
+// The code lengths of the appendix of protocol.md, a hexadecimal digit for each symbol: 256 bytes, then 20 lengths of a
 // reference; the last table is for the distances. In TEXT all of a-z0-9 have one length, and so have all of A-Z.
 priv const SYMBOLS: u64 = 276
 priv const DISTANCES: u64 = 24
