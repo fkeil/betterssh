@@ -19,8 +19,10 @@ for p in "$to"/bssh*; do
     if objdump -p -T "$p" | grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|ABI)'; then echo "$p needs a newer glibc than 2.34"; exit 1; fi
 done
 echo "bssh package $(git log -1 --format='%h of %cs')$([ -z "$(git status --porcelain)" ] || echo ', changed')" >"$to/version.txt"
+# Nothing about the computer that builds it.
+if grep -qaF "$PWD" "$to"/bssh*; then echo "a program has the directory of the build in it: $PWD"; exit 1; fi
 cp server/install/install.sh server/install/bssh.service LICENSE NOTICE THIRD-PARTY.txt "$to/"
 [ $keeper = 0 ] && cp ksm/LICENCES.txt "$to/bssh-ksm-licences.txt"
-tar -C out -czf "$to.tar.gz" "$(basename "$to")"
+tar -C out --owner=0 --group=0 --numeric-owner -czf "$to.tar.gz" "$(basename "$to")"
 echo "ok: $to.tar.gz"
 [ $keeper = 0 ] || { echo "WITHOUT Keeper:"; cat out/ksm.log; }

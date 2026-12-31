@@ -100,10 +100,10 @@ The list says the version, the date, and for each kind of computer the name, the
 **Keeping you on an old version** ("freeze") is what bssh cannot see: a list that says "0.2.0 is the newest" looks the same whether that is true or a year old. That is why `bssh update` always shows the date of the last release. The date helps only a person:
 a program could refuse a list that is too old only if there was a new signature every few weeks, also without a new version, and the key would have to be used all the time. We decided against that.
 
-**The very first download** has no bssh that could check it. The signed list has a line for each archive too, so you can do it yourself. Put `bssh-release.txt` of the same release beside the archive, and the public key of the project into the first line:
+**The very first download** has no bssh that could check it. The signed list has a line for each archive too, so you can do it yourself. Put `bssh-release.txt` of the same release beside the archive, and the public key of the project into the first line. It is `uguDLryzD6+Q/FjWh8LGOSTUfkZK/lK35C/wTtwJkDc=`:
 
 ```
-printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA%s\n-----END PUBLIC KEY-----\n' 'THE PUBLIC KEY' >key.pem
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA%s\n-----END PUBLIC KEY-----\n' 'uguDLryzD6+Q/FjWh8LGOSTUfkZK/lK35C/wTtwJkDc=' >key.pem
 sed -n 's/^signature //p' bssh-release.txt | head -n 1 | base64 -d >signature
 sed '1,/^$/d' bssh-release.txt >list
 openssl pkeyutl -verify -rawin -pubin -inkey key.pem -in list -sigfile signature
@@ -122,7 +122,7 @@ Select-String -SimpleMatch (Get-FileHash bssh-windows-x86_64.zip).Hash bssh-rele
 If a line that begins with `download` appears, the archive came whole and is the one that the list means. It does **not** say who wrote the list.
 
 **What GitHub learns.** Each look is three HTTPS requests: `github.com` sends bssh from "the newest release" to the release with its number, this one sends it to `release-assets.githubusercontent.com` (or `objects.githubusercontent.com`, as in earlier years), and there is the list. An update is two more, for the package: one to `github.com`, and one to where that sends it.
-bssh asks no other server, whatever it is told. This is how GitHub does it for other projects, and the tests have servers that do the same. With releases of this project on GitHub itself nobody has tried it yet, because there are none.
+bssh asks no other server, whatever it is told. The tests have servers that do the same. With the first release, 0.2.0, it was tried on GitHub itself: an update from an older bssh on Linux, and a look from Windows.
 GitHub sees your address on the network, the time, which file it is (so with an update also the kind of computer), and the word `bssh` for the program. There is no number of the version, no name, no cookie and no token in it. Whoever does not want that writes `update = "off"`.
 
 bssh uses the certificates that the system trusts, and no proxy. In a network that only lets a proxy out, the update does not work.
@@ -132,9 +132,12 @@ bssh uses the certificates that the system trusts, and no proxy. In a network th
 **The key, once.** Keep it on a computer or a stick of yours, not in the repository, and with a copy somewhere safe. Without the key no installed bssh ever gets an update again, and whoever else has it can give everybody a program.
 
 ```
-openssl genpkey -algorithm ed25519 -aes256 -out bssh-release-key.pem      asks for a password for the file
-release/make.sh --public bssh-release-key.pem                             prints the public key
+openssl genpkey -algorithm ed25519 | openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter 1000000 -out bssh-release-key.pem
+chmod 600 bssh-release-key.pem
+release/make.sh --public bssh-release-key.pem
 ```
+
+The first line asks for a password for the file. With the many rounds of `-iter`, whoever gets the file needs long for each guess (`genpkey -aes256` alone makes only 2048). The last line prints the public key.
 
 The public key goes into `KEYS` in `client/update/keys.blood`, and into a commit. As long as `KEYS` is empty, bssh never looks for updates and says why. There is no test key in it that somebody could forget: the tests have a program of their own.
 

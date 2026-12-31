@@ -5,7 +5,7 @@
 #     release/make.sh KEY.pem            the private key, which lies somewhere else and is only yours to read
 #     release/make.sh --public KEY.pem   what goes into client/update/keys.blood for this key, once
 #
-# To make a key, with a password on it:   openssl genpkey -algorithm ed25519 -aes256 -out KEY.pem
+# How to make a key, with a password on it: docs/install.md section 5
 cd "$(dirname "$0")/.." || exit 1
 set -e -o pipefail
 no() { echo "$*" >&2; exit 1; }

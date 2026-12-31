@@ -1,14 +1,14 @@
 /// Who may sign a release of bssh.
 namespace bssh.update
 
-/// THE PUBLIC KEYS THAT SIGN RELEASES, PUT YOURS HERE. `release/make.sh --public KEYFILE` prints the text for it (32 bytes in base64).
+/// The public keys that sign releases. Whoever builds a bssh of their own, with releases of their own, puts theirs here. `release/make.sh --public KEYFILE` prints the text for it (32 bytes in base64).
 ///
 /// One is enough. The second place is for a change: a release that is signed with the old key brings the new one along, and the next ones are
 /// signed with that.
 ///
 /// Without any key bssh works, and only updates nothing. There is no test key here that somebody could forget: the tests have a program of their
 /// own (client/tried.blood), and `release/make.sh` makes no release from programs without the key that it signs with.
-pub const KEYS: [str; 2] = ["", ""]
+pub const KEYS: [str; 2] = ["uguDLryzD6+Q/FjWh8LGOSTUfkZK/lK35C/wTtwJkDc=", ""]
 
 /// The keys as bytes. One that is written wrong is none.
 pub fn keys_of(all: [str]) -> Vec<Vec<u8>> {
