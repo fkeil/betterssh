@@ -251,8 +251,11 @@ fn Session.attend(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os,
         next = sooner(next, .Some(1000 - std.num.min(now() - x.focus.painted, 999)))
     }
     if x.side.stands && x.focus.page == .None {
-        x.refresh(w)
-        next = sooner(next, .Some(x.side.due.saturating_sub(now()) + 1))
+        // A picture that waits for its time comes then; everything else is painted at once.
+        match x.picture_due() {
+            .Some(wait) if wait > 0 => { next = sooner(next, .Some(wait)) }
+            _ => { x.refresh(w); next = sooner(next, .Some(x.side.due.saturating_sub(now()) + 1)) }
+        }
     }
     next
 }

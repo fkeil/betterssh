@@ -688,6 +688,304 @@ def beside_the_panel_the_shell_is_what_a_terminal_of_its_width_shows():
         w.key("exit\r").end(0)
 
 
+def mouse(w, code, col, row, down=True):
+    """What a terminal reports of the mouse, with rows and columns from 1."""
+    return w.key(f"\x1b[<{code};{col};{row}{'M' if down else 'm'}")
+
+
+def copied(w, at=0):
+    """The texts that the terminal was asked to put into the clipboard since `at` of what it got."""
+    return [base64.b64decode(x).decode() for x in re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]*)\x07", w.out[at:])]
+
+
+def turned(w, row):
+    """The columns of a row that are shown as selected."""
+    return [c for c, cell in enumerate(w.screen.grid[row]) if "reverse" in cell.attrs]
+
+
+@case
+def with_the_panel_the_wheel_scrolls_back_and_a_drag_copies():
+    port, _ = real_server()
+    w = beside(Window(home_for(port), "--panel", "box", size=(30, 123)))
+    beside(w.key("seq 1 200\r").until(lambda: "\n200\n" in left(w), "the numbers"))
+    top = lambda: left(w).split("\n")[0]
+    equal(top(), "172")
+    # The wheel over the shell: three rows each time, and the panel says where one is and how to get back. Over the panel it does nothing.
+    mouse(w, 64, 10, 5).until(lambda: top() == "169", "three rows back")
+    stands(w, "Scrolled back 3 rows", "PgUp PgDn, arrows, wheel", "Esc returns")
+    equal(25 in w.screen.modes, False, "a cursor in what scrolled away")
+    mouse(w, 64, 110, 5)
+    mouse(w, 64, 10, 5).until(lambda: top() == "166", "three more")
+    mouse(w, 65, 10, 5).until(lambda: top() == "169", "three rows forward")
+    # The keys: a page, a row, the beginning and the end. The first lines of the session are there, the login's too.
+    w.key(PAGE_UP).until(lambda: top() == "140", "a page back")
+    w.key(UP).until(lambda: top() == "139", "a row back")
+    w.key(DOWN + PAGE_DOWN).until(lambda: top() == "169", "a row and a page forward")
+    w.key(HOME).until(lambda: "$ seq 1 200" in left(w), "the beginning")
+    w.key(END).until(lambda: top() == "172", "the end")
+    stands(w).until(lambda: "Scrolled back" not in panel(w) and 25 in w.screen.modes, "the panel of the living shell")
+    # Without the mouse: Ctrl+] and Page Up, or the arrow up. Esc and q lead back and are not typed.
+    w.key(MENU + PAGE_UP).until(lambda: top() == "143", "a page back with the key")
+    w.key("q").until(lambda: top() == "172", "back with q")
+    w.key(MENU + UP).until(lambda: top() == "143", "a page back with the arrow")
+    stands(w, "Scrolled back 29 rows")
+    w.key(ESC).until(lambda: top() == "172", "back with Esc")
+    # What the server writes meanwhile does not move what is read, and is all there afterwards. Any other key leads back and is typed.
+    w.key("sleep 0.3; seq 201 230\r")
+    mouse(w, 64, 10, 5).until(lambda: "Scrolled back" in panel(w) and top() in ("169", "170"), "back while it runs")
+    read = top()
+    w.until(lambda: (m := re.search(r"Scrolled back (\d+) rows", panel(w))) and int(m[1]) >= 33, "the rows that came meanwhile")
+    equal(top(), read, "what is read while more comes")
+    w.key("echo ty''ped\r").until(lambda: "typed\n$" in left(w), "the key that leads back")
+    has(left(w), "\n230\n")
+    # A drag selects in the shell, shows it, and copies when the button comes up: to the clipboard, through the terminal.
+    beside(w.key("clear; echo 'one two  three'; echo fo''ur\r").until(lambda: "four\n$" in left(w), "the lines"))
+    at = len(w.out)
+    mouse(w, 0, 5, 1)
+    mouse(w, 32, 9, 1).until(lambda: turned(w, 0) == [4, 5, 6, 7, 8], "the selected signs")
+    mouse(w, 0, 9, 1, down=False)
+    if WINDOWS:
+        w.until(lambda: vm("Get-Clipboard").strip() == "two", "the clipboard of Windows")
+    else:
+        # (Without the spaces at its end, as terminals copy.)
+        w.until(lambda: copied(w, at) == ["two"], f"what was copied, not {copied(w, at)!r}")
+    # Over the edge of the shell: up to its last column, and nothing of the panel. Two rows are two lines.
+    at = len(w.out)
+    mouse(w, 0, 1, 1)
+    mouse(w, 32, 120, 2).until(lambda: turned(w, 1)[-1:] == [92] and max(turned(w, 0)) <= 92, "the selection up to the shell's edge")
+    mouse(w, 0, 120, 2, down=False)
+    if not WINDOWS:
+        w.until(lambda: copied(w, at) == ["one two  three\nfour"], f"two lines without the panel, not {copied(w, at)!r}")
+    # A click takes the selection away; two select a word, three the line.
+    mouse(w, 0, 20, 10)
+    mouse(w, 0, 20, 10, down=False).until(lambda: not any(turned(w, r) for r in range(30)), "no selection after a click")
+    at = len(w.out)
+    for _ in range(2):
+        mouse(w, 0, 10, 1)
+        mouse(w, 0, 10, 1, down=False)
+    w.until(lambda: turned(w, 0) == list(range(9, 14)), "the word")
+    if not WINDOWS:
+        w.until(lambda: copied(w, at) == ["three"], f"a word, not {copied(w, at)!r}")
+    mouse(w, 0, 10, 1)
+    mouse(w, 0, 10, 1, down=False)
+    if not WINDOWS:
+        w.until(lambda: copied(w, at)[-1:] == ["one two  three"], f"a line, not {copied(w, at)!r}")
+    # A key takes the selection away too, and is typed.
+    beside(w.key("echo fi''ve\r").until(lambda: "five\n$" in left(w) and not any(turned(w, r) for r in range(30)), "the key after a selection"))
+    # In the panel the mouse does nothing, and nothing of it reaches the shell.
+    mouse(w, 0, 110, 5)
+    mouse(w, 32, 115, 6)
+    mouse(w, 0, 115, 6, down=False)
+    beside(w.key("read -rsn1 x; echo go''t $x. | cat -v\rx").until(lambda: "got x." in left(w), "the key after the mouse in the panel"))
+    # What is pasted goes on as the terminal marks it.
+    beside(w.key("\x1b[200~echo pas''ted\x1b[201~\r").until(lambda: "\npasted\n" in left(w), "what was pasted"))
+    # A program that asks for the mouse gets it, with the shell's own columns and rows, and only from the shell's part.
+    w.key("printf '\\033[?1000h\\033[?1006h'; echo rea''dy; cat -v\r").until(lambda: "\nready" in left(w), "the program that wants the mouse")
+    mouse(w, 0, 110, 5)
+    mouse(w, 0, 7, 3)
+    mouse(w, 0, 7, 3, down=False)
+    mouse(w, 64, 93, 30).until(lambda: "^[[<0;7;3M^[[<0;7;3m^[[<64;93;30M" in left(w), "the reports for the program")
+    equal("110;5" in left(w), False, "a report from the panel")
+    # (The terminal there throws away what was typed behind Ctrl+C, so one after the other.)
+    beside(w.key("\x03"))
+    beside(w.key("printf '\\033[?1000l\\033[?1006l'; echo of''f\r").until(lambda: "\noff\n" in left(w), "the mouse given back"))
+    # On its other screen a program has nothing to scroll back to: the wheel is its arrow keys, as in a terminal.
+    w.key("seq 1 300 | less\r").until(lambda: left(w).split("\n")[0] == "1" and left(w).split("\n")[-1] == ":", "less")
+    mouse(w, 65, 10, 5).until(lambda: left(w).split("\n")[0] == "4", "the wheel in less")
+    mouse(w, 64, 10, 5).until(lambda: left(w).split("\n")[0] == "1", "the wheel back in less")
+    beside(w.key("q"))
+    w.key("exit\r").end(0)
+    equal(w.screen.modes & ITS_MODES, set(), "what is left switched on")
+
+
+def in_order(w, what):
+    """After bssh the terminal is the user's again: the usual screen, a cursor, and nothing of bssh switched on."""
+    equal((w.screen.other is None, w.screen.modes & ITS_MODES, 25 in w.screen.modes, w.screen.title, w.screen.titles), (True, set(), True, "", []), f"the terminal {what}")
+
+
+@case
+def with_the_panel_the_connection_is_lost_and_back():
+    port, _ = real_server()
+    net = Net(port)
+    w = beside(Window(home_for(net.port), "--panel", "box", size=(30, 123)))
+    beside(w.key("echo o''ne\r").until(lambda: "\none\n" in left(w), "the first line"))
+    first = left(w).split("\n")[0]
+    net.stall("up", "down", new=True)
+    # The line stands in the first row of the shell and ends where the shell ends; the panel says the same, in amber, and stays whole.
+    w.key("echo tw''o\r").until(lambda: left(w).startswith("bssh: no answer from 127.0.0.1 for "), "the line in the shell's first row", 15)
+    stands(w, "● No answer, ")
+    equal(cell(w, "No answer, ")[0], "#efbd63", "what waits is amber")
+    equal("Latency" in panel(w), False, "a time of before while the server is silent")
+    w.until(lambda: w.screen.title == "box: no answer - bssh", "the title of a silent server")
+    w.shot("focus-panel-lost")
+    # The seconds go on in both.
+    said = re.search(r"No answer, (\d+) s", panel(w))[1]
+    w.until(lambda: (m := re.search(r"No answer, (\d+) s", panel(w))) and m[1] != said, "the seconds in the panel")
+    # The page has the whole window, and the picture comes back after it.
+    page(w.key(MENU + "s"), "Session", "● No answer for ", "bssh: no answer from 127.0.0.1")
+    stands(w.key(ESC), "● No answer, ")
+    net.flow()
+    # Back: the news in the first row, the panel as before, and what was typed has arrived.
+    w.until(lambda: left(w).startswith("bssh: 127.0.0.1 answers again, after "), "the news in the shell's first row", 15)
+    beside(w, "● Connected").until(lambda: "\ntwo\n" in left(w), "what was typed meanwhile")
+    w.until(lambda: w.screen.title == TITLE, "the title of before")
+    # The row is the shell's again when the news has been read.
+    w.until(lambda: left(w).split("\n")[0] == first, "the first row of the shell", 8)
+    stands(w)
+    # Away with the panel: every line once, and nothing of bssh's row.
+    alone(w.key(MENU + "p"))
+    equal((w.screen.history().count("\none\n"), w.screen.history().count("\ntwo\n"), "bssh: " in w.screen.history()), (1, 1, False), "the history after it")
+    w.key("exit\r").end(0)
+    in_order(w, "after the end")
+
+
+@case
+def with_the_panel_the_session_is_left_ended_or_killed():
+    port, _ = real_server()
+    home = home_for(port)
+    # Left running: the terminal is in order, has the lines of the session, and the news on a line of its own.
+    w = beside(Window(home, "--panel", "box", size=(30, 123)))
+    beside(w.key("seq 1 40; echo mar''ker\r").until(lambda: "marker\n$" in left(w), "the lines"))
+    w.key("half a line").until(lambda: "$ half a line" in left(w), "what was typed").key(MENU + "d")
+    w.end(0)
+    in_order(w, "after leaving")
+    name = re.search(r"\nDetached\. The session on 127\.0\.0\.1 goes on without bssh, for up to 24 hours\. To come back to it:\s+bssh attach " + BOX + r" ([0-9a-f]+)\s", w.screen.history() + "\n")
+    equal(bool(name), True, w.screen.history()[-600:])
+    lines = w.screen.history().split("\n")
+    equal(([x for x in lines if re.fullmatch(r"\d+", x)], lines.count("marker"), lines.count("$ half a line")), ([str(i) for i in range(1, 41)], 1, 1), "the terminal's own history after leaving")
+    # Back in it with the panel: the screen of the session, in the shell's width.
+    w = stands(Window(home, "--panel", "attach", "box", name[1], size=(30, 123)), f"bssh attach {BOX} {name[1]}")
+    w.until(lambda: "marker\n$ half a line" in left(w), "the session's screen")
+    # From a page, with the panel behind it.
+    page(w.key(MENU + "s"), "Session").key("d")
+    has(w.end(0), f"bssh attach {BOX} {name[1]}")
+    in_order(w, "after leaving from the page")
+    # The session ends by itself: its last lines are there, and the terminal is in order.
+    w = stands(Window(home, "--panel", "attach", "box", name[1], size=(30, 123)))
+    w.until(lambda: "$ half a line" in left(w), "the session's screen").key("\x15echo la''st; exit 3\r")
+    w.end(3)
+    in_order(w, "after the end")
+    has(w.screen.history(), "\nlast\n")
+    # In a program that has the whole screen: closing and opening repaints it, and after the end nothing of it is left behind.
+    w = beside(Window(home, "--panel", "box", size=(30, 123)))
+    w.key("vi -n -u NONE /etc/services\r").until(lambda: "tcpmux" in left(w), "vi")
+    before = left(w)
+    w.key(MENU + "p").until(lambda: w.screen.other is not None and "Link" not in w.screen.text() and "tcpmux" in w.screen.text() and not (w.screen.modes & {1002, 1006}), "vi with the whole window")
+    w.until(lambda: len(w.screen.line(2)) > 93 or "service-names-port-numbers.xhtml ." in w.screen.line(2), "vi in the window's width")
+    # (Its last row said what it had read, and says that once.)
+    stands(w.key(MENU + "p")).until(lambda: left(w).split("\n")[:-1] == before.split("\n")[:-1], "vi beside the panel again")
+    beside(w.key(":q!\r"))
+    equal("tcpmux" in left(w), False, "the editor's screen after it")
+    if not WINDOWS:
+        # Killed: the terminal is out of the picture and has its cursor and its mouse again. (After kill -9 nobody can do that.)
+        w.key("echo be''fore\r").until(lambda: "\nbefore\n" in left(w), "a line")
+        w.p.send_signal(signal.SIGTERM)
+        w.end(255)
+        equal((w.screen.other is None, w.screen.modes & (PICTURE | {1003}), 25 in w.screen.modes), (True, set(), True), "the terminal after a kill")
+        # Stopped with ~ Ctrl+Z and continued by the shell: the terminal is the shell's meanwhile, and the picture is there again.
+        w = beside(Window(home, "--panel", "box", size=(30, 123), shell='set -m; "$@"; echo stop''ped; fg; echo "=$?"'))
+        w.key("echo st''ay\r").until(lambda: "\nstay\n" in left(w), "a line")
+        text = len(w.out)
+        w.key("\r~\x1a").until(lambda: b"stopped" in w.out[text:], "the shell that bssh was started from")
+        at = w.out.index(b"stopped", text)
+        equal((b"\x1b[?1049l" in w.out[text:at], b"\x1b[?1002l" in w.out[text:at]), (True, True), "the terminal of a stopped bssh")
+        beside(w).until(lambda: "\nstay\n" in left(w), "the picture after it")
+        w.key("exit\r")
+        has(w.end(0), "=0")
+        equal((w.screen.other is None, w.screen.modes & ITS_MODES, 25 in w.screen.modes), (True, set(), True), "the terminal after a stop")
+
+
+@case
+def with_the_panel_through_a_jump_host():
+    """A bssh server on the way and an ordinary one at its end (docs/cli.md section 6, the second row): the panel names the way, has the
+    time of both, and says what is true when the network drops, which is then tried."""
+    jump, _ = real_server()
+    net = Net(jump)
+    home = home_for(plain, more=f"Host gate\n  HostName 127.0.0.1\n  Port {net.port}\n  HostKeyAlias [127.0.0.1]:{net.port}\n")
+    (home / ".ssh" / "known_hosts").write_text(line_for(plain) + line_for(net.port))
+    w = beside(Window(home, "--panel", "-J", "gate", "box", size=(30, 123)), "● Connected", "Protocol   SSH", "If the link drops", "comes back by itself", "p     hide this panel")
+    words = " ".join(x.strip(" │") for x in panel(w).split("\n"))
+    has(words, f"{me}@127.0.0.1 port {plain} via {me}@127.0.0.1:{net.port}", f"If the link drops the way through {me}@127.0.0.1:{net.port} comes back by itself, for up to 24 hours")
+    equal(("leave it running" in words, "Come back with" in words), (False, False), "what an ordinary server cannot do")
+    # Both times are of now: the first server's are its protocol's own, and the ordinary one is asked while somebody looks.
+    stands(w, "Latency ", "First hop ", seconds=12)
+    equal(" ago" in panel(w), False, "a time of long ago in a panel that is always there")
+    w.shot("focus-panel-jump")
+    page(w.key(MENU + "s"), "Session", "Leave it running  not here: box speaks ordinary SSH", "If the network drops,", "the way through ", "by itself, for up to 24 hours.", "│ via ")
+    beside(w.key(ESC))
+    # The network is silent, and then gone: the session goes on in the connection that comes back, and the ordinary server saw a pause.
+    net.stall("up", "down", new=True)
+    w.key("echo o''ne\r").until(lambda: left(w).startswith("bssh: no answer from 127.0.0.1 for "), "the line about the silent way", 15)
+    stands(w, "● No answer, ")
+    net.flow()
+    beside(w, "● Connected").until(lambda: "\none\n" in left(w), "what was typed while the way was silent")
+    net.cut()
+    beside(w.key("echo tw''o\r").until(lambda: "\ntwo\n" in left(w), "the session after the way was cut", 20))
+    equal(len(net.count) >= 2, True, "a new connection to the first server")
+    w.key("exit\r").end(0)
+    in_order(w, "after the end")
+    if WINDOWS:
+        return
+    # An ordinary server on the way that asks for its password again in the middle: the question has the terminal, the picture comes back.
+    a = Net(dialog_server("panel-jump", "password=open"))
+    b = with_port_file("panel-native", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized", "password=too"])
+    home = new_home([a.port, b], key=None)
+    w = Window(home, "--panel", "-J", f"127.0.0.1:{a.port}", "-p", b, "127.0.0.1", size=(30, 123)).asked("Password:").key("open\r").asked("password:").key("too\r")
+    beside(w, "shell kept for ")
+    beside(w.key("echo be''fore\r").until(lambda: "\nbefore\n" in left(w), "a line"))
+    a.cut()
+    w.until(lambda: "Password:" in w.screen.text() and not (w.screen.modes & {1002, 1003}), "the question, with a mouse that is the terminal's", 20)
+    w.shot("focus-panel-question")
+    w.key("open\r")
+    beside(w, "● Connected", seconds=20).until(lambda: "\nbefore\n" in left(w), "the picture after the question")
+    beside(w.key("stty size\r").until(lambda: "\n30 93\n" in left(w), "the size after the question"))
+    w.key("exit\r").end(0)
+    in_order(w, "after the end")
+
+
+@case_if(bool(os.environ.get("SPEED")) and not WINDOWS)
+def how_fast_a_large_output_passes():
+    """SPEED=1: the seconds that 21 MB of lines take until the terminal has them, and the processor time of bssh for it; then what bssh
+    costs while nothing happens. With BSSH_PROGRAM another build is measured, with PANEL=no the one of before the panel."""
+    port, there = real_server()
+    home = home_for(port)
+    ticks = lambda t: sum(map(int, pathlib.Path(f"/proc/{t.p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+
+    def session(*args, keys=""):
+        t = Terminal(home, *args, "box", size=(30, 123)).expect("$ ")
+        t.send("seq 1 3000000 > lines; echo rea''dy\r").expect("ready", 30)
+        t.send(keys)
+        time.sleep(0.5)
+        begun, used = time.time(), ticks(t)
+        t.send("cat lines; echo fin''ished\r")
+        end = time.time() + 100
+        # What is read is thrown away: only how fast it comes counts.
+        while b"finished" not in t.out[-4000:]:
+            if time.time() > end:
+                raise Wrong("it did not end")
+            t.more(1)
+            got = len(t.out)
+            t.out = t.out[-4000:]
+        took, cost = time.time() - begun, ticks(t) - used
+        # Idle: ten seconds in which nothing is typed and nothing comes.
+        time.sleep(1.5)
+        t.out, idle, used = b"", time.time(), ticks(t)
+        while time.time() < idle + 10:
+            t.more(0.5)
+        written, cost_idle = len(t.out), ticks(t) - used
+        if os.environ.get("TRACE"):
+            print(repr(t.out[:600]), flush=True)
+        t.out = b""
+        t.send("\rexit\r")
+        t.end()
+        return f"{took:5.2f} s, {cost:5.2f} s of processor time; idle for 10 s: {written} bytes written, {cost_idle:.2f} s of processor time"
+
+    print(f"without the panel:           {session()}", flush=True)
+    if os.environ.get("PANEL") != "no":
+        print(f"with the panel:              {session('--panel')}", flush=True)
+        print(f"panel opened and closed:     {session('--panel', keys=MENU + 'p')}", flush=True)
+
+
 def setup():
     global plain
     plain = sshd("plain")

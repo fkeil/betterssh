@@ -410,6 +410,8 @@ pub fn Beside.close(mut b: Beside) {
         b.t.modes.screen = .Alternate
         for row in 0..b.rows { paint_row(b.t, row, row, 0, .None, mut b.out) }
     }
+    // What the program last asked of the keyboard, if no picture came after it.
+    b.mirror(keys_of(b.t))
     b.hand_over(if other { 0 } else { above })
     // From here on this terminal reads what the real one gets, and has to show the same rows.
     b.lift(above)
@@ -468,7 +470,7 @@ pub fn Beside.mouse(mut b: Beside, code: u64, x: u64, y: u64, down: bool, time: 
     }
     if wheel {
         if !inside || !down { return .Nothing }
-        // On its other screen a program has no history, and gets the arrow keys as from a terminal.
+        // On its other screen a program has no history, and gets arrow keys as from a terminal: three for a step of the wheel.
         if b.t.is_alt_screen() { b.back.push_bytes(b.t.encode_mouse(vt.MouseEvent { button, action: .Press, col, row }).view_of()) }
             else { b.t.scroll(.Delta(if button is .WheelUp { WHEEL } else { 0 - WHEEL })) }
         return .Nothing

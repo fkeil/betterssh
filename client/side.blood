@@ -20,6 +20,9 @@ struct Side {
     /// When an ordinary server was last asked for an answer to time.
     probed: u64 = 0
     /// How long the last answers of the first server on the way took, and which one the last was.
+    /// When the last picture was painted, and whether the shell has changed since.
+    painted: u64 = 0
+    owed: bool = false
     way_trips: Vec<u64> = []
     way_trip: u64 = 0
     /// The user's home, where the choice is kept.
@@ -174,9 +177,13 @@ fn Session.settle_panel(mut x: Session) needs { bssh.os.Os } {
 /// How much the terminal has not taken yet.
 fn Session.unpainted(x: Session) -> u64 { if x.side.stands { x.side.shell[0].out.len() - x.side.sent } else { 0 } }
 
-/// With the panel: up to `due` bytes of what the server wrote go to the shell's terminal, and the picture of that to the real one. Returns
-/// how many were read, or below zero what the write said. Nothing is read before the last picture is out: the terminal sets the pace, as
-/// it does without the panel.
+/// A picture so many ms after the last one at the earliest, while the server writes on: the eye sees no more of them, and the shell's
+/// terminal reads meanwhile, which is the cheap part.
+const FRAME: u64 = 16
+
+/// With the panel: up to `due` bytes of what the server wrote go to the shell's terminal, and the picture of that to the real one, now or
+/// in a moment. Returns how many were read, or below zero what the write said. As without the panel, nothing is read while the terminal
+/// does not take what it was given.
 fn Session.write_beside(mut x: Session, w: Way, due: u64) -> i64 needs { bssh.os.Os } {
     let n = x.flush_panel()
     if n < 0 { return n }
@@ -186,8 +193,14 @@ fn Session.write_beside(mut x: Session, w: Way, due: u64) -> i64 needs { bssh.os
     x.side.shell[0].take(x.out.bytes()[0..take])
     x.out.drop(take)
     x.focus.stale = true
-    x.refresh(w)
+    x.side.owed = true
+    if now() >= x.side.painted + FRAME { x.refresh(w) }
     take.to_i64()
+}
+/// In how many ms a picture is due that waits for its time. `.None`: none waits.
+fn Session.picture_due(x: Session) -> Option<u64> needs { bssh.os.Os } {
+    if !x.side.stands || !x.side.owed { return .None }
+    .Some((x.side.painted + FRAME).saturating_sub(now()))
 }
 
 /// Paints what has changed: in the shell, and in the panel when what it says is another thing now.
@@ -195,6 +208,8 @@ fn Session.refresh(mut x: Session, w: Way) needs { bssh.os.Os } {
     if !x.side.stands || x.focus.page != .None { return }
     x.take_aside()
     let time = now()
+    x.side.painted = time
+    x.side.owed = false
     if x.focus.stale || time >= x.side.due || x.side.lines.len() == 0 {
         let about = x.about(w)
         x.side.lines = bssh.plan.side_panel(about, x.side.shell[0].rows, x.focus.ink)

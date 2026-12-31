@@ -39,7 +39,7 @@ class Wrong(Exception):
 
 
 def shorter(text):
-    return text if len(text) < 1500 else f"{text[:700]}\n[...]\n{text[-700:]}"
+    return text if len(text) < 1500 or os.environ.get("TRACE") else f"{text[:700]}\n[...]\n{text[-700:]}"
 
 
 def equal(got, want, what=""):

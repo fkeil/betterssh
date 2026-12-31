@@ -149,6 +149,18 @@ test "what stood above the cursor when the panel came is in the history once, or
     assert real.format_plain(5000).starts_with("bssh: its own\n${std.text.replace(lines(0, 5), "\r\n", "\n")}$$ echo new\nnew\n$$")
 }
 
+test "what a program asked of the keyboard just before the panel went is in the real terminal" {
+    let real = window("", "\x1b[?2004h$ ")
+    let b = opened("\x1b[?2004h$ ", false)
+    show(mut b, mut real, SIDE)
+    assert real.modes.bracketed_paste
+    // No picture in between, as at the end of a session.
+    b.take("exit\r\n\x1b[?2004l\x1b[?1h")
+    b.close()
+    real.feed(b.out.view_of())
+    assert !real.modes.bracketed_paste && real.modes.app_cursor && !real.is_alt_screen()
+}
+
 test "a program on its other screen is there again after closing, with its settings" {
     let past = "${lines(0, 3)}\x1b[?1049h\x1b[?1h\x1b=\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[2;10r\x1b[H\x1b[2Jan editor\x1b[3;1Hsecond"
     let real = window("", past)
