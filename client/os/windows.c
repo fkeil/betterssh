@@ -307,6 +307,18 @@ static BOOL types(const KEY_EVENT_RECORD *k) {
        character are Shift and the like. */
     return raw && (k->wVirtualKeyCode == 0 || ((k->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && (k->wVirtualKeyCode == VK_SPACE || k->wVirtualKeyCode == LOBYTE(VkKeyScanW(0)))));
 }
+/* How many of the records that wait are for this line: those up to a key that may end it. Taking each on its own needs two or three questions to the
+   console for every key, and a pasted line of a thousand letters took two seconds. */
+static DWORD of_this_line(INPUT_RECORD *all, DWORD most) {
+    DWORD n = 0;
+    if (!PeekConsoleInputW(keyboard, all, most, &n)) return 0;
+    for (DWORD at = 0; at < n; at++) {
+        const KEY_EVENT_RECORD *k = &all[at].Event.KeyEvent;
+        WCHAR c = k->uChar.UnicodeChar;
+        if (all[at].EventType == KEY_EVENT && types(k) && (c == '\r' || c == '\n' || c == 0x1a || c == 4)) return at + 1;
+    }
+    return n;
+}
 static DWORD WINAPI read_keys(void *arg) {
     HANDLE both[2] = {told, keyboard};
     static INPUT_RECORD all[512];
@@ -321,8 +333,11 @@ static DWORD WINAPI read_keys(void *arg) {
         for (;;) {
             DWORD n = 0;
             reads = raw ? typed.len < ROOM / 2 : wanted && typed.len == 0 && typed.over == 0;
+            if (!reads) break;
             /* What follows a line stays where it is. */
-            if (!reads || !GetNumberOfConsoleInputEvents(keyboard, &n) || n == 0 || !ReadConsoleInputW(keyboard, all, raw ? 512 : 1, &n)) break;
+            if (!raw) n = of_this_line(all, 512);
+            else if (!GetNumberOfConsoleInputEvents(keyboard, &n)) n = 0;
+            if (n == 0 || !ReadConsoleInputW(keyboard, all, n < 512 ? n : 512, &n)) break;
             for (DWORD at = 0; at < n; at++) {
                 const KEY_EVENT_RECORD *k = &all[at].Event.KeyEvent;
                 if (all[at].EventType == WINDOW_BUFFER_SIZE_EVENT) rouse();

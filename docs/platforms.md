@@ -67,6 +67,7 @@ Which library does the encryption of the connection, and why, is in vaults.md se
 **Rust** is needed for `bssh-ksm` only, 1.88 or newer. `ksm/rust.sh` puts one into `.rust/` of the repository, `windows/rust.ps1` into the directory in `BSSH_RUST`, and neither touches a Rust that is there already.
 Without Rust, `release.sh` and `windows/release.ps1` make packages without Keeper and say so. The first build takes long on Windows, five to seven minutes for each processor in the VM, because of the C part of
 the library for TLS. `windows/release.sh` puts a Rust into `C:/bssh-rust` of the VM the first time.
+A configuration is a pasted line of 900 letters. The console gave bssh one record for each question, which took about two seconds for such a line, so bssh now takes all records up to the Enter key at once: 0.1 to 0.2 seconds.
 **Checked** on Windows x64 in the VM, 2026-12-31: `keeper.py`, `vault.py`, `saved.py` and `cockpit.py`. **Not checked:** the program for Arm was only built and has never been started; a configuration in the
 Credential Manager, which a login over the network does not have (below); nothing of this on macOS.
 

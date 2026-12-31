@@ -91,14 +91,15 @@ def keys():
 
     def typed(name, keys, want):
         n = len(want.encode())
-        t = Terminal(home, "-e", "none", "-p", plain, "127.0.0.1", "-t", f"stty raw -echo; printf 'go\\r\\n'; head -c {n} | od -An -v -tx1 | tr -d ' \\n'; echo .; sleep 0.2; exit 3").expect("go\r\n")
+        t = Terminal(home, "-e", "none", "-p", plain, "127.0.0.1", "-t", f"stty raw -echo; printf 'go\\r\\n'; head -c {n} | od -An -v -tx1 | tr -d ' \\n'; echo =end; sleep 0.2; exit 3").expect("go\r\n")
         t.send(keys)
         try:
-            t.expect(".", 5)
+            t.expect("=end", 5)
         except Wrong as e:
             t.p.kill()
             return f"{name}: {e}"
-        got = t.out.decode(errors="replace").split("go\r\n")[1].split(".")[0]
+        # The console says the title of the window when it paints next, which may be here.
+        got = re.sub("\x1b\\][^\x07]*(\x07|$)", "", t.out.decode(errors="replace").split("go\r\n")[1]).split("=end")[0]
         t.end(3)
         got = bytes.fromhex(re.sub("[^0-9a-f]", "", re.sub("\x1b\\[[0-9;?]*[A-Za-z]", "", got))).decode(errors="replace")
         return "" if got == want else f"{name}: {got!r}, not {want!r}"
