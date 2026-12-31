@@ -131,7 +131,7 @@ priv fn update_command(me: bssh.plan.Local, only_look: bool) -> u8 needs { bssh.
     if only_look { info("bssh: to install it: bssh update"); return 1 }
     let l = lock_place(me)?
     let got = try take_release(me, r, "quiet")
-    if got is .Ok(_) { write_looked(root, Looked { at: today(), seen: .Some(r.version) }); if std.os.windows() { note_app(me, r.version) } }
+    if got is .Ok(_) { write_looked(root, Looked { at: today(), seen: .Some(r.version) }); note_app(me, r.version) }
     l.release()
     got?
     info("bssh: bssh ${r.version.text()} is installed and counts from the next start. What runs now goes on as it is.")
@@ -158,7 +158,7 @@ priv fn update_behind(me: bssh.plan.Local) needs { bssh.os.Os, crypto.Sys, std.s
             looked.seen = .Some(r.version)
             write_looked(root, looked)
             if newer && how == .Ask { std.sys.Fs.write_atomic("$root/news", "newer ${r.version.text()}\n") ?? () }
-            if newer && how == .Install { take_release(me, r, "loud")?; if std.os.windows() { note_app(me, r.version) } }
+            if newer && how == .Install { take_release(me, r, "loud")?; note_app(me, r.version) }
         } catch { bssh.update.Refused { text } => { looked.trouble = text.clone(); write_looked(root, looked) } }
     }
     l.release()

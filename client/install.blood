@@ -256,8 +256,11 @@ priv fn tell_path(link: str) -> bool needs { std.sys.Env, std.sys.Fs, Say } {
     true
 }
 priv fn tell_other(dir: str) needs { Say } { info("bssh: there is another bssh in ${shown(dir)}, and your PATH comes to that one first. Take that directory off your PATH, or delete the bssh in it.") }
+/// Whether the registry may be changed. The home of a test is no place for the PATH of whoever runs it.
+priv fn has_registry() -> bool needs { bssh.os.Os, std.sys.Env, Source } { std.os.windows() && !(has_test_home() && Source.registry("").len() == 0) }
 /// The PATH and the list of installed apps. Both are of this user only.
 priv fn tell_windows(me: bssh.plan.Local, version: bssh.update.Version) -> bool needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Source, Say } {
+    if !has_registry() { info("bssh: BSSH_TEST_HOME is set, so your PATH stays as it is."); return true }
     let bin = link_of(me.home)
     let changed = bssh.os.Os.user_path(1, Source.registry(ON_PATH), bin)
     note_app(me, version)
@@ -274,7 +277,8 @@ priv fn tell_windows(me: bssh.plan.Local, version: bssh.update.Version) -> bool 
     changed >= 0
 }
 /// Settings, Apps, Installed apps. The version there follows every update.
-priv fn note_app(me: bssh.plan.Local, version: bssh.update.Version) needs { bssh.os.Os, std.sys.Fs, Source, Say } {
+priv fn note_app(me: bssh.plan.Local, version: bssh.update.Version) needs { bssh.os.Os, std.sys.Fs, std.sys.Env, Source, Say } {
+    if !has_registry() { return }
     let key = Source.registry(APPS)
     let program = shown("${link_of(me.home)}/bssh.exe")
     let bytes: i64 = 0
@@ -288,7 +292,7 @@ priv fn note_app(me: bssh.plan.Local, version: bssh.update.Version) needs { bssh
 }
 
 /// `bssh uninstall`: only what `bssh install` and the updates have put there.
-priv fn uninstall_command(me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys.Fs, Source, Say } fails { bssh.update.Refused } {
+priv fn uninstall_command(me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys.Fs, std.sys.Env, Source, Say } fails { bssh.update.Refused } {
     let (root, link) = (root_of(me.home), link_of(me.home))
     let windows = std.os.windows()
     if real_directory("$root/versions") is .None && current(me) is .None { fail no("`bssh install` has put no bssh here for you, so there is nothing to remove") }
@@ -297,7 +301,7 @@ priv fn uninstall_command(me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys
     l.release()
     let own = installed_here(me)
     let others = [e.name.clone() for e in std.sys.Fs.list("$root/versions") ?? [] if own != .Some(e.name.clone()) && bssh.os.Os.in_use("$root/versions/${e.name}/${program_name()}") == 1].len() > 0
-    if windows {
+    if has_registry() {
         if bssh.os.Os.user_path(2, Source.registry(ON_PATH), link) < 0 { info("bssh: your PATH could not be changed. Please take this off it by hand: ${shown(link)}") }
         if bssh.os.Os.forget_app(Source.registry(APPS)) != 0 { info("bssh: Windows' list of installed apps could not be changed.") }
     }
