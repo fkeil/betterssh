@@ -336,9 +336,17 @@ test "the panel says how to move while the shell is scrolled back, and fits ever
             // The state is always there, and the keys of the panel as long as there is room.
             assert p[1].contains("Connected")
             if rows >= 16 { assert std.text.join(p, "\n").contains("p     hide this panel") && std.text.join(p, "\n").contains("Esc returns") }
+            // No line that announces another one is the last.
+            let last = p[p.len() - 2]
+            assert !last.contains("Come back with") && !last.contains("Ctrl+] then") && !last.contains("If the link drops")
         }
     }
     assert side_panel(a, 2, ROUND).len() == 0
+    // In a window of few rows the way back is there before the bytes are.
+    a.scrolled = 0
+    let small = std.text.join(inside(a, 15), "\n")
+    assert small.contains("Come back with\nbssh attach ") && small.contains("p     hide this panel") && small.contains("Shown") && !small.contains("Typed") && !small.contains("Drag")
+    assert std.text.join(inside(a, 36), "\n").contains("Typed")
     // Nothing of the server's or the user's text is more than text there.
     a.through = ["gate\x1b[2J\x07"]
     a.account = "me@box\x1b]0;x\x07"

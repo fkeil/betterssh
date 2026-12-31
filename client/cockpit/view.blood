@@ -496,7 +496,7 @@ priv const KEYS: [(str, str); 33] = [
     ("", "In a session on a bssh server, not here:"),
     ("Ctrl+] d", "leave it running, and bssh says how to come back. Also Enter ~ d."),
     ("Ctrl+] s", "what the session is, and how to come back to it"),
-    ("Ctrl+] p", "the link in a panel beside the shell, or away; it stays as you left it"),
+    ("Ctrl+] p", "a panel with the link beside the shell, on any server; it stays as you left it"),
     ("Ctrl+] ?", "the keys of a session"),
     ("", "Ctrl+5 is Ctrl+] too, where ] is hard to reach."),
     ("Ctrl+D", "log out: the session ends, nothing is kept"),

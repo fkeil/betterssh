@@ -365,13 +365,14 @@ static void uncover(void) {
     if (InterlockedExchange(&canvas, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l", 50, &n, NULL);
     if (InterlockedExchange(&covered, 0) && screen) WriteConsoleW(screen->file, L"\x1b[?1049l", 8, &n, NULL);
 }
-void bssh_os_canvas(int32_t on) { InterlockedExchange(&canvas, on != 0); }
+static int asides_wait;
+void bssh_os_canvas(int32_t on) { InterlockedExchange(&canvas, on != 0); asides_wait = on == 1; }
 /* What bssh says while its picture stands would be written into the picture. It waits here until the session shows it in the shell's
    part. */
 static char aside[16384];
 static size_t aside_len;
 int64_t bssh_os_aside(int32_t fd, const uint8_t *text, size_t n) {
-    if (!canvas || !bssh_os_is_terminal(fd)) return FAILED;
+    if (!canvas || !asides_wait || !bssh_os_is_terminal(fd)) return FAILED;
     if (n > sizeof aside - aside_len) n = sizeof aside - aside_len;
     memcpy(aside + aside_len, text, n);
     aside_len += n;

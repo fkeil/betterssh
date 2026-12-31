@@ -444,7 +444,7 @@ def the_panel_beside_the_shell():
                "Ctrl+] then", "d     leave it running", "p     hide this panel", "Come back with", f"bssh attach {BOX} ")
     # The server has the width that is left, from the start: no program there begins with the whole window and is told otherwise later.
     beside(w.key("stty size; echo it is $((6 * 7))\r").until(lambda: "30 93\nit is 42" in left(w), "the size there"))
-    w.shot("focus-panel")
+    w.shot("panel-size")
     equal(w.screen.title, TITLE)
     # It is live: the time goes on while nothing happens in the shell.
     w.until(lambda: re.search(r"Here for +[2-9] s", panel(w)), "the seconds in the panel")
@@ -817,7 +817,7 @@ def with_the_panel_the_connection_is_lost_and_back():
     equal(cell(w, "No answer, ")[0], "#efbd63", "what waits is amber")
     equal("Latency" in panel(w), False, "a time of before while the server is silent")
     w.until(lambda: w.screen.title == "box: no answer - bssh", "the title of a silent server")
-    w.shot("focus-panel-lost")
+    w.shot("panel-lost")
     # The seconds go on in both.
     said = re.search(r"No answer, (\d+) s", panel(w))[1]
     w.until(lambda: (m := re.search(r"No answer, (\d+) s", panel(w))) and m[1] != said, "the seconds in the panel")
@@ -927,7 +927,11 @@ def with_the_panel_through_a_jump_host():
     # Both times are of now: the first server's are its protocol's own, and the ordinary one is asked while somebody looks.
     stands(w, "Latency ", "First hop ", seconds=12)
     equal(" ago" in panel(w), False, "a time of long ago in a panel that is always there")
-    w.shot("focus-panel-jump")
+    if pictures:
+        # (Without the greeting of this computer's own sshd.)
+        beside(w.key("PS1='$ '; clear\r").until(lambda: left(w).strip() == "$", "an empty shell"))
+        stands(w.key("echo through the gate\r").until(lambda: "\nthrough the gate\n" in left(w), "a line"), "Latency ", "First hop ")
+        w.shot("panel-jump")
     page(w.key(MENU + "s"), "Session", "Leave it running  not here: box speaks ordinary SSH", "If the network drops,", "the way through ", "by itself, for up to 24 hours.", "│ via ")
     beside(w.key(ESC))
     # The network is silent, and then gone: the session goes on in the connection that comes back, and the ordinary server saw a pause.
@@ -952,12 +956,51 @@ def with_the_panel_through_a_jump_host():
     beside(w.key("echo be''fore\r").until(lambda: "\nbefore\n" in left(w), "a line"))
     a.cut()
     w.until(lambda: "Password:" in w.screen.text() and not (w.screen.modes & {1002, 1003}), "the question, with a mouse that is the terminal's", 20)
-    w.shot("focus-panel-question")
+    # (What the server says before it asks stands with the question, and not in the shell afterwards.)
+    has(w.screen.text(), "Test server\n")
+    w.shot("panel-question")
     w.key("open\r")
     beside(w, "● Connected", seconds=20).until(lambda: "\nbefore\n" in left(w), "the picture after the question")
+    equal("Test server" in left(w), False, "a line of the question in the shell")
     beside(w.key("stty size\r").until(lambda: "\n30 93\n" in left(w), "the size after the question"))
     w.key("exit\r").end(0)
     in_order(w, "after the end")
+
+
+WORK = "ls --color=always -d /usr/*; printf '\\033[32mok\\033[0m  %s\\n' build tests; echo 'wide 日本語, and a tick ✓'\r"
+
+
+@case_if(bool(pictures))
+def pictures_of_the_panel():
+    """The panel in windows of several sizes and looks, for docs/design/cockpit."""
+    port, _ = real_server()
+    home = home_for(port)
+    looks = [((30, 123), {}, False, "panel"), ((36, 120), {}, False, "panel"), ((40, 160), {}, False, "panel"), ((50, 200), {}, False, "panel"), ((24, 90), {}, False, "panel"), ((10, 90), {}, False, "panel"),
+             ((36, 120), {} if not WINDOWS else {"BSSH_THEME": "light"}, True, "panel"), ((36, 120), {"COLORTERM": "", "TERM": "xterm", **OTHER}, False, "panel-16"), ((36, 120), {"NO_COLOR": "1"}, False, "panel-no-colour")]
+    for size, env, light, name in looks:
+        w = Window(home, "--panel", "box", size=size, env=env, light=light)
+        # (Outside Windows Terminal the corners are square.)
+        w.until(lambda: "─ Link ─" in panel(w) and "Latency" in panel(w) and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the panel")
+        w.key(WORK).until(lambda: "a tick ✓\n$" in left(w), "the lines")
+        w.until(lambda: re.search(r"Here for +[1-9]", panel(w)) or "Here for" not in panel(w), "a second").shot(name)
+        w.key("exit\r").end(0)
+    # In a window of the drawing's size (docs/design/tui-final.html), with lines like its own.
+    w = beside(Window(home, "--panel", "box", size=(17, 92)))
+    w.key("uname -s\recho active; echo active\rdf -h / | tail -1\recho $((6 * 7))\r").until(lambda: "\n42\n$" in left(w), "the lines")
+    w.until(lambda: re.search(r"Here for +[1-9]", panel(w)), "a second").shot("panel-as-drawn")
+    w.key("exit\r").end(0)
+    # In an editor, and scrolled back.
+    w = beside(Window(home, "--panel", "box", size=(30, 123)))
+    w.key("vi -n -u NONE /etc/services\r").until(lambda: "tcpmux" in left(w), "vi").shot("panel-vi")
+    beside(w.key(":q!\r"))
+    w.key("seq 1 200\r").until(lambda: "\n200\n$" in left(w), "the numbers").key(MENU + "\x1b[5~")
+    stands(w, "Scrolled back").shot("panel-scrolled")
+    mouse(w, 0, 1, 5)
+    mouse(w, 32, 3, 9)
+    w.until(lambda: any(turned(w, r) for r in range(4, 9)), "what is selected").shot("panel-selected")
+    mouse(w, 0, 3, 9, down=False)
+    w.key("\x1b").until(lambda: "Scrolled back" not in panel(w), "the newest lines")
+    w.key("exit\r").end(0)
 
 
 @case_if(bool(os.environ.get("SPEED")) and not WINDOWS)

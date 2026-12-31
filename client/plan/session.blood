@@ -50,12 +50,15 @@ pub fn terminal_name(s: Settings, own: Option<str>) -> str {
     match own { .Some(t) => t.clone(), .None => "" }
 }
 
-/// What a terminal shows while the server does not answer. It fits into `width` columns, or the end of it is missing.
+/// What a terminal shows while the server does not answer. It fits into `width` columns: without its last sentences where they have no
+/// room (beside a panel, in a narrow window), and only then without its end.
 pub fn silence_line(host: str, seconds: u64, kept: bool, escape: Option<u8>, width: u64) -> str {
     let since = if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }
     let way_out = match escape { .Some(k) => " (Enter ${shown_key(k)}. gives up)", .None => "" }
-    let all = "bssh: no answer from $host for $since. A key tries again now, and is ${if kept { "kept" } else { "dropped" }}.$way_out"
-    std.text.from_utf8_lossy(std.bytes.of_str(all)[0..std.num.min(all.len(), width)])
+    let first = "bssh: no answer from $host for $since."
+    let key = " A key tries again now, and is ${if kept { "kept" } else { "dropped" }}."
+    for all in ["$first$key$way_out", "$first$key", first.clone()] { if all.len() <= width { return all.clone() } }
+    std.text.from_utf8_lossy(std.bytes.of_str(first)[0..std.num.min(first.len(), width)])
 }
 pub fn lost_line(host: str, escape: Option<u8>) -> str {
     let way_out = match escape { .Some(k) => " Enter ${shown_key(k)}. gives up.", .None => "" }

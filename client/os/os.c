@@ -73,6 +73,8 @@ static void to_terminal(const char *text, size_t n) {
    part, or until the picture goes. */
 static char aside[16384];
 static volatile size_t aside_len;
+/* Not while a question of bssh's own has the screen: what is said then belongs to the question. */
+static volatile sig_atomic_t asides_wait;
 /* What was on the screen comes back, and what a question or the picture beside the panel has shown is gone. */
 static void uncover(void) {
     if (canvas) {
@@ -136,9 +138,9 @@ void bssh_os_crash_as_before(void) {
     crash_caught = 0;
     for (size_t i = 0; i < CRASHES; i++) sigaction(CRASH[i], &crash_was[i], NULL);
 }
-void bssh_os_canvas(int32_t on) { canvas = on != 0; }
+void bssh_os_canvas(int32_t on) { canvas = on != 0; asides_wait = on == 1; }
 int64_t bssh_os_aside(int32_t fd, const uint8_t *text, size_t n) {
-    if (!canvas || !isatty(fd)) return FAILED;
+    if (!canvas || !asides_wait || !isatty(fd)) return FAILED;
     if (n > sizeof aside - aside_len) n = sizeof aside - aside_len;
     memcpy(aside + aside_len, text, n);
     aside_len += n;

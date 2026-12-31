@@ -55,6 +55,7 @@ bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`
 ## 3. Options
 
 Short options have OpenSSH's meaning or none. bssh's own options are always long (`--password`, `--as-ssh`).
+`--panel` and `--no-panel`, for the panel beside the shell of a session (section 15.1), are the first word after `bssh`.
 Options can be joined and can carry their value as in OpenSSH (`-tt`, `-p2222`, `-oPort=2222`), and are also
 read after the host name, up to the command.
 
@@ -166,6 +167,9 @@ that the **jump host** refused, not the target.
 | ordinary | bssh | The outer connection and its channel are lost. The client logs in to the jump host again, which may ask the user, opens a new channel and resumes the inner session in it. |
 | ordinary | ordinary | The connection is lost, as with `ssh`. |
 
+The page about the session and the panel beside the shell (section 15) say which of these holds for the session at hand, and name
+the hosts on the way.
+
 While bssh logs in to a jump host again, everything of section 8 holds: the row at the top, `~.`, and a key that brings the next
 try forward. If a password or an answer is needed, the question appears in the terminal, which is the program's again afterwards.
 It comes on a line of its own, names the server that asks, and waits until no key was pressed for a second: what you were typing is
@@ -241,6 +245,7 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 | The system's files | `%ProgramData%\ssh\ssh_config` and `ssh_known_hosts`, only if an administrator owns them and nobody else can write to them |
 | Servers known to be native | `%LOCALAPPDATA%\bssh\native_hosts` |
 | Accounts never to ask about (sections 11 and 14), and the registered vaults (section 14) | `%APPDATA%\bssh\no_key_offer`, `no_password_offer`, `vaults.toml` |
+| Whether the panel beside the shell was left open (section 15.1) | `%LOCALAPPDATA%\bssh\panel` |
 | The hosts of the list (section 13), and which login has its key in a vault | `%APPDATA%\bssh\hosts.toml`; when a host was last used and which sessions were left, in `%LOCALAPPDATA%\bssh\recent_hosts` and `left_sessions` |
 | Agent | `\\.\pipe\openssh-ssh-agent`, or what `SSH_AUTH_SOCK` or `IdentityAgent` says. The pipe must belong to the user, SYSTEM or an administrator |
 | Key files | As in Microsoft's `ssh`: the owner is the user, SYSTEM or Administrators, and nobody else has access. Otherwise bssh does not use the key and prints the commands that put it right |
@@ -248,7 +253,8 @@ With an ordinary server a lost connection is the end, as in `ssh`; `ServerAliveI
 
 **The window.** bssh does not clear the screen, has no screen of its own but for the pages of section 12, and leaves the mouse to the terminal: selecting, copying, pasting,
 the wheel and scrolling back work as with `ssh`. A remote program that asks for the mouse gets it. If the connection dies while such a
-program runs, bssh switches off what the program had switched on.
+program runs, bssh switches off what the program had switched on. With the panel beside the shell (section 15.1) bssh has the other
+screen and the mouse while the panel is open: a drag copies into the Windows clipboard, and the right button pastes from it.
 
 **Different from Microsoft's `ssh`**
 
@@ -528,7 +534,7 @@ the panes.
 | Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
 | Ctrl+L | read the files again |
 | Ctrl+U, Ctrl+W | empty the search, take its last word away |
-| ? | the keys; they scroll where the terminal is small |
+| ? | the keys; they scroll where the terminal is small. With those of a session, `Ctrl+]` `p` for the panel beside the shell among them (section 15.1) |
 | Esc | empty the search, then quit. Ctrl+Q and Ctrl+C quit at once |
 
 To copy text, select it with Shift held, as in every program that uses the mouse. The list never connects by itself: not to test, and not to
@@ -711,11 +717,12 @@ Once a key works for the login, bssh asks whether to take the password out of th
 
 **With a second factor** (section 12) the vault is asked once per login, not again for the code.
 
-## 15. In a session: the title, Ctrl+] and its two pages
+## 15. In a session: the title, Ctrl+], its two pages and the panel
 
 `bssh user@server` at a terminal is `ssh user@server`: the shell there has the whole window, and what it writes goes to the terminal as it
 is. bssh has no terminal of its own in between. So copying, pasting, the mouse, the wheel, scrolling back and programs that take the whole
-screen work as with `ssh`, and as the terminal does them. On top of that bssh has three things of its own:
+screen work as with `ssh`, and as the terminal does them. On top of that bssh has four things of its own. The fourth, the panel beside
+the shell, is the only one that changes this, and only for who asks for it (15.1).
 
 **The title of the window** says where it is: `server - bssh (Ctrl+] ? for keys)`, with the name as you typed it. While the server does
 not answer it is `server: no answer - bssh`. At the end the title from before comes back where the terminal keeps one, and an empty one
@@ -738,6 +745,8 @@ that it answers again. After `Ctrl+]` `d` bssh says that the session goes on, an
 | --- | --- |
 | `Ctrl+]` `d` | leave the session running (section 10). At once; bssh asks first only if a forwarded connection would end with it |
 | `Ctrl+]` `s` | the page about the session |
+| `Ctrl+]` `p` | the link in a panel beside the shell, and away again (15.1). It stays as you left it, in later sessions too |
+| `Ctrl+]` `PgUp` or `Up` | with the panel open: a page back in what scrolled away (15.1). Without the panel both keys go to the program |
 | `Ctrl+]` `?` | the page with the keys. `Ctrl+]` alone shows it after 0.7 seconds |
 | `Ctrl+]` `Ctrl+]` | one `Ctrl+]` for the program on the server |
 | `Ctrl+]` and any other key | both go to the program, which they were meant for then |
@@ -762,32 +771,44 @@ keys and the mouse do nothing, and nothing typed there reaches the server.
 │ Host              me@server.example port 22                          │ │ Shown      142 kB       │
 │ Second factor     set up, 8 recovery codes left                      │ │ Typed      38 bytes     │
 │ Sessions there    this one and 2 more                                │ │                         │
-│                                                                      │ │ If the link drops       │
+│ Beside the shell  Ctrl+] p shows the link there, and hides it        │ │ If the link drops       │
 │                                                                      │ │ shell kept for 24 hours │
 ╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯
  d Leave it running   ? Keys   Esc Back
 ```
 
-Every value is one that bssh has: the names and the port it connected to, the jump hosts, the protocol, the time and the bytes since this
+Every value is one that bssh has: the names and the port it connected to, the jump hosts (a line `via user@host` for each, in the frame
+about the link), the protocol, the time and the bytes since this
 bssh came into the session, and what the server answers when the page asks it about the second factor (section 12) and the sessions of the
 account. If the key that the server took at this login came out of a vault (section 14), a line `Key` says `from the vault` and its name;
 for a key from a file or the agent, and for a password, there is no such line. What is not known is not shown: no line about the second
 factor from a server that does not say, and no time of an answer before one was taken. Both pages begin with how to leave the session running and how to come back, with the name
-of this session. The frame about the link stands beside the other one from 90 columns and 14 rows on; below that its lines are in the one
+of this session. Where the session cannot be left running, the page says why, and both it and the frame about the link say what happens
+when the network drops: `shell kept for 24 hours` on a bssh server; `the way through user@jump comes back by itself, for up to 24 hours`
+where an ordinary server is reached through a bssh jump host (section 6, the second row of its table: the connection to the jump host
+comes back and the ordinary server sees a pause); `the session ends` for an ordinary server that is reached directly or through
+ordinary ones. The frame about the link stands beside the other one from 90 columns and 14 rows on; below that its lines are in the one
 frame, and a window that is too small for everything loses the lines that are only good to know first.
 
 **Latency** is how long the last answer of the server took, from when bssh handed its question to the system until it had the answer: the
-way there and back, and what the server and bssh needed themselves. bssh sends nothing to measure it. It takes the time of answers to what
-goes out anyway:
+way there and back, and what the server and bssh needed themselves. While nobody looks, bssh sends nothing to measure it, and takes the
+time of answers to what goes out anyway. While the panel or one of the pages shows the time, an ordinary server is asked every five
+seconds, because one time from the start of the session says nothing about now, and in a panel that is always there it looks broken:
 
 | The server speaks | What is timed | How often |
 | --- | --- | --- |
 | bssh's protocol | the acknowledgement of what is typed, and of the ping that bssh sends after 15 seconds of silence (protocol.md 7.3) | with every answer, so the time is at most some seconds old |
 | ordinary SSH | the answer to the opening of the session | once, at the start |
+| ordinary SSH, while the panel or a page is open | that, and the answer to a question of bssh's own (`keepalive@openssh.com`, the one of `ServerAliveInterval`: about 100 bytes there and back) | every 5 seconds |
 | ordinary SSH with `ServerAliveInterval` | that, and the answer to each of its questions | at that interval, while the server is quiet |
 
+Without the panel and the pages a session with an ordinary server sends not a byte more than before, and what `ssh` sends.
+Through jump hosts, `Latency` is the time of the target, through the whole way. A line **First hop** below it has the time of the first
+server on the way, which is the part that the network of this computer decides: measured in that connection as the table says, and
+asked every five seconds too if that server speaks ordinary SSH.
+
 The clock counts whole milliseconds, so a faster answer is `under 1 ms`. An answer that is a minute old or more stands with its age
-(`38 ms, 14 min ago`): with ordinary SSH and without `ServerAliveInterval` it is the one from the start, and says how the way was then.
+(`38 ms, 14 min ago`): after a page was closed and no panel is open, with ordinary SSH and without `ServerAliveInterval`.
 **Jitter** is by how much one answer differed from the one before it, on average over the last eight at most. It is there from four
 answers on, and not for an old one. While the server does not answer, neither line is there: the head says for how long it has been
 silent. The time has no colour of its own; whether it is good for the work is for the reader to say. In the list, Ctrl+T shows the time of
@@ -817,5 +838,114 @@ What a terminal sends for `Ctrl+]` when a program asked it for more than a byte 
 protocol, also with Caps Lock or Num Lock, and `CSI 27 ; 5 ; 93 ~` of xterm; with 53 in place of 93 for `Ctrl+5`). Between the marks of a paste (`CSI 200 ~` and `CSI 201 ~`)
 no byte is a key. A program that asks the terminal to send *every* key as a sequence gets `d`, `s` and `?` after `Ctrl+]` itself.
 
-**Not there yet.** A line that is always there (the drawing has one at the bottom) and a panel beside the shell both need a terminal of
-bssh's own between the server and the real one, which would take scrolling back and copying away from the terminal. Files, ports and vaults from the menu of the drawing do not exist yet.
+**Not there yet.** A line that is always there (the drawing has one at the bottom). Files, ports and vaults from the menu of the drawing do
+not exist yet.
+
+### 15.1 The panel beside the shell
+
+`Ctrl+]` `p` puts the frame about the link at the right of the shell, and takes it away again. The shell stays in use beside it. The
+panel is for a window that stays open through a working day: the state of the link, the time of its answers and what to type to leave
+and to come back are in view without a key.
+
+```
+$ systemctl is-active nginx                                         ╭─ Link ────────────────────╮
+active                                                              │ ● Connected               │
+$ tail -n 2 /var/log/syslog                                         │ me@server.example port 22 │
+00:22:01 cron[642]: (root) CMD (cleanup)                            │ via me@jump.example       │
+00:24:02 bssh-server: session opened                                │                           │
+$ █                                                                 │ Latency    38 ms          │
+                                                                    │ Jitter     2 ms           │
+                                                                    │ First hop  12 ms          │
+                                                                    │ Protocol   bssh           │
+                                                                    │ Here for   14 min         │
+                                                                    │ Shown      142 kB         │
+                                                                    │ Typed      38 bytes       │
+                                                                    │                           │
+                                                                    │ If the link drops         │
+                                                                    │ shell kept for 24 hours   │
+                                                                    │                           │
+                                                                    │ Ctrl+] then               │
+                                                                    │ d     leave it running    │
+                                                                    │ p     hide this panel     │
+                                                                    │ s ?   more, and all keys  │
+                                                                    │ PgUp  scroll back         │
+                                                                    │ Drag selects and copies   │
+                                                                    │                           │
+                                                                    │ Come back with            │
+                                                                    │ bssh attach server 3fa9c2 │
+                                                                    ╰───────────────────────────╯
+```
+
+The panel has the lines of the frame on the page, and the same rules: only values that bssh has, the account and the way first, a `Key`
+line for a key from a vault, no time while the server is silent (the first line says `No answer` and for how long, in amber). Below them
+it says what to type; a window with few rows loses the hints first, then the lines that are only good to know. It is 30 columns wide,
+with the free column before it. It is painted again only when one of its lines says something else: the time counts seconds in the first
+minute and while the server is silent, and minutes after that. Nothing that the server writes can draw there or change a value: the
+shell's part ends before the panel, and the panel is painted by bssh after every change.
+
+**Off unless you want it.** In this order, the first that says something counts:
+
+| Where | What |
+| --- | --- |
+| `bssh --panel ...`, `bssh --no-panel ...` | for this call. bssh's own, so it stands in front of everything else: `bssh --panel -p 2222 server`. Not with `--as-ssh` or as `ssh` |
+| `panel = true` or `false` in the entry of the host in `hosts.toml` | for that host, found by the name of the entry, or by its address and port |
+| `panel = true` or `false` in `hosts.toml` in front of the first entry | for all hosts |
+| what you did last with `Ctrl+]` `p` | whoever opened it has it in the next session, on every host, until the same key closes it |
+| | off |
+
+The last choice is one word, `open` or `closed`, in the file `panel` beside bssh's other notes of its own: `~/.cache/bssh/panel` (or
+under `$XDG_CACHE_HOME`), on Windows `%LOCALAPPDATA%\bssh\panel`. Only `Ctrl+]` `p` writes it, for the user alone; nothing else is in
+it, and removing it is the same as `closed`. `hosts.toml` is read as everywhere: only the user's own file that nobody else can write
+to. The list of hosts keeps both lines when it writes the file anew, and has no field for them yet.
+
+**The window's width.** While the panel stands, the server is told the width that is left, so programs there break their lines at the
+shell's edge and full-screen programs fit; when it goes, the whole width, and such a program paints itself again. With the panel wanted
+from the start the server never hears another size than the shell's. The panel needs a window of 90 columns and 8 rows. In a smaller
+one `Ctrl+]` `p` says so and names `Ctrl+]` `s`, which shows the same on a page; the panel comes by itself when the window grows to
+that size, and goes while it is smaller.
+
+**How it is done, and what that means.** Without the panel nothing changes: bssh has no terminal of its own, and what the server
+writes goes to yours as it is, byte for byte. With the panel a terminal of the shell's width inside bssh reads what the server writes,
+and your terminal shows bssh's picture of it on its other screen (the one that editors use), with the panel beside it. So while the
+panel is open, scrolling back, selecting and copying are done by bssh, and they work like this:
+
+| | With the panel open |
+| --- | --- |
+| Scrolling back | The wheel, three rows a step. `Ctrl+]` `PgUp` (or `Ctrl+]` `Up`) goes a page back; from then on PgUp, PgDn, the arrows, Home and End move, Esc or `q` returns to the newest lines, and any other key returns and is typed. The panel says by how many rows the shell is scrolled back. New output does not move what you are reading. |
+| Selecting | Drag with the left button: only the shell's part is selected, never the panel's text, and whole lines of a long command come without the break at the shell's edge. A double click takes a word, a triple click a row. Dragging past the first or last row scrolls. |
+| Copying | On release, what was selected is copied: on Linux and macOS through the terminal (`OSC 52`), in bssh.exe into the Windows clipboard directly. Spaces at the end of a row are not copied. At most 1 MiB. |
+| Pasting | As always, by the terminal's keys (Ctrl+Shift+V, Shift+Insert, Ctrl+V in Windows Terminal), with its marks around it where the program asked for them (bracketed paste). The mouse is bssh's meanwhile: bssh.exe pastes the Windows clipboard at a click of the right button, as the console does; the middle button of X11 pastes with Shift held. |
+| Programs that use the mouse | get it, as without the panel, with the same coordinates: the shell is on the left. In such a program the wheel and a drag are the program's (in `vim` with `mouse=a`, `htop`, `tmux` with the mouse on). In a full-screen program that did not ask for the mouse, the wheel sends three arrow keys up or down, which is what terminals do there (`less`, `man`). |
+| The terminal's own selection | With Shift held, the mouse is your terminal's, as in every program that uses the mouse. It selects what the window shows, which includes the panel's column. |
+| After the panel is closed | The lines that scrolled away meanwhile are in your terminal's own scrollback, each once, long lines in one piece, and the screen is as the program left it. |
+| The end of the session, `Ctrl+]` `d`, a kill, a crash | The terminal is back on its usual screen with its mouse, its cursor and its settings, and has the lines of the session. |
+
+**What does not work with the panel open**, and works again as soon as it is closed:
+
+- Your terminal's own scrollback, search and selection do not reach into the session while the panel stands: its other screen has no
+  history. What scrolled away is in bssh (up to 8 MiB of it, then the oldest lines go), and is given to the terminal when the panel
+  closes. After `kill -9` of bssh, or when the computer goes down, the terminal is left on the other screen with the mouse switched on
+  (`reset` puts it right) and those lines are lost, as with any program that is killed on that screen.
+- Copying needs a terminal that lets programs set the clipboard (`OSC 52`): Windows Terminal, kitty, WezTerm, foot, iTerm2, Alacritty,
+  xterm with `allowWindowOps`, tmux with `set-clipboard on`. GNOME Terminal and Konsole do not; there select with Shift, or close the
+  panel for it. bssh cannot know whether the terminal took the copy. bssh.exe does not depend on this.
+- Rows that stood above the cursor when the panel came, and that a program then wrote over, are in the scrollback twice after it is
+  closed: once as they were and once as they are. Without that, they would be missing.
+- Pictures (sixel, kitty, iTerm2), links (`OSC 8`) and the marks of a shell for its prompts (`OSC 133`, `OSC 3008`) are not passed
+  on: cells have signs and colours only. A link is plain text meanwhile. The title of the window, the colours of the terminal, the
+  bell, the shape of the cursor, what the program asks of the keyboard, the working directory (`OSC 7`) and notifications (`OSC 9`,
+  `99`, `777`) are passed on.
+- Signs that the terminal and bssh measure differently in width (rare emoji sequences) can stand a column off until the row is painted
+  again.
+- What bssh itself says in the session (`-v`, that a connection is lost and back) stands in the shell's part like output, on lines of
+  its own; a question (a password for a jump host, a code) takes the whole window, and the picture comes back after it.
+- A server's question to the terminal gets the answer it would get without bssh: the real terminal answers what it is (its kind, its
+  colours); bssh answers only where the answer depends on the size or the place of the cursor, which are the shell's. `OSC 52` from
+  the server is treated as without the panel: it goes to the terminal, which decides.
+
+**Speed.** With the panel, what the server writes is read by bssh's terminal first, and the picture is painted at most every 16 ms,
+however much comes. A `cat` of 21 MB took 2.4 s without the panel and 2.0 s with it on the computer where this was measured (the
+picture skips what nobody could read); while nothing happens the panel costs a repaint of one line a second in the first minute and
+one a minute after that, and no processor time between them. Until the panel is opened for the first time in a session, bssh's
+terminal does not exist; bssh only keeps the last 512 KiB that the server wrote, to begin the picture with.
+

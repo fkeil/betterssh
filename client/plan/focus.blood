@@ -119,6 +119,8 @@ priv struct Fact {
     tone: Tone = .Plain
     /// The first to go where the window is too small for everything.
     extra: bool = false
+    /// It announces the line below it, and says nothing without that.
+    head: bool = false
 }
 priv fn fact(label: str, text: str) -> Fact { Fact { label: label.clone(), text: text.clone() } }
 priv fn gap() -> Fact { fact("", "") }
@@ -191,11 +193,12 @@ priv fn link(a: About, k: Ink, calm: bool) -> Frame {
     if first.len() > 0 { facts.push(fact("First hop", first)) }
     facts.push(fact("Protocol", if a.native { "bssh" } else { "SSH" }))
     facts.push(fact("Here for", if calm && a.here >= 60 { if a.here < 3600 { "${a.here / 60} min" } else { "${a.here / 3600} h ${two(a.here / 60 % 60)} min" } } else { clock(a.here) }))
-    facts.push(fact("Shown", amount(a.shown)))
-    facts.push(fact("Typed", amount(a.typed)))
+    // Beside the shell, how to come back counts for more than these two.
+    facts.push(Fact { label: "Shown", text: amount(a.shown), extra: calm })
+    facts.push(Fact { label: "Typed", text: amount(a.typed), extra: calm })
     if calm && a.key.len() > 0 { facts.push(fact("Key", "vault ${harmless_line(a.key, 32)}")) }
     facts.push(gap())
-    facts.push(Fact { label: "", text: "If the link drops", tone: .Dim })
+    facts.push(Fact { label: "", text: "If the link drops", tone: .Dim, head: true })
     facts.push(fact("", if_drops(a)))
     Frame { title: "Link", labels: 9, facts }
 }
@@ -222,7 +225,7 @@ pub fn side_panel(a: About, rows: u64, k: Ink) -> Vec<str> {
         f.facts.push(gap())
     }
     // Short enough for one row each: a hint that is broken in two reads badly at the edge of the eye.
-    f.facts.push(Fact { label: "", text: "Ctrl+] then", tone: .Dim })
+    f.facts.push(Fact { label: "", text: "Ctrl+] then", tone: .Dim, head: true })
     if a.keeps > 0 { f.facts.push(fact("", "d     leave it running")) }
     f.facts.push(fact("", "p     hide this panel"))
     f.facts.push(fact("", "s ?   more, and all keys"))
@@ -230,7 +233,7 @@ pub fn side_panel(a: About, rows: u64, k: Ink) -> Vec<str> {
     f.facts.push(Fact { label: "", text: "Drag selects and copies", tone: .Dim, extra: true })
     if a.keeps > 0 {
         f.facts.push(gap())
-        f.facts.push(Fact { label: "", text: "Come back with", tone: .Dim })
+        f.facts.push(Fact { label: "", text: "Come back with", tone: .Dim, head: true })
         f.facts.push(fact("", if a.name.len() > 0 { "${a.back} ${a.name}" } else { a.back.clone() }))
     }
     let body = fitted(lines_of(f, PANEL_WIDE), rows - 2)
@@ -339,7 +342,7 @@ priv fn wrapped(text: str, width: u64) -> Vec<str> {
 priv fn line(mut out: str, mut at: u64, text: str, full: bool) { out.push("\x1b[$at;1H\x1b[0m$text\x1b[0m${if full { "" } else { "\x1b[K" }}"); at += 1 }
 
 /// A line in a frame: the label, the text, the tone of the text, and whether it is the first to go.
-priv struct Inside { label: str, text: str, tone: Tone, extra: bool }
+priv struct Inside { label: str, text: str, tone: Tone, extra: bool, head: bool = false }
 
 /// What stands in a frame of `width` columns.
 priv fn lines_of(f: Frame, width: u64) -> Vec<Inside> {
@@ -349,7 +352,7 @@ priv fn lines_of(f: Frame, width: u64) -> Vec<Inside> {
     let labels = if inner >= f.labels + 28 || f.labels < 12 { f.labels } else { 0 }
     for r in f.facts {
         if r.label.len() == 0 {
-            for t in wrapped(r.text, inner) { out.push(Inside { label: "", text: t.clone(), tone: r.tone, extra: r.extra }) }
+            for t in wrapped(r.text, inner) { out.push(Inside { label: "", text: t.clone(), tone: r.tone, extra: r.extra, head: r.head }) }
         } else if labels == 0 {
             out.push(Inside { label: cut(std.text.trim(r.label), inner), text: "", tone: r.tone, extra: r.extra })
             if r.text.len() > 0 { for t in wrapped(r.text, inner - 2) { out.push(Inside { label: "", text: "  $t", tone: r.tone, extra: r.extra }) } }
@@ -393,8 +396,9 @@ priv fn fitted(all: Vec<Inside>, room: u64) -> Vec<Inside> {
     }
     if body.len() > room {
         body.truncate(room)
-        // A label whose text is cut off says nothing.
+        // A label whose text is cut off says nothing, and neither does a line that announces one that is cut off.
         if room > 0 && body[room - 1].text.len() == 0 { body.truncate(room - 1) }
+        while body.len() > 0 && body[body.len() - 1].head { body.truncate(body.len() - 1) }
     }
     body
 }

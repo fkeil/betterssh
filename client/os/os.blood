@@ -70,6 +70,7 @@ pub extern service Os {
     fn cover(on: i32) -> i32 = "bssh_os_cover"
     /// Says whether bssh's own picture of the session stands on the terminal's other screen (client/panel). While it does, a signal that ends or
     /// stops the program and a crash put the terminal back first; a program that goes on after a stop gets a new size reported.
+    /// 0: it does not. 1: it does. 2: it does, and a question of bssh's own is on it, so that [[Os.aside]] keeps nothing.
     fn canvas(on: i32) = "bssh_os_canvas"
     /// A message of bssh's own for the terminal `fd` while that picture stands: it is kept for [[Os.asides]], 0. [[FAILED]]: there is no
     /// picture, or `fd` is no terminal, and the message is the caller's to write.

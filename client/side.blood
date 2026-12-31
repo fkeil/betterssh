@@ -263,12 +263,16 @@ fn Session.damage(mut x: Session) { if x.side.stands { x.side.shell[0].damage();
 /// Before a question of bssh's own, which reads the keys itself: the mouse says nothing meanwhile.
 fn Session.pause_panel(mut x: Session) needs { bssh.os.Os } {
     if !x.side.stands { return }
+    // What bssh said before the question stands in the shell; what it says from now on belongs to the question.
+    x.take_aside()
+    bssh.os.Os.canvas(2)
     x.side.shell[0].mouse_on(false)
     x.settle_panel()
     x.me.elsewhere = true
 }
 fn Session.resume_panel(mut x: Session, w: Way) needs { bssh.os.Os } {
     if !x.side.stands { return }
+    bssh.os.Os.canvas(1)
     x.side.shell[0].mouse_on(true)
     x.damage()
     x.focus.stale = true
