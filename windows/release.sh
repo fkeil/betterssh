@@ -10,7 +10,7 @@ git ls-files -z | tar -czf "$list" --null -T -
 $vm/push "$list" $there.tgz
 $vm/ssh "if (Test-Path $there) { Remove-Item -Recurse -Force $there }; New-Item -ItemType Directory $there | Out-Null; tar -xzf $there.tgz -C $there; Remove-Item $there.tgz"
 # check.cmd shows it, so that whoever sends a result back does not have to know which package it was.
-version="bssh package $(git log -1 --format='%h of %cs')$(git diff --quiet HEAD || echo ', changed')"
+version="bssh package $(git log -1 --format='%h of %cs')$([ -z "$(git status --porcelain)" ] || echo ', changed')"
 $vm/ssh "Set-Content -Encoding ascii $there/windows/version.txt '$version'"
 # Once for the VM, as openssl.ps1.
 $vm/ssh "if (-not (Test-Path C:/bssh-rust/rustup/toolchains)) { & $there/windows/rust.ps1 }"

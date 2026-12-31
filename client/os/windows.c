@@ -992,6 +992,7 @@ int32_t bssh_os_local_server(const uint8_t *path, size_t pn, uint8_t *out, size_
 /* --- bssh-ksm, the program that talks to Keeper --- */
 
 static HANDLE helper, helper_job;
+DWORD bssh_os_own_path(WCHAR *w, DWORD room);
 
 /* Whether somebody else may write to it. */
 static BOOL is_open(const WCHAR *file) {
@@ -1054,7 +1055,8 @@ int32_t bssh_os_helper_start(void) {
     int32_t r = FAILED, why;
     if (helper) return FAILED;
     WCHAR *own = malloc(32768 * sizeof *own), *file = malloc(32768 * sizeof *file), *end;
-    DWORD n = own ? GetModuleFileNameW(NULL, own, 32768) : 0;
+    /* That of an installed bssh lies beside this very version, also when `bin` leads to a newer one by now (install.c). */
+    DWORD n = own ? bssh_os_own_path(own, 32768) : 0;
     if (!file || n == 0 || n >= 32000 || !(end = wcsrchr(own, L'\\'))) { free(own); free(file); return MISSING; }
     /* Only the one beside this program, wherever that was started from. */
     swprintf(file, 32768, L"%.*ls\\bssh-ksm.exe", (int)(end - own), own);

@@ -1,0 +1,8 @@
+/// What a new version of bssh has to look like before anybody uses it (docs/install.md): the number of this one, the keys that sign releases, the
+/// signed list of a release, and the packages it names. Nothing here reads a file or uses the network.
+Package {
+    name: "bssh.update"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "crypto", allow_ffi: true }, Dep { name: "vault.base", allow_ffi: true }]
+}

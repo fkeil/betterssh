@@ -3,14 +3,14 @@
 ///
 /// `os.c` is Linux and macOS, `windows.c` is Windows, and `sockets.c` is for all of them. On Windows threads wait for the console and for
 /// pipes, which cannot be waited for together with sockets. `tls.c` is TLS for the servers of vaults, over OpenSSL's
-/// libssl, which Linux loads only then. `keychain.c` is where the logins of the vaults can be kept.
+/// libssl, which Linux loads only then. `keychain.c` is where the logins of the vaults can be kept. `install.c` puts bssh itself in its place.
 Package {
     name: "bssh.os"
     caps: []
     deps: [Dep { name: "keys", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["bssh_os_*"]
-        common: Link { c_sources: ["os.c", "windows.c", "sockets.c", "tls.c", "keychain.c"], include_dirs: ["."], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+        common: Link { c_sources: ["os.c", "windows.c", "sockets.c", "tls.c", "keychain.c", "install.c"], include_dirs: ["."], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
         linux: Link { libs: ["crypto"] }
         macos: Link {
             c_flags: ["-I/opt/homebrew/include", "-I/usr/local/include"]

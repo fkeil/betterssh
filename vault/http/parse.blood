@@ -6,7 +6,7 @@ priv const MOST_HEAD: u64 = 32768
 
 /// A request with everything in it. `token`: for `Authorization: Bearer`, or nothing.
 pub fn request(u: vault.base.Url, a: vault.base.Ask, token: [u8], body: [u8]) -> vault.base.Secret needs { crypto.Sys } fails { vault.base.Error } {
-    let head = "${a.method} ${u.prefix}${a.path} HTTP/1.1\r\nHost: ${u.place()}\r\nUser-Agent: bssh\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+    let head = "${a.method} ${u.prefix}${a.path} HTTP/1.1\r\nHost: ${u.place()}\r\nUser-Agent: bssh\r\nAccept: ${a.accept}\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
     for h in a.headers { head.push("${h.0}: ${h.1}\r\n") }
     if body.len() > 0 || a.method != "GET" { head.push("Content-Type: ${if a.form { "application/x-www-form-urlencoded" } else { "application/json" }}\r\nContent-Length: ${body.len()}\r\n") }
     // One of these in the wrong place would begin another line, or another request.
@@ -32,13 +32,14 @@ pub linear struct Answer {
     priv sealed: bool
     pub status: u32
     pub retry: Option<u64>
-    /// Where the server sends us instead: only its name.
+    /// Where the server sends us instead: only its name, or the whole address if `whole` was set.
     pub elsewhere: str
+    pub whole: bool
     priv body: vault.base.Secret
 }
 /// `sealed`: there will be nothing readable in the body, but maybe a lot, so its memory is not locked.
 pub fn Answer.new(most: u64, sealed: bool) -> Answer needs { crypto.Sys } {
-    Answer { head: [], part: .Head, more: 0, most, sealed, status: 0, retry: .None, elsewhere: "", body: vault.base.Secret.plain(0) }
+    Answer { head: [], part: .Head, more: 0, most, sealed, status: 0, retry: .None, elsewhere: "", whole: false, body: vault.base.Secret.plain(0) }
 }
 pub fn Answer.is_done(a: Answer) -> bool { a.part is .Done }
 pub fn Answer.close(move a: Answer) needs { crypto.Sys } { let Answer { body, .. } = move a; body.close() }
@@ -190,7 +191,7 @@ priv fn Answer.read_head(mut a: Answer) needs { crypto.Sys } fails { vault.base.
     }
     a.more = 0
     a.status = status.to_u32()
-    if status >= 300 && status < 400 { a.elsewhere = place_in(to) }
+    if status >= 300 && status < 400 { a.elsewhere = if a.whole { to } else { place_in(to) } }
     if status == 204 || status == 304 { a.part = .Done; return }
     if chunked { a.part = .ChunkSize; return }
     let .Some(n) = length else { a.part = .ToTheEnd; return }

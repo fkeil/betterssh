@@ -7,6 +7,8 @@ pub const MISSING: i64 = -3
 pub const INSECURE: i64 = -4
 pub const GONE: i64 = -5
 pub const EXISTS: i64 = -6
+/// There is no room for it.
+pub const FULL: i64 = -7
 
 /// What [[Os.poll]] waits for and reports.
 pub const READ: i32 = 1
@@ -169,4 +171,37 @@ pub extern service Os {
     fn helper_finish(fd: i32) -> i32 = "bssh_os_helper_finish"
     /// How long the text in `BSSH_TEST_KEEPER` is, which only tests have, 0 for none, or [[GONE]]: this is a test without it.
     fn helper_test(mut out: [u8]) -> i64 = "bssh_os_helper_test"
+
+    /// What this program was built for, as in `linux-x86_64`.
+    fn computer(mut out: [u8]) -> i64 = "bssh_os_computer"
+    /// Where this program lies, without any links.
+    fn program(mut out: [u8]) -> i64 = "bssh_os_program"
+    /// Until this program ends, [[Os.in_use]] says so of its file.
+    fn use_program() = "bssh_os_use_program"
+    /// Whether a bssh runs from this file: 1, or 0. Below zero nobody knows.
+    fn in_use(path: [u8]) -> i32 = "bssh_os_in_use"
+    /// A new directory that everybody may read (on Windows only this user) and only this user may write to. This and the next three: 0, [[EXISTS]],
+    /// [[MISSING]] if the directory above is, [[FULL]], [[AGAIN]] if Windows may allow it in a moment, or [[FAILED]].
+    fn make_directory(path: [u8]) -> i64 = "bssh_os_make_directory"
+    /// A new file with all of `b` in it, safely on the disk, or none. `runs` 1: it is a program.
+    fn put(path: [u8], b: [u8], runs: i32) -> i64 = "bssh_os_put"
+    /// Gives a file or a directory another name, if there is nothing of that name.
+    fn move_to(path: [u8], to: [u8]) -> i64 = "bssh_os_move"
+    /// The link `path` leads to `to` from now on. There is no moment without it, unless it is new. On Windows both are directories, and elsewhere the
+    /// target may be anything. What is no link stays: [[EXISTS]].
+    fn point(path: [u8], to: [u8]) -> i64 = "bssh_os_point"
+    /// Where it leads: [[MISSING]] without one, [[EXISTS]] if it is no link.
+    fn pointed(path: [u8], mut out: [u8]) -> i64 = "bssh_os_pointed"
+    /// Removes a file, a link, or an empty directory: 0, [[EXISTS]] if there is something in it, or as above.
+    fn remove(path: [u8]) -> i64 = "bssh_os_remove"
+    /// Starts `program word flag`, without a terminal and with less right to the processor. It goes on when bssh ends. Nobody waits for it.
+    fn start_behind(program: [u8], word: [u8], flag: [u8]) -> i64 = "bssh_os_start_behind"
+    /// The `Path` of this user in `key` of the registry. `what` 0: whether `dir` is in it, 1: adds it at the end, 2: takes it out. 1 for yes or changed, 0 for no or
+    /// nothing to do, [[FULL]] if it would be too long, or [[FAILED]]. This and the rest is only for Windows.
+    fn user_path(what: i32, key: [u8], dir: [u8]) -> i64 = "bssh_os_user_path"
+    /// Sets a value for the list of installed apps: a text, or without one a number.
+    fn note_app(key: [u8], name: [u8], text: [u8], number: u32) -> i64 = "bssh_os_note_app"
+    fn forget_app(key: [u8]) -> i64 = "bssh_os_forget_app"
+    /// Deletes a directory with everything in it once this program has ended.
+    fn remove_later(path: [u8]) -> i64 = "bssh_os_remove_later"
 }

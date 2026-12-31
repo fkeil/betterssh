@@ -1,0 +1,191 @@
+/// `bssh update`, and the same once a day without being asked (docs/install.md). What a release has to look like is in client/update, and how it takes
+/// the place of what is there in install.blood.
+///
+/// Beside `versions` there are two files. `looked` is written by whoever has the lock: when it was looked for a new version last, the newest one
+/// that was ever seen, and what went wrong. `news` is for the next bssh that a person starts, which reads and deletes it.
+namespace bssh
+
+/// Where people find the releases.
+priv const PROJECT: str = "https://github.com/fkeil/betterssh"
+priv const RELEASE_LIST: str = "bssh-release.txt"
+/// In the directory of bssh's own settings.
+priv const SETTINGS: str = "settings.toml"
+priv const A_DAY: i64 = 86400
+/// For the list, and for a package.
+priv const LIST_MS: u64 = 30000
+priv const PACKAGE_MS: u64 = 900000
+
+/// That of the bssh that people get.
+pub layer Source.GitHub: Source {
+    fn number() -> str { bssh.update.NUMBER.clone() }
+    fn keys() -> Vec<Vec<u8>> { bssh.update.keys_of(bssh.update.KEYS) }
+    // The first one sends us to one of the other two for everything that is in a release.
+    fn places() -> vault.http.Places { vault.http.Places { hosts: ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"] } }
+    fn address(version: str, file: str) -> str { "$PROJECT/releases/${if version.len() == 0 { "latest/download" } else { "download/v$version" }}/$file" }
+    fn registry(what: str) -> str { what.clone() }
+    fn step(done: str) {}
+}
+
+@derive(Copy, Eq)
+priv enum Automatic { Install, Ask, Off }
+priv fn automatic_of(word: str) -> Option<Automatic> { match word { "auto" => .Some(.Install), "ask" => .Some(.Ask), "off" => .Some(.Off), _ => .None } }
+/// What the user wants, and why if it is not what is written there. Whatever is not understood is off: somebody wanted something else than usual.
+priv fn automatic(me: bssh.plan.Local) -> (Automatic, str) needs { bssh.os.Os, std.sys.Env } {
+    if std.sys.Env.var("BSSH_UPDATE") is .Some(v) { if v.len() > 0 { return match automatic_of(v) { .Some(a) => (a, "BSSH_UPDATE says so"), .None => (.Off, "BSSH_UPDATE is none of auto, ask, and off") } } }
+    let file = shown("${me.own}/$SETTINGS")
+    try {
+        let tables = vault.base.read_toml(SETTINGS, read_own(me.own, SETTINGS)?)?
+        match tables[0].get("update") {
+            .None => (.Install, ""),
+            .Some(.Text(t)) => match automatic_of(t) { .Some(a) => (a, "$file says so"), .None => (.Off, "in $file update is none of \"auto\", \"ask\", and \"off\"") },
+            .Some(_) => (.Off, "in $file update is none of \"auto\", \"ask\", and \"off\""),
+        }
+    } catch { vault.base.Error { text, .. } => (.Off, text.clone()) }
+}
+
+priv struct Looked { at: i64 = 0, seen: Option<bssh.update.Version> = .None, trouble: str = "" }
+priv fn read_looked(root: str) -> Looked needs { bssh.os.Os } {
+    let out = Looked {}
+    let buf: [u8; 2048] = [0u8; 2048]
+    let n = bssh.os.Os.read_file("$root/looked", 2, mut buf)
+    if n <= 0 { return out }
+    for l in std.text.split(std.text.from_utf8_lossy(buf[0..n.to_u64()]), "\n") {
+        if l.starts_with("at ") { out.at = std.num.parse_i64(l[3..l.len()]) ?? 0 }
+        if l.starts_with("seen ") { out.seen = bssh.update.Version.parse(l[5..l.len()]) }
+        if l.starts_with("trouble ") { out.trouble = vault.base.harmless(l[8..l.len()], 500) }
+    }
+    out
+}
+priv fn write_looked(root: str, l: Looked) needs { std.sys.Fs } {
+    let seen = match l.seen { .Some(v) => "seen ${v.text()}\n", .None => "" }
+    std.sys.Fs.write_atomic("$root/looked", "at ${l.at}\n$seen${if l.trouble.len() > 0 { "trouble ${vault.base.harmless(l.trouble, 500)}\n" } else { "" }}") ?? ()
+}
+priv fn today() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+/// Also when the clock has been put back.
+priv fn is_due(l: Looked, now: i64) -> bool { l.at > now || now - l.at >= A_DAY }
+
+/// Nothing else goes on meanwhile.
+priv fn wait_alone(fd: i32, events: i32, ms: u64) -> i32 needs { bssh.os.Os } {
+    let e: Vec<i32> = [events]
+    bssh.os.Os.poll([fd], mut e, std.num.min(ms, 60000).to_i32())
+    e[0]
+}
+/// One file from where releases are.
+priv fn fetch(address: str, most: u64, ms: u64) -> vault.base.Reply needs { bssh.os.Os, crypto.Sys, Source } fails { bssh.update.Refused } {
+    vault.http.download(Source.places(), address, most, ms, { fd, events, left => wait_alone(fd, events, left) }) catch { vault.base.Error { text, .. } => fail no(text) }
+}
+/// The newest release, if it is signed. Nothing of it is believed before.
+priv fn newest() -> bssh.update.Release needs { bssh.os.Os, crypto.Sys, Source } fails { bssh.update.Refused } {
+    let r = fetch(Source.address("", RELEASE_LIST), bssh.update.MAX_LIST, LIST_MS)?
+    let out = try bssh.update.read_release(r.body.bytes(), Source.keys())
+    r.close()
+    out?
+}
+priv fn own_computer() -> str needs { bssh.os.Os } {
+    let buf: [u8; 64] = [0u8; 64]
+    let n = bssh.os.Os.computer(mut buf)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+}
+priv fn open_package(p: bssh.update.Package, b: [u8]) -> Vec<bssh.update.Piece> needs { crypto.Sys } fails { bssh.update.Refused } {
+    p.check(b)?
+    bssh.update.read_pack(b, program_name())?
+}
+/// Gets the package of a release and makes it the bssh that counts. Whoever calls it has the lock.
+priv fn take_release(me: bssh.plan.Local, r: bssh.update.Release, news: str) needs { bssh.os.Os, crypto.Sys, std.sys.Fs, std.sys.Process, Source, Say } fails { bssh.update.Refused } {
+    let computer = own_computer()
+    let .Some(i) = r.packages.find_index({ p => p.computer == computer }) else { fail no("bssh ${r.version.text()} has no package for this computer ($computer)") }
+    let p = r.packages[i].clone()
+    if news == "quiet" { info("bssh: getting bssh ${r.version.text()} (${(p.size + 1048575) / 1048576} MiB)") }
+    let b = fetch(Source.address(r.version.text(), p.file), p.size, PACKAGE_MS)?
+    // All of it is there and is what was signed, before the first line of it is read.
+    let files = try open_package(p, b.body.bytes())
+    b.close()
+    let all = files?
+    Source.step("got")
+    put_in_place(me, r.version, all, news)?
+}
+/// The newest that is there for this user: this one, or what another bssh has installed since.
+priv fn newest_here(me: bssh.plan.Local) -> bssh.update.Version needs { bssh.os.Os, Source } {
+    let own = own_number()
+    if current(me) is .Some(c) { if version_of(c) is .Some(v) { if v.is_newer(own) { return v } } }
+    own
+}
+
+/// `bssh update` and `bssh update --check`. 0: this is the newest, or it is installed now. 1: there is a newer one, and it is not installed.
+priv fn update_command(me: bssh.plan.Local, only_look: bool) -> u8 needs { bssh.os.Os, crypto.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, Source, Say } fails { bssh.update.Refused } {
+    if Source.keys().len() == 0 { fail no("this bssh was built without a key to check releases with, so it cannot look for a new one. They are at $PROJECT/releases") }
+    let installed = installed_here(me) is .Some(_)
+    let root = root_of(me.home)
+    let here = newest_here(me)
+    let old = if installed { read_looked(root) } else { Looked {} }
+    if only_look && installed {
+        let (how, why) = automatic(me)
+        info("bssh: ${match how { .Install => "a new version is installed by itself", .Ask => "a new version is only told", .Off => "bssh does not look for a new version by itself" }}${if why.len() > 0 { ", because $why" } else { "" }}.")
+        if old.trouble.len() > 0 { info("bssh: when it looked last, this went wrong: ${old.trouble}") }
+    }
+    let r = newest()?
+    let newer = r.may_follow(here, old.seen)?
+    if !newer { info("bssh: bssh ${here.text()} is the newest there is. The last release is ${r.version.text()} of ${r.date}."); return 0 }
+    info("bssh: there is bssh ${r.version.text()} of ${r.date}, and this is ${here.text()}.")
+    if !installed { info("bssh: this copy was not put here by `bssh install`, so it does not replace itself. The new one is at $PROJECT/releases"); return 1 }
+    if only_look { info("bssh: to install it: bssh update"); return 1 }
+    let l = lock_place(me)?
+    let got = try take_release(me, r, "quiet")
+    if got is .Ok(_) { write_looked(root, Looked { at: today(), seen: .Some(r.version) }); if std.os.windows() { note_app(me, r.version) } }
+    l.release()
+    got?
+    info("bssh: bssh ${r.version.text()} is installed and counts from the next start. What runs now goes on as it is.")
+    0
+}
+
+/// The same without anybody who sees it: started by [[look_behind]]. It says nothing, whatever happens.
+priv fn update_behind(me: bssh.plan.Local) needs { bssh.os.Os, crypto.Sys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, Source, Say } {
+    if installed_here(me) is .None { return }
+    let .Ok(l) = try lock_place(me) else { return }
+    tidy(me)
+    let root = root_of(me.home)
+    let (how, _) = automatic(me)
+    let looked = read_looked(root)
+    if how != .Off && Source.keys().len() > 0 && is_due(looked, today()) {
+        looked.at = today()
+        looked.trouble = ""
+        // First of all, so that no crash and no server can make it more than once a day.
+        write_looked(root, looked)
+        try {
+            let r = newest()?
+            let here = newest_here(me)
+            let newer = r.may_follow(here, looked.seen)?
+            looked.seen = .Some(r.version)
+            write_looked(root, looked)
+            if newer && how == .Ask { std.sys.Fs.write_atomic("$root/news", "newer ${r.version.text()}\n") ?? () }
+            if newer && how == .Install { take_release(me, r, "loud")?; if std.os.windows() { note_app(me, r.version) } }
+        } catch { bssh.update.Refused { text } => { looked.trouble = text.clone(); write_looked(root, looked) } }
+    }
+    l.release()
+}
+
+/// What a person who starts bssh is told, once. `tidies`: this is the first start of a new version, so the old one can go.
+priv fn greeting(me: bssh.plan.Local, mut tidies: bool) -> str needs { bssh.os.Os, Source } {
+    if installed_here(me) is .None { return "" }
+    let file = "${root_of(me.home)}/news"
+    let buf: [u8; 128] = [0u8; 128]
+    let n = bssh.os.Os.read_file(file, 2, mut buf)
+    // If another one has just taken it, that one says it.
+    if n <= 0 || bssh.os.Os.remove(file) != 0 { return "" }
+    let w = std.text.split(std.text.trim(std.text.from_utf8_lossy(buf[0..n.to_u64()])), " ")
+    if w.len() != 2 { return "" }
+    let .Some(v) = bssh.update.Version.parse(w[1]) else { return "" }
+    let own = own_number()
+    if w[0] == "newer" { return if v.is_newer(own) { "bssh ${v.text()} is there. To install it: bssh update" } else { "" } }
+    if v != own { return "" }
+    tidies = true
+    if w[0] == "loud" { "bssh is now ${v.text()}" } else { "" }
+}
+/// Lets another bssh do the rest, if it is time for that. This costs a few small files to read, and nobody waits for the network.
+priv fn look_behind(me: bssh.plan.Local, tidies: bool) needs { bssh.os.Os, std.sys.Env, std.sys.Clock, Source } {
+    if installed_here(me) is .None { return }
+    let .Some(c) = current(me) else { return }
+    if !tidies && (Source.keys().len() == 0 || !is_due(read_looked(root_of(me.home)), today()) || automatic(me).0 == .Off) { return }
+    let _ = bssh.os.Os.start_behind("${root_of(me.home)}/versions/$c/${program_name()}", "update", BEHIND)
+}
+priv const BEHIND: str = "--behind"

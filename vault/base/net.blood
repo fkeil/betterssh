@@ -8,6 +8,8 @@ pub struct Ask {
     pub path: str
     /// Other headers. No secret belongs here: that for the server goes along beside the request.
     pub headers: Vec<(str, str)> = []
+    /// What we want to have.
+    pub accept: str = "application/json"
     /// What the body is, if there is one.
     pub form: bool = false
     /// The answer is encrypted, but may be long.

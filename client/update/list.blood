@@ -1,0 +1,116 @@
+/// The list of a release, `bssh-release.txt`: which version it is, and which package belongs to which computer. It looks like this:
+///
+///     signature <64 bytes in base64>
+///
+///     bssh-release 1
+///     version 0.2.0
+///     date 2026-12-31
+///     package linux-x86_64 9237461 <SHA-256 in hex> bssh-linux-x86_64.pack
+///
+/// Everything below the empty line is signed. Until a signature is right nothing of it means anything.
+namespace bssh.update
+
+/// Why something is not installed, in words for people.
+pub struct Refused { pub text: str }
+fn refused(text: str) -> Refused { Refused { text: text.clone() } }
+
+pub struct Release { pub version: Version, pub date: str, pub packages: Vec<Package> }
+pub struct Package {
+    /// `linux-x86_64`, `windows-arm64`, ...
+    pub computer: str
+    pub size: u64
+    pub sha256: Vec<u8>
+    /// Its name among the files of the release.
+    pub file: str
+}
+
+/// The list may be so long, and a package so big.
+pub const MAX_LIST: u64 = 65536
+pub const MAX_PACKAGE: u64 = 134217728
+priv const FIRST_LINE: str = "bssh-release 1"
+/// Two keys sign a release while one takes the place of the other.
+priv const MOST_SIGNATURES: u64 = 4
+
+/// Reads the list, if one of `keys` has signed it.
+pub fn read_release(all: [u8], keys: Vec<Vec<u8>>) -> Release needs { crypto.Sys } fails { Refused } {
+    if keys.len() == 0 { fail refused("this bssh has no key to check a release with") }
+    if all.len() > MAX_LIST { fail refused("the list of the release is too long") }
+    let cut = std.bytes.find(all, 0, all.len(), b"\n\n")
+    if cut >= all.len() { fail refused("there is no list of a release in what came") }
+    let signed = all[cut + 2..all.len()]
+    if !is_signed(std.text.from_utf8_lossy(all[0..cut]), signed, keys) { fail refused("the list of the release is not signed with a key that this bssh knows") }
+    read_signed(std.bytes.to_str(signed) catch { _ => fail refused("the list of the release is no text") })?
+}
+priv fn is_signed(head: str, signed: [u8], keys: Vec<Vec<u8>>) -> bool needs { crypto.Sys } {
+    let lines = std.text.split(head, "\n")
+    if lines.len() > MOST_SIGNATURES { return false }
+    for l in lines {
+        if !l.starts_with("signature ") { continue }
+        let .Ok(sig) = try std.enc.base64_decode_vec(l[10..l.len()], .Standard) else { continue }
+        if sig.len() != 64 { continue }
+        for k in keys { if (try crypto.ed25519_verify(k, signed, sig)) is .Ok(_) { return true } }
+    }
+    false
+}
+/// What is signed is as we have written it, and is read strictly all the same.
+priv fn read_signed(text: str) -> Release fails { Refused } {
+    let lines = std.text.split(text, "\n")
+    if lines[0] != FIRST_LINE { fail refused("the release is made for a newer way to update than this bssh knows. Please install it by hand") }
+    let version: Option<Version> = .None
+    let date = ""
+    let packages: Vec<Package> = []
+    for l in lines[1..lines.len()].to_vec() {
+        let w = std.text.split(l, " ")
+        match w[0] {
+            "version" if w.len() == 2 && version is .None => {
+                version = Version.parse(w[1])
+                if version is .None { fail bad(l) }
+            }
+            "date" if w.len() == 2 && date.len() == 0 && is_date(w[1]) => { date = w[1].clone() }
+            "package" if w.len() == 5 => {
+                let size = std.num.parse_u64(w[2]) ?? 0
+                let sum = std.enc.hex_decode_vec(w[3]) ?? []
+                if size == 0 || size > MAX_PACKAGE || sum.len() != 32 || !is_file_name(w[4]) || packages.any({ p => p.computer == w[1] }) { fail bad(l) }
+                packages.push(Package { computer: w[1].clone(), size, sha256: sum, file: w[4].clone() })
+            }
+            // A later release may say more, and an older bssh does not need to know it.
+            "version" | "date" | "package" => fail bad(l),
+            _ => {}
+        }
+    }
+    let .Some(v) = version else { fail refused("the list of the release has no version") }
+    if date.len() == 0 { fail refused("the list of the release has no date") }
+    Release { version: v, date, packages }
+}
+priv fn bad(line: str) -> Refused { refused("the list of the release has a line that bssh does not understand: ${vault.base.harmless(line, 120)}") }
+priv fn is_date(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 10 { return false }
+    for i in 0..10u64 { if if i == 4 || i == 7 { b[i] != '-' } else { b[i] < '0' || b[i] > '9' } { return false } }
+    true
+}
+/// A name that means one file in one directory on every system, whoever reads it.
+pub fn is_file_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 64 || b[0] == '.' || b[0] == '-' || b[b.len() - 1] == '.' { return false }
+    if !b.all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '.' | '-' | '_' }) { return false }
+    // Windows takes these for devices, with any ending.
+    let stem = std.text.ascii_lower_str(std.text.split(s, ".")[0])
+    let numbered = stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt"))
+    !(stem is "con" | "prn" | "aux" | "nul") && !numbered
+}
+
+/// Whether these bytes are the package that the list means.
+pub fn Package.check(p: Package, b: [u8]) needs { crypto.Sys } fails { Refused } {
+    if b.len() != p.size { fail refused("the package has ${b.len()} bytes, and the list of the release says ${p.size}") }
+    let sum: [u8; 32] = [0u8; 32]
+    crypto.digest(.Sha256, b, mut sum) catch { _ => fail refused("the package cannot be checked") }
+    if !std.bytes.eq(sum, p.sha256) { fail refused("the package is not the one that the list of the release means") }
+}
+
+/// Whether a release may take the place of what is here. `here`: the newest that is installed. `seen`: the newest that this computer was ever shown.
+/// An old list has an old signature, which is as good as ever, so its number has to say that it is old.
+pub fn Release.may_follow(r: Release, here: Version, seen: Option<Version>) -> bool fails { Refused } {
+    if seen is .Some(s) { if s.is_newer(r.version) && s.is_newer(here) { fail refused("this is bssh ${r.version.text()}, but bssh ${s.text()} was there before. Somebody shows an old list") } }
+    r.version.is_newer(here)
+}

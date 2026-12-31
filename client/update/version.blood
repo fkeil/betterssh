@@ -1,0 +1,27 @@
+/// Which version this is, and how versions compare.
+namespace bssh.update
+
+/// The number of this bssh, as `bssh -V` says it. This is the one place for it: `release/version.sh` changes it here and in the files that need a
+/// copy, and compares them for `test.sh`.
+pub const NUMBER: str = "0.1.0"
+
+/// Three numbers and nothing else, so that there is only one way to write a version and one way to compare two.
+@derive(Copy, Eq, Show)
+pub struct Version { pub major: u64, pub minor: u64, pub patch: u64 }
+
+pub fn Version.parse(text: str) -> Option<Version> {
+    let parts = std.text.split(text, ".")
+    if parts.len() != 3 { return .None }
+    let n: Vec<u64> = []
+    for p in parts {
+        if p.len() == 0 || p.len() > 6 || (p.len() > 1 && p.starts_with("0")) || !std.bytes.of_str(p).all({ c => c >= '0' && c <= '9' }) { return .None }
+        n.push(std.num.parse_u64(p) ?? 0)
+    }
+    .Some(Version { major: n[0], minor: n[1], patch: n[2] })
+}
+pub fn Version.text(v: Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+pub fn Version.is_newer(v: Version, than: Version) -> bool {
+    if v.major != than.major { return v.major > than.major }
+    if v.minor != than.minor { return v.minor > than.minor }
+    v.patch > than.patch
+}
