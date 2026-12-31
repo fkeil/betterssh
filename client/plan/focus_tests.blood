@@ -117,7 +117,7 @@ test "the page about the session says what is known" {
     assert page[10] == "│ Sessions there    this one and 2 more                                │ │ shell kept for 24 hours │"
     assert page[11] == "│ Beside the shell  Ctrl+] p shows the link there, and hides it        │ │                         │"
     assert page[12] == "╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯"
-    assert page[13] == " d Leave it running   ? Keys   Esc Back  " && page.len() == 14
+    assert page[13] == " d Leave it running   ? Keys   t Themes   Esc Back  " && page.len() == 14
     // What the server has not said, or what was not asked, is not there; neither is what nobody measures.
     let a = about()
     a.factor = .None
@@ -168,7 +168,7 @@ test "a server that keeps no session" {
     a.name = ""
     let text = std.text.join(rows_of(about_page(a, 120, 36, ROUND)), "\n")
     assert text.contains("Leave it running  not here: box speaks ordinary SSH, where a session") && text.contains("Protocol   SSH") && text.contains("the session ends")
-    assert !text.contains("bssh attach") && !text.contains("d Leave") && text.contains(" ? Keys   Esc Back")
+    assert !text.contains("bssh attach") && !text.contains("d Leave") && text.contains(" ? Keys   t Themes   Esc Back")
     let keys = std.text.join(rows_of(keys_page(a, 120, 36, ROUND)), "\n")
     assert keys.contains("  ~ .             end the connection") && !keys.contains("leave the session running") && keys.contains(" s Session   Esc Back")
     a.native = true
@@ -272,7 +272,7 @@ test "the panel beside the shell has the frame about the link, and how to leave 
     assert p[0] == "╭─ Link ────────────────────╮" && p[p.len() - 1] == "╰───────────────────────────╯"
     assert inside(a, 30) == [
         "● Connected", "me@box.example port 22", "", "Latency    36 ms", "Jitter     3 ms", "Protocol   bssh", "Here for   14 min", "Shown      142 kB", "Typed      38 bytes", "",
-        "If the link drops", "shell kept for 24 hours", "", "Ctrl+] then", "d     leave it running", "p     hide this panel", "s ?   more, and all keys", "PgUp  scroll back",
+        "If the link drops", "shell kept for 24 hours", "", "Ctrl+] then", "d     leave it running", "p     hide this panel", "s ?   more, and all keys", "t     colour themes", "PgUp  scroll back",
         "Drag selects and copies", "", "Come back with", "bssh attach box 3fa9c2",
     ]
     // In its first minute the time counts seconds, like the page; afterwards a panel that stands all day changes once a minute.

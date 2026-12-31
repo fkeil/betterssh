@@ -111,3 +111,18 @@ test "hosts.toml: the panel beside the shell, for all hosts and for one, stays w
     assert vault.base.panel_for(b.text(), "web1", "", 22)? == .Some(false) && vault.base.panel_for(b.text(), "other", "", 22)? == .Some(true)
     assert flaw("version = 1\npanel = truely\n").line == 2 && flaw("version = 1\npanel = true false\n").line == 2
 }
+
+test "hosts.toml: the theme, for all hosts and for one, stays where the user wrote it" {
+    let text = "version = 1\ntheme = \"nord\" # mine\n\n[host.web1]\naddress = \"web1.example.lan\"\ntheme = \"dracula\"\n\n[host.db]\nport = 2222\n"
+    let b = read_book(text)?
+    assert b.header == ["theme = \"nord\" # mine"] && b.theme == "nord" && b.hosts[0].rest == ["theme = \"dracula\""]
+    // The list writes the file anew when a host changes: both lines are in it afterwards, and say the same to a session.
+    b.hosts[1].user = "anna"
+    let after = b.text()
+    assert vault.base.theme_for(after, "web1", "", 22)? == "dracula" && vault.base.theme_for(after, "db", "", 22)? == "nord" && vault.base.theme_for(after, "", "", 22)? == "nord"
+    assert read_book(after)?.text() == after && read_book(after)?.theme == "nord"
+    // A word in quotes, whatever it is: whether it names a theme is seen where the theme is chosen.
+    assert read_book("version = 1\ntheme = 'no such'\n")?.theme == "no such"
+    assert flaw("version = 1\ntheme = nord\n").line == 2 && flaw("version = 1\ntheme = 1\n").line == 2 && flaw("version = 1\ntheme = \"a\" \"b\"\n").line == 2
+    assert read_book("version = 1\n")?.theme == ""
+}

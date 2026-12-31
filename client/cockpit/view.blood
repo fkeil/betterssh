@@ -7,7 +7,7 @@ namespace bssh.cockpit
 priv const WIDE: u16 = 90
 priv const MIDDLE: u16 = 64
 
-priv fn colour(k: Look, t: Tone) -> ui.tokens.PackedColor { match t { .Good => k.good, .Bad => k.bad, .Plain => ui.tokens.PackedColor.default() } }
+priv fn colour(k: Look, t: Tone) -> ui.tokens.PackedColor { match t { .Good => k.good, .Bad => k.bad, .Plain => k.text } }
 
 /// One of three signs, by what the terminal is known to show.
 priv fn sign(k: Look, round: str, square: str, plain: str) -> str { if k.signs >= 2 { round.clone() } else if k.signs == 1 { square.clone() } else { plain.clone() } }
@@ -31,8 +31,8 @@ pub fn ago(then: u64, now: u64) -> str {
 /// A line of text and where the next character would go.
 priv fn field_text(mut v: tui.View<Msg>, k: Look, text: str, hint: str, active: bool) {
     v.row(width: .Fill, height: .fixed(1)) { mut v =>
-        if text.len() == 0 && !active { v.text(hint, foreground: k.dim, dim: k.faint) } else { v.text_untrusted(text, cut: .Left) }
-        if active { v.text(" ", reverse: true) }
+        if text.len() == 0 && !active { v.text(hint, foreground: k.dim, dim: k.faint) } else { v.text_untrusted(text, cut: .Left, foreground: k.text) }
+        if active { v.text(" ", reverse: true, foreground: k.text) }
     }
 }
 
@@ -99,6 +99,7 @@ priv fn screen_name(s: State) -> str {
         .Remove => "Remove a host",
         .Sessions => "Sessions",
         .Vaults => "Vaults",
+        .Themes => "Themes",
     }
 }
 
@@ -122,7 +123,9 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>, now: u64) {
     // As the drawing shares 92 columns: 32, 33 and 25.
     let first: u16 = if w >= WIDE { w * 35 / 100 } else if w >= MIDDLE { std.num.max(w * 2 / 5, 28) } else { w }
     let third: u16 = if w >= WIDE { (w * 27 + 50) / 100 } else { 0 }
-    v.col(width: .Fill, height: .Fill) { mut v =>
+    // On the ground of the theme, where it has one: the library gives it to everything inside. Without one, as in the look that bssh
+    // came with, nothing is painted behind the signs, and the ground is the terminal's own.
+    v.col(width: .Fill, height: .Fill, background: k.ground) { mut v =>
         if top { header(s, mut v, k, w) }
         v.row(width: .Fill, height: .fixed(high), gap: 1) { mut v =>
             if s.mode == .Help { help(s, mut v, k, w, high); return }
@@ -194,13 +197,18 @@ priv fn keys(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
             if w >= 84 { hint(mut v, k, "?", "Help", .Help) }
             hint(mut v, k, "Esc", "Hosts", .Close)
         }
+        .Themes => {
+            hint(mut v, k, "Enter", "Keep it", .KeepTheme)
+            if w >= 40 { hint(mut v, k, "Up Down", "Try one", .PickTheme(s.theme)) }
+            hint(mut v, k, "Esc", "As before", .Close)
+        }
     }
 }
 
 priv fn header(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
     v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1), background: k.bar) { mut v =>
         v.text("${sign(k, "●", "●", "*")} bssh", bold: k.invert, foreground: k.accent, background: k.bar)
-        if w >= 50 || s.mode != .List { v.text(screen_name(s), background: k.bar) }
+        if w >= 50 || s.mode != .List { v.text(screen_name(s), background: k.bar, foreground: k.text) }
         if s.mode == .List {
             v.row(width: .Fill, height: .fixed(1), gap: 1, background: k.bar) { mut v =>
                 v.text("Search:", foreground: k.dim, dim: k.faint, background: k.bar)
@@ -210,6 +218,8 @@ priv fn header(s: State, mut v: tui.View<Msg>, k: Look, w: u16) {
         } else { v.spacer(.Fill, .fixed(1)) }
         // How many vaults there are, and from the list the key that leads to them.
         let count = match s.vaults { .Some(0) => "Vaults: none", .Some(n) => "Vaults: $n", .None => "Vaults: error" }
+        // The key for the themes stands here, with the other one that changes what is shown: the last line is full at 80 columns.
+        if s.mode == .List && w >= 72 { hint(mut v, k, "^Y", "Theme", .Themes) }
         if s.mode == .Vaults { hint(mut v, k, "Tab", "Hosts", .Vaults) }
             else if s.mode == .List && w >= 56 { hint(mut v, k, "Tab", count, .Vaults) }
             else if w >= 70 { v.text(count, foreground: k.dim, dim: k.faint, background: k.bar) }
@@ -255,16 +265,16 @@ priv fn list_lines(s: State, mut v: tui.View<Msg>, k: Look, now: u64, wide: u64)
                 v.indexed(row) { mut v =>
                     v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
                         // The mark says which one is chosen, also where nothing can be shown in a colour.
-                        v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: k.accent, background: ground)
+                        v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: if own { k.chosen_mark } else { k.accent }, background: ground)
                         if turned {
                             // Only what is written is turned, so the row is written to its end: an empty rest would stay as the ground is.
                             let room = wide.saturating_sub(2 + (if state.len() > 0 { state.str_width() + 2 } else { 0 }))
                             v.text(to_width(host.name, room), bold: true, reverse: true)
                         } else {
-                            v.text_untrusted(host.name, width: .Fill, foreground: if own { k.chosen_text } else { ui.tokens.PackedColor.default() }, background: ground)
+                            v.text_untrusted(host.name, width: .Fill, foreground: if own { k.chosen_text } else { k.text }, background: ground)
                         }
                         if state.len() > 0 {
-                            v.text(" $state ", reverse: turned, foreground: if look_at { k.amber } else { k.dim }, dim: k.faint && !look_at && !turned, background: ground)
+                            v.text(" $state ", reverse: turned, foreground: if look_at { k.amber } else if own { k.chosen_dim } else { k.dim }, dim: k.faint && !look_at && !turned, background: ground)
                         }
                     }
                     if live { v.on_click(.Pick(row)) }
@@ -296,7 +306,7 @@ priv fn empty(s: State, mut v: tui.View<Msg>, k: Look) {
         v.row(width: .Fill, gap: 1) { mut v =>
             v.text("Enter", bold: true, foreground: k.strong)
             v.text("connects to", foreground: k.dim, dim: k.faint)
-            v.text_untrusted(std.text.trim(s.filter), bold: true, width: .Fill)
+            v.text_untrusted(std.text.trim(s.filter), bold: true, width: .Fill, foreground: k.text)
         }
         v.on_click(.Connect)
     }
@@ -351,7 +361,7 @@ priv const SESSIONS_KEY: str = "Ctrl+G"
 /// A session that was left on the chosen host, as far as the list remembers: no fact, the server knows better.
 priv fn left_block(mut v: tui.View<Msg>, k: Look, l: Left, now: u64) {
     v.text("Session left", foreground: k.amber, bold: true, width: .Fill)
-    v.text_untrusted("${l.session}, ${ago(l.at, now)}", width: .Fill)
+    v.text_untrusted("${l.session}, ${ago(l.at, now)}", width: .Fill, foreground: k.text)
     v.text("kept for up to ${long(l.keeps)}", foreground: k.dim, dim: k.faint, width: .Fill, wrap: true)
     pressed(mut v, k, SESSIONS_KEY, 8, "go back in", .Sessions)
 }
@@ -369,8 +379,8 @@ priv fn detail(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, h: u16
             return
         }
         facts(mut v, k, d, h >= 30)
-        if host.tags.len() > 0 { pair(mut v, k, "Tags", std.text.join(host.tags, " "), ui.tokens.PackedColor.default()) }
-        pair(mut v, k, "Last used", if host.used > 0 { ago(host.used, now) } else { "never" }, ui.tokens.PackedColor.default())
+        if host.tags.len() > 0 { pair(mut v, k, "Tags", std.text.join(host.tags, " "), k.text) }
+        pair(mut v, k, "Last used", if host.used > 0 { ago(host.used, now) } else { "never" }, k.text)
         // Where the pane for it is missing.
         if !with_network && s.probed.name == host.name {
             if s.probed.good { pair(mut v, k, "Reachable", "yes, ${s.probed.took}", k.good) } else { pair(mut v, k, "Reachable", "no: ${s.probed.why}", k.bad) }
@@ -399,10 +409,10 @@ priv fn detail(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, h: u16
 
 /// What bssh would use (`detail.blood`). `prints`: with the fingerprints of the host keys.
 priv fn facts(mut v: tui.View<Msg>, k: Look, d: Detail, prints: bool) {
-    let plain = ui.tokens.PackedColor.default()
+    let plain = k.text
     if d.problem.len() > 0 {
         v.text("bssh would stop here:", foreground: k.bad, bold: true)
-        v.text_untrusted(d.problem, wrap: true, width: .Fill)
+        v.text_untrusted(d.problem, wrap: true, width: .Fill, foreground: k.text)
         return
     }
     pair(mut v, k, "Address", "${d.user}@${d.address}${if d.port != 22 { " port ${d.port}" } else { "" }}", plain)
@@ -427,12 +437,12 @@ priv fn network(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, h: u1
             // Measured a moment ago, on request: one round trip of TCP, not a login.
             if s.probed.good {
                 pair_at(mut v, k, 10, "Reachable", "yes", k.good)
-                pair_at(mut v, k, 10, "Latency", s.probed.took, ui.tokens.PackedColor.default())
-                pair_at(mut v, k, 10, "Address", s.probed.address, ui.tokens.PackedColor.default())
-                pair_at(mut v, k, 10, "Port", "${s.probed.port}", ui.tokens.PackedColor.default())
+                pair_at(mut v, k, 10, "Latency", s.probed.took, k.text)
+                pair_at(mut v, k, 10, "Address", s.probed.address, k.text)
+                pair_at(mut v, k, 10, "Port", "${s.probed.port}", k.text)
             } else {
                 pair_at(mut v, k, 10, "Reachable", "no", k.bad)
-                v.text_untrusted(s.probed.why, wrap: true, width: .Fill)
+                v.text_untrusted(s.probed.why, wrap: true, width: .Fill, foreground: k.text)
             }
         } else if s.detail.problem.len() == 0 {
             // bssh never asks a host by itself.
@@ -453,7 +463,7 @@ priv fn summary(s: State, mut v: tui.View<Msg>, k: Look, w: u16, high: u16, now:
     frame(mut v, k, "summary", title, "", s.chosen() is .Some(_) || typed, k.edge, w, high) { mut v =>
         if s.chosen() is .None && !typed { v.text("No host chosen", foreground: k.dim, dim: k.faint); return }
         if d.problem.len() > 0 { v.text_untrusted("bssh would stop here: ${d.problem}", wrap: true, width: .Fill, foreground: k.bad); return }
-        v.text_untrusted("${d.user}@${d.address}${if d.port != 22 { " port ${d.port}" } else { "" }}${if d.jumps.len() > 0 { " through ${d.jumps[0]}" } else { "" }}", width: .Fill)
+        v.text_untrusted("${d.user}@${d.address}${if d.port != 22 { " port ${d.port}" } else { "" }}${if d.jumps.len() > 0 { " through ${d.jumps[0]}" } else { "" }}", width: .Fill, foreground: k.text)
         v.row(width: .Fill, gap: 1) { mut v =>
             v.text("Host key", foreground: k.dim, dim: k.faint)
             if d.prints.len() > 0 { v.text("known", foreground: k.good) } else if d.authority { v.text("signed by a CA") } else { v.text("new: bssh will ask", foreground: k.amber) }
@@ -471,7 +481,7 @@ priv fn summary(s: State, mut v: tui.View<Msg>, k: Look, w: u16, high: u16, now:
 }
 
 /// The help: a key and what it does. Without a key the text is a sentence of its own; without text the line is free.
-priv const KEYS: [(str, str); 33] = [
+priv const KEYS: [(str, str); 35] = [
     ("letters", "search by name, address, user, group or tag"),
     ("Up Down PgUp PgDn", "choose a host; the wheel scrolls"),
     ("Enter", "connect, like `bssh host`; so does a double click"),
@@ -483,6 +493,7 @@ priv const KEYS: [(str, str); 33] = [
     ("Ctrl+R", "remove it from there"),
     ("Ctrl+T", "test whether the chosen host answers"),
     ("Ctrl+L", "read the files again"),
+    ("Ctrl+Y", "the colour themes: Up and Down try one on the list, Enter keeps it, Esc goes back; also bssh theme"),
     ("Ctrl+U", "empty the search"),
     ("Esc", "empty the search, then quit; Ctrl+Q quits at once"),
     ("Shift+drag", "select text with the terminal, to copy it"),
@@ -497,6 +508,7 @@ priv const KEYS: [(str, str); 33] = [
     ("Ctrl+] d", "leave it running, and bssh says how to come back. Also Enter ~ d."),
     ("Ctrl+] s", "what the session is, and how to come back to it"),
     ("Ctrl+] p", "a panel with the link beside the shell, on any server; it stays as you left it"),
+    ("Ctrl+] t", "the colour themes, tried on the panel where it stands"),
     ("Ctrl+] ?", "the keys of a session"),
     ("", "Ctrl+5 is Ctrl+] too, where ] is hard to reach."),
     ("Ctrl+D", "log out: the session ends, nothing is kept"),
@@ -557,7 +569,7 @@ priv fn help(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
         for i in top..end {
             v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
                 if !lines[i].whole { v.text(lines[i].key, bold: true, foreground: k.strong, width: .fixed(help_keys(w).to_u16()), cut: .Right) }
-                v.text(lines[i].text, width: .Fill)
+                v.text(lines[i].text, width: .Fill, foreground: k.text)
             }
         }
     }
@@ -570,7 +582,55 @@ priv fn dialog(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
         .Type => type_host(s, mut v, k, w, h),
         .Remove => remove(s, mut v, k, w, h),
         .Sessions => sessions(s, mut v, k, w, h),
+        .Themes => themes(s, mut v, k, w, h),
         _ => {}
+    }
+}
+
+/// The colour themes. The whole picture is painted with the one that the choice is on, so the list beside this shows it at once; the
+/// line of samples has the colours that the list may not be showing now.
+priv fn themes(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
+    frame(mut v, k, "themes", "Themes", "", false, k.accent, w, h) { mut v =>
+        // Inside the frame and its blanks. The lines below the themes: a free one, the samples, and what there is to say.
+        let wide = w.to_u64().saturating_sub(4)
+        let rows = std.num.max(h.to_u64().saturating_sub(7), 1)
+        let n = std.num.min(rows, s.themes.len())
+        let top = if s.theme < n / 2 { 0 } else { std.num.min(s.theme - n / 2, s.themes.len() - n) }
+        for i in top..top + n {
+            let t: view bssh.plan.Scheme = s.themes[i]
+            let chosen = i == s.theme
+            let own = chosen && !k.invert
+            let turned = chosen && k.invert
+            let ground = if own { k.chosen_ground } else { ui.tokens.PackedColor.default() }
+            let ink = if own { k.chosen_text } else { k.text }
+            v.indexed(i) { mut v =>
+                v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
+                    // The mark says which one it is, also where nothing can be shown in a colour.
+                    v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: if own { k.chosen_mark } else { k.accent }, background: ground)
+                    if turned {
+                        // As in the list: the row is written to its end, or only its letters would be turned.
+                        v.text(to_width(if wide >= 40 { "${to_width(t.title, 15)}${t.sides}" } else { t.title.clone() }, wide.saturating_sub(2)), bold: true, reverse: true)
+                    } else {
+                        v.text_untrusted(t.title, foreground: ink, background: ground, width: if wide >= 40 { .fixed(15) } else { .Fill })
+                        if wide >= 40 { v.text_untrusted(t.sides, foreground: if own { k.chosen_dim } else { k.dim }, dim: k.faint, background: ground, width: .Fill) }
+                    }
+                }
+                v.on_click(.PickTheme(i))
+            }
+        }
+        v.spacer(.Fill, .fixed(1))
+        // In words as well, as everywhere: what a colour says, it never says alone.
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+            let dot = sign(k, "●", "●", "*")
+            v.text("$dot fine", foreground: k.good)
+            v.text("$dot waiting", foreground: k.amber)
+            v.text("$dot failed", foreground: k.bad)
+            if wide >= 44 { v.text(" Button ", bold: true, reverse: k.invert, foreground: k.button_text, background: k.button_ground) }
+        }
+        v.spacer(.Fill, .fixed(1))
+        if s.theme_flaw.len() > 0 { v.text_untrusted(s.theme_flaw, wrap: true, width: .Fill, foreground: k.amber) }
+        let decides = match s.theme_by { .Variable => "BSSH_THEME names the theme now, and counts before what is chosen here. ", .File => "hosts.toml names the theme for all hosts, and counts before what is chosen here. ", _ => "" }
+        v.text("${decides}A theme with two sides follows the terminal's ground. Your own colours: theme.toml beside hosts.toml. With 16 colours or none, the terminal's own count.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint)
     }
 }
 
@@ -597,15 +657,15 @@ priv fn form(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
         if s.form.old.len() > 0 && s.detail.problem.len() == 0 {
             let d: view Detail = s.detail
             v.row(width: .Fill, gap: 1) { mut v =>
-                v.text(" ")
+                v.text(" ", foreground: k.text)
                 v.text("Key", width: .fixed(10), foreground: k.dim, dim: k.faint)
-                v.text_untrusted(if d.keys.len() == 0 { "no key file" } else { std.text.join(d.keys, ", then ") }, width: .Fill, wrap: true)
+                v.text_untrusted(if d.keys.len() == 0 { "no key file" } else { std.text.join(d.keys, ", then ") }, width: .Fill, wrap: true, foreground: k.text)
             }
             if d.password.len() > 0 {
                 v.row(width: .Fill, gap: 1) { mut v =>
-                    v.text(" ")
+                    v.text(" ", foreground: k.text)
                     v.text("Password", width: .fixed(10), foreground: k.dim, dim: k.faint)
-                    v.text_untrusted("in the vault ${d.password}", width: .Fill, wrap: true)
+                    v.text_untrusted("in the vault ${d.password}", width: .Fill, wrap: true, foreground: k.text)
                 }
             }
             v.text("Shown only. bssh vault save, keygen, scan and link put a key or a password into a vault, or find it there.", foreground: k.dim, dim: k.faint, wrap: true, width: .Fill)
@@ -659,10 +719,10 @@ priv fn sessions(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
             let own = chosen && !k.invert
             let turned = chosen && k.invert
             let ground = if own { k.chosen_ground } else { ui.tokens.PackedColor.default() }
-            let ink = if own { k.chosen_text } else { ui.tokens.PackedColor.default() }
+            let ink = if own { k.chosen_text } else { k.text }
             v.indexed(i) { mut v =>
                 v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
-                    v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: k.accent, background: ground)
+                    v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: if own { k.chosen_mark } else { k.accent }, background: ground)
                     // In words, not by a colour alone: another client is in it, or it is free.
                     let state = if x.used { "in use now" } else { "free, left ${x.last}" }
                     if turned {

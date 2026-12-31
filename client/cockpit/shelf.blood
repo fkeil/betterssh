@@ -66,6 +66,9 @@ pub struct Paths {
     pub left: str
     /// Where the client of a session says what became of it. One list at a time writes there: it is read right after the client ended.
     pub note: str
+    /// The word of the colour theme that was chosen last, here or in a session (docs/cli.md section 16), and the user's own theme.
+    pub theme: str = ""
+    pub own_theme: str = ""
 }
 
 /// Whether bssh's tests keep the files of this run in a home of their own (docs/cli.md section 1). Then no variable leads elsewhere.
@@ -81,7 +84,7 @@ pub fn paths(home: str) -> Paths needs { bssh.os.Os, std.sys.Env } {
         .MacOs => ("$home/Library/Application Support/bssh", "$home/.cache/bssh"),
         _ => ("${from_variable("XDG_CONFIG_HOME", "$home/.config")}/bssh", "${from_variable("XDG_CACHE_HOME", "$home/.cache")}/bssh"),
     }
-    Paths { book: "$settings/hosts.toml", vaults: "$settings/${vault.base.VAULTS_FILE}", recent: "$cache/recent_hosts", natives: "$cache/native_hosts", left: "$cache/left_sessions", note: "$cache/list_note" }
+    Paths { book: "$settings/hosts.toml", vaults: "$settings/${vault.base.VAULTS_FILE}", recent: "$cache/recent_hosts", natives: "$cache/native_hosts", left: "$cache/left_sessions", note: "$cache/list_note", theme: "$cache/${bssh.plan.THEME_KEPT}", own_theme: "$settings/${bssh.plan.THEME_FILE}" }
 }
 
 /// When each name was last chosen. A line is the time and the name.
