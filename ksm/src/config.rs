@@ -49,8 +49,8 @@ pub fn bytes_of(s: &str) -> Option<Vec<u8>> {
     let plain: String = s.trim_end_matches('=').chars().map(|c| match c { '+' => '-', '/' => '_', c => c }).collect();
     URL_SAFE_NO_PAD.decode(plain).ok()
 }
-/// A public key of P-256.
-fn is_point(s: &str) -> bool {
+/// A public key of P-256, in the only form that the SDK can use.
+pub fn is_point(s: &str) -> bool {
     bytes_of(s).is_some_and(|b| b.len() == 65 && b[0] == 4)
 }
 pub fn is_uid(s: &str) -> bool {

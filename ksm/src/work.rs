@@ -1,7 +1,7 @@
 //! What bssh can ask for. Each is one question and one answer.
 
 use crate::config::{Bad, Config, Test, Token, empty_store, is_uid, with_test};
-use crate::wire::{State, Trouble, Wire, trouble};
+use crate::wire::{State, Trouble, Used, Wire, trouble};
 use keeper_secrets_manager_core::cache::KSMCache;
 use keeper_secrets_manager_core::core::{ClientOptions, SecretsManager};
 use keeper_secrets_manager_core::dto::{KeeperField, Record};
@@ -29,6 +29,9 @@ pub fn answer(ask: &Value, test: Option<&Test>) -> Value {
             }
             if let Some(s) = t.wait {
                 out["wait"] = s.into();
+            }
+            if let Some(u) = t.token {
+                out["token"] = match u { Used::No => "good", Used::Perhaps => "perhaps", Used::Yes => "used" }.into();
             }
             out
         }
@@ -193,17 +196,21 @@ impl Session {
 }
 
 /// A token is good once. If nobody knows whether it got there it is sent once more, with the same key of this device: another key would be somebody
-/// else to Keeper.
+/// else to Keeper. A failure says whether the token is still good (`token`), because that is the first thing that somebody wants to know then.
 fn bind(t: &Token, test: Option<&Test>) -> Out {
     let store = with_test(empty_store().ok_or(trouble("internal"))?, test).ok_or(trouble("internal"))?;
     let mut s = Session::new(t.text.clone(), &t.host, store, true, test).map_err(|_| trouble("form"))?;
+    bound(&mut s).map_err(|why| Trouble { token: Some(s.state.lock().unwrap_or_else(|e| e.into_inner()).token), ..why })
+}
+fn bound(s: &mut Session) -> Out {
     for go in 0..2 {
         let r = s.sm.get_secrets(vec![]);
         let config = Config::bound(&s.sm.config);
         if let Ok(c) = config {
             return Ok(map(json!({"host": c.host, "config": c.text(), "creates": c.can_create()})));
         }
-        let why = if r.is_ok() { trouble("protocol") } else { s.why() };
+        // `bound` only keeps the SDK from asking for more, and says nothing about why there is no configuration.
+        let why = if r.is_ok() { trouble("protocol") } else { Some(s.why()).filter(|t| t.why != "bound").unwrap_or(trouble("protocol")) };
         if go > 0 || !matches!(why.why, "network" | "timeout") {
             return Err(why);
         }

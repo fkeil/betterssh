@@ -12,8 +12,8 @@ elseif (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 $here = (Split-Path $PSScriptRoot).Replace('\', '/')
 $env:CARGO_HOME = "$own/cargo"; $env:CARGO_TARGET_DIR = "$own/target"; $env:RUSTUP_AUTO_INSTALL = '0'
 $for = if ($a -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-# It needs no DLL that does not come with Windows. Of this computer only the names of C files are in it, which begin with the directory of this Rust.
-$flags = @('-Ctarget-feature=+crt-static') + (@($own, "$here/ksm") | ForEach-Object { "--remap-path-prefix=$_=/x"; "--remap-path-prefix=$($_.Replace('/', '\'))=/x" })
+# It needs no DLL that does not come with Windows, and takes those only from there and not from the directory where it lies (0x800). Of this computer only the names of C files are in it, which begin with the directory of this Rust.
+$flags = @('-Ctarget-feature=+crt-static', '-Clink-arg=/DEPENDENTLOADFLAG:0x800') + (@($own, "$here/ksm") | ForEach-Object { "--remap-path-prefix=$_=/x"; "--remap-path-prefix=$($_.Replace('/', '\'))=/x" })
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 # openssl.ps1 has one. Without it the crate takes objects that its authors have assembled.
 $nasm = Get-Item C:/vcpkg/downloads/tools/nasm/*/nasm.exe -ErrorAction SilentlyContinue | Select-Object -Last 1

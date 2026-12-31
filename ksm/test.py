@@ -70,6 +70,43 @@ def the_answer_to_a_token_gets_lost():
 
 
 @case
+def odd_answers_to_a_token():
+    """The token is spent with the first answer, so what is good in that has to come out, whatever else is in it."""
+    for what, change, creates in (("a short point", {"appOwnerPublicKey": b64(b"\x02" + os.urandom(32))}, False), ("as DER", {"appOwnerPublicKey": b64(os.urandom(91))}, False), ("no base64", {"appOwnerPublicKey": "%%%"}, False),
+                                  ("no key of the owner", {"appOwnerPublicKey": None}, False), ("other parts", {"records": "x", "folders": [5], "warnings": 7, "expiresOn": "x"}, True)):
+        s = new()
+        s.trick("get_secret", sealed(lambda j: j | change), 1)
+        a = ask(s, do="bind", token=s.token())
+        equal((a["ok"], a.get("creates")), (True, creates), what)
+        equal(ask(s, do="list", config=a["config"])["ok"], True, what)
+
+
+@case
+def what_is_left_of_a_token():
+    """After every failure: whether it is still good."""
+    dead = new()
+    dead.close()
+    for what, trick, said, left in (
+        ("no", (403, {"error": "throttled"}), "throttled", "good"), ("version", (400, {"error": "invalid_client_version"}), "version", "good"), ("a page", (403, "<html>"), "protocol", "good"),
+        ("a broken server", (502, "<html>"), "server", "perhaps"), ("nobody there", vs.cut_before, "network", "perhaps"), ("lost", vs.cut_after, "network", "perhaps"), ("cut", vs.half, "network", "perhaps"),
+        ("somebody else's", (200, os.urandom(200)), "protocol", "perhaps"), ("endless", vs.endless, "long", "perhaps"),
+        ("no JSON", sealed(lambda j: b"\xff{"), "protocol", "used"), ("no key", sealed(lambda j: j | {"encryptedAppKey": None}), "protocol", "used"), ("a short key", sealed(lambda j: j | {"encryptedAppKey": "AAAA"}), "protocol", "used"),
+        ("a key for somebody else", sealed(lambda j: j | {"encryptedAppKey": b64(os.urandom(60))}), "protocol", "used"),
+    ):
+        s = new()
+        s.trick("get_secret", trick)
+        a = ask(s, do="bind", token=s.token())
+        equal((why(a), a.get("token")), (said, left), what)
+    # Nothing gets to a server that has another certificate, or that is not there.
+    s = new("othername")
+    a = ask(s, do="bind", token=s.token())
+    equal((why(a), a.get("token")), ("tls", "good"))
+    a = ask(dead, do="bind", token=dead.token())
+    equal((why(a), a.get("token")), ("network", "good"))
+    equal("token" in ask(new(), do="list", config="x"), False)
+
+
+@case
 def another_key_of_the_server():
     """A server that always wants another one of its keys. The SDK alone would go on for ever: with a key for tests it changes nothing, so that the
     change itself is not tried here."""
@@ -253,6 +290,23 @@ def nothing_from_outside_and_nothing_left_behind():
     p.stdin.close()
     p.stdout.close()
     equal([f.name for f in home.iterdir()], [])
+
+
+@case
+def another_rustup():
+    """ksm/rust.sh starts only the file that it knows, whatever checksum lies beside another one."""
+    place, mark = dir / "rust", dir / "started"
+    place.mkdir()
+    (place / "init").write_text(f"#!/bin/sh\ntouch '{mark}'\n")
+    (place / "curl").write_text(f'''#!/bin/sh
+while [ $# -gt 0 ]; do
+    case $1 in -o) case $2 in *.sha256) sha256sum '{place}/init' > "$2" ;; *) cp '{place}/init' "$2" ;; esac; shift ;; esac
+    shift
+done
+''')
+    (place / "curl").chmod(0o755)
+    p = subprocess.run([here / "rust.sh"], env={"PATH": f"{place}:{os.environ['PATH']}", "BSSH_RUST": str(place / "own")}, capture_output=True, text=True)
+    equal((p.returncode, "is not the file that ksm/rust.sh knows" in p.stderr, mark.exists()), (1, True, False), p.stderr)
 
 
 def one(f):
