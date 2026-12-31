@@ -2,4 +2,269 @@
 
 # BetterSSH
 
+**`bssh` is used like `ssh`, and your shell survives the network.** Close the laptop, change from Wi-Fi to the phone, lose the
+connection in a tunnel: the session goes on where it was.
+
+```
+bssh user@server
+```
+
+- **Nothing new to learn.** Same command, same options, same `~/.ssh/config`, keys and `known_hosts`.
+- **Works with the servers you have.** `bssh` talks to any SSH server, and any `ssh` client can log in to `bssh-server`. Between the two
+  of them the session outlives its connection.
+- **A list of your hosts**, jump hosts, a side panel with the state of the link, keys and passwords from your vaults, and an optional
+  second factor.
+- **Linux and Windows** (Intel/AMD and Arm). The server runs on Linux.
+
+![The list of hosts: groups, a server behind a bastion, a session that was left running](docs/images/hosts.png)
+
+[Why](#why-we-built-it) · [Install](#install) · [Usage](#usage) · [Jump hosts](#jump-hosts-bastions) · [Sessions](#leave-a-session-and-come-back) ·
+[Vaults](#keys-and-passwords-from-a-vault) · [Second factor](#a-second-factor) · [Server](#the-server) · [Status](#status) · [Licence](#licence)
+
+## Why we built it
+
+An `ssh` session is tied to one network connection. When that connection goes, so do your shell and everything in it.
+
+The picture shows one session of `bssh`. The network goes away for some seconds, somebody types on, and everything arrives:
+
+![A session loses its connection, says so in the top row, and goes on by itself](docs/images/resume.gif)
+
+### `htop` over `ssh` and over `bssh`
+
+The same `htop`, renewed every second, at the same time over OpenSSH's `ssh` and over `bssh`, each with a network of its own that behaves the same. The network
+is gone for 20 seconds and comes back:
+
+![After 20 seconds without a network, htop moves again after about one second with bssh, and after about 19 seconds with ssh](docs/images/htop-outage.svg)
+
+| | `ssh` | `bssh` |
+| --- | --- | --- |
+| **The network is back after 20 s:** htop moves again after | 18.7 s | **0.9 s** |
+| **Your computer gets another address** (Wi-Fi to phone, VPN): htop moves again after | never: the session is lost | **0.4 s** |
+| **Traffic of one minute of `htop`,** good network | 976 packets, 243 kB | **573 packets, 211 kB** |
+| mobile network | 906 packets, 234 kB | **638 packets, 215 kB** |
+| bad network | 744 packets, 229 kB | **600 packets, 224 kB** |
+| **Jitter:** by how much the pictures come unevenly, good / mobile / bad network | 2 / 11 / 29 ms | 2 / 9 / 36 ms |
+| **Packets for one key pressed,** good network | 112 | 14 |
+| **From a key to its answer,** good / mobile / bad network | 34 / 99 / 304 ms | 23 / 88 / 226 ms |
+
+What this says, and what it does not:
+
+- **Coming back is the reason for bssh.** `ssh` waits for the old connection, whose tries come ever more seldom, and it has nothing if your address has changed.
+  bssh opens a second connection as soon as the first one looks dead, and the session goes on in it.
+- **Fewer packets, a little less data.** The pictures of `htop` themselves are the same size, so most of the data is, too.
+- **Jitter is the same.** Both run over TCP, and the network decides it.
+- **The keys are a trade.** `ssh` hides when you type: it sends keys in a fixed rhythm, with false ones among them. That is where its packets and its extra
+  milliseconds come from. bssh does not do that yet, so somebody who watches the line can see when you press a key, though not which. With that switched off in `ssh`
+  (`ObscureKeystrokeTiming=no`) both are alike: 16 and 18 packets for a key, 88 and 93 ms on the mobile network.
+
+Each number is the middle of five runs, with OpenSSH 10.2. Good: 20 ms there and back. Mobile: 80 ms, uneven, 1 % of the packets lost. Bad: 200 ms, very uneven,
+5 % lost. Packets and bytes are what the network card of the client counts, in both directions. The two rows about coming back were measured on the mobile network; `ssh`
+was watched for 45 seconds after the change of address. It all ran in one virtual machine whose kernel plays the network: [bench/htop.py](bench/htop.py)
+repeats it, and [bench/results.txt](bench/results.txt) has every run.
+
+## Install
+
+There is no release to download yet: build it from source (below), or use a package that somebody gave you.
+
+**Windows.** Unpack the zip to a folder where it can stay, and follow `README.txt` in it. `check.cmd` tests whether everything works on
+your computer; it needs no server and changes nothing.
+
+**Linux.** Unpack `bssh-linux-x86_64.tar.gz` and put `bssh` and `bssh-ksm` into a directory of your `PATH`, such as `~/.local/bin`.
+Needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12) and OpenSSL 3.
+
+**From source.** Needs [Blood](https://blood-lang.org) 0.0.26, a C compiler and the headers of OpenSSL 3; Rust only for Keeper.
+
+```
+blood build bssh.main --release -o out/bssh
+blood build server.main --release -o out/bssh-server
+```
+
+`./release.sh` makes the Linux package, `windows/release.sh` both Windows packages, and `./test.sh` runs the tests.
+
+## Usage
+
+```
+bssh                                  the list of your hosts
+bssh user@server                      a shell
+bssh -p 2222 user@server uptime       one command, with its exit status
+bssh -J user@bastion user@inside      through a jump host
+bssh -L 8080:localhost:80 server      a forwarded port
+bssh sessions user@server             what still runs there
+bssh attach user@server               back into it
+```
+
+`git`, `rsync` and `scp` can use it as well:
+
+```
+git config --global core.sshCommand bssh
+rsync -e bssh -a site/ user@server:site/
+scp -S bssh file user@server:
+```
+
+If `bssh` cannot do what an option asks, it says so and stops. It never quietly does something else.
+
+### The list of hosts
+
+`bssh` alone shows the hosts from your `~/.ssh/config` and `known_hosts`, which it only reads, and those that you add with `Ctrl+A`.
+Type to search by name, address, user, group or tag.
+
+| Key | |
+| --- | --- |
+| `Enter` | connect |
+| `Ctrl+O` | connect to a typed `user@host` |
+| `Ctrl+G` | the sessions that the server keeps for you |
+| `Ctrl+T` | test whether the host answers |
+| `Ctrl+A` `Ctrl+E` `Ctrl+R` | add, change, remove a host |
+| `Tab` | the vaults |
+| `?` | all keys |
+
+### In a session
+
+The shell has the whole window, and copying, pasting, scrolling and the mouse work as with `ssh`. `Ctrl+]` and then a key is for bssh:
+
+| Keys | |
+| --- | --- |
+| `Ctrl+]` `p` | shows the link in a panel beside the shell, and hides it. It stays as you left it |
+| `Ctrl+]` `d` | leaves the session running on the server |
+| `Ctrl+]` `s` | a page about the session: how to come back, the way there, latency |
+| `Ctrl+]` `?` | all keys |
+
+![A shell with the panel beside it: state of the link, latency, jitter, and how to come back](docs/images/session.png)
+
+## Jump hosts (bastions)
+
+A server that can only be reached through another one:
+
+```
+bssh -J anna@bastion.example.com anna@10.0.4.12
+```
+
+Or write it down once, in `~/.ssh/config` as for `ssh`, or in the list with `Ctrl+A` in the field for the way through:
+
+```
+Host db1
+    HostName 10.0.4.12
+    User anna
+    ProxyJump anna@bastion.example.com
+```
+
+Then `bssh db1` is enough. Several jump hosts are separated by commas, up to eight.
+
+![A shell on db1, reached through a bastion; the panel names the way](docs/images/bastion.png)
+
+**The bastion sees only encrypted bytes.** Your key, password and code never go to it for the next server, no shell is opened there, and every
+server on the way is checked against its own host key. Each may be a bssh server or an ordinary SSH server:
+
+| Bastion | Target | When the network drops |
+| --- | --- | --- |
+| bssh | bssh | the session goes on |
+| bssh | ordinary | the session goes on: the way to the bastion comes back, and the target only sees a pause |
+| ordinary | bssh | bssh logs in to the bastion again, and the session goes on |
+| ordinary | ordinary | the session ends, as with `ssh` |
+
+So one bssh server as the bastion helps with every server behind it.
+
+## Leave a session and come back
+
+`Ctrl+]` `d` leaves the shell and its programs running on a bssh server, for 24 hours unless its administrator says otherwise. Come back from
+the same computer or from another one:
+
+```
+$ bssh sessions deploy@web1
+SESSION  STARTED         LAST USED   TERMINAL
+9c41d7   12 min ago      in use now  120x40
+03be5a   3 h 5 min ago   48 min ago  80x24
+$ bssh attach deploy@web1 03be5a
+```
+
+The list of hosts remembers it too:
+
+![The list of hosts says that a session on web1 goes on without you](docs/images/left.png)
+
+After a login with plain `ssh`, `bssh sessions` and `bssh attach` work on the server itself.
+
+## A key instead of the password
+
+After a login with a password, bssh offers to make a key, puts it on the server, tries it on a connection of its own, and only then relies on it:
+
+```
+You logged in to anna@web1 with a password. A key is safer: nobody can guess it, and it never leaves you.
+Use a key for anna@web1 from now on? (yes/no/never) [no] yes
+```
+
+`bssh key add user@server` does the same at any time.
+
+## Keys and passwords from a vault
+
+bssh can take keys and passwords from **Vaultwarden**, **Infisical**, **Keeper** (Secrets Manager) and **KeePass** files, so that they need not lie
+around as files.
+
+```
+bssh vault add                              registers a vault: asks, tries it, and only then writes it down
+bssh vault scan                             finds private keys without a passphrase, and moves those you choose
+bssh vault save password --target anna@web1 keeps a password, with the user and the host it is for
+bssh vault test                             checks certificate, login and reading
+```
+
+![The page of the vaults](docs/images/vaults.png)
+
+A saved password goes only to the user and address it was saved for, and only to a server with the host key it had then. KeePass files are only read, never
+changed.
+
+## A second factor
+
+A bssh server can ask for a code from an app on the phone besides the password or key. It is off until the administrator turns it on, for all or
+only for some accounts. Setting it up takes one command:
+
+```
+bssh mfa setup user@server
+```
+
+<img src="docs/images/second-factor.png" width="620" alt="A QR code in the terminal, for the app on the phone. The secret in this picture belongs to nobody.">
+
+bssh draws the QR code itself, so the secret goes to no other program. There are recovery codes for a lost phone. Plain `ssh` clients are asked for the
+code as well.
+
+## The server
+
+`bssh-server` speaks ordinary SSH, so `ssh`, `scp`, `sftp`, `git` and `rsync` use it like `sshd`. To try it **beside** the running `sshd`, on port 2222, as root:
+
+```
+tar xf bssh-linux-x86_64.tar.gz && cd bssh-linux-x86_64
+sudo sh install.sh            # sudo sh install.sh remove takes it away again
+```
+
+Then, from another computer: `bssh -p 2222 user@server`. By default a password counts only until the account has a key, and never for root.
+[docs/server.md](docs/server.md) has all settings and says what is different from `sshd`.
+
+## Status
+
+BetterSSH is young, and its code has not been checked by an independent auditor. Keep another way into a server that matters.
+
+| | |
+| --- | --- |
+| Client on Linux, on Windows for Intel/AMD and Arm | works |
+| Server on Linux | works |
+| macOS, and a server for Windows | not yet |
+| Keeper | built with Keeper's own SDK, not yet tried with the real service |
+| Agent forwarding, X11, `-R`, `-D`, compression, an own sftp server | not there: bssh says so if you ask for one |
+
+## Documentation
+
+| | |
+| --- | --- |
+| [docs/cli.md](docs/cli.md) | every command, option and screen |
+| [docs/server.md](docs/server.md) | the server: installing, settings, what is not there yet |
+| [docs/vaults.md](docs/vaults.md) | how bssh talks to each vault, and what each of them can see |
+| [docs/auth.md](docs/auth.md) | passwords, keys and the second factor |
+| [docs/protocol.md](docs/protocol.md) | the protocol between bssh and bssh-server |
+| [docs/platforms.md](docs/platforms.md) | what was tested where |
+
+The pictures here are real screens, with people and servers that do not exist: `docs/images/make.py` makes them.
+
+## Licence
+
+Copyright 2026 Fernando Keil. [Apache License 2.0](LICENSE): use it, change it and pass it on, also in products that you sell. Whoever passes it on has to
+keep the [NOTICE](NOTICE), which names the author. [THIRD-PARTY.txt](THIRD-PARTY.txt) lists the work of others in it.
+
 Created in [T3 Code](https://t3.codes).
