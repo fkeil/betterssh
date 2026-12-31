@@ -157,8 +157,13 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   as it was typed (253 of 253 in a line with `ç`, `ã` and CJK signs); the console hands over one key at a time, and the shell there
   paints as they come.
   **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those keep titles and what they
-  draw for an empty one; how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
-  the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
+  draw for an empty one; bssh called by the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
+- **`Ctrl+]` on other keyboards** (cli.md section 15) on Windows x64, in a pseudo console of the VM, 2026-12-31: `own.py ctrl_with_the_bracket`
+  sends keys as Windows Terminal does. The VM has a Brazilian ABNT2 layout, so this one is the real case: the key of the `]` and that
+  of the `\`, with Ctrl coming up first, the next key early, a key that is held, a paste while Ctrl is down. For a German, a Czech and an
+  American layout the test tells bssh.exe what the layout has (`BSSH_TEST_KEYBOARD`, which only a test can set). What each of the 218
+  layouts of Windows has was read from its own files. **Not checked:** a real keyboard in a real window, another layout than the
+  Brazilian one in use, a change of the layout during a session, the console before Windows Terminal, Arm.
 - **Ctrl+S on Windows.** bssh.exe asks for a terminal on the server that does not hold its output at Ctrl+S (`IXON` off): a console
   has no such thing, and a shell that stands still until Ctrl+Q looks dead. Checked in the VM, 2026-12-30, with `client/windows/run.py
   own.py ctrl_s`, through sshd and through our server: `stty` there says `-ixon`, bash searches forward with the key, a program that

@@ -292,17 +292,116 @@ static BOOL edit_line(WCHAR c) {
     line_len = 0;
     return TRUE;
 }
-/* Ctrl-5 is Ctrl-] (29), as in xterm and the terminals after it: on keyboards where ] needs AltGr it is the one easy way to that code,
-   which bssh's own keys in a session begin with (docs/cli.md section 15). The console has no character for it. */
-static BOOL is_ctrl_5(const KEY_EVENT_RECORD *k) {
-    DWORD s = k->dwControlKeyState;
-    return k->wVirtualKeyCode == '5' && k->uChar.UnicodeChar == 0 && (s & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && !(s & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED | SHIFT_PRESSED));
+/* bssh's own keys in a session begin with Ctrl-], which is 29 (docs/cli.md section 15). Here that is Ctrl with whatever key has the ] of this
+   keyboard, and Ctrl-5 as well, as in xterm and the terminals after it. Windows itself gives the key with the ] what the American keyboard has
+   in its place: on a Brazilian one that is Ctrl-\ (28), which ends programs, and on others it is nothing.
+   A console with ENABLE_VIRTUAL_TERMINAL_INPUT says only the character of a key that goes down, without the key. The key is in the record of
+   its coming up, and Ctrl, Alt and Shift have records of their own. */
+#define MENU 29
+#define BACKSLASH 28
+static struct { HKL layout; WORD key; WCHAR with_ctrl, alone, five; } bracket;
+static DWORD modifiers; /* As the last record with a key had them. */
+static WCHAR nameless;  /* The last character without a key, if none with a key came since. */
+/* What was typed since a character that may be Ctrl-], and has to wait for its key. */
+static WCHAR waiting[64];
+static size_t wait_len;
+static BOOL ctrl_up; /* Ctrl came up before that key did. */
+static ULONGLONG wait_since;
+#define LONGEST_WAIT 1000
+
+enum { ALONE, CTRL, ALTGR };
+static WCHAR character(WORD key, int with) {
+    BYTE down[256] = {0};
+    WCHAR w[8];
+    if (with != ALONE) down[VK_CONTROL] = 0x80;
+    if (with == ALTGR) down[VK_MENU] = 0x80;
+    /* 4: it changes nothing for the next key. */
+    return ToUnicodeEx(key, MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, bracket.layout), down, w, 8, 4, bracket.layout) == 1 ? w[0] : 0;
+}
+/* Not a letter, which has a meaning of its own with Ctrl: the ] of a Czech keyboard is AltGr-G. */
+static WORD key_with(WCHAR c, int with) {
+    for (WORD k = 1; k < 255; k++) if (!(k >= 'A' && k <= 'Z') && character(k, with) == c) return k;
+    return 0;
+}
+static void find_bracket(void) {
+    /* The terminal's window has the layout that is in use. A console without one has that of its start. */
+    HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+    WCHAR set[32];
+    if (!layout) layout = GetKeyboardLayout(0);
+    if (layout == bracket.layout) return;
+    bracket.layout = layout;
+    WORD key = key_with(']', ALONE);
+    if (!key) key = key_with(']', ALTGR);
+    /* Without one it is the key in its American place, if Ctrl makes nothing of that. */
+    if (!key && character(VK_OEM_6, CTRL) == 0) key = VK_OEM_6;
+    bracket.key = key;
+    bracket.with_ctrl = key ? character(key, CTRL) : 0;
+    bracket.alone = key ? character(key, ALONE) : 0;
+    bracket.five = character('5', ALONE);
+    /* The tests have only the keyboard of their computer. */
+    DWORD n = GetEnvironmentVariableW(L"BSSH_TEST_HOME", NULL, 0) ? GetEnvironmentVariableW(L"BSSH_TEST_KEYBOARD", set, 32) : 0;
+    unsigned v[4];
+    if (n > 0 && n < 32 && swscanf_s(set, L"%x,%x,%x,%x", &v[0], &v[1], &v[2], &v[3]) == 4) {
+        bracket.key = (WORD)v[0]; bracket.with_ctrl = (WCHAR)v[1]; bracket.alone = (WCHAR)v[2]; bracket.five = (WCHAR)v[3];
+    }
+}
+static BOOL only_ctrl(DWORD m) { return (m & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && !(m & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)); }
+/* Ctrl-] from a console that has left the key in the record. */
+static BOOL is_menu(const KEY_EVENT_RECORD *k) {
+    WCHAR c = k->uChar.UnicodeChar;
+    WORD key = k->wVirtualKeyCode;
+    return k->bKeyDown && key && only_ctrl(k->dwControlKeyState) && ((key == bracket.key && (c == 0 || c == BACKSLASH)) || (key == '5' && c == 0 && !(k->dwControlKeyState & SHIFT_PRESSED)));
+}
+static BOOL may_be_menu(WCHAR c) {
+    if (!only_ctrl(modifiers)) return FALSE;
+    if (c == BACKSLASH) return bracket.with_ctrl == BACKSLASH;
+    /* What has no character with Ctrl comes as the one that it has without. The end of `ESC [ 1 ; 5 C` is no key: that is Ctrl with an arrow. */
+    return c > ' ' && (c == bracket.alone || c == bracket.five) && (nameless == 0 || nameless == c);
+}
+static void decide(BOOL menu) {
+    WCHAR first = waiting[0];
+    for (size_t i = 0; i < wait_len; i++) add_text(menu && waiting[i] == first ? MENU : waiting[i], add_raw);
+    SecureZeroMemory(waiting, sizeof waiting);
+    wait_len = 0;
+}
+static void add_key(const KEY_EVENT_RECORD *k) {
+    WCHAR c = k->uChar.UnicodeChar;
+    BOOL unsure = !k->wVirtualKeyCode && may_be_menu(c);
+    /* All of a sequence counts as its first character does. */
+    if (!k->wVirtualKeyCode) nameless = nameless && nameless != c ? 0xFFFF : c ? c : 0xFFFF;
+    if (wait_len == 0 && !unsure) { add_text(is_menu(k) ? MENU : c, add_raw); return; }
+    if (wait_len == 0) { wait_since = GetTickCount64(); ctrl_up = FALSE; }
+    waiting[wait_len++] = is_menu(k) ? MENU : c;
+    if (wait_len == sizeof waiting / sizeof *waiting) decide(FALSE);
+}
+/* Every record with a key, before what it types. */
+static void look_at(const KEY_EVENT_RECORD *k) {
+    WORD key = k->wVirtualKeyCode;
+    if (!key) return;
+    nameless = 0;
+    modifiers = k->dwControlKeyState;
+    if (key == VK_CONTROL && k->bKeyDown) find_bracket();
+    if (wait_len == 0 || k->bKeyDown) return;
+    WCHAR c = waiting[0];
+    if (key == VK_CONTROL) ctrl_up = TRUE;
+    else if (c == BACKSLASH) {
+        if (key == bracket.key) decide(TRUE);
+        else if (key == '4' || character(key, CTRL) == BACKSLASH) decide(FALSE);
+    /* A paste with Ctrl-V begins while Ctrl is down, but its characters come up without it. */
+    } else if (key == (c == bracket.alone ? bracket.key : '5')) decide(ctrl_up || only_ctrl(modifiers));
+}
+/* How long to wait for the key to come up. Whoever holds it longer gets the menu, which does no harm. */
+static DWORD wait_ends(void) {
+    ULONGLONG gone = GetTickCount64() - wait_since;
+    if (wait_len > 0 && gone < LONGEST_WAIT) return (DWORD)(LONGEST_WAIT - gone);
+    if (wait_len > 0) { decide(TRUE); rouse(); }
+    return INFINITE;
 }
 /* What this record types. Alt with digits on the number pad gives its character when Alt is let go. */
 static BOOL types(const KEY_EVENT_RECORD *k) {
     if (!k->bKeyDown) return k->wVirtualKeyCode == VK_MENU && k->uChar.UnicodeChar != 0;
     if (k->uChar.UnicodeChar != 0) return TRUE;
-    if (raw && is_ctrl_5(k)) return TRUE;
+    if (raw && is_menu(k)) return TRUE;
     /* Ctrl-Space sends a 0. The console says that with the key that this keyboard has for it, which is mostly the 2. Other keys without a
        character are Shift and the like. */
     return raw && (k->wVirtualKeyCode == 0 || ((k->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && (k->wVirtualKeyCode == VK_SPACE || k->wVirtualKeyCode == LOBYTE(VkKeyScanW(0)))));
@@ -327,8 +426,9 @@ static DWORD WINAPI read_keys(void *arg) {
     for (;;) {
         /* A line is read only when somebody wants one: what comes after it may be for another program. */
         BOOL reads = raw ? typed.len < ROOM / 2 : wanted && typed.len == 0 && typed.over == 0;
+        DWORD ms = wait_ends();
         LeaveCriticalSection(&lock);
-        WaitForMultipleObjects(reads ? 2 : 1, both, FALSE, INFINITE);
+        WaitForMultipleObjects(reads ? 2 : 1, both, FALSE, ms);
         EnterCriticalSection(&lock);
         for (;;) {
             DWORD n = 0;
@@ -341,9 +441,12 @@ static DWORD WINAPI read_keys(void *arg) {
             for (DWORD at = 0; at < n; at++) {
                 const KEY_EVENT_RECORD *k = &all[at].Event.KeyEvent;
                 if (all[at].EventType == WINDOW_BUFFER_SIZE_EVENT) rouse();
-                if (all[at].EventType != KEY_EVENT || !types(k)) continue;
+                if (all[at].EventType == FOCUS_EVENT) modifiers = 0;
+                if (all[at].EventType != KEY_EVENT) continue;
+                if (raw) look_at(k);
+                if (!types(k)) continue;
                 for (int i = k->wRepeatCount > 1 ? k->wRepeatCount : 1; i > 0; i--) {
-                    if (raw) add_text(is_ctrl_5(k) ? 29 : k->uChar.UnicodeChar, add_raw);
+                    if (raw) add_key(k);
                     else if (edit_line(k->uChar.UnicodeChar)) { wanted = FALSE; break; }
                 }
             }
@@ -552,6 +655,8 @@ void bssh_os_restore(void) {
     EnterCriticalSection(&lock);
     if (raw) {
         put_back();
+        decide(FALSE);
+        modifiers = 0;
         screen_changed = SetConsoleMode(screen->file, screen_was | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
     hidden = FALSE;
@@ -563,6 +668,8 @@ void bssh_os_forget_typed(int32_t fd) {
     if (keyboard == INVALID_HANDLE_VALUE) return;
     EnterCriticalSection(&lock);
     take_out(&typed, NULL, typed.len);
+    SecureZeroMemory(waiting, sizeof waiting);
+    wait_len = 0;
     line_len = 0;
     FlushConsoleInputBuffer(keyboard);
     LeaveCriticalSection(&lock);
