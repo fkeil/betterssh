@@ -18,7 +18,7 @@ keeper=0; wait "$c" || keeper=$?
 for p in "$to"/bssh*; do
     if objdump -p -T "$p" | grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|ABI)'; then echo "$p needs a newer glibc than 2.34"; exit 1; fi
 done
-cp server/install/install.sh server/install/bssh.service "$to/"
+cp server/install/install.sh server/install/bssh.service LICENSE NOTICE THIRD-PARTY.txt "$to/"
 [ $keeper = 0 ] && cp ksm/LICENCES.txt "$to/bssh-ksm-licences.txt"
 tar -C out -czf "$to.tar.gz" "$(basename "$to")"
 echo "ok: $to.tar.gz"
