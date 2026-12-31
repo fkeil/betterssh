@@ -186,12 +186,15 @@ test "a program on its other screen is there again after closing, with its setti
 test "questions go to the real terminal or are answered for the shell's size" {
     let b = opened("", false)
     b.out.clear()
-    b.take("a\x1b[c\x1b[>c\x1b[>q\x1b]11;?\x1b\\\x1bP+q544e\x1b\\\x1b[?u\x1b[?2026$$p")
-    assert std.text.from_utf8_lossy(b.out) == "\x1b[c\x1b[>c\x1b[>q\x1b]11;?\x1b\\\x1bP+q544e\x1b\\\x1b[?u\x1b[?2026$$p"
+    // What the terminal is and can do, and a mode that only it knows.
+    b.take("a\x1b[c\x1b[>c\x1b[>q\x1b]11;?\x1b\\\x1bP+q544e\x1b\\\x1b[?u\x1b[?2031$$p")
+    assert std.text.from_utf8_lossy(b.out) == "\x1b[c\x1b[>c\x1b[>q\x1b]11;?\x1b\\\x1bP+q544e\x1b\\\x1b[?u\x1b[?2031$$p"
     assert b.back.len() == 0
+    // Its answers have come.
+    b = opened("", false)
     b.out.clear()
-    b.take("\x1b[5;7H\x1b[6n\x1b[18t\x1b[?1049$$p")
-    assert std.text.from_utf8_lossy(b.back) == "\x1b[5;7R\x1b[8;$R;${S}t\x1b[?1049;2$$y"
+    b.take("\x1b[5;7H\x1b[6n\x1b[18t\x1b[?1049$$p\x1b[?2026$$p")
+    assert std.text.from_utf8_lossy(b.back) == "\x1b[5;7R\x1b[8;$R;${S}t\x1b[?1049;2$$y\x1b[?2026;2$$y"
     assert b.out.len() == 0
     // In pieces, as the network brings them.
     b.back.clear()
@@ -217,6 +220,183 @@ test "what looks like a question and is none is text for the shell's terminal, w
     assert b.back.len() == 0
     assert !std.text.from_utf8_lossy(b.out).contains("\x1b]") && !std.text.from_utf8_lossy(b.out).contains("\x1bP")
 }
+
+test "answers come in the order of the questions, whoever gives them" {
+    let b = opened("", false)
+    b.out.clear()
+    // The colour of the ground is the real terminal's to tell, the place of the cursor this one's: the second answer waits for the first,
+    // behind a mark that the real terminal answers when it has answered everything before.
+    b.take("\x1b]11;?\x07\x1b[3;4H\x1b[6n")
+    assert std.text.from_utf8_lossy(b.out) == "\x1b]11;?\x07\x1b[5n" && b.back.len() == 0 && b.held.len() == 1
+    // More of this terminal's own goes behind the same mark, and a new question to the real one gets a mark of its own.
+    b.out.clear()
+    b.take("\x1b[5n\x1b[c\x1b[18t\x1b[5n")
+    assert std.text.from_utf8_lossy(b.out) == "\x1b[c\x1b[5n" && b.back.len() == 0 && b.held.len() == 2
+    assert std.text.from_utf8_lossy(b.marked()) == "\x1b[3;4R\x1b[0n"
+    assert std.text.from_utf8_lossy(b.marked()) == "\x1b[8;$R;${S}t\x1b[0n" && b.held.len() == 0
+    // Nothing is out: the answer goes at once.
+    b.take("\x1b[6n")
+    assert std.text.from_utf8_lossy(b.back) == "\x1b[3;4R"
+    // A real terminal that does not answer the marks: everything that waits goes in its order.
+    b.back.clear()
+    b.take("\x1b[c\x1b[6n\x1b[>c\x1b[5n")
+    assert b.held.len() == 2 && b.unmarked() == 2 && std.text.from_utf8_lossy(b.back) == "\x1b[3;4R\x1b[0n"
+    // The clipboard is written, not asked: no mark for that.
+    b.out.clear()
+    b.back.clear()
+    b.take("\x1b]52;c;aGk=\x07\x1b[6n")
+    assert std.text.from_utf8_lossy(b.out) == "\x1b]52;c;aGk=\x07" && std.text.from_utf8_lossy(b.back) == "\x1b[3;4R"
+}
+
+test "a program that asks without end and reads nothing gets only so many answers" {
+    let b = opened("", false)
+    b.take(std.text.repeat("\x1b[6n", 30000))
+    assert b.back.len() > 1000 && b.back.len() <= 4096
+    // Behind a question to the real terminal too, and with no more marks than a few.
+    let b = opened("", false)
+    b.out.clear()
+    b.take(std.text.repeat("\x1b[c\x1b[6n", 30000))
+    let waiting: u64 = 0
+    for i in 0..b.held.len() { waiting += b.held[i].len() }
+    assert b.held.len() <= 8 && waiting <= 8 * 4096 && b.back.len() == 0
+    assert std.text.from_utf8_lossy(b.out).split("\x1b[5n").len() == 9
+}
+
+test "a question about a setting gets what the program has set: from this terminal, or from the real one with the setting before it" {
+    let b = opened("", false)
+    b.out.clear()
+    // The pen, the margins and the cursor's shape are only here.
+    b.take("\x1b[1;31m\x1bP$$qm\x1b\\\x1b[0m\x1b[3;9r\x1bP$$qr\x1b\\\x1b[4 q\x1bP$$q q\x1b\\")
+    assert std.text.from_utf8_lossy(b.back) == "\x1bP1$$r0;1;31m\x1b\\\x1bP1$$r3;9r\x1b\\\x1bP1$$r4 q\x1b\\"
+    assert !std.text.from_utf8_lossy(b.out).contains("\x1bP")
+    // What was asked of the keyboard is in the real terminal, which knows whether it can do that: it is asked, with the setting first.
+    b.out.clear()
+    b.back.clear()
+    b.take("\x1b[?2004h\x1b[?2004$$p")
+    assert std.text.from_utf8_lossy(b.out) == "\x1b[?2004h\x1b[?2004$$p" && b.back.len() == 0
+    b.out.clear()
+    b.take("\x1b[>5u\x1b[?u")
+    assert std.text.from_utf8_lossy(b.out) == "\x1b[=5;1u\x1b[?u" && b.back.len() == 0
+}
+
+test "what was asked of the keyboard in the way of kitty is right on both screens of the real terminal, also after closing" {
+    // Set before the panel came, and taken back while it stood.
+    let real = window("", "\x1b[>5u$$ ")
+    let b = opened("\x1b[>5u$$ ", false)
+    show(mut b, mut real, SIDE)
+    assert real.is_alt_screen() && real.alt.kitty.current().bits() == 5
+    b.take("\x1b[<u")
+    show(mut b, mut real, SIDE)
+    assert real.alt.kitty.current().bits() == 0
+    b.close()
+    real.feed(b.out.view_of())
+    assert !real.is_alt_screen() && real.primary.kitty.current().bits() == 0
+    // Set while the panel stood.
+    let real = window("", "$$ ")
+    let b = opened("$$ ", false)
+    b.take("\x1b[>3u")
+    show(mut b, mut real, SIDE)
+    assert real.alt.kitty.current().bits() == 3 && real.primary.kitty.current().bits() == 0
+    b.close()
+    real.feed(b.out.view_of())
+    assert real.primary.kitty.current().bits() == 3
+    // A program on its other screen has its own there, and the usual screen keeps what it had.
+    let past = "\x1b[>1u\x1b[?1049h\x1b[>8uan editor"
+    let real = window("", past)
+    let b = opened(past, true)
+    show(mut b, mut real, SIDE)
+    assert real.alt.kitty.current().bits() == 8
+    b.take("\x1b[=16;1u")
+    b.close()
+    real.feed(b.out.view_of())
+    assert real.is_alt_screen() && real.alt.kitty.current().bits() == 16 && real.primary.kitty.current().bits() == 1
+}
+
+test "signs that a terminal may draw wider than they are here do not stay on the panel, and none turns the direction of writing" {
+    let real = window("", "")
+    let b = opened("", false)
+    show(mut b, mut real, SIDE)
+    // One cell with many signs in the last columns of the shell: a terminal that does not join them draws them side by side, each as
+    // wide as two columns at most.
+    let many = "e${std.text.repeat("\u{301}", 40)}"
+    b.take("\x1b[2;${S - 1}H$many")
+    b.frame(SIDE, false)
+    let out = std.text.from_utf8_lossy(b.out)
+    // Only as many as stay in the row of the real terminal that way.
+    assert out.split("\u{301}").len() == (2 + PANEL - 2) / 2
+    // And the panel's line of that row comes anew behind it, though it says what it said.
+    assert out.contains("\x1b[2;${S + 1}H\x1b[0m\x1b[K ${SIDE[1]}") && !out.contains(SIDE[0]) && !out.contains(SIDE[2])
+    real.feed(b.out.view_of())
+    b.out.clear()
+    assert part(real, 1, S, W).trim_end() == " ${SIDE[1]}" && part(real, 2, 0, W).trim_end() == "${std.text.repeat(" ", S)} ${SIDE[2]}"
+    // Two columns further from the edge one more, which is all that a cell keeps.
+    b.take("\x1b[3;${S - 3}H$many")
+    b.frame(SIDE, false)
+    assert std.text.from_utf8_lossy(b.out).split("\u{301}").len() == (4 + PANEL - 2) / 2
+    b.out.clear()
+    // An accent goes with its letter also in the last column, and a sign alone there brings the panel's line too.
+    b.take("\x1b[4;${S}He\u{301}\x1b[5;${S}H\u{e9}")
+    b.frame(SIDE, false)
+    let out = std.text.from_utf8_lossy(b.out)
+    assert out.contains("e\u{301}") && out.contains("\x1b[4;${S + 1}H\x1b[0m\x1b[K") && out.contains("\x1b[5;${S + 1}H\x1b[0m\x1b[K")
+    b.out.clear()
+    // Marks for the direction of writing, alone and with a letter.
+    b.take("\x1b[6;1Ha\u{202e}b\u{2066}c\u{200f}d \u{202e} e\u{61c}")
+    b.frame(SIDE, false)
+    let out = std.text.from_utf8_lossy(b.out)
+    for turn in ["\u{202e}", "\u{2066}", "\u{200f}", "\u{61c}"] { assert !out.contains(turn) }
+    assert out.contains("a") && out.contains("d")
+}
+
+test "a button that went down in the shell comes up for the program also over the panel" {
+    let b = opened("", false)
+    b.take("\x1b[?1002h\x1b[?1006h")
+    b.back.clear()
+    assert b.mouse(0, 60, 3, true, 100) is .Nothing
+    assert b.mouse(32, 65, 3, true, 200) is .Nothing
+    // Over the panel: the program gets the shell's last column.
+    assert b.mouse(32, S + 10, 4, true, 300) is .Nothing
+    assert b.mouse(0, S + 10, 4, false, 400) is .Nothing
+    assert std.text.from_utf8_lossy(b.back) == "\x1b[<0;60;3M\x1b[<32;65;3M\x1b[<32;$S;4M\x1b[<0;$S;4m"
+    // With no button held, nothing from there, and nothing of a press that began there.
+    b.back.clear()
+    assert b.mouse(35, S + 10, 4, true, 500) is .Nothing
+    assert b.mouse(0, S + 10, 4, true, 600) is .Nothing
+    assert b.mouse(0, S + 10, 4, false, 700) is .Nothing
+    assert b.mouse(64, S + 10, 4, true, 800) is .Nothing
+    assert b.back.len() == 0
+}
+
+test "a string that the server does not end is searched for its end once, not anew with every byte" {
+    let b = opened("", false)
+    b.take("\x1b]52;c;")
+    for _ in 0..50000 { b.take("A") }
+    assert b.scan.waiting() == 50007 && b.scan.steps < 200000
+    // And it is still found where it ends, with an end that comes in two pieces.
+    b.out.clear()
+    b.take("QUJD\x1b")
+    assert b.out.len() == 0
+    b.take("\\after")
+    assert b.out.len() == 50007 + 6 && b.scan.waiting() == 0 && part(b.t, 0, 0, S) == "after"
+}
+
+test "two clicks take the whole word, also one that the end of a row has broken" {
+    let b = opened("", false)
+    b.take("${std.text.repeat("y", S + 10)} next\r\n")
+    // In its first row, and in its second.
+    for (x, y) in [(5u64, 1u64), (3, 2)] {
+        let _ = b.mouse(0, x, y, true, 1000 * y)
+        let _ = b.mouse(0, x, y, false, 1000 * y + 10)
+        let _ = b.mouse(0, x, y, true, 1000 * y + 50)
+        assert copied(b.mouse(0, x, y, false, 1000 * y + 60)) == std.text.repeat("y", S + 10)
+    }
+    let _ = b.mouse(0, 13, 2, true, 5000)
+    let _ = b.mouse(0, 13, 2, false, 5010)
+    let _ = b.mouse(0, 13, 2, true, 5050)
+    assert copied(b.mouse(0, 13, 2, false, 5060)) == "next"
+}
+
+priv fn copied(d: Did) -> str { match d { .Copy(t) => t.clone(), _ => "-" } }
 
 /// The panel opens in a window that has shown `past`.
 priv fn opened(past: [u8], elsewhere: bool) -> Beside {

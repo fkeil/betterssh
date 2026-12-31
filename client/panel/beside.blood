@@ -64,6 +64,8 @@ pub struct Beside {
     /// The first row is somebody else's for now, and has changed meanwhile.
     priv top_owed: bool = false
     priv keys: Keys
+    /// The same for the real terminal's usual screen, which keeps its own: what was asked of the keyboard in the way of kitty.
+    priv usual_keys: u8 = 0
     /// The cursor's shape as the real terminal has it, and whether it shows the cursor.
     priv shape: u64
     priv seen: bool = true
@@ -80,7 +82,22 @@ pub struct Beside {
     priv anchor: Option<vt.AbsPoint> = .None
     priv pressed: u64 = 0
     priv presses: u64 = 0
+    /// A button went down in the shell for a program that asked for the mouse, and has not come up.
+    priv down: bool = false
+    /// Something went to the real terminal that it may answer, and no mark behind it yet.
+    priv asked: bool = false
+    /// Answers of this terminal that wait for their turn: a program that asks the real terminal first and this one second gets the
+    /// answers in that order, as without bssh. Behind what was asked a mark goes to the real terminal (`CSI 5n`), and each part here is
+    /// due when the answer to one mark has come ([[Beside.marked]]).
+    pub held: Vec<std.bytes.Bytes> = []
 }
+
+/// No more answers than this wait for the server, and no more marks for the real terminal. A program that asks without end and never
+/// reads gets no more.
+priv const ANSWERS: u64 = 4096
+priv const MARKS: u64 = 8
+/// What the real terminal answers to a mark.
+pub const MARK: str = "\x1b[0n"
 
 priv fn point(row: u64, col: u64) -> vt.AbsPoint { vt.AbsPoint { abs_row: row, col } }
 
@@ -102,6 +119,13 @@ priv fn Beside.forget(mut b: Beside) {
     b.t.drain_events(mut b.events)
     b.events.clear()
 }
+/// Something of bssh's own for this terminal. An order or a sign that the server has begun and not ended waits meanwhile, and goes on
+/// behind it: else bssh's bytes would be read as the rest of it.
+priv fn Beside.order(mut b: Beside, text: [u8]) {
+    let under_way = std.mem.replace(mut b.t.parser, vt.Parser.new())
+    b.t.feed(text)
+    b.t.parser = move under_way
+}
 /// The same bytes went to the real terminal as they are: the panel does not stand.
 pub fn Beside.watch(mut b: Beside, data: [u8]) {
     b.t.feed(data)
@@ -120,11 +144,16 @@ pub fn Beside.window(mut b: Beside, cols: u64, rows: u64) {
 ///
 /// In the real terminal the line with the cursor becomes the first one, which needs no question about where the cursor is: what stood
 /// above it is history from now on, the real terminal's own, where it stays. The picture goes on showing those rows, so that nothing
-/// jumps when the panel comes; [[Beside.close]] says what becomes of them.
+/// jumps when the panel comes; [[Beside.close]] says what becomes of them. A line that fills several rows goes there from its first
+/// row: written anew in the end, it is one line again, which half of it in the history and half on the screen would not be.
 pub fn Beside.open(mut b: Beside) {
     let rows = b.rows
     let elsewhere = b.t.is_alt_screen()
     b.keys = keys_of(b.t)
+    // A terminal keeps what was asked of the keyboard in the way of kitty for each of its screens. The picture stands on the other
+    // screen, which has what a program left there, and not what the usual one has.
+    b.usual_keys = b.t.primary.kitty.current().bits()
+    b.keys.kitty = b.t.alt.kitty.current().bits()
     b.shape = b.shape_now()
     b.seen = true
     b.shown.clear()
@@ -133,20 +162,25 @@ pub fn Beside.open(mut b: Beside) {
     b.out.push_bytes("\x1b[0m\x1b[4l\x1b[20l\x1b(B\x0f\x1b[?7h\x1b[?69l")
     // A program that has divided the usual screen keeps what it shows: all of it becomes history, and is there twice in the end.
     let divided = b.t.modes.origin || b.t.primary.scroll_top != 0 || b.t.primary.scroll_bottom + 1 != rows
+    // So many rows above the cursor's the line with the cursor began.
+    let at = b.t.primary.scrollback_len() + b.t.primary.cursor.row
+    let up: u64 = 0
+    while !divided && up < b.t.primary.cursor.row && b.t.primary.row_meta(at - up - 1).is_wrapped() { up += 1 }
     if divided {
         b.out.push_bytes("\x1b[?6l\x1b[r\x1b[$rows;1H")
         for _ in 0..rows { b.out.push_byte('\n') }
     } else {
         // Without a number: bssh's own lines above the session are not counted here, and go up with the rest.
         b.out.push_bytes("\x1b7\x1b[r\x1b8")
-        for _ in 1..rows { b.out.push_byte('\n') }
+        for _ in 1 + up..rows { b.out.push_byte('\n') }
     }
     b.out.push_bytes("\x1b[H\x1b[?1049h\x1b[?1002h\x1b[?1006h${if b.keys.any { "\x1b[?1003h" } else { "" }}")
-    b.base = (b.t.primary.scrollback_len() + if divided { 0 } else { b.t.primary.cursor.row }).wrapping_add(b.t.primary.evicted_rows)
+    b.base = (if divided { b.t.primary.scrollback_len() } else { at - up }).wrapping_add(b.t.primary.evicted_rows)
     b.thrown = b.t.primary.evicted_rows
     b.shell = b.cols - PANEL
     b.upper = b.upper_now()
     b.touched = false
+    b.t.primary.max_bytes = HISTORY
     b.fit(rows, b.shell)
 }
 
@@ -156,8 +190,12 @@ priv fn Beside.lift(mut b: Beside, by: u64) {
     let other = b.t.is_alt_screen()
     let at = b.t.primary.cursor
     if other { b.t.modes.screen = .Primary }
-    b.t.feed("\x1b[${b.rows};1H")
-    for _ in 0..by { b.t.feed("\n") }
+    // With the pen as a terminal starts: rows that come with a colour of the ground count as written, and a new size would then move
+    // the cursor's line out of the screen to keep them.
+    let pen = b.t.primary.style
+    b.order("\x1b[0m\x1b[${b.rows};1H")
+    for _ in 0..by { b.order("\n") }
+    b.t.primary.style = pen
     b.t.primary.cursor.row = at.row.saturating_sub(by)
     b.t.primary.cursor.col = at.col
     b.t.primary.cursor.pending_wrap = at.pending_wrap
@@ -202,6 +240,51 @@ priv fn Beside.note_touched(mut b: Beside) {
 /// Which row the real terminal's history ends before, as the terminal counts its rows now.
 priv fn Beside.base_row(b: Beside) -> u64 { b.base.wrapping_sub(b.t.primary.evicted_rows) }
 
+/// Before a new size: in the row of the usual screen with the cursor, what is empty behind the last sign loses its colour of the ground.
+/// A row that scrolled in while a colour was set is such a row. Its coloured rest counts as written, so a new size takes the row for a
+/// full one, breaks it into more rows than the line has, and the next line of the server's then lands in one of them, joined to this one.
+priv fn Beside.trim_ground(mut b: Beside) {
+    let c = b.t.primary.cursor
+    if b.t.primary.row_meta(b.t.primary.scrollback_len() + c.row).is_wrapped() { return }
+    let other = b.t.is_alt_screen()
+    if other { b.t.modes.screen = .Primary }
+    let offset = std.mem.replace(mut b.t.primary.scroll_offset, 0)
+    let cols = b.t.cols()
+    let last = cols
+    // The second half of a wide sign is empty too, and is the sign.
+    while last > 0 && !(b.t.cell(c.row, last - 1).content() is .Scalar(_) | .Grapheme(_)) && !(b.t.cell(c.row, last - 1).width() is .WideTail) { last -= 1 }
+    let coloured = for col in last..cols { if b.t.cell(c.row, col).raw() != 0 { break true } } else { false }
+    if coloured {
+        let pen = b.t.primary.style
+        b.t.primary.cursor.col = last
+        b.t.primary.cursor.pending_wrap = false
+        b.t.primary.invalidate_row_cache()
+        b.order("\x1b[0m\x1b[K")
+        b.t.primary.style = pen
+        b.t.primary.cursor.col = c.col
+        b.t.primary.cursor.pending_wrap = c.pending_wrap
+        b.t.primary.invalidate_row_cache()
+        b.forget()
+    }
+    b.t.primary.scroll_offset = offset
+    if other { b.t.modes.screen = .Alternate }
+}
+
+/// The last column that is written in the row of the usual screen with the cursor, if the cursor stands at the start of that row and the
+/// row is the last one of its line.
+priv fn Beside.written_to(mut b: Beside) -> Option<u64> {
+    let c = b.t.primary.cursor
+    if c.col != 0 || b.t.primary.row_meta(b.t.primary.scrollback_len() + c.row).is_wrapped() { return .None }
+    let other = b.t.is_alt_screen()
+    if other { b.t.modes.screen = .Primary }
+    let offset = std.mem.replace(mut b.t.primary.scroll_offset, 0)
+    let last = b.t.cols()
+    while last > 0 && b.t.cell(c.row, last - 1).raw() == 0 { last -= 1 }
+    b.t.primary.scroll_offset = offset
+    if other { b.t.modes.screen = .Alternate }
+    if last == 0 { .None } else { .Some(last - 1) }
+}
+
 /// Another size for the shell's terminal. Lines are broken anew, and the place where the real terminal's history ends goes with its line.
 priv fn Beside.fit(mut b: Beside, rows: u64, cols: u64) {
     b.note_touched()
@@ -212,8 +295,22 @@ priv fn Beside.fit(mut b: Beside, rows: u64, cols: u64) {
     b.chosen = .None
     b.anchor = .None
     b.t.primary.selection = .Some(vt.Selection { anchor: point(row, 0), focus: point(row, 0), kind: .Char })
+    // The end of a line comes as two signs, and the new size may come between them: the cursor is back at the start of a row that is
+    // written, and the step down has not come. Broken anew that row may be several, and the step down from the first of them would
+    // lead into the line and not below it. So the cursor goes through the new size at the line's end, and back from there.
+    b.trim_ground()
+    let end = b.written_to()
+    if end is .Some(col) { b.t.primary.cursor.col = col }
     b.t.resize(rows, cols)
-    let now = match b.t.primary.selection { .Some(s) => s.anchor.abs_row, .None => b.t.primary.scrollback_len() }
+    if end is .Some(_) {
+        b.t.primary.cursor.col = 0
+        b.t.primary.cursor.pending_wrap = false
+        b.t.primary.invalidate_row_cache()
+    }
+    // The new size has thrown rows away, the marked one with them: the history starts with what is left. A full history does that
+    // whenever the rows get wider, and they do when the panel goes.
+    let thrown = b.t.primary.evicted_rows != had
+    let now = match b.t.primary.selection { .Some(s) => s.anchor.abs_row, .None => if thrown { 0 } else { b.t.primary.scrollback_len() } }
     b.t.primary.selection = .None
     b.base = now.wrapping_add(b.t.primary.evicted_rows)
     b.thrown = b.t.primary.evicted_rows
@@ -253,15 +350,20 @@ pub fn Beside.take(mut b: Beside, data: [u8]) {
     for i in 0..b.scan.pieces.len() {
         let p = b.scan.pieces[i]
         let own = p.kind == .Own
-        if p.kind is .Asked | .Both { b.out.push_bytes(b.scan.bytes(p)) }
+        if p.kind is .Asked | .Both {
+            // A question about the keyboard is about what the program has set, and not about what the last picture left there.
+            if p.kind == .Asked { b.mirror(keys_of(b.t)) }
+            b.out.push_bytes(b.scan.bytes(p))
+            if p.kind == .Asked || std.bytes.find_byte(b.scan.bytes(p), 0, p.to - p.from, '?') < p.to - p.from { b.asked = true }
+        }
         if p.kind != .Asked { b.t.feed(b.scan.bytes(p)) }
         b.t.drain_events(mut b.events)
-        for e in b.events {
-            match e {
+        for i in 0..b.events.len() {
+            match b.events[i] {
                 .Bell => b.out.push_byte(0x07),
                 .Title(name) => { b.title = .Some(name.clone()) }
                 // An answer that a terminal of this size owes. All the others are the real terminal's to give, or nobody's.
-                .Reply(r) if own => b.back.push_bytes(r.view_of()),
+                .Reply(r) if own => b.answer(r.view_of()),
                 _ => {}
             }
         }
@@ -270,9 +372,39 @@ pub fn Beside.take(mut b: Beside, data: [u8]) {
     b.scan.done()
     b.settle()
 }
+/// An answer of this terminal for the server: at once, or behind what the real terminal still has to answer.
+priv fn Beside.answer(mut b: Beside, r: [u8]) {
+    if !b.asked && b.held.len() == 0 {
+        if b.back.len() + r.len() <= ANSWERS { b.back.push_bytes(r) }
+        return
+    }
+    if b.asked && b.held.len() < MARKS {
+        b.out.push_bytes("\x1b[5n")
+        b.held.push(std.bytes.Bytes.new())
+    }
+    b.asked = false
+    let last = b.held.len() - 1
+    if b.held[last].len() + r.len() <= ANSWERS { b.held[last].push_bytes(r) }
+}
+/// The real terminal has answered the oldest mark: what waited behind it is due.
+pub fn Beside.marked(mut b: Beside) -> std.bytes.Bytes {
+    if b.held.len() == 0 { return std.bytes.Bytes.new() }
+    let due = b.held[0].clone()
+    b.held = [b.held[i].clone() for i in 1..b.held.len()]
+    due
+}
+/// The real terminal does not answer the marks: everything that waits goes to `back`. Returns how many marks were out.
+pub fn Beside.unmarked(mut b: Beside) -> u64 {
+    let n = b.held.len()
+    for i in 0..n { b.back.push_bytes(b.held[i].view_of()) }
+    b.held.clear()
+    n
+}
+/// A sign of several bytes that the server has begun is under way in this terminal.
+pub fn Beside.mid_sign(b: Beside) -> bool { b.t.parser.utf8_need != 0 }
 /// Text of bssh's own, which stands in the shell like what the server writes.
 pub fn Beside.say(mut b: Beside, text: [u8]) {
-    b.t.feed(text)
+    b.order(text)
     b.t.drain_events(mut b.events)
     b.events.clear()
     b.settle()
@@ -321,14 +453,15 @@ priv fn Beside.shape_now(b: Beside) -> u64 {
 pub fn Beside.frame(mut b: Beside, panel: [str], top_taken: bool) {
     b.work.clear()
     let chosen = b.chosen
+    if b.shown.len() != b.rows { b.shown = ["\x00" for _ in 0..b.rows] }
     for row in 0..b.rows {
         if !b.all && !b.t.is_dirty(row) && !(row == 0 && b.top_owed) { continue }
         if row == 0 && top_taken { b.top_owed = true; continue }
         if row == 0 { b.top_owed = false }
-        paint_row(b.t, row, row, b.abs_of(row), chosen, mut b.work)
+        // Signs that the real terminal may draw wider than they are here can reach the panel's columns: its line comes anew behind them.
+        if paint_row(b.t, row, row, b.abs_of(row), chosen, .Panel, mut b.work) { b.shown[row] = "\x00" }
     }
     b.t.clear_dirty()
-    if b.shown.len() != b.rows { b.shown = ["\x00" for _ in 0..b.rows] }
     for i in 0..b.rows {
         let line: str = if i < panel.len() { panel[i] } else { "" }
         if b.shown[i] == line { continue }
@@ -379,8 +512,24 @@ priv fn Beside.mirror(mut b: Beside, k: Keys) {
 /// The real terminal is the program's again: its usual screen gets what came since [[Beside.open]], and the state that the program left.
 /// What it needs is added to `out`.
 pub fn Beside.close(mut b: Beside) {
-    b.out.push_bytes("\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25l\x1b[?1049l\r\x1b[J")
+    // A sequence that was too long to wait for, or a sign that never got its last bytes, is under way in this terminal only. It ends
+    // here: the real terminal gets its rest as it is, and the two read the same from now on.
+    if !(b.t.parser.state is .Ground) || b.t.parser.utf8_need != 0 { b.t.feed("\x18"); b.forget() }
+    b.out.push_bytes("\x1b[?2026l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?25l")
+    // What was asked of the keyboard in the way of kitty, for each screen as the program has it now.
+    let (usual, other) = (b.t.primary.kitty.current().bits(), b.t.alt.kitty.current().bits())
+    if other != b.keys.kitty { b.out.push_bytes("\x1b[=$other;1u") }
+    b.out.push_bytes("\x1b[?1049l")
+    if usual != b.usual_keys { b.out.push_bytes("\x1b[=$usual;1u") }
+    b.usual_keys = usual
+    // The cursor is in the row that was the first one when the picture came. A window that got taller meanwhile may have fetched rows
+    // of the history back above it: they go there again, and that row is the first one once more, as everything below counts on.
+    b.out.push_bytes("\r\x1b[J")
+    for _ in 1..b.rows { b.out.push_byte('\n') }
+    b.out.push_bytes("\x1b[H")
     b.t.scroll(.Bottom)
+    // Wider rows need more room, and nothing that is kept is to go for that now: it is what the real terminal gets.
+    b.t.primary.max_bytes = HISTORY / b.shell * b.cols + HISTORY / 8
     b.shell = b.cols
     b.fit(b.rows, b.cols)
     let other = b.t.is_alt_screen()
@@ -394,28 +543,41 @@ pub fn Beside.close(mut b: Beside) {
     let from = if again { length } else { b.base_row() }
     let last = length + b.rows
     let at = std.num.min(from, last)
+    let joined = false
     while at < last {
         b.t.primary.scroll_offset = length.saturating_sub(at)
         let top = length - b.t.primary.scroll_offset
         let row = at - top
-        stream_row(b.t, row, if b.t.row_wrapped(row) { .GoesOn } else if at + 1 == last { .Nothing } else { .NewLine }, mut b.out)
+        // A line that ends with the last column of its row goes on in a row that has nothing yet. No sign leads the real terminal
+        // there, so for it the line would end here: a space does, and is where the next sign of the line comes.
+        if joined && (for col in 0..b.cols { if b.t.cell(row, col).raw() != 0 { break false } } else { true }) { b.out.push_bytes(" \x08") }
+        joined = b.t.row_wrapped(row)
+        stream_row(b.t, row, if joined { .GoesOn } else if at + 1 == last { .Nothing } else { .NewLine }, mut b.out)
         at += 1
     }
     b.t.primary.scroll_offset = 0
     // Once more row by row: the real terminal may break a line at another place than this one, and then the screen is right all the same.
-    for row in above..b.rows { paint_row(b.t, row, row - above, 0, .None, mut b.out) }
+    for row in above..b.rows { let _ = paint_row(b.t, row, row - above, 0, .None, .Nothing, mut b.out) }
     let own = b.t.primary.cursor
     if other {
         b.out.push_bytes("\x1b[${own.row.saturating_sub(above) + 1};${own.col + 1}H\x1b[?1049h")
         b.t.modes.screen = .Alternate
-        for row in 0..b.rows { paint_row(b.t, row, row, 0, .None, mut b.out) }
+        for row in 0..b.rows { let _ = paint_row(b.t, row, row, 0, .None, .Nothing, mut b.out) }
     }
-    // What the program last asked of the keyboard, if no picture came after it.
+    // What the program last asked of the keyboard, if no picture came after it. The real terminal's screens have their own of kitty's.
+    b.keys.kitty = keys_of(b.t).kitty
     b.mirror(keys_of(b.t))
     b.hand_over(if other { 0 } else { above })
     // From here on this terminal reads what the real one gets, and has to show the same rows.
     b.lift(above)
     b.upper = []
+    b.down = false
+    b.asked = false
+    // What the server has begun and not ended, a sequence or a sign of several bytes, is the real terminal's to end: the rest of it
+    // comes there as it is. Nobody has read it yet.
+    let rest = b.scan.leave()
+    b.out.push_bytes(rest)
+    b.watch(rest)
 }
 
 /// What the program has set in its terminal, for the real one. `above`: so many rows higher than here everything stands there.
@@ -462,12 +624,16 @@ pub fn Beside.mouse(mut b: Beside, code: u64, x: u64, y: u64, down: bool, time: 
     let button: vt.MouseButton = if wheel { if code & 1 == 0 { .WheelUp } else { .WheelDown } } else { match code & 3 { 0 => .Left, 1 => .Middle, 2 => .Right, _ => .None } }
     // A program that asked for the mouse gets it, in the shell's part, where the columns are its own.
     if !(b.t.modes.mouse_tracking is .None) && b.scrolled() == 0 {
-        if !inside { return .Nothing }
+        // Over the panel there is nothing of the program's. But a button that went down in the shell comes up for the program wherever
+        // it is, at the shell's edge: else the program would wait for that for ever.
+        if !inside && (wheel || !b.down) { return .Nothing }
         let mods = vt.KeyMods { shift: code & 4 != 0, alt: code & 8 != 0, ctrl: code & 16 != 0 }
         let action: vt.MouseAction = if moved { .Move } else if down { .Press } else { .Release }
-        b.back.push_bytes(b.t.encode_mouse(vt.MouseEvent { button, action, mods, col, row }).view_of())
+        if !wheel && !moved { b.down = down }
+        b.back.push_bytes(b.t.encode_mouse(vt.MouseEvent { button, action, mods, col: std.num.min(col, b.shell - 1), row }).view_of())
         return .Nothing
     }
+    b.down = false
     if wheel {
         if !inside || !down { return .Nothing }
         // On its other screen a program has no history, and gets arrow keys as from a terminal: three for a step of the wheel.
@@ -487,7 +653,7 @@ pub fn Beside.mouse(mut b: Beside, code: u64, x: u64, y: u64, down: bool, time: 
         b.anchor = .Some(here)
         match b.presses {
             1 => {}
-            2 => { let (from, to) = b.word(row, here.col); b.choose(point(here.abs_row, from), point(here.abs_row, to)) }
+            2 => { let (first, from, last, to) = b.word(row, here.col); b.choose(point(b.abs_of(first), from), point(b.abs_of(last), to)) }
             _ => b.choose(point(here.abs_row, 0), point(here.abs_row, b.shell - 1)),
         }
         return .Nothing
@@ -514,17 +680,30 @@ priv fn Beside.choose(mut b: Beside, from: vt.AbsPoint, to: vt.AbsPoint) {
     b.chosen = .Some(Chosen { from, to })
     b.all = true
 }
-/// The word at column `col` of the picture's row `row`: the first and the last column of what stands there without a space.
-priv fn Beside.word(b: Beside, row: u64, col: u64) -> (u64, u64) {
-    let (from, to) = (col, col)
-    if b.blank(row, col) { return (col, col) }
-    while from > 0 && !b.blank(row, from - 1) { from -= 1 }
-    while to + 1 < b.shell && !b.blank(row, to + 1) { to += 1 }
-    (from, to)
+/// The word at column `col` of the picture's row `row`: the row and column where what stands there without a space begins, and those
+/// where it ends. A word that the end of a row has broken in two is one word, as far as the picture shows it.
+priv fn Beside.word(b: Beside, row: u64, col: u64) -> (u64, u64, u64, u64) {
+    let edge = b.shell - 1
+    let (first, from, last, to) = (row, col, row, col)
+    if b.blank(row, col) { return (row, col, row, col) }
+    loop {
+        if from > 0 { if b.blank(first, from - 1) { break }; from -= 1; continue }
+        if first == 0 || !b.t.row_wrapped(first - 1) || b.blank(first - 1, edge) { break }
+        first -= 1
+        from = edge
+    }
+    loop {
+        if to < edge { if b.blank(last, to + 1) { break }; to += 1; continue }
+        if last + 1 >= b.rows || !b.t.row_wrapped(last) || b.blank(last + 1, 0) { break }
+        last += 1
+        to = 0
+    }
+    (first, from, last, to)
 }
 priv fn Beside.blank(b: Beside, row: u64, col: u64) -> bool {
     let c = b.t.cell(row, col)
-    if c.width() is .WideTail { return false }
+    // The second half of a wide sign, and the place that one left free at a row's end because it did not fit.
+    if c.width() is .WideTail | .WideHead { return false }
     match c.content() { .Scalar(cp) => cp <= 0x20, .Grapheme(_) => false, _ => true }
 }
 /// Something is selected.

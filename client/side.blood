@@ -27,6 +27,18 @@ struct Side {
     way_trip: u64 = 0
     /// The user's home, where the choice is kept.
     home: str = ""
+    /// Since when the panel waits to come: the server has begun something that it has not ended.
+    opening: u64 = 0
+    /// How much of what waits for the server are answers of the shell's terminal, at most.
+    answers: u64 = 0
+    /// Since when the real terminal owes the answer to a mark ([[bssh.panel.Beside.held]]). Marks that it had not answered when their
+    /// time was over: their answers are nobody's when they come after all, until `late_until`.
+    marked: u64 = 0
+    late: u64 = 0
+    late_until: u64 = 0
+    /// What is typed now was pasted: the terminal has marked its start, and not yet its end. With how much of the end's mark has come.
+    pasting: bool = false
+    paste_end: u64 = 0
 }
 
 /// So much of what the server wrote is read between two pictures.
@@ -35,6 +47,15 @@ priv const BITE: u64 = 262144
 priv const PROBE_EVERY: u64 = 5000
 /// More than this is not copied or pasted with the mouse.
 priv const MOST_COPIED: u64 = 1048576
+/// So many bytes of answers of the shell's terminal wait for the server at most. A program that asks without end and never reads gets no
+/// more, and what the user types keeps its room.
+priv const ANSWERS: u64 = 8192
+/// So long the real terminal has for the answer to a mark, and so long a late one is still taken for that.
+priv const MARK_WAIT: u64 = 1000
+priv const MARK_LATE: u64 = 5000
+/// How a terminal marks the start and the end of what was pasted.
+priv const PASTED: str = "\x1b[200~"
+priv const PASTED_END: str = "\x1b[201~"
 
 /// Whether the panel is to stand from the start: what `--panel` or `--no-panel` says, else hosts.toml for this host or for all, else what
 /// the user did the last time with Ctrl+] p.
@@ -94,10 +115,19 @@ fn Session.toggle_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.S
 
 /// The panel comes, if it is wanted and there is room.
 fn Session.open_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    let since = std.mem.replace(mut x.side.opening, 0)
     if x.side.stands || !x.side.wanted || !x.focus.on || !x.me.terminal || x.out_fd < 0 || x.closed || x.focus.page != .None { return }
     let .Some(size) = window() else { return }
     let (cols, rows) = (size.cols.to_u64(), size.rows.to_u64())
     if !bssh.panel.fits(cols, rows) { return }
+    // What the server has begun and not ended, an order or a sign of several bytes, would be broken off by bssh's own orders. Its end
+    // is on the way as a rule, and the panel waits a moment for it, as a page does ([[Session.write_out]] comes back here).
+    let half = !x.out.traces.is_whole() || (if x.side.shell.len() > 0 { x.side.shell[0].mid_sign() } else { bssh.panel.ends_in_half(x.out.past.view_of()) })
+    let time = now()
+    if half && time < (if since > 0 { since } else { time }) + HALF_OPEN {
+        x.side.opening = if since > 0 { since } else { time }
+        return
+    }
     if x.side.shell.len() == 0 {
         let past = std.bytes.Bytes.new()
         // Of what is not kept any more, only the settings are known that it left.
@@ -107,8 +137,9 @@ fn Session.open_panel(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys
     }
     x.out.keep = false
     x.out.past = std.bytes.Bytes.new()
-    // An order that the server has not finished is broken off: bssh's own would be read as the rest of it.
-    if !x.out.traces.is_whole() { put(x.out_fd, "\x18"); x.out.traces.read("\x18"); x.side.shell[0].watch("\x18") }
+    // An order that the server has still not finished is broken off in the real terminal: bssh's own would be read as the rest of it.
+    // The shell's terminal reads on, and gets the rest.
+    if half { put(x.out_fd, "\x18") }
     x.side.shell[0].open()
     x.side.stands = true
     x.side.sent = 0
@@ -133,6 +164,9 @@ fn Session.leave_panel(mut x: Session) needs { bssh.os.Os } {
     put(x.out_fd, x.side.shell[0].out.view_range(x.side.sent, x.side.shell[0].out.len()))
     x.side.shell[0].out.clear()
     x.side.sent = 0
+    // Answers that waited for their turn go now: the real terminal's own come as they come from here on.
+    x.give_up_marks()
+    x.side.pasting = false
     x.side.stands = false
     x.side.lines = []
     bssh.os.Os.canvas(0)
@@ -177,6 +211,9 @@ fn Session.settle_panel(mut x: Session) needs { bssh.os.Os } {
 }
 /// How much the terminal has not taken yet.
 fn Session.unpainted(x: Session) -> u64 { if x.side.stands { x.side.shell[0].out.len() - x.side.sent } else { 0 } }
+
+/// So long the panel waits for the end of what the server has begun.
+const HALF_OPEN: u64 = 300
 
 /// A picture so many ms after the last one at the earliest, while the server writes on: the eye sees no more of them, and the shell's
 /// terminal reads meanwhile, which is the cheap part.
@@ -229,7 +266,10 @@ fn Session.refresh(mut x: Session, w: Way) needs { bssh.os.Os } {
 /// What the shell's terminal answers to the server, and a title that a program gave the window.
 priv fn Session.pass_back(mut x: Session) {
     if x.side.shell[0].back.len() > 0 {
-        x.me.typed.push(x.side.shell[0].back.view_of())
+        // Whatever of it has gone to the server is not counted any more.
+        x.side.answers = std.num.min(x.side.answers, x.me.typed.len())
+        let n = x.side.shell[0].back.len()
+        if x.side.answers + n <= ANSWERS { x.me.typed.push(x.side.shell[0].back.view_of()); x.side.answers += n }
         x.side.shell[0].back.clear()
     }
     if std.mem.replace(mut x.side.shell[0].title, .None) is .Some(title) {
@@ -253,6 +293,45 @@ fn Session.take_aside(mut x: Session) needs { bssh.os.Os } {
     if x.side.stands { x.side.shell[0].say(x.me.aside.view_of()) } else { put(x.me.err_fd, x.me.aside.view_of()) }
     x.me.aside.clear()
 }
+/// The marks that the real terminal has not answered are given up: what waited behind them goes to the server now, and their answers are
+/// nobody's if they come after all.
+priv fn Session.give_up_marks(mut x: Session) needs { bssh.os.Os } {
+    let n = x.side.shell[0].unmarked()
+    x.side.marked = 0
+    if n == 0 { return }
+    x.side.late += n
+    x.side.late_until = now() + MARK_LATE
+    x.pass_back()
+}
+/// Looks after the answers that wait behind a mark. Returns after how many ms to look again.
+fn Session.marks_due(mut x: Session) -> Option<u64> needs { bssh.os.Os } {
+    if x.side.shell.len() == 0 { return .None }
+    let time = now()
+    if x.side.late > 0 && time >= x.side.late_until { x.side.late = 0 }
+    if x.side.shell[0].held.len() == 0 { x.side.marked = 0; return .None }
+    if x.side.marked == 0 { x.side.marked = time }
+    if time < x.side.marked + MARK_WAIT { return .Some(x.side.marked + MARK_WAIT - time) }
+    x.give_up_marks()
+    .None
+}
+/// Whether an answer to a mark may be among what is typed.
+fn Session.has_marks(x: Session) -> bool { x.side.late > 0 || (x.side.shell.len() > 0 && x.side.shell[0].held.len() > 0) }
+/// Takes the real terminal's answers to bssh's marks out of what was typed. What waited behind a mark stands in its place, so that the
+/// server gets the answers in the order of its questions; or goes to the server by itself where the keys are a page's (`inline` false).
+fn Session.take_marks(mut x: Session, typed: [u8], inline: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(typed.len())
+    let i: u64 = 0
+    while i < typed.len() {
+        if typed[i] != 0x1b || !x.has_marks() || !std.bytes.starts_with(typed[i..], bssh.panel.MARK) { out.push(typed[i]); i += 1; continue }
+        i += bssh.panel.MARK.len()
+        if x.side.shell[0].held.len() == 0 { x.side.late -= 1; continue }
+        let due = x.side.shell[0].marked()
+        x.side.marked = 0
+        if inline { for c in due.view_of() { out.push(c) } } else { x.me.typed.push(due.view_of()) }
+    }
+    out
+}
+
 /// A text of bssh's own goes to the terminal: after the picture, or at once.
 fn Session.own(mut x: Session, fd: i32, text: str) needs { bssh.os.Os } {
     if x.side.stands { x.side.shell[0].out.push_bytes(text); if x.flush_panel() < 0 { x.side.sent = x.side.shell[0].out.len() } } else { put(fd, text) }
@@ -293,6 +372,10 @@ fn Session.window_changed(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto
     } else if x.side.stands {
         // A page of bssh's own stands on the picture's screen.
         x.leave_page()
+        // The real terminal has the new size already, and gets the shell as that size shows it: rows of the old width would run over
+        // its edge, and push lines out.
+        x.side.shell[0].cols = cols
+        x.side.shell[0].rows = rows
         x.leave_panel()
         x.side.shell[0].window(cols, rows)
     } else {
@@ -330,6 +413,24 @@ fn Session.beside_keys(mut x: Session, typed: [u8]) -> Vec<u8> needs { bssh.os.O
     let out: Vec<u8> = Vec.with_capacity(all.len())
     let i: u64 = 0
     while i < all.len() {
+        // What was pasted is text from its first sign to its last, whatever it looks like.
+        if x.side.pasting {
+            let c = all[i]
+            x.side.paste_end = if c == std.bytes.of_str(PASTED_END)[x.side.paste_end] { x.side.paste_end + 1 } else if c == 0x1b { 1 } else { 0 }
+            if x.side.paste_end == PASTED_END.len() { x.side.pasting = false }
+            out.push(c)
+            i += 1
+            continue
+        }
+        if std.bytes.starts_with(all.view_of()[i..], PASTED) {
+            x.side.pasting = true
+            x.side.paste_end = 0
+            x.side.shell[0].scroll_end(false)
+            x.side.shell[0].forget_chosen()
+            for c in std.bytes.of_str(PASTED) { out.push(c) }
+            i += PASTED.len()
+            continue
+        }
         if mouse_report(all, i) is .Some((n, down, end)) {
             if end == 0 { x.side.half = all.view_of()[i..].to_vec(); break }
             i = end
@@ -350,8 +451,9 @@ fn Session.beside_keys(mut x: Session, typed: [u8]) -> Vec<u8> needs { bssh.os.O
             } else { false }
             if moved { continue }
             x.side.shell[0].scroll_end(false)
-            // Esc alone and `q` lead back and are nothing else.
-            if (all[i] == 0x1b && i + 1 == all.len()) || all[i] == 'q' { i += 1; continue }
+            // Esc and `q` lead back and are nothing else, where they are a key by themselves: text that begins with one is text, as
+            // what was pasted into a terminal that does not mark it.
+            if i + 1 == all.len() && out.len() == 0 && (all[i] == 0x1b || all[i] == 'q') { i += 1; continue }
         }
         x.side.shell[0].forget_chosen()
         out.push(all[i])
@@ -363,7 +465,8 @@ fn Session.beside_keys(mut x: Session, typed: [u8]) -> Vec<u8> needs { bssh.os.O
 /// What was selected goes to the clipboard: as `OSC 52` to the terminal, and on Windows to the system's own, for a console that knows no
 /// `OSC 52`.
 priv fn Session.to_clipboard(mut x: Session, text: str) needs { bssh.os.Os } {
-    if text.len() == 0 || text.len() > MOST_COPIED { return }
+    if text.len() > MOST_COPIED { x.me.say("[Not copied: more than ${MOST_COPIED / 1048576} MiB is selected.]"); return }
+    if text.len() == 0 { return }
     if std.os.windows() && bssh.os.Os.copy(text) == 0 { return }
     x.side.shell[0].out.push_bytes("\x1b]52;c;${std.enc.base64_str(text, .Standard)}\x07")
 }

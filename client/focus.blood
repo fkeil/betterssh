@@ -235,7 +235,8 @@ fn Session.attend(mut x: Session, mut w: Way) -> Option<u64> needs { bssh.os.Os,
     let time = now()
     x.note_trip(w, time)
     x.note_way(w)
-    let next: Option<u64> = x.probe(mut w)
+    let next: Option<u64> = sooner(x.probe(mut w), x.marks_due())
+    if x.side.opening > 0 { next = sooner(next, .Some((x.side.opening + HALF_OPEN).saturating_sub(time) + 1)) }
     x.focus.menu_at = if x.me.escapes.in_menu() { .Some(x.focus.menu_at ?? time) } else { .None }
     if x.focus.menu_at is .Some(t) {
         if time >= t + MENU_WAIT { x.me.escapes.leave_menu(); x.focus.menu_at = .None; x.open_page(mut w, .Keys) } else { next = .Some(t + MENU_WAIT - time) }

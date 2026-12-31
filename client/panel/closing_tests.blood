@@ -1,0 +1,220 @@
+/// What the real terminal has in the end, after the panel came and went: every line of the server's, once.
+namespace bssh.panel
+
+/// A window that has much room for what scrolled away.
+priv fn deep(cols: u64, rows: u64) -> vt.Terminal { vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows, cols }, scrollback: .Lines(200000) }) }
+
+/// The numbers of the lines of [[lines]] that `t` has: the first one, how many, and whether each follows the one before.
+priv fn numbered(t: vt.Terminal) -> (u64, u64, bool) {
+    let (first, count, next): (u64, u64, u64) = (0, 0, 0)
+    for l in std.text.split(t.format_plain(400000), "\n") {
+        if !l.starts_with("line ") { continue }
+        let n = std.text.parse_u64(std.text.split(l, " ")[1]) ?? 0
+        if count == 0 { first = n } else if n != next { return (first, count, false) }
+        count += 1
+        next = n + 1
+    }
+    (first, count, true)
+}
+
+test "a history that is full goes to the real terminal as far as it is kept, also after another size of the window" {
+    for wider in [false, true] {
+        let real = deep(W, R)
+        let b = opened("", false)
+        show(mut b, mut real, SIDE)
+        let at: u64 = 0
+        while at < 20000 { b.take(lines(at, at + 100)); at += 100 }
+        if wider { b.resize(W + 20, R); real.resize(R, W + 20) }
+        // More was written than is kept.
+        let kept = b.t.primary.scrollback_len()
+        assert kept > 5000 && kept < 19000
+        show(mut b, mut real, SIDE)
+        b.close()
+        real.feed(b.out.view_of())
+        let (first, count, in_order) = numbered(real)
+        assert "$first, $count, $in_order" == "${20000 - (kept + R - 1)}, ${kept + R - 1}, true"
+        // And this terminal still has them, with the real one's rows.
+        assert numbered(b.t).1 == count && b.t.cursor().row == real.cursor().row
+    }
+}
+
+/// What the server wrote, and what a terminal shows of it line by line.
+priv struct Written { bytes: Vec<u8>, shown: Vec<str> }
+
+priv fn step(mut x: u64) -> u64 {
+    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    x >> 33
+}
+
+/// Lines as a shell and its programs write them: of every length, with colours, signs of several bytes, titles, the clipboard and questions
+/// in between. Nothing in it moves the cursor back or wipes something, so every line stays a line.
+priv fn written(seed: u64, count: u64) -> Written {
+    let words: [str; 12] = ["word", "日本語", "é", "✓", "a", "the quick brown fox", "0123456789", "Ünïcödé", "x", "漢字", "-", "end of it"]
+    let orders: [str; 12] = ["\x1b[31m", "\x1b[1;4;38;5;208m", "\x1b[0m", "\x1b]2;a title\x07", "\x1b]52;c;QUJD\x07", "\x1b(B", "\x1b[6n", "\x1b[?25h", "\x1b[48;2;1;2;3m", "\x1b]11;?\x1b\\", "\x1b[?2004h", "\x1bP$$qm\x1b\\"]
+    let w = Written { bytes: [], shown: [] }
+    let x = seed
+    for n in 0..count {
+        let line = "line $n"
+        let bytes = "line $n"
+        for _ in 0..step(mut x) % 9 * (step(mut x) % 4) {
+            let r = step(mut x)
+            if r % 3 == 0 { bytes.push(orders[r / 3 % 12]) }
+            line.push(" ${words[r / 64 % 12]}")
+            bytes.push(" ${words[r / 64 % 12]}")
+        }
+        line.push(" .$n")
+        bytes.push(" .$n\x1b[0m\r\n")
+        for c in std.bytes.of_str(bytes) { w.bytes.push(c) }
+        w.shown.push(line)
+    }
+    w
+}
+
+/// The lines that `t` has, without the empty ones.
+priv fn shown(t: vt.Terminal) -> Vec<str> { [std.text.trim_end(l) for l in std.text.split(t.format_plain(400000), "\n") if std.text.trim_end(l).len() > 0] }
+
+/// The first difference between what a terminal has and what was written.
+priv fn differs(got: [str], want: [str]) -> str {
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] != want[i] { return "line $i is '${got[i]}' and not '${want[i]}'" }
+    }
+    if got.len() != want.len() { "${got.len()} lines and not ${want.len()}" } else { "" }
+}
+
+/// A session with the panel as side.blood runs it: the window, the real terminal, and the shell's own once the panel has come.
+priv struct Run {
+    real: vt.Terminal
+    shell: Vec<Beside>
+    stands: bool
+    wanted: bool
+    cols: u64
+    rows: u64
+    past: Vec<u8>
+}
+
+priv fn Run.new(cols: u64, rows: u64) -> Run { Run { real: deep(cols, rows), shell: [], stands: false, wanted: false, cols, rows, past: [] } }
+priv fn Run.flush(mut r: Run) {
+    r.real.feed(r.shell[0].out.view_of())
+    r.shell[0].out.clear()
+    r.shell[0].back.clear()
+}
+/// The server wrote this.
+priv fn Run.server(mut r: Run, data: [u8]) {
+    if r.stands { r.shell[0].take(data); r.flush() } else {
+        r.real.feed(data)
+        if r.shell.len() > 0 { r.shell[0].watch(data) } else { for c in data { r.past.push(c) } }
+    }
+}
+/// The panel comes if it is wanted and there is room, but not in the middle of what the server has begun: the session waits for the end
+/// of that. `wait` false: the end of an order does not come in time, and the real terminal is told to drop its start. (For a sign of
+/// several bytes that is not played: its halves are two wrong signs then, whatever bssh does.)
+priv fn Run.open(mut r: Run, wait: bool) {
+    if r.stands || !r.wanted || !fits(r.cols, r.rows) { return }
+    let half = !(r.real.parser.state is .Ground)
+    if (half && wait) || r.real.parser.utf8_need != 0 { return }
+    if r.shell.len() == 0 { r.shell.push(Beside.new(r.cols, r.rows, r.past.view_of(), false)) }
+    if half { r.real.feed("\x18") }
+    r.shell[0].open()
+    r.stands = true
+    r.flush()
+}
+priv fn Run.close(mut r: Run) {
+    if !r.stands { return }
+    r.shell[0].close()
+    r.stands = false
+    r.flush()
+}
+/// The window has another size, which the real terminal has first.
+priv fn Run.window(mut r: Run, cols: u64, rows: u64) {
+    r.cols = cols
+    r.rows = rows
+    r.real.resize(rows, cols)
+    if r.stands && fits(cols, rows) { r.shell[0].resize(cols, rows); r.flush(); return }
+    if r.stands { r.shell[0].cols = cols; r.shell[0].rows = rows }
+    r.close()
+    if r.shell.len() > 0 { r.shell[0].window(cols, rows) }
+    r.open(false)
+}
+priv fn Run.picture(mut r: Run) {
+    if !r.stands { return }
+    r.shell[0].frame(SIDE, false)
+    r.flush()
+}
+
+/// Plays `w` to a session, in pieces, and between them the panel comes and goes and the window changes, as `seed` has it.
+/// Returns what is wrong in the end. `wait`: the panel does not come in the middle of an order.
+priv fn played(w: Written, seed: u64, wait: bool) -> str { played_with(w, seed, wait, 0xffff) }
+priv fn played_with(w: Written, seed: u64, wait: bool, ops: u64) -> str {
+    let r = Run.new(123, 30)
+    let x = seed
+    let at: u64 = 0
+    while at < w.bytes.len() {
+        let n = std.num.min(w.bytes.len() - at, 1 + step(mut x) % 120)
+        r.server(w.bytes.view_of()[at..at + n])
+        at += n
+        let op = step(mut x) % 16
+        // Without the panel a new size in the middle of a line is between the real terminal and the server, and what a terminal makes of
+        // a line then is its own affair: here they come between two lines. With the panel they come anywhere.
+        let between = w.bytes[at - 1] == '\n'
+        match if ops >> op & 1 == 1 { op } else { 15 } {
+            0 | 1 => { if r.stands { r.wanted = false; r.close() } else { r.wanted = true; r.open(wait) } }
+            2 if r.stands || between => r.window(60 + step(mut x) % 120, 6 + step(mut x) % 40),
+            3 if r.stands || between => r.window(100 + step(mut x) % 60, 20 + step(mut x) % 20),
+            4 | 5 | 6 => r.picture(),
+            _ => {}
+        }
+    }
+    r.picture()
+    r.close()
+    let why = differs(shown(r.real), w.shown)
+    if why.len() > 0 { return "the real terminal: $why" }
+    if r.shell.len() == 0 { return "" }
+    // The shell's own terminal has read the same, and shows the same rows.
+    let all = shown(r.shell[0].t)
+    let from = all.len().saturating_sub(w.shown.len())
+    let why = differs(all.view_of()[from..], w.shown.view_of()[w.shown.len() - (all.len() - from)..])
+    if why.len() > 0 { return "the shell's terminal: $why" }
+    if r.real.cursor().row != r.shell[0].t.cursor().row || r.real.cursor().col != r.shell[0].t.cursor().col { return "the cursors are not at the same place" }
+    ""
+}
+
+test "with the panel coming and going and the window changing at any place, the real terminal has every line once in the end" {
+    for seed in 1..80u64 {
+        let w = written(seed, 150)
+        let why = played(w, seed * 7919, true)
+        assert "seed $seed: $why" == "seed $seed: "
+    }
+}
+
+test "the same when the panel comes in the middle of an order that the server does not end in time" {
+    for seed in 100..140u64 {
+        let w = written(seed, 150)
+        let why = played(w, seed * 7919, false)
+        assert "seed $seed: $why" == "seed $seed: "
+    }
+}
+
+test "closing in the middle of an order or of a sign loses nothing: the real terminal gets its start and reads on" {
+    let all = "A\x1b[1;31mred\x1b[0m é 日本 \x1b]52;c;QUJD\x07B \x1b(0q\x1b(B \x1b[5;7H\x1b[6nat 5,7\x1b_Gq=2\x1b\\ \x1b]2;a title\x1b\\end\r\ntick 1\r\ntick 2\r\n"
+    let control = window("", all)
+    for cut in 1..all.len() {
+        let real = window("", "")
+        let b = opened("", false)
+        b.take(std.bytes.of_str(all)[0..cut])
+        show(mut b, mut real, SIDE)
+        b.close()
+        real.feed(b.out.view_of())
+        // Without the panel the rest goes to the real terminal as it is, and the shell's own reads along.
+        real.feed(std.bytes.of_str(all)[cut..all.len()])
+        b.watch(std.bytes.of_str(all)[cut..all.len()])
+        assert "cut at $cut: ${real.format_plain(100)}" == "cut at $cut: ${control.format_plain(100)}"
+        assert real.style_at(0, 2).fg() == vt.Color.Indexed(1) && real.cursor().row == control.cursor().row
+        assert b.t.format_plain(100) == control.format_plain(100)
+        // The panel comes again: nothing of before waits in front of what is new.
+        b.out.clear()
+        b.open()
+        b.take("tick 3\r\n")
+        show(mut b, mut real, SIDE)
+        assert same_picture(b, real, SIDE) == "" && part(real, b.t.cursor().row - 1, 0, S) == "tick 3"
+    }
+}

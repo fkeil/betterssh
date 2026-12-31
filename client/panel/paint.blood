@@ -1,5 +1,7 @@
 /// How a row of the shell's terminal is written to the real one. Every row is placed by its number and every colour is set anew, so
-/// nothing depends on what the real terminal had before, and nothing reaches the columns beside it.
+/// nothing depends on what the real terminal had before. Nothing is written beyond the row's last column. A real terminal may still draw
+/// there, where it takes a sign for wider than it is here: [[paint_row]] says which rows that may be, for whoever has the columns
+/// beside them.
 namespace bssh.panel
 
 priv const CSI: str = "\x1b["
@@ -54,9 +56,18 @@ priv fn Chosen.has(c: Chosen, row: u64, col: u64) -> bool {
     (row > c.from.abs_row || col >= c.from.col) && (row < c.to.abs_row || col <= c.to.col)
 }
 
+/// Signs that turn the direction of writing around. A terminal that obeys them moves what stands in the row, and not only in the shell's
+/// part of it.
+priv fn turns(c: u32) -> bool { c == 0x61c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) }
+
+/// What the real terminal has behind a row's last column: more columns, which are the panel's, or the end of its own row.
+@derive(Copy, Eq)
+pub enum Behind { Panel, Nothing }
+
 /// Writes the row `row` of what `t` shows to line `line` of the real terminal (both from 0), in the columns from the first on. `abs`:
-/// which row of all that `t` has this is, for `chosen`.
-pub fn paint_row(t: vt.Terminal, row: u64, line: u64, abs: u64, chosen: Option<Chosen>, mut out: std.bytes.Bytes) {
+/// which row of all that `t` has this is, for `chosen`. True: the real terminal may have drawn beyond the row's last column, because it
+/// can take a sign near that for wider than it is here.
+pub fn paint_row(t: vt.Terminal, row: u64, line: u64, abs: u64, chosen: Option<Chosen>, behind: Behind, mut out: std.bytes.Bytes) -> bool {
     let cols = t.cols()
     // Behind the last cell that shows something, one erasure does for all.
     let end = cols
@@ -72,10 +83,14 @@ pub fn paint_row(t: vt.Terminal, row: u64, line: u64, abs: u64, chosen: Option<C
     let first = true
     // After a sign that is no ASCII the real terminal may stand somewhere else than this one: it has its own table of widths.
     let adrift = false
+    let beyond = false
     let col: u64 = 0
     while col < end {
         let c = t.cell(row, col)
         if c.width() is .WideTail { col += 1; continue }
+        // The place that a wide sign left free at the end of its row, because it did not fit. Where the real terminal's row ends there
+        // too, it has left the same place free by itself, and a space written there would be a sign in the middle of the line.
+        if behind == .Nothing && c.width() is .WideHead { col += 1; adrift = true; continue }
         let st = if c.raw() == 0 { plain } else { t.style_at(row, col) }
         let on = chosen is .Some(x) && x.has(abs, col)
         if first || st != now || on != turned { pen(mut out, st, on); now = st; turned = on; first = false }
@@ -83,8 +98,19 @@ pub fn paint_row(t: vt.Terminal, row: u64, line: u64, abs: u64, chosen: Option<C
         match c.content() {
             .Scalar(cp) if cp >= 0x20 && cp < 0x7f => out.push_byte(cp.to_u8()),
             // What the server sent is on the screen as signs only: nothing here can be a command to the real terminal.
-            .Scalar(cp) if cp >= 0xa0 => { let _ = out.push_scalar(cp); adrift = true }
-            .Grapheme(_) => { push_signs(mut out, t.grapheme_at(row, col)); adrift = true }
+            .Scalar(cp) if cp >= 0xa0 && !turns(cp) => {
+                let _ = out.push_scalar(cp)
+                adrift = true
+                // One column more than here is the most that one sign can be to another terminal.
+                if col + 2 >= cols { beyond = true }
+            }
+            .Grapheme(_) => {
+                // Two columns for every sign is the most that a terminal makes of them which does not join them into one.
+                let most = if behind == .Panel { (cols - col + SPARE) / 2 } else { cols }
+                push_cluster(mut out, t.grapheme_at(row, col), most)
+                adrift = true
+                beyond = true
+            }
             _ => out.push_byte(' '),
         }
         col += 1
@@ -93,6 +119,25 @@ pub fn paint_row(t: vt.Terminal, row: u64, line: u64, abs: u64, chosen: Option<C
         if first || now != plain || turned { out.push_bytes("${CSI}0m") }
         if adrift { out.push_bytes("$CSI${line + 1};${end + 1}H") }
         out.push_bytes("$CSI${cols - end}X")
+    }
+    beyond
+}
+
+/// The columns of the panel that the signs of one cell may take for a moment in a terminal that draws them one beside the other: fewer
+/// than the panel has, so that they never reach the end of the real terminal's row and go on in the next one. The caller draws the
+/// panel's line anew behind such a row.
+priv const SPARE: u64 = PANEL - 2
+
+/// The signs of one cell, `most` of them at most, without anything that a terminal obeys.
+priv fn push_cluster(mut out: std.bytes.Bytes, text: str, most: u64) {
+    // The first one always goes: it is what the cell shows.
+    let left = if most == 0 { 1 } else { most }
+    for c in text.chars() {
+        // C0, DEL, C1, and what turns the direction of writing.
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) || turns(c) { continue }
+        if left == 0 { break }
+        left -= 1
+        let _ = out.push_scalar(c)
     }
 }
 

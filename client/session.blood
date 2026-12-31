@@ -389,6 +389,8 @@ fn Session.write_out(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys,
         return
     }
     if !x.side.stands { x.follow_title(); if x.side.shell.len() > 0 && had > x.out.len() { x.watch_shell() } }
+    // A panel that waited for the end of what the server had begun.
+    if x.side.opening > 0 { x.open_panel(mut w)? }
     let old = std.num.min(x.replayed, had - x.out.len())
     x.focus.shown += had - x.out.len() - old
     x.focus.owed = x.focus.owed.saturating_sub(had - x.out.len())
@@ -429,6 +431,12 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
     let .Some(n) = got.read_from(0, most) else { return true }
     if n <= 0 && w.hops[w.last()].engine.is_here() { return false }
     if n <= 0 { x.me.reading = false; x.me.ended = true } else if x.me.terminal { w.hurry() }
+    // The real terminal's answers to bssh's own marks are not keys.
+    if x.has_marks() {
+        let rest = x.take_marks(got.bytes(), x.focus.page == .None)
+        got = new_queue()
+        got.push(rest)
+    }
     if x.focus.page != .None {
         if x.read_page(mut w, got.bytes())? { x.leave(mut w, forwards, true) }
         x.pass_on(mut w)?

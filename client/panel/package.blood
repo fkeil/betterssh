@@ -4,5 +4,5 @@ Package {
     name: "bssh.panel"
     caps: []
     test_caps: [.Clock, .Stdio]
-    deps: [Dep { name: "vt", source: .Blood }]
+    deps: [Dep { name: "vt", source: .Blood }, Dep { name: "ui.tokens", source: .Blood }]
 }

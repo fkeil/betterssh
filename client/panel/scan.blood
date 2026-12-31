@@ -1,7 +1,10 @@
 /// Which parts of what the server writes are questions to the terminal, or meant for the real one whatever stands between. With the panel
 /// open the shell has a terminal of bssh's (the emulator) that is narrower than the real one. A question gets the answer that it would
 /// have got without bssh: it goes to the real terminal, which answers through the keyboard as always. Only where the answer depends on
-/// the size or on what the emulator keeps, the emulator gives it.
+/// the size or on what the emulator alone keeps (the modes of the screen, the pen, the margins), the emulator gives it.
+///
+/// Nothing reaches the emulator in halves that the real terminal would need whole when the panel goes ([[Scanner.leave]]): a sequence
+/// or a sign of several bytes waits here for its end.
 ///
 /// Only what is whole and plain counts: an introducer, parameters, a final byte. Everything else is text for the emulator, which
 /// answers nothing then. What goes to the real terminal is such a sequence of a known kind, as the server wrote it.
@@ -28,13 +31,18 @@ pub struct Scanner {
     pub pieces: Vec<Piece>
     /// From here on it is not whole yet.
     priv kept: u64
+    /// So far behind its start the string that waits was searched for its end. A server may send it byte by byte, and the search is not
+    /// to start anew every time.
+    priv searched: u64
+    /// How many bytes of strings were looked at for their end, for those who measure that.
+    pub steps: u64
 }
 
 /// A sequence that has not ended after so many bytes is the emulator's to deal with.
 priv const LONGEST_CSI: u64 = 64
 priv const LONGEST_STRING: u64 = 256 * 1024
 
-pub fn Scanner.new() -> Scanner { Scanner { b: std.bytes.Bytes.new(), pieces: [], kept: 0 } }
+pub fn Scanner.new() -> Scanner { Scanner { b: std.bytes.Bytes.new(), pieces: [], kept: 0, searched: 0, steps: 0 } }
 pub fn Scanner.bytes(s: Scanner, p: Piece) -> [u8] from { s } { s.b.view_range(p.from, p.to) }
 /// How much waits for its end.
 pub fn Scanner.waiting(s: Scanner) -> u64 { s.b.len() }
@@ -47,13 +55,16 @@ pub fn Scanner.read(mut s: Scanner, data: [u8]) {
     let b: [u8] = s.b.view_of()
     let (plain, i): (u64, u64) = (0, 0)
     let end = n
+    // Only what waited from the last time was searched before, and that stands in front.
+    let searched = std.mem.replace(mut s.searched, 0)
     while i < n {
         let e = std.bytes.find_byte(b, i, n, 0x1b)
         if e == n { break }
         if e + 1 >= n { end = e; break }
-        let (kind, to) = sequence(b, e, n)
+        let (kind, to, looked) = sequence(b, e, n, if e == 0 { searched } else { 0 })
+        s.steps += looked.saturating_sub(if e == 0 { searched } else { 0 })
         // Not whole: it waits, unless it is too long to be one.
-        if to == 0 { end = e; break }
+        if to == 0 { end = e; s.searched = looked; break }
         if kind != .Plain {
             if e > plain { s.pieces.push(Piece { kind: .Plain, from: plain, to: e }) }
             s.pieces.push(Piece { kind, from: e, to })
@@ -61,8 +72,37 @@ pub fn Scanner.read(mut s: Scanner, data: [u8]) {
         }
         i = to
     }
+    // A sign whose last bytes have not come waits for them like a sequence.
+    if end == n { end = half_sign(b, plain, n) }
     if end > plain { s.pieces.push(Piece { kind: .Plain, from: plain, to: end }) }
     s.kept = end
+}
+/// Where the sign begins that the end of `b` has cut in two, or `n`. `from`: no further back than this.
+priv fn half_sign(b: [u8], from: u64, n: u64) -> u64 {
+    let i = n
+    // Three bytes at most can be there without the last one.
+    while i > from && n - i < 3 {
+        i -= 1
+        let c = b[i]
+        if c < 0x80 { return n }
+        if c >= 0xc0 {
+            let whole: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+            return if n - i < whole { i } else { n }
+        }
+    }
+    n
+}
+/// Whether `b` ends in the middle of a sign of several bytes.
+pub fn ends_in_half(b: [u8]) -> bool { half_sign(b, 0, b.len()) != b.len() }
+/// The panel goes, and the real terminal reads on by itself: what waits here for its end is the real terminal's to end. Returns it, and
+/// keeps nothing.
+pub fn Scanner.leave(mut s: Scanner) -> Vec<u8> {
+    let rest = s.b.view_of().to_vec()
+    s.b.clear()
+    s.pieces.clear()
+    s.kept = 0
+    s.searched = 0
+    rest
 }
 /// The pieces are dealt with. What was not whole stays for the next time.
 pub fn Scanner.done(mut s: Scanner) {
@@ -72,40 +112,51 @@ pub fn Scanner.done(mut s: Scanner) {
 }
 
 /// What the sequence at `e` is, and where it ends. An end of 0: it is not whole. Whatever is not a whole plain sequence is `.Plain`, and
-/// ends behind its first two bytes, so that the search goes on inside it.
-priv fn sequence(b: [u8], e: u64, n: u64) -> (Part, u64) {
+/// ends behind its first two bytes, so that the search goes on inside it. `searched`: so far behind `e` a string was searched for its end
+/// before; the third value says how far it is searched now.
+priv fn sequence(b: [u8], e: u64, n: u64, searched: u64) -> (Part, u64, u64) {
     let first = b[e + 1]
     if first == '[' {
         let j = e + 2
         while j < n && b[j] >= 0x30 && b[j] <= 0x3f { j += 1 }
         let k = j
         while k < n && b[k] >= 0x20 && b[k] <= 0x2f { k += 1 }
-        if k >= n { return if n - e > LONGEST_CSI { (.Plain, e + 2) } else { (.Plain, 0) } }
-        if b[k] < 0x40 || b[k] > 0x7e { return (.Plain, e + 2) }
-        return (control(b[e + 2..j], b[j..k], b[k]), k + 1)
+        if k >= n { return if n - e > LONGEST_CSI { (.Plain, e + 2, 0) } else { (.Plain, 0, 0) } }
+        if b[k] < 0x40 || b[k] > 0x7e { return (.Plain, e + 2, 0) }
+        return (control(b[e + 2..j], b[j..k], b[k]), k + 1, 0)
     }
-    if first == ']' || first == 'P' {
-        let j = e + 2
+    // The strings that only `ESC \` ends are the emulator's alone, but wait for their end like the others.
+    if first is ']' | 'P' | '_' | '^' | 'X' {
+        let j = e + std.num.max(searched, 2)
         while j < n {
             let c = b[j]
-            if c == 0x07 && first == ']' { return (string(first, b[e + 2..j]), j + 1) }
+            if c == 0x07 && first == ']' { return (string(first, b[e + 2..j]), j + 1, j - e) }
             if c == 0x1b {
                 if j + 1 >= n { break }
-                return if b[j + 1] == '\\' { (string(first, b[e + 2..j]), j + 2) } else { (.Plain, e + 2) }
+                return if b[j + 1] == '\\' { (string(first, b[e + 2..j]), j + 2, j - e) } else { (.Plain, e + 2, j - e) }
             }
             // CAN and SUB end it without a meaning.
-            if c == 0x18 || c == 0x1a { return (.Plain, e + 2) }
+            if c == 0x18 || c == 0x1a { return (.Plain, e + 2, j - e) }
             j += 1
         }
-        return if n - e > LONGEST_STRING { (.Plain, e + 2) } else { (.Plain, 0) }
+        return if n - e > LONGEST_STRING { (.Plain, e + 2, j - e) } else { (.Plain, 0, j - e) }
+    }
+    // A sequence with signs between `ESC` and its last byte: which letters a set has, the size of a line.
+    if first >= 0x20 && first <= 0x2f {
+        let j = e + 2
+        while j < n && b[j] >= 0x20 && b[j] <= 0x2f { j += 1 }
+        if j >= n { return if n - e > LONGEST_CSI { (.Plain, e + 2, 0) } else { (.Plain, 0, 0) } }
+        return if b[j] >= 0x30 && b[j] <= 0x7e { (.Plain, j + 1, 0) } else { (.Plain, e + 2, 0) }
     }
     // DECID is the oldest way to ask what the terminal is.
-    if first == 'Z' { return (.Asked, e + 2) }
-    (.Plain, e + 2)
+    if first == 'Z' { return (.Asked, e + 2, 0) }
+    (.Plain, e + 2, 0)
 }
 
-/// The modes that the emulator keeps for the shell, where the real terminal has those of bssh's own picture.
-priv const KEPT: [u64; 18] = [6, 7, 9, 25, 47, 69, 1000, 1002, 1003, 1005, 1006, 1007, 1015, 1016, 1047, 1048, 1049, 2048]
+/// The modes that the emulator keeps for the shell, where the real terminal has those of bssh's own picture or none: a question about
+/// one of them is the emulator's to answer. The modes of the keyboard are not among them. The real terminal has those as the program set
+/// them ([[Beside.mirror]]), and only it knows whether it can do them at all.
+priv const KEPT: [u64; 23] = [5, 6, 7, 9, 12, 25, 47, 69, 80, 1000, 1002, 1003, 1005, 1006, 1007, 1015, 1016, 1047, 1048, 1049, 2026, 2027, 2048]
 
 priv fn kept_here(m: u64) -> bool {
     for x in KEPT { if x == m { return true } }
@@ -159,9 +210,15 @@ priv fn string(first: u8, text: [u8]) -> Part {
     // Only what a terminal shows as it is may go on as it is.
     for c in text { if c < 0x20 || c > 0x7e { return .Plain } }
     if first == 'P' {
-        // The names of what the terminal can do, and the state of a setting.
-        return if text.len() >= 2 && (text[0] == '+' || text[0] == '$') && text[1] == 'q' { .Asked } else { .Plain }
+        if text.len() < 2 || text[1] != 'q' { return .Plain }
+        // The names of what the terminal can do.
+        if text[0] == '+' { return .Asked }
+        if text[0] != '$' { return .Plain }
+        // The state of a setting. The pen, the margins and the cursor's shape are the shell's, which only the emulator has.
+        let which = text[2..]
+        return if which.len() == 1 && (which[0] is 'm' | 'r' | 's') || which.len() == 2 && which[0] == ' ' && which[1] == 'q' { .Own } else { .Asked }
     }
+    if first != ']' { return .Plain }
     let to = std.bytes.find_byte(text, 0, text.len(), ';')
     let .Some(which) = number(text[0..to]) else { return .Plain }
     for x in SHARED { if x == which { return .Both } }
