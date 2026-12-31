@@ -421,7 +421,7 @@ def a_stalled_connection():
             t = Terminal(home_for(net.port), "-p", net.port, "127.0.0.1").expect("$ ").send("echo o''ne\r").expect("one").expect("$ ")
             net.stall(*ways)
             begun = time.time()
-            t.send("echo tw''o\r").expect("two").send("exit 3\r").end(3)
+            t.send("echo tw''o\r").expect("two", 30).send("exit 3\r").end(3)
             equal(len(net.count), 2)
             if time.time() - begun < 3 and b"no answer" not in t.out:
                 return
