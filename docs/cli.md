@@ -41,7 +41,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 
 ## 2. Host or subcommand
 
-bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `help`, `version`.
+bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `theme`, `help`, `version`.
 
 - They count only as the **very first** argument. After any option, or with `user@`, a word is a host:
   `bssh me@vault` and `bssh -- vault` connect to a host named `vault`.
