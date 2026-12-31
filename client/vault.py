@@ -516,7 +516,7 @@ def a_new_key_goes_into_a_vault():
             asked = len(s.asked)
             t = login(home, p)
             unlock(t, s, "lab").expect("$ ").send("exit 3\r")
-            equal("assword" in t.end(3).replace("master password", ""), False)
+            equal("'s password: " in t.end(3), False)  # The word alone is in what bssh says while a slow computer makes the key of a vault.
             equal([a[0] for a in s.asked[asked:]], one_reading(s))
             # Another login does not ask the vault for anything.
             asked = len(s.asked)
