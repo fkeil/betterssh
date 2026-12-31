@@ -67,9 +67,14 @@ repeats it, and [bench/results.txt](bench/results.txt) has every run.
 
 ## Install
 
-There is no release to download yet: build it from source (below), or use a package that somebody gave you.
+| | |
+| --- | --- |
+| Windows on Arm | [bssh-windows-arm64.zip](https://github.com/fkeil/betterssh/releases/latest/download/bssh-windows-arm64.zip) |
+| Windows on Intel or AMD | [bssh-windows-x86_64.zip](https://github.com/fkeil/betterssh/releases/latest/download/bssh-windows-x86_64.zip) |
+| Linux on Intel or AMD, with the server | [bssh-linux-x86_64.tar.gz](https://github.com/fkeil/betterssh/releases/latest/download/bssh-linux-x86_64.tar.gz) |
 
-**Windows.** Unpack the whole zip, double-click `install.cmd`, open a new terminal, and type `bssh`. `check.cmd` tests whether everything
+**Windows.** Unpack the whole zip, double-click `install.cmd`, open a new terminal, and type `bssh`. bssh has no certificate of Windows yet,
+so Windows may warn first: "More info", then "Run anyway". `check.cmd` tests whether everything
 works on your computer; it needs no server and changes nothing.
 
 **Linux.** Unpack `bssh-linux-x86_64.tar.gz`, and enter `./bssh install` in its folder. Needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12)
@@ -268,7 +273,8 @@ BetterSSH is young, and its code has not been checked by an independent auditor.
 | Server on Linux | works |
 | macOS, and a server for Windows | not yet |
 | Keeper | built with Keeper's own SDK, not yet tried with the real service |
-| Agent forwarding, X11, `-R`, `-D`, compression, an own sftp server | not there: bssh says so if you ask for one |
+| X11 | being built |
+| Agent forwarding, `-R`, `-D`, an own sftp server | not there: bssh says so if you ask for one |
 
 ## Documentation
 
@@ -280,6 +286,8 @@ BetterSSH is young, and its code has not been checked by an independent auditor.
 | [docs/auth.md](docs/auth.md) | passwords, keys and the second factor |
 | [docs/protocol.md](docs/protocol.md) | the protocol between bssh and bssh-server |
 | [docs/platforms.md](docs/platforms.md) | what was tested where |
+
+Found a hole? Please [report it privately](SECURITY.md).
 
 The pictures here are real screens, with people and servers that do not exist: `docs/images/make.py` makes them.
 
