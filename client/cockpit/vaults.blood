@@ -154,7 +154,7 @@ priv fn vault_list(s: State, mut v: tui.View<Msg>, k: Look, w: u16, h: u16) {
     frame(mut v, k, "vaults", "Vaults", if broken { "error" } else if n == 0 { "none" } else { "$n" }, false, k.edge, w, h) { mut v =>
         if broken {
             v.text("vaults.toml is not used.", bold: true, foreground: k.bad)
-            v.text_untrusted(s.vaults_flaw, wrap: true, width: .Fill)
+            v.text_untrusted(s.vaults_flaw, wrap: true, width: .Fill, foreground: k.text)
             return
         }
         if n == 0 {
@@ -190,12 +190,12 @@ priv fn vault_row(s: State, mut v: tui.View<Msg>, k: Look, i: u64, wide: u64, sa
     let own = chosen && !k.invert
     let turned = chosen && k.invert
     let ground = if own { k.chosen_ground } else { ui.tokens.PackedColor.default() }
-    let ink = if own { k.chosen_text } else { ui.tokens.PackedColor.default() }
+    let ink = if own { k.chosen_text } else { k.text }
     let state = to_width(state_word(r, wide), said)
     let kind: u64 = if wide >= 26 { 12 } else { 0 }
     v.indexed(i) { mut v =>
         v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
-            v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: k.accent, background: ground)
+            v.text(if chosen { "${mark(k)} " } else { "  " }, bold: true, reverse: turned, foreground: if own { k.chosen_mark } else { k.accent }, background: ground)
             if turned {
                 // As in the list of hosts: the row is written to its end, or only its letters would be turned.
                 let room = wide.saturating_sub(2 + kind + (if state.len() > 0 { state.len() + 2 } else { 0 }))
@@ -205,7 +205,7 @@ priv fn vault_row(s: State, mut v: tui.View<Msg>, k: Look, i: u64, wide: u64, sa
                 v.text_untrusted(r.name, width: .Fill, foreground: ink, background: ground)
                 if kind > 0 { v.text_untrusted(r.kind, width: .fixed(kind.to_u16()), foreground: ink, background: ground) }
             }
-            if state.len() > 0 { v.text(" $state ", reverse: turned, foreground: k.dim, dim: k.faint && !turned, background: ground) }
+            if state.len() > 0 { v.text(" $state ", reverse: turned, foreground: if own { k.chosen_dim } else { k.dim }, dim: k.faint && !turned, background: ground) }
         }
         v.on_click(.PickVault(i))
     }
@@ -218,12 +218,12 @@ priv fn hosts_word(n: u64) -> str { if n == 1 { "1 host" } else { "$n hosts" } }
 priv fn tested_words(s: State, k: Look, name: str, now: u64) -> (str, ui.tokens.PackedColor) {
     match s.tested_of(name) {
         .Some(t) => if t.good { ("fine, ${ago(t.at, now)}", k.good) } else { ("failed, ${ago(t.at, now)}", k.bad) },
-        .None => ("not since the list was started", ui.tokens.PackedColor.default()),
+        .None => ("not since the list was started", k.text),
     }
 }
 
 priv fn vault_detail(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, h: u16) {
-    let plain = ui.tokens.PackedColor.default()
+    let plain = k.text
     let title = match s.vault() { .Some(r) => r.name.clone(), .None => "No vault" }
     frame(mut v, k, "vault", title, "", s.vault() is .Some(_), k.edge, w, h) { mut v =>
         let .Some(r) = s.vault() else { v.text("No vault chosen", foreground: k.dim, dim: k.faint); return }
@@ -240,11 +240,11 @@ priv fn vault_detail(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16, 
         if keys.len() + passwords.len() == 0 { v.text("No host of the list has its key or its password here.", wrap: true, width: .Fill, foreground: k.dim, dim: k.faint) }
         if keys.len() > 0 {
             v.text("Has the key of ${hosts_word(keys.len())} of the list", foreground: k.strong, bold: true)
-            v.text_untrusted(std.text.join(keys, ", "), wrap: true, width: .Fill)
+            v.text_untrusted(std.text.join(keys, ", "), wrap: true, width: .Fill, foreground: k.text)
         }
         if passwords.len() > 0 {
             v.text("Has the password of ${hosts_word(passwords.len())} of the list", foreground: k.strong, bold: true)
-            v.text_untrusted(std.text.join(passwords, ", "), wrap: true, width: .Fill)
+            v.text_untrusted(std.text.join(passwords, ", "), wrap: true, width: .Fill, foreground: k.text)
         }
         v.spacer(.Fill, .fixed(1))
         v.row(width: .Fill, gap: 1) { mut v =>
@@ -266,13 +266,13 @@ priv fn vault_summary(s: State, mut v: tui.View<Msg>, k: Look, now: u64, w: u16,
     let title = match s.vault() { .Some(r) => r.name.clone(), .None => "No vault" }
     frame(mut v, k, "vault", title, "", s.vault() is .Some(_), k.edge, w, h) { mut v =>
         let .Some(r) = s.vault() else { v.text("No vault chosen", foreground: k.dim, dim: k.faint); return }
-        v.text_untrusted("${r.kind}  ${r.place}", width: .Fill)
-        v.text("Login ${login_words(r)}${if r.favourite { ", the favourite" } else if r.read_only { ", only read" } else { "" }}", width: .Fill)
+        v.text_untrusted("${r.kind}  ${r.place}", width: .Fill, foreground: k.text)
+        v.text("Login ${login_words(r)}${if r.favourite { ", the favourite" } else if r.read_only { ", only read" } else { "" }}", width: .Fill, foreground: k.text)
         let (keys, passwords) = s.hosts_in(r.name)
         let has: Vec<str> = []
         if keys.len() > 0 { has.push("the key of ${hosts_word(keys.len())}") }
         if passwords.len() > 0 { has.push("the password of ${hosts_word(passwords.len())}") }
-        v.text(if has.len() == 0 { "No host of the list has a key or a password here" } else { "Has ${std.text.join(has, " and ")}" }, width: .Fill)
+        v.text(if has.len() == 0 { "No host of the list has a key or a password here" } else { "Has ${std.text.join(has, " and ")}" }, width: .Fill, foreground: k.text)
         let (tested, ink) = tested_words(s, k, r.name, now)
         pair_at(mut v, k, 6, "Tested", tested, ink)
     }

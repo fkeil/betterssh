@@ -1,0 +1,194 @@
+/// The colour theme of what bssh shows of its own (docs/cli.md section 16): which one counts for a session, the keys that choose one
+/// there, and `bssh theme`. The colours themselves are in client/plan/theme.blood.
+namespace bssh
+
+/// The user's theme.toml, beside hosts.toml, read by the rules for bssh's own files.
+priv fn own_theme(own: str) -> bssh.plan.OwnTheme needs { bssh.os.Os } { bssh.plan.own_theme(read_own_file(own, bssh.plan.THEME_FILE)) }
+
+/// The word of the theme that was chosen last, beside the file for the panel. Empty: none was.
+priv fn kept_theme(home: str) -> str needs { bssh.os.Os, std.sys.Env, Say } {
+    if home.len() == 0 { return "" }
+    let .Some(file) = own_file(natives_dir(home), bssh.plan.THEME_KEPT) else { return "" }
+    let buf: [u8; 64] = [0u8; 64]
+    let n = bssh.os.Os.read_file(file, 2, mut buf)
+    if n <= 0 { "" } else { std.text.trim(std.text.from_utf8_lossy(buf[0..std.num.min(n.to_u64(), 64)])) }
+}
+/// False: there is no place of the user's own to keep it in.
+priv fn remember_theme(home: str, word: str) -> bool needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Say } {
+    if home.len() == 0 { return false }
+    make_directories(natives_dir(home))
+    let .Some(file) = own_file(natives_dir(home), bssh.plan.THEME_KEPT) else { return false }
+    rewrite(file, "$word\n")
+    kept_theme(home) == word
+}
+
+/// Where the theme is read and kept, and for which host: the directory of bssh's own settings, the user's home, and the host as
+/// hosts.toml may know it, by the name that was typed, its address and its port. Without a host only the line for all hosts counts.
+struct ThemePlace { own: str = "", home: str = "", typed: str = "", host: str = "", port: u16 = 22 }
+
+/// Which theme counts: `BSSH_THEME`, else hosts.toml for this host or for all, else what was chosen last.
+priv fn theme_now(at: ThemePlace) -> bssh.plan.ChosenTheme needs { bssh.os.Os, std.sys.Env, Say } {
+    let file = match read_own_file(at.own, vault.base.HOSTS_FILE) {
+        .Bytes(text) => match try vault.base.theme_for(text, at.typed, at.host, at.port) { .Ok(word) => word, .Err(e) => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); "" } },
+        _ => "",
+    }
+    bssh.plan.choose_theme(std.sys.Env.var("BSSH_THEME") ?? "", file, kept_theme(at.home), own_theme(at.own))
+}
+
+/// How many colours the terminal shows, as [[bssh.plan.Ink]] counts them.
+priv fn colours_here() -> u8 needs { std.sys.Env } { match terminal.caps_from_env().color { .Mono => 0, .C16 => 1, .C256 => 2, _ => 3 } }
+/// Whether the ground is light, as far as that is known without asking the terminal: what was said with the theme, else `COLORFGBG`.
+priv fn light_here(said: Option<bool>) -> bool needs { std.sys.Env } { said ?? (bssh.cockpit.light_by_colorfgbg(std.sys.Env.var("COLORFGBG") ?? "") ?? false) }
+
+/// What somebody else said about the theme, which counts before what is chosen with a key or with `bssh theme`. Empty: nobody did.
+priv fn said_elsewhere(now: bssh.plan.ChosenTheme, word: str) -> str {
+    if now.scheme.name == word { return "" }
+    match now.by {
+        .Variable => "BSSH_THEME names the theme \"${now.scheme.name}\", which counts before this one wherever it is set.",
+        .File => "hosts.toml names the theme \"${now.scheme.name}\" here, which counts before this one.",
+        _ => "",
+    }
+}
+
+/// Ctrl+] t, and `t` on a page: the themes. In the panel beside the shell where it stands, so that each one is seen on it at once, and
+/// on a page otherwise. The shell beside it is never painted with any of them.
+fn Session.open_themes(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } {
+    if !x.focus.on || x.closed || x.out_fd < 0 { return }
+    let own = own_theme(x.focus.place.own)
+    x.focus.theme_note = match own { .Wrong(why) => why.clone(), _ => "" }
+    if x.focus.base.colours < 2 { x.focus.theme_note = "This terminal shows 16 colours of its own, or none: only \"No colour\" changes something here." }
+    x.focus.themes = bssh.plan.themes_with(own)
+    x.focus.theme_at = x.focus.themes.find_index({ t => t.name == x.focus.theme }) ?? 0
+    x.focus.theme_was = x.focus.ink.clone()
+    if x.side.stands && x.focus.page == .None {
+        x.focus.choosing = true
+        x.side.lines = []
+        x.focus.stale = true
+        x.refresh(w)
+        return
+    }
+    x.open_page(mut w, .Themes)
+}
+
+/// A key while a theme is chosen.
+@derive(Copy, Eq, Show)
+priv enum ThemeKey { Up, Down, Keep, Back, Other }
+
+/// The keys in what was typed, one after the other. Everything is a key of the choice or no key at all: what the mouse reports, and
+/// what else a terminal sends, is `Other`.
+priv fn theme_keys(typed: [u8]) -> Vec<ThemeKey> {
+    let out: Vec<ThemeKey> = []
+    let at: u64 = 0
+    while at < typed.len() {
+        let c = typed[at]
+        at += 1
+        if c != 0x1b {
+            out.push(match c { '\r' | '\n' => .Keep, 'q' | 0x03 | 0x1d => .Back, 'k' => .Up, 'j' => .Down, _ => .Other })
+            continue
+        }
+        // Esc by itself is the last that was typed.
+        if at == typed.len() { out.push(.Back); break }
+        let first = typed[at]
+        at += 1
+        if first != '[' && first != 'O' { out.push(.Other); continue }
+        let from = at
+        while at < typed.len() && typed[at] < '@' { at += 1 }
+        if at == typed.len() { break }
+        let last = typed[at]
+        at += 1
+        // The oldest way to report the mouse has three bytes after its letter.
+        if first == '[' && last == 'M' && at == from + 1 { at = std.num.min(at + 3, typed.len()); out.push(.Other); continue }
+        // Esc as a terminal sends it to a program that asked for more.
+        let esc = last == 'u' && (std.bytes.eq(typed[from..at - 1], "27") || std.bytes.eq(typed[from..at - 1], "27;1"))
+        out.push(if last == 'A' { .Up } else if last == 'B' { .Down } else if esc { .Back } else { .Other })
+    }
+    out
+}
+
+/// The theme at `at` is tried: the panel, or the page, is painted with it now.
+priv fn Session.try_theme(mut x: Session, at: u64) {
+    x.focus.theme_at = at
+    x.focus.ink = bssh.plan.ink_for(x.focus.base.colours, x.focus.base.light, x.focus.base.signs, x.focus.themes[at])
+    x.repaint_own()
+}
+/// What bssh shows of its own is painted anew, from its first row to its last: the ground may be another one.
+priv fn Session.repaint_own(mut x: Session) {
+    x.focus.stale = true
+    x.focus.wipe = true
+    x.side.lines = []
+}
+/// The choice is over: the panel says again what it says, or the page goes.
+priv fn Session.end_themes(mut x: Session, mut w: Way) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
+    x.repaint_own()
+    if x.focus.page == .Themes { x.close_page(mut w)? }
+    x.focus.choosing = false
+    x.focus.themes = []
+    x.refresh(w)
+}
+
+/// What was typed while a theme is chosen. Nothing of it goes to the server.
+fn Session.themes_typed(mut x: Session, mut w: Way, typed: [u8]) needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+    for key in theme_keys(typed) {
+        if x.focus.themes.len() == 0 { break }
+        let at = x.focus.theme_at
+        match key {
+            .Up => { if at > 0 { x.try_theme(at - 1) } }
+            .Down => { if at + 1 < x.focus.themes.len() { x.try_theme(at + 1) } }
+            .Keep => {
+                let word = x.focus.themes[at].name.clone()
+                x.focus.theme = word.clone()
+                let kept = remember_theme(x.focus.place.home, word)
+                let now = theme_now(x.focus.place)
+                x.end_themes(mut w)?
+                // What counts before the choice is said, so that nobody wonders where it went the next time.
+                let more = said_elsewhere(now, word)
+                if !kept { x.me.say("[The theme is kept for this session only: bssh has no directory of its own to note it in.]") } else if more.len() > 0 { x.me.say("[$more]") }
+            }
+            .Back => {
+                x.focus.ink = x.focus.theme_was.clone()
+                x.end_themes(mut w)?
+            }
+            .Other => {}
+        }
+    }
+    if x.focus.page == .Themes { x.paint(w) } else { x.refresh(w) }
+}
+
+/// `bssh theme` says which themes there are and which one counts; `bssh theme NAME` chooses one, as the keys do.
+priv fn theme_command(words: Vec<str>, me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys.Env, std.sys.Fs, Say } {
+    if words.len() > 1 || (words.len() == 1 && words[0].starts_with("-")) { error("usage: bssh theme [name]"); return 255 }
+    let own = own_theme(me.own)
+    let all = bssh.plan.themes_with(own)
+    if words.len() == 1 {
+        let wish = match bssh.plan.theme_wish(words[0]) {
+            .Some(w) if w.name.len() > 0 => w,
+            // Nothing of the word is said back: it may be anything.
+            .Some(_) => { error("bssh: light and dark are the sides of a theme. Say them with one, as in solarized-light."); return 1 }
+            .None => { error("bssh: there is no theme of that name. They are: ${std.text.join([t.name.clone() for t in all], ", ")}"); return 1 }
+        }
+        let .Some(t) = all.find({ t => t.name == wish.name }) else {
+            error("bssh: ${match own { .Wrong(why) => why.clone(), _ => "there is no ${bssh.plan.THEME_FILE} in ${if me.own.len() > 0 { me.own } else { "bssh's directory" }} for the theme \"${bssh.plan.THEME_OWN}\"" }}")
+            return 1
+        }
+        let word = "${t.name}${match wish.light { .Some(true) => "-light", .Some(false) => "-dark", .None => "" }}"
+        if !remember_theme(me.home, word) { error("bssh: the theme could not be noted: bssh's directory in ${natives_dir(me.home)} must be yours alone"); return 1 }
+        info("The theme is \"$word\" from now on: ${t.title}${if t.sides.len() > 0 { " (${t.sides})" } else { "" }}.")
+        let more = said_elsewhere(theme_now(ThemePlace { own: me.own.clone(), home: me.home.clone() }), t.name)
+        if more.len() > 0 { info(more) }
+        return 0
+    }
+    let now = theme_now(ThemePlace { own: me.own.clone(), home: me.home.clone() })
+    let (colours, light) = (if bssh.os.Os.is_terminal(1) != 0 { colours_here() } else { 0 }, light_here(now.light))
+    let out = ""
+    for t in all {
+        let sample = bssh.plan.theme_sample(bssh.plan.ink_for(colours, light, 0, t))
+        out.push("${if t.name == now.scheme.name { "*" } else { " " }} ${t.name}${blanks(15u64.saturating_sub(t.name.len()))}${if sample.len() > 0 { "$sample  " } else { "" }}${t.title}${if t.sides.len() > 0 { ": ${t.sides}" } else { "" }}\n")
+    }
+    print_out(out)
+    info("* ${match now.by { .Nobody => "the look that bssh came with: nothing names another theme", .Variable => "named by BSSH_THEME", .File => "named by hosts.toml for all hosts", .Kept => "chosen with bssh theme, or with the keys" }}")
+    if now.wrong.len() > 0 { info(now.wrong) }
+    if own is .Wrong(why) { if now.wrong != why { info(why) } }
+    info("To choose one: bssh theme NAME, Ctrl+Y in the list of hosts, or Ctrl+] t in a session. With its side: solarized-light.")
+    if own is .Missing { info("Your own colours: ${if me.own.len() > 0 { "${me.own}/" } else { "" }}${bssh.plan.THEME_FILE}, with lines such as accent = \"#rrggbb\" (docs/cli.md section 16).") }
+    0
+}

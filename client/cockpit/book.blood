@@ -10,13 +10,15 @@ namespace bssh.cockpit
 pub struct Flaw { pub line: u64, pub why: str }
 
 pub struct Book {
-    /// Comments in front of the first host.
+    /// Comments in front of the first host, and the lines there that are for all hosts.
     pub header: Vec<str> = []
     pub hosts: Vec<Host> = []
+    /// The word of the line `theme = "..."` for all hosts (docs/cli.md section 16), as the file has it. Empty: there is none.
+    pub theme: str = ""
 }
 
 /// Keys that the list does not show. Their lines stay as they are.
-priv const KEPT: [str; 11] = ["protocol", "auth", "credential", "passphrase", "password_fallback", "suggest_key", "totp", "totp_fill", "secret_host_keys", "panel", "compression"]
+priv const KEPT: [str; 12] = ["protocol", "auth", "credential", "passphrase", "password_fallback", "suggest_key", "totp", "totp_fill", "secret_host_keys", "panel", "theme", "compression"]
 
 priv fn skip_blanks(b: [u8], mut at: u64) { while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 } }
 priv fn is_bare(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
@@ -129,9 +131,16 @@ pub fn read_book(text: [u8]) -> Book fails { Flaw } {
         v += 1
         skip_blanks(b, mut v)
         if last == 0 {
-            // For all hosts: the panel beside the shell of a session (docs/cli.md section 15), and compression (section 2). The lines stay
+            // For all hosts: the panel beside the shell of a session (docs/cli.md section 15), and compression (section 3.1). The lines stay
             // as they are.
             if (key == "panel" || key == "compression") && truth_value(b, v) { book.header.push(line.clone()); continue }
+            // The colour theme, the same way (section 16). Whether the word names one is seen where it is used.
+            if key == "theme" {
+                let .Some(word) = string_value(b, v) else { fail Flaw { line: n, why: "the value of \"theme\" is the name of a theme in quotes" } }
+                book.header.push(line.clone())
+                book.theme = word
+                continue
+            }
             if key != "version" { fail Flaw { line: n, why: "\"$key\" stands in front of the first [host.NAME]" } }
             if number_value(b, v) != .Some(1) { fail Flaw { line: n, why: "this bssh reads version 1 of hosts.toml only" } }
             versioned = true

@@ -2,6 +2,8 @@
 client/focus.py. PICTURES=DIR saves the screens there as HTML, and as PNG if python has Pillow."""
 from rig import *
 
+import collections
+
 import vt
 
 # As rig.py does for ^C: a script's background job ignores this signal too, and so would every list that a test wants to end with it.
@@ -18,6 +20,41 @@ WT, OTHER = ({"WT_SESSION": "of-the-tests"}, {"WT_SESSION": ""}) if WINDOWS else
 if WINDOWS:
     # The console wants to hear about the focus itself, and keeps that on for as long as it lives.
     ITS_MODES -= {1004}
+
+# The ground and the text of the themes that paint their own, on a dark terminal and, where they have a side for it, on a light one
+# (client/plan/theme.blood).
+GROUNDS = {
+    "catppuccin": (("#1e1e2e", "#cdd6f4"), ("#eff1f5", "#4c4f69")),
+    "dracula": (("#282a36", "#f8f8f2"), None),
+    "nord": (("#2e3440", "#d8dee9"), None),
+    "gruvbox": (("#282828", "#ebdbb2"), ("#fbf1c7", "#3c3836")),
+    "solarized": (("#002b36", "#93a1a1"), ("#fdf6e3", "#576c73")),
+    "tokyo-night": (("#1a1b26", "#a9b1d6"), ("#e6e7ed", "#343b58")),
+    "high-contrast": (("#000000", "#ffffff"), ("#ffffff", "#000000")),
+}
+THEMES = ("default", *GROUNDS, "none")
+
+
+def its_own(screen, left=0, right=None, top=0, bottom=None):
+    """The cells of this part that are the terminal's own: on its ground, or a sign in its ink. A theme with a ground leaves none in
+    what it paints, and paints nothing else."""
+    cells = ((r, c, screen.grid[r][c]) for r in range(top, screen.rows if bottom is None else bottom) for c in range(left, screen.cols if right is None else right))
+    return [(r, c) for r, c, x in cells if x.bg is None or ((x.ch.strip() or "reverse" in x.attrs) and x.fg is None)]
+
+
+def grounds(screen, left=0, right=None, top=0, bottom=None):
+    """The grounds of this part, the one of most cells first."""
+    return [g for g, _ in collections.Counter(x.bg for row in screen.grid[top:bottom] for x in row[left:right]).most_common()]
+
+
+def as_before(w, what=""):
+    """Nothing of a theme is left in the terminal: no cell of the usual screen has a ground, what is written next has the terminal's
+    own colours, and no order ever changed the colours of the terminal itself (OSC 4, 10, 11 and their kind)."""
+    s = w.screen
+    equal((s.other is None, [(r, c) for r in range(s.rows) for c in range(s.cols) if s.grid[r][c].bg is not None][:4], (s.fg, s.bg, set(s.attrs))), (True, [], (None, None, set())), f"{what}: what a theme left in the terminal")
+    equal(re.findall(rb"\x1b\](?:4|1[0-9]|10[4-9]|11[0-9]);[^?]", w.out), [], f"{what}: the colours of the terminal itself were changed")
+    return w
+
 
 
 vm_lock = threading.Lock()

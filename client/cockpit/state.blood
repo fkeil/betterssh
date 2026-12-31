@@ -28,6 +28,12 @@ pub enum Msg {
     PickVault(u64),
     /// `bssh vault ...` for the chosen vault.
     Vault(VaultAct),
+    /// To the page of themes, or back from it to the theme of before.
+    Themes,
+    /// A click on this row of the themes: it is tried.
+    PickTheme(u64),
+    /// The theme that is tried stays.
+    KeepTheme,
 }
 
 @derive(Copy, Eq, Show)
@@ -44,6 +50,8 @@ pub enum Mode {
     Sessions,
     /// The vaults that are registered (`vaults.blood`).
     Vaults,
+    /// The colour themes, beside the list, which shows each one as it is tried.
+    Themes,
 }
 
 /// Why the list is left.
@@ -153,6 +161,17 @@ pub struct State {
     pub look: Look = Look {}
     pub depth: std.sys.ColorDepth = .Mono
     pub look_set: bool = false
+    /// The terminal's ground is a light one, as far as that is known.
+    pub light: bool = false
+    /// The colour themes (docs/cli.md section 16): those that can be chosen, the one that counts, who said so, and what `BSSH_THEME` says.
+    pub themes: Vec<bssh.plan.Scheme> = []
+    pub theme: u64 = 0
+    pub theme_by: bssh.plan.ThemeBy = .Nobody
+    pub theme_var: str = ""
+    /// What cannot be used of what was asked for: a name that is no theme, a mistake in theme.toml.
+    pub theme_flaw: str = ""
+    /// While the page of themes is open: the one of before, which Esc brings back.
+    pub theme_was: u64 = 0
 }
 
 /// Two clicks within this time on the same row connect.
@@ -168,6 +187,64 @@ pub fn State.load(mut s: State) needs { bssh.plan.Place, Shelf, crypto.Sys } {
     s.load_vaults()
     s.hosts = gather(s.book.hosts, read_recent(s.paths.recent), read_left(s.paths.left, Shelf.now()), s.me)
     s.refilter(chosen)
+    s.load_theme()
+}
+
+/// The first word of a small file of bssh's own, such as the one that keeps the theme. Empty: there is none.
+priv fn kept_word(path: str) -> str needs { Shelf } {
+    if path.len() == 0 { return "" }
+    let .Bytes(text) = Shelf.read(path) else { return "" }
+    std.text.trim(std.text.from_utf8_lossy(text.view_of()[0..std.num.min(text.len(), 64)]))
+}
+/// Which theme counts now: what `BSSH_THEME` names, else the line for all hosts in hosts.toml, else what was chosen last, here or in a
+/// session. Read with the files, so the list has a theme that was chosen in a session when it comes back from there.
+pub fn State.load_theme(mut s: State) needs { Shelf } {
+    let own = bssh.plan.own_theme(if s.paths.own_theme.len() > 0 { Shelf.read(s.paths.own_theme) } else { .Missing })
+    let before = std.mem.replace(mut s.theme_flaw, match own { .Wrong(why) => why.clone(), _ => "" })
+    let chosen = bssh.plan.choose_theme(s.theme_var, s.book.theme, kept_word(s.paths.theme), own)
+    if chosen.wrong.len() > 0 {
+        // A theme that somebody named and that is not to be had: said once, where it is seen without opening the page of themes.
+        if chosen.wrong != before { say(mut s, "${chosen.wrong}.", .Bad) }
+        s.theme_flaw = chosen.wrong.clone()
+    }
+    s.themes = bssh.plan.themes_with(own)
+    s.theme = s.themes.find_index({ t => t.name == chosen.scheme.name }) ?? 0
+    s.theme_by = chosen.by
+    // A side that was said with the theme counts like one that the user set: what the terminal answers changes nothing then.
+    if chosen.light is .Some(light) { s.light = light; s.look_set = true }
+    s.paint_theme()
+}
+/// The colours of the theme that counts, or of the one that is tried.
+priv fn State.paint_theme(mut s: State) { if s.theme < s.themes.len() { s.look = look_of(s.depth, s.light, s.look.signs, s.themes[s.theme]) } }
+
+/// The page of themes: the list beside it shows each one as the choice moves to it.
+priv fn State.open_themes(mut s: State) {
+    if s.themes.len() == 0 { s.themes = bssh.plan.themes() }
+    s.theme_was = s.theme
+    s.mode = .Themes
+}
+priv fn State.try_theme(mut s: State, at: u64) {
+    if at >= s.themes.len() { return }
+    s.theme = at
+    s.paint_theme()
+}
+/// Esc: the theme of before.
+priv fn State.leave_themes(mut s: State) {
+    s.try_theme(s.theme_was)
+    s.mode = .List
+}
+/// Enter: it is kept, for the list and for sessions. What counts before it is said, and shown: nobody wonders the next time.
+priv fn State.keep_theme(mut s: State) needs { Shelf } {
+    let .Some(t) = s.themes.get_cloned(s.theme) else { s.mode = .List; return }
+    s.mode = .List
+    if s.paths.theme.len() == 0 || !Shelf.write(s.paths.theme, "${t.name}\n") {
+        say(mut s, "The theme ${t.title} stays until the list ends: bssh has no directory of its own to note it in.", .Bad)
+        return
+    }
+    s.load_theme()
+    let counts = match s.themes.get_view(s.theme) { .Some(now) => now.name.clone(), .None => "" }
+    if counts == t.name { say(mut s, "The theme is ${t.title} from now on, here and in sessions.", .Good); return }
+    say(mut s, "${t.title} is noted, but ${if s.theme_by == .Variable { "BSSH_THEME" } else { "hosts.toml" }} names the theme \"$counts\", which counts before it.", .Plain)
 }
 
 /// The chosen host, if the list is not empty.
@@ -459,10 +536,13 @@ pub fn on_msg(mut s: State, msg: Msg) -> tui.Action needs { bssh.plan.Place, She
         .Vaults => { s.mode = if s.mode == .Vaults { .List } else { .Vaults } }
         .PickVault(i) => { if s.mode == .Vaults && i < s.registered.len() { s.vault_at = i } }
         .Vault(act) => { return s.vault_act(act) }
+        .Themes => { if s.mode == .Themes { s.leave_themes() } else if s.mode == .List { s.open_themes() } }
+        .PickTheme(i) => { if s.mode == .Themes { s.try_theme(i) } }
+        .KeepTheme => { if s.mode == .Themes { s.keep_theme() } }
         .Quit => { s.leave = .Quit; return .Quit }
         .Field(i) => { if i < FIELDS.len() { s.form.at = i } }
         .Save => s.save_form(),
-        .Close => { s.mode = if s.mode == .Help { s.back } else { .List } }
+        .Close => { if s.mode == .Themes { s.leave_themes() } else { s.mode = if s.mode == .Help { s.back } else { .List } } }
     }
     .Redraw
 }
@@ -529,6 +609,17 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
                     .Redraw
                 }
                 .Vaults => s.key_in_vaults(code, mods),
+                .Themes => {
+                    s.note = Note {}
+                    if code == terminal.KEY_ENTER { s.keep_theme() }
+                        else if code == terminal.KEY_ESCAPE || is_ctrl(code, mods, 'y') { s.leave_themes() }
+                        else if (code == terminal.KEY_UP || is_ctrl(code, mods, 'p')) && s.theme > 0 { s.try_theme(s.theme - 1) }
+                        else if code == terminal.KEY_DOWN || is_ctrl(code, mods, 'n') { s.try_theme(s.theme + 1) }
+                        else if code == terminal.KEY_HOME || code == terminal.KEY_PAGE_UP { s.try_theme(0) }
+                        else if code == terminal.KEY_END || code == terminal.KEY_PAGE_DOWN { s.try_theme(s.themes.len().saturating_sub(1)) }
+                        else { return .None }
+                    .Redraw
+                }
                 .Form => s.key_in_form(code, mods),
                 .Type => {
                     if code == terminal.KEY_ESCAPE { s.mode = .List } else if code == terminal.KEY_ENTER { return on_msg(mut s, .Connect) } else { let _ = edit(mut s.typed, code, mods) }
@@ -550,7 +641,13 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
         .Mouse { kind, .. } => {
             if !(kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) { return .None }
             let by: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else { 3 }
-            match s.mode { .List => s.wheel(by), .Help => s.help_scroll(by), .Vaults => s.move_vault(if by < 0 { -1 } else { 1 }), _ => { return .None } }
+            match s.mode {
+                .List => s.wheel(by),
+                .Help => s.help_scroll(by),
+                .Vaults => s.move_vault(if by < 0 { -1 } else { 1 }),
+                .Themes => { if by > 0 { s.try_theme(s.theme + 1) } else if s.theme > 0 { s.try_theme(s.theme - 1) } }
+                _ => { return .None }
+            }
             .Redraw
         }
         .Paste { span } => {
@@ -568,7 +665,8 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action needs 
         // The terminal says which ground it has. What the user set stays.
         .Background { light, .. } => {
             if s.look_set || s.depth == .Mono { return .None }
-            s.look = look_for(s.depth, light, s.look.signs)
+            s.light = light
+            if s.themes.len() == 0 { s.look = look_for(s.depth, light, s.look.signs) } else { s.paint_theme() }
             .Redraw
         }
         _ => .None,
@@ -600,6 +698,8 @@ priv fn State.key_in_list(mut s: State, code: u32, mods: u8) -> tui.Action needs
         // Ctrl+S was the key for it once. Nothing names it: in a shell it stops the output.
         else if is_ctrl(code, mods, 'g') || is_ctrl(code, mods, 's') { return on_msg(mut s, .Sessions) }
         else if is_ctrl(code, mods, 'l') { s.load(); say(mut s, "Read the files again.", .Plain) }
+        // In a shell it puts back what was cut from the line, which is nothing as a rule.
+        else if is_ctrl(code, mods, 'y') { s.open_themes() }
         // No host has a question mark in its name.
         else if code == '?' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.open_help() }
         // No letter, so the search keeps all of them. In a shell it completes a word, or does nothing.

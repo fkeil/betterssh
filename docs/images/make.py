@@ -7,6 +7,7 @@ and the pictures are drawn here. Needs what machine.py needs, and Pillow."""
 import base64, os, re, shutil, subprocess, sys, tempfile, termios, time
 
 ROWS, COLS = 26, 112
+THEMES = ["tokyo-night", "gruvbox-light", "dracula", "nord"]
 HOSTS = {"web1": "203.0.113.20", "bastion": "198.51.100.7", "db1": "10.0.4.12"}
 PEOPLE = ["anna", "deploy"]
 
@@ -108,6 +109,16 @@ def outside(package, to):
         frames[0].save(f"{to}/resume.gif", save_all=True, append_images=frames[1:], duration=[2000, 3500, 3500], loop=0)
         for f in states:
             os.unlink(f)
+    # The same page in four themes, two by two.
+    if all(os.path.exists(f"{to}/theme-{i}.png") for i in THEMES):
+        parts = [Image.open(f"{to}/theme-{i}.png").convert("RGB") for i in THEMES]
+        (w, h), gap = parts[0].size, 12
+        whole = Image.new("RGBA", (2 * w + gap, 2 * h + gap))
+        for i, part in enumerate(parts):
+            whole.paste(part, (i % 2 * (w + gap), i // 2 * (h + gap)))
+        whole.quantize(255).save(f"{to}/themes.png", optimize=True)
+        for i in THEMES:
+            os.unlink(f"{to}/theme-{i}.png")
     sys.exit(0 if "THE END 0" in out else 1)
 
 
@@ -264,6 +275,8 @@ def inside():
         w.key("\x1b[B")
     w.see("anna@10.0.4.12").key("\x14", 2).see("Reachable").shot("hosts")
     w.key("\t").see("Vaults", "vault.example.lan").shot("vaults")
+    for name in THEMES:
+        w = Window(rows=20, cols=88).see(":~$").key(f"BSSH_THEME={name} bssh\r").see("Enter Connect", "web1").key("db1").see("bastion").shot(f"theme-{name}")
 
     ticket = re.search(r"\n    ([A-Z2-7-]{19})\n", run("/usr/sbin/bssh-server", "-f", "/etc/bssh/web1", "mfa", "ticket", "deploy"))[1]
     w = Window(rows=31).see(":~$").key("bssh mfa setup deploy@web1\r", 2)

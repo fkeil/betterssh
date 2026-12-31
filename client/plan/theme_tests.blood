@@ -1,0 +1,247 @@
+namespace bssh.plan
+
+/// The nearest of 256 colours, as a terminal with no more shows it.
+priv fn nearest(c: u32) -> u32 {
+    let n = of_256((c >> 16) & 255, (c >> 8) & 255, c & 255)
+    if n >= 232 { let v = 8 + 10 * (n - 232); return (v << 16) | (v << 8) | v }
+    let (r, g, b) = ((n - 16) / 36, (n - 16) / 6 % 6, (n - 16) % 6)
+    (LEVELS[r.to_u64()] << 16) | (LEVELS[g.to_u64()] << 8) | LEVELS[b.to_u64()]
+}
+
+/// Every text of one side with the ground that it stands on: what is told apart worst, and how far apart that is.
+priv fn worst(s: Shades, ground: u32, text: Option<u32>, all: bool) -> (str, u64) {
+    let pairs: Vec<(str, u32, u32)> = [
+        ("strong on the ground", s.strong, ground), ("strong on the bar", s.strong, s.bar), ("the chosen line", s.chosen_text, s.chosen_ground),
+        ("the button", s.button_text, s.button_ground),
+    ]
+    if text is .Some(t) { pairs.push(("text on the ground", t, ground)); pairs.push(("text on the bar", t, s.bar)) }
+    if all {
+        for (what, c) in [("accent", s.accent), ("dim", s.dim)] {
+            pairs.push(("$what on the ground", c, ground))
+            pairs.push(("$what on the bar", c, s.bar))
+            // On the chosen line they are that line's text where they would be too close to its ground.
+            pairs.push(("$what on the chosen line", s.on_chosen(c), s.chosen_ground))
+        }
+        pairs.push(("good on the ground", s.good, ground))
+        pairs.push(("bad on the ground", s.bad, ground))
+        pairs.push(("amber on the ground", s.amber, ground))
+        pairs.push(("amber on the chosen line", s.amber, s.chosen_ground))
+    }
+    let out: (str, u64) = ("", 2100)
+    for (what, a, b) in pairs { if contrast(a, b) < out.1 { out = (what.clone(), contrast(a, b)) } }
+    out
+}
+
+test "how far apart two colours are" {
+    assert contrast(0x000000, 0xffffff) == 2100 && contrast(0xffffff, 0x000000) == 2100 && contrast(0x777777, 0x777777) == 100
+    // The grey that is exactly enough on white, and one that is not.
+    assert contrast(0x767676, 0xffffff) >= 450 && contrast(0x777777, 0xffffff) < 450
+    assert is_light(0xffffff) && is_light(0xeff1f5) && !is_light(0x000000) && !is_light(0x282a36)
+}
+
+test "every theme reads: text, the chosen line and the button have 4.5 to 1 on their ground" {
+    let all = themes()
+    assert all.len() == 9 && all[0].name == THEME_DEFAULT && all[all.len() - 1].plain
+    let wrong: Vec<str> = []
+    for t in all {
+        if t.plain { continue }
+        // The one for people who need more has 7 to 1.
+        let need: u64 = if t.name == "high-contrast" { 700 } else { READABLE }
+        for light in [false, true] {
+            if light && t.light is .None { continue }
+            let s = t.side(light)
+            // The look that bssh came with stands on the terminal's own ground: black, or white, and what is between is better.
+            let ground = s.ground ?? (if light { 0xffffff } else { 0x000000 })
+            let (what, least) = worst(s, ground, s.text, true)
+            let side = "${t.name}${if light { ", light" } else { "" }}"
+            if least < need { wrong.push("$side: $what has ${least / 100}.${least % 100 / 10} to 1") }
+            // A frame may be less, but it is seen.
+            if contrast(s.edge, ground) < 150 { wrong.push("$side: its frames are not seen") }
+            // The side for a light ground has one, and the other has a dark one.
+            if s.ground is .Some(g) { if is_light(g) != light { wrong.push("$side: its ground is for the other side") } }
+            // A theme has both or neither: its own text on the terminal's ground could be anything.
+            if (s.ground is .Some(_)) != (s.text is .Some(_)) { wrong.push("$side: a ground without a text, or a text without a ground") }
+        }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "with 256 colours the themes still read" {
+    let wrong: Vec<str> = []
+    for t in themes() {
+        if t.plain { continue }
+        for light in [false, true] {
+            if light && t.light is .None { continue }
+            let s = t.side(light)
+            let n = Shades {
+                ground: match s.ground { .Some(g) => .Some(nearest(g)), .None => .None }, text: match s.text { .Some(x) => .Some(nearest(x)), .None => .None },
+                strong: nearest(s.strong), dim: nearest(s.dim), accent: nearest(s.accent), good: nearest(s.good), amber: nearest(s.amber), bad: nearest(s.bad),
+                edge: nearest(s.edge), bar: nearest(s.bar), chosen_ground: nearest(s.chosen_ground), chosen_text: nearest(s.chosen_text),
+                button_ground: nearest(s.button_ground), button_text: nearest(s.button_text),
+            }
+            let ground = n.ground ?? (if light { 0xffffff } else { 0x000000 })
+            let side = "${t.name}${if light { ", light" } else { "" }}"
+            // The text on its ground as with all colours. The rest loses a little where the nearest colour is not near, and is never
+            // below what large text needs.
+            if n.text is .Some(x) { if contrast(x, ground) < READABLE { wrong.push("$side: text on the ground has ${contrast(x, ground)}") } }
+            let (rest, low) = worst(n, ground, n.text, true)
+            if low < 300 { wrong.push("$side: $rest has ${low / 100}.${low % 100 / 10} to 1") }
+        }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "the words for a theme" {
+    assert theme_wish("light") is .Some(w) && w.name == "" && w.light == .Some(true)
+    assert theme_wish(" Dark ") is .Some(w) && w.name == "" && w.light == .Some(false)
+    assert theme_wish("nord") is .Some(w) && w.name == "nord" && w.light is .None
+    assert theme_wish("Tokyo Night") is .Some(w) && w.name == "tokyo-night" && w.light is .None
+    assert theme_wish("tokyo_night-light") is .Some(w) && w.name == "tokyo-night" && w.light == .Some(true)
+    assert theme_wish("solarized-light") is .Some(w) && w.name == "solarized" && w.light == .Some(true)
+    assert theme_wish("catppuccin-mocha") is .Some(w) && w.name == "catppuccin" && w.light == .Some(false)
+    assert theme_wish("catppuccin-latte") is .Some(w) && w.name == "catppuccin" && w.light == .Some(true)
+    assert theme_wish("own") is .Some(w) && w.name == THEME_OWN
+    assert ["", "blue", "nord-", "-light", "light-nord", "nord\x1b[31m", "none-such"].all({ word => theme_wish(word) is .None })
+    // Every theme is found by its own name.
+    assert themes().all({ t => match theme_wish(t.name) { .Some(w) => w.name == t.name && w.light is .None, .None => false } })
+}
+
+test "which theme counts" {
+    let none = choose_theme("", "", "", .Missing)
+    assert none.scheme.name == THEME_DEFAULT && none.by == .Nobody && none.light is .None && none.wrong == ""
+    // What was chosen last, unless hosts.toml says one, unless BSSH_THEME does.
+    let kept = choose_theme("", "", "nord\n", .Missing)
+    assert kept.scheme.name == "nord" && kept.by == .Kept
+    let file = choose_theme("", "gruvbox", "nord", .Missing)
+    assert file.scheme.name == "gruvbox" && file.by == .File
+    let variable = choose_theme("dracula", "gruvbox", "nord", .Missing)
+    assert variable.scheme.name == "dracula" && variable.by == .Variable && variable.light is .None
+    // `light` and `dark` there say the side alone, as before there were themes.
+    let side = choose_theme("light", "", "solarized", .Missing)
+    assert side.scheme.name == "solarized" && side.by == .Kept && side.light == .Some(true)
+    assert choose_theme("dark", "", "", .Missing).scheme.name == THEME_DEFAULT && choose_theme("dark", "", "", .Missing).light == .Some(false)
+    // A side that is named with the theme counts for it, and one in BSSH_THEME counts before it.
+    assert choose_theme("", "", "solarized-light", .Missing).light == .Some(true)
+    assert choose_theme("dark", "", "solarized-light", .Missing).light == .Some(false)
+    assert choose_theme("nord", "", "solarized-light", .Missing).light is .None
+    // A word that names nothing is said, and the next one counts. What bssh kept itself is not complained about.
+    let wrong = choose_theme("pink", "nord", "", .Missing)
+    assert wrong.scheme.name == "nord" && wrong.wrong == "BSSH_THEME names no theme that this bssh has"
+    assert choose_theme("", "pink", "", .Missing).wrong == "hosts.toml names no theme that this bssh has"
+    assert choose_theme("", "", "pink", .Missing).wrong == "" && choose_theme("", "", "pink", .Missing).scheme.name == THEME_DEFAULT
+    // The user's own, where there is one; and why not, where it cannot be used.
+    let mine = read_theme("accent = \"#112233\"\n") catch { _ => { assert false; return } }
+    assert choose_theme("", "", "own", .Is(mine.clone())).scheme.name == THEME_OWN && themes_with(.Is(mine)).len() == 10
+    let broken = choose_theme("", "", "own", .Wrong("theme.toml is not used: line 2: x"))
+    assert broken.scheme.name == THEME_DEFAULT && broken.wrong == "theme.toml is not used: line 2: x"
+    assert choose_theme("own", "", "", .Missing).wrong == "there is no theme.toml for the theme \"own\""
+}
+
+test "the user's own theme" {
+    // Only a few colours: the rest is the look that bssh came with, on the terminal's own ground, for both of its sides.
+    let few = read_theme("# mine\n\naccent = \"#11AAff\"  # blue\nwarning=\"#ffaa00\"\n") catch { _ => { assert false; return } }
+    assert few.name == THEME_OWN && !few.plain
+    assert few.dark.accent == 0x11aaff && few.dark.amber == 0xffaa00 && few.dark.good == old_shades(false).good && few.dark.ground is .None && few.dark.text is .None
+    assert few.light is .Some(l) && l.accent == 0x11aaff && l.good == old_shades(true).good && l.ground is .None
+    // A ground of its own: one side, with a text that reads on it, and the rest as it is for such a ground.
+    let dark = read_theme("ground = \"#101020\"\n") catch { _ => { assert false; return } }
+    assert dark.light is .None && dark.dark.ground == .Some(0x101020) && dark.dark.text == .Some(0xe6e6e6) && dark.dark.strong == 0xffffff
+    let pale = read_theme("ground = \"#f0f0e0\"\nbad = \"#800000\"\n") catch { _ => { assert false; return } }
+    assert pale.dark.text == .Some(0x1a1a1a) && pale.dark.strong == 0x000000 && pale.dark.bad == 0x800000 && pale.side(true).ground == .Some(0xf0f0e0)
+    // Two sides, each with what is said for both.
+    let two = read_theme("accent = \"#123456\"\n[dark]\nground = \"#000000\"\ntext = \"#eeeeee\"\n[light]\nground = \"#ffffff\"\naccent = \"#654321\"\n") catch { _ => { assert false; return } }
+    assert two.dark.ground == .Some(0x000000) && two.dark.text == .Some(0xeeeeee) && two.dark.accent == 0x123456
+    assert two.light is .Some(l) && l.ground == .Some(0xffffff) && l.text == .Some(0x1a1a1a) && l.accent == 0x654321 && l.chosen_ground == old_shades(true).chosen_ground
+    // Every name is one of [[Shades]].
+    let every = std.text.join(["${SHADE_NAMES[i]} = \"#0${i}0${i}0${i}\"\n" for i in 0..10u64], "")
+    let all = read_theme(every) catch { _ => { assert false; return } }
+    assert all.dark.ground == .Some(0x000000) && all.dark.text == .Some(0x010101) && all.dark.strong == 0x020202 && all.dark.dim == 0x030303 && all.dark.accent == 0x040404
+    assert all.dark.good == 0x050505 && all.dark.amber == 0x060606 && all.dark.bad == 0x070707 && all.dark.edge == 0x080808 && all.dark.bar == 0x090909
+    assert (read_theme("") catch { _ => { assert false; return } }).dark.accent == old_shades(false).accent
+}
+
+/// What is wrong with it, as it is said.
+priv fn flaw_of(text: [u8]) -> str {
+    match try read_theme(text) { .Ok(_) => "", .Err(f) => f.text() }
+}
+
+test "a mistake in the user's theme is named with its line, in bssh's words" {
+    assert flaw_of("accent = \"#112233\"\ncolour = \"#000000\"\n").starts_with("line 2: no colour of bssh has this name; they are ground, text, strong,")
+    assert flaw_of("\n\naccent = #112233\n") == "line 3: a colour is written as \"#rrggbb\", in quotes"
+    for bad in ["accent = \"112233\"", "accent = \"#11223\"", "accent = \"#11223g\"", "accent = \"#1122334\"", "accent = \"#112233\" x", "accent = red", "accent = 5", "accent = \"\x1b[31m\""] {
+        assert "$bad: ${flaw_of(bad)}" == "$bad: line 1: a colour is written as \"#rrggbb\", in quotes"
+    }
+    assert flaw_of("accent\n") == "line 1: expected `name = \"#rrggbb\"`" && flaw_of("= \"#112233\"") == "line 1: expected `name = \"#rrggbb\"`"
+    assert flaw_of("Accent = \"#112233\"") == "line 1: expected `name = \"#rrggbb\"`"
+    assert flaw_of("[night]\n") == "line 1: the sections are [dark] and [light]"
+    assert flaw_of("accent = \"#112233\"\naccent = \"#112233\"\n") == "line 2: this colour is there twice"
+    assert flaw_of("accent = \"#112233\"\n[dark]\naccent = \"#112233\"\n") == ""
+    assert flaw_of(b"# ok\n\xff\xfe = 1\n") == "line 2: not valid UTF-8"
+    assert flaw_of(std.text.repeat("# a line\n", 201)) == "line 201: more than 200 lines"
+    // Nothing that the file says is in the words: what an order for the terminal would be stays where it is.
+    let evil = flaw_of("\x1b]0;evil\x07\x1b[31m = \"#112233\"\n")
+    assert evil == "line 1: expected `name = \"#rrggbb\"`" && !evil.contains("\x1b") && !evil.contains("evil")
+    // The file as the rules for bssh's own files gave it.
+    assert own_theme(.Missing) is .Missing && own_theme(.Bytes([c for c in std.bytes.of_str("accent = \"#112233\"\n")])) is .Is(_)
+    assert own_theme(.Bytes([c for c in std.bytes.of_str("x\n")])) is .Wrong(why) && why == "theme.toml is not used: line 1: expected `name = \"#rrggbb\"`"
+    assert own_theme(.Insecure) is .Wrong(why) && why.contains("nobody else can write to")
+}
+
+
+test "a theme paints its ground in the panel and on the pages, sign by sign" {
+    let nord = themes()[3].clone()
+    assert nord.name == "nord"
+    let k = ink_for(3, false, 2, nord)
+    let a = About { host: "box", account: "anna@box port 22", native: true, keeps: 3600, here: 5, shown: 0, typed: 0, back: "bssh attach box", list: "bssh sessions box" }
+    let ground = "\x1b[48;2;46;52;64m"
+    let panel = side_panel(a, 30, k)
+    // Every row of the window, each of the same width, each on the ground from its first sign, and off at its end.
+    assert panel.len() == 30
+    for line in panel { assert shown_cells(line) == PANEL_WIDE && line.starts_with("\x1b[0m$ground") && !line.contains("\x1b[K") && !line.contains("\x1b]") }
+    assert panel[29] == "\x1b[0m$ground\x1b[38;2;216;222;233m${std.text.repeat(" ", PANEL_WIDE)}\x1b[0m"
+    // After everything that is switched off, the ground is there again: only the end of a line of blanks is without it.
+    for line in panel { assert std.text.split(line, "\x1b[0m").len() - std.text.split(line, "\x1b[0m$ground").len() <= 1 }
+    // A page: every row from the second to the last, to the last column, and never an order that changes the terminal's own colours.
+    let page = about_page(a, 100, 30, k)
+    for row in 2..31u64 { assert page.contains("\x1b[$row;1H\x1b[0m$ground") }
+    assert !page.contains("\x1b[J") && !page.contains("\x1b]") && !page.contains("\x1b[1;1H")
+    assert page_top(100, k) == "\x1b[1;1H\x1b[0m$ground\x1b[38;2;216;222;233m${std.text.repeat(" ", 100)}\x1b[0m"
+    // The look that bssh came with paints none, and neither does a terminal with 16 colours or without any.
+    let old = ink_for(3, false, 2, themes()[0])
+    assert side_panel(a, 30, old) == side_panel(a, 30, Ink { colours: 3, signs: 2 }) && side_panel(a, 30, old).len() < 30
+    assert about_page(a, 100, 30, old) == about_page(a, 100, 30, Ink { colours: 3, signs: 2 }) && page_top(100, old) == ""
+    assert !about_page(a, 100, 30, old).contains("[48;")
+    assert side_panel(a, 30, ink_for(1, false, 2, nord)) == side_panel(a, 30, Ink { colours: 1, signs: 2 })
+    assert side_panel(a, 30, ink_for(0, false, 2, nord)) == side_panel(a, 30, Ink { signs: 2 })
+    // The one without colour has none wherever it is.
+    let plain = themes()[themes().len() - 1]
+    assert side_panel(a, 30, ink_for(3, false, 2, plain)) == side_panel(a, 30, Ink { signs: 2 })
+    assert !about_page(a, 100, 30, ink_for(3, false, 2, plain)).contains("[38;")
+}
+
+test "the themes to choose from, in the panel and on a page" {
+    let all = themes()
+    let a = About { host: "box", account: "anna@box port 22", native: true, keeps: 3600, here: 5, shown: 0, typed: 0, back: "bssh attach box", list: "bssh sessions box" }
+    let k = Ink { signs: 2 }
+    let panel = theme_panel(all, 3, "", 24, k)
+    assert bare(panel[0]).starts_with("╭─ Themes ─") && bare(panel[1]) == "│    Default                │" && bare(panel[4]) == "│ ▸  Nord                   │"
+    // The chosen one is marked, and turned where there is no colour for it: from the first column inside the frame to the last.
+    assert panel[4].contains("\x1b[7m▸  Nord${std.text.repeat(" ", 18)}\x1b[0m")
+    assert bare(panel[11]) == "│ Up Down  try one          │" && bare(panel[12]) == "│ Enter    keep it          │" && bare(panel[13]) == "│ Esc      as before        │"
+    for line in panel { assert shown_cells(line) == PANEL_WIDE }
+    // In a low window the chosen one is still among those that are shown.
+    let low = theme_panel(all, 8, "", 8, k)
+    assert low.len() == 8 && low.any({ line => bare(line).contains("▸  No colour") }) && !low.any({ line => line.contains("Default") })
+    let lower = theme_panel(all, 0, "", 5, k)
+    assert lower.len() == 5 && bare(lower[1]).contains("▸  Default") && bare(lower[3]).contains("Dracula")
+    // What else there is to say stands below, where there is room.
+    assert theme_panel(all, 0, "BSSH_THEME decides", 24, k).any({ line => line.contains("BSSH_THEME decides") })
+    // With colours the chosen line has the ground of such lines in that theme.
+    let nord = theme_panel(all, 3, "", 24, ink_for(3, false, 2, all[3]))
+    assert nord[4].contains("\x1b[48;2;67;76;94m\x1b[38;2;236;239;244m▸  Nord")
+    // The page says what the sides are called, and has the keys below.
+    let page = themes_page(a, all, 1, "", 100, 30, k)
+    assert page.contains("▸  Catppuccin     Mocha, Latte") && page.contains("Tokyo Night    Night, Light") && page.contains("Keep it") && page.contains("As before")
+    let narrow = themes_page(a, all, 1, "", 40, 12, k)
+    assert narrow.contains("▸  Catppuccin") && !narrow.contains("Mocha") && !narrow.contains("Latency")
+}

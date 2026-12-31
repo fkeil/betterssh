@@ -53,7 +53,7 @@ pub enum Task {
     SecondFactor(FactorWish)
 }
 
-priv const OWN_WORDS: [str; 3] = ["vault", "scp", "sftp"]
+priv const OWN_WORDS: [str; 4] = ["vault", "scp", "sftp", "theme"]
 /// Letters that take a value, as OpenSSH's `getopt` has them.
 priv const WITH_VALUE: str = "bceilmopBDEFIJLOPQRSWw"
 /// Letters for things that bssh cannot do. Those without a row in docs/cli.md are here, too.
@@ -74,6 +74,7 @@ pub const USAGE: str = """
            bssh key add [option ...] destination
            bssh mfa status|setup|codes|remove [option ...] destination
            bssh vault add | list | test | remove | favourite | save | keygen
+           bssh theme [name]
     """
 
 /// `name` is how the program was called, `args` what follows it.
