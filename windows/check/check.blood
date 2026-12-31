@@ -271,12 +271,27 @@ priv fn answer(mut c: ssh2.Conn, host: keys.PrivateKey, mut v: Visit, e: ssh2.Ev
     }
 }
 priv fn command_line(program: str, port: u16, more: str) -> str { "\"$program\" -F none -p $port -l check -o StrictHostKeyChecking=no -o UserKnownHostsFile=none -o PreferredAuthentications=password $more" }
+/// Starts bssh with the directory of this check in the place of the user's own. With their vaults it would offer to keep the password of
+/// the check there, and wait for an answer.
+priv fn start_apart(line: str, dir: str, stdin: str, stdout: str) -> i32 needs { Win } fails { Bad } {
+    want(Win.set("BSSH_TEST_HOME", std.text.replace(dir, "\\", "/")) != 0, "no variable can be set")?
+    let started = Win.start(line, stdin, stdout)
+    let _ = Win.set("BSSH_TEST_HOME", "")
+    started
+}
+/// Puts the window back from here if bssh was stopped, or ended without doing so, so that the results can be read.
+priv fn put_back(before: i64) needs { bssh.os.Os, Win } {
+    if Win.modes() == before { return }
+    let _ = bssh.os.Os.write(2, PUT_BACK)
+    Win.set_modes(before)
+}
 /// bssh asks for the password, gets it typed, and runs a terminal session.
-priv fn session(program: str) -> str needs { bssh.os.Os, Win, crypto.Sys, std.sys.Clock, std.sys.Stdio } fails { Bad } {
+priv fn session(program: str, dir: str) -> str needs { bssh.os.Os, Win, crypto.Sys, std.sys.Clock, std.sys.Stdio } fails { Bad } {
     let (l, port) = listener()?
     defer bssh.os.Os.close(l)
     let before = Win.modes()
-    want(Win.start(command_line(program, port, "-t 127.0.0.1"), "", "") != 0, "bssh.exe does not start")?
+    defer put_back(before)
+    want(start_apart(command_line(program, port, "-t 127.0.0.1"), dir, "", "")? != 0, "bssh.exe does not start")?
     // It is typed ahead, and waits until somebody asks.
     want(Win.type_keys("right answer\r") != 0, "no keys can be pressed")?
     let v = Visit { typed: std.bytes.Bytes.new(), echo: false, left: std.bytes.Bytes.new() }
@@ -296,7 +311,9 @@ priv fn files(program: str, dir: str) -> str needs { bssh.os.Os, Win, crypto.Sys
     let (l, port) = listener()?
     defer bssh.os.Os.close(l)
     let begun = bssh.os.Os.now()
-    want(Win.start(command_line(program, port, "127.0.0.1 echo"), "$dir\\in", "$dir\\out") != 0, "bssh.exe does not start")?
+    let before = Win.modes()
+    defer put_back(before)
+    want(start_apart(command_line(program, port, "127.0.0.1 echo"), dir, "$dir\\in", "$dir\\out")? != 0, "bssh.exe does not start")?
     want(Win.type_keys("right answer\r") != 0, "no keys can be pressed")?
     let v = Visit { typed: std.bytes.Bytes.new(), echo: true, left: std.bytes.Bytes.new() }
     let code = serve(l, mut v)?
@@ -314,10 +331,7 @@ priv const PUT_BACK: str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?20
 /// of this check and not the user's files, so it has no host and shows no name of theirs.
 priv fn list(program: str, dir: str) -> str needs { bssh.os.Os, Win } fails { Bad } {
     let before = Win.modes()
-    want(Win.set("BSSH_TEST_HOME", std.text.replace(dir, "\\", "/")) != 0, "no variable can be set")?
-    let started = Win.start("\"$program\"", "", "")
-    let _ = Win.set("BSSH_TEST_HOME", "")
-    want(started != 0, "bssh.exe does not start")?
+    want(start_apart("\"$program\"", dir, "", "")? != 0, "bssh.exe does not start")?
     let begun = bssh.os.Os.now()
     let buf = Vec.filled<u8>(65536, 0)
     let none: Vec<i32> = []
@@ -364,7 +378,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         std.sys.Fs.create_dir_mode(dir, 448) catch { e => r.line("     No directory for tests: ${e.kind.message()}") }
         r.result("who may read a key", try key_file(dir))
         r.result("the console", try console())
-        r.result("bssh.exe in this window", try session(program))
+        r.result("bssh.exe in this window", try session(program, dir))
         r.result("bssh.exe with files", try files(program, dir))
         r.result("the list of hosts", try list(program, dir))
         std.sys.Fs.remove_tree(dir) catch { e => std.sys.Stdio.eprintln("The directory $dir is left, and you can delete it: ${e.kind.message()}") }

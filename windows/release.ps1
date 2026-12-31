@@ -29,6 +29,8 @@ foreach ($a in @(@{ to = 'arm64'; vs = 'arm64'; machine = 'AA64' }, @{ to = 'x86
   $dll = (Get-Item "$redist\$($a.vs)\Microsoft.VC*.CRT\vcruntime140.dll").FullName
   foreach ($d in $to, "$to/check") { Copy-Item $dll $d }
   Copy-Item windows/README.txt, windows/check/check.cmd $to
+  # From release.sh: which commit this is.
+  if (Test-Path windows/version.txt) { Copy-Item windows/version.txt "$to/check" }
   # A target other than this computer's has to be named.
   $target = @(if ($a.vs -eq 'arm64') { '--target', 'windows-arm64' })
   foreach ($p in @('bssh.main', 'bssh.exe'), @('bssh.check.main', 'check/bssh-check.exe'), @('smoke.main', 'check/crypto.exe')) {

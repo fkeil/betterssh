@@ -3,6 +3,7 @@ import pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from rig import *
+import vault as vaults
 
 THERE = f"{os.environ['FAR_THERE']}/{dir.name}"
 EXE = os.environ.get("FAR_EXE", "C:/b/out/bssh-x64.exe")
@@ -398,9 +399,13 @@ def the_check_for_other_computers():
     package = os.environ.get("PACKAGE")
     if not package:
         return
-    out = line(new_home(), f'cmd /c ""{package}\\check.cmd" nopause"', tty=True).end(0, 60)
-    has(out, "ALL GOOD", "Everything works.")
+    # Whoever has a vault: that is none of its business. With it bssh would offer to keep the password of the check there, and wait for an answer.
+    vaults.vs.certificates(dir / "certs")
+    home = vaults.register(new_home(), lab=vaults.vaultwarden())
+    out = line(home, f'cmd /c ""{package}\\check.cmd" nopause"', tty=True).end(None, 60)
     print(re.sub("\x1b\\[[0-9;?]*[A-Za-z]", "", out))
+    has(out, "ALL GOOD", "Everything works.")
+    equal("Save it?" in out, False, "a question about the user's vault")
 
 
 def setup():
