@@ -14,7 +14,9 @@ priv fn read_own(dir: str, name: str) -> Vec<u8> needs { bssh.os.Os } fails { va
     }
 }
 /// All of it at once, so that nobody ever sees half of it, and only what bssh can read again.
-priv fn write_own(dir: str, name: str, text: str) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } {
+priv fn write_own(dir: str, name: str, text: str) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } { put_own(dir, name, text, true)? }
+/// `stays`: false only tries whether it would work, for whoever is about to do something that cannot be done twice.
+priv fn put_own(dir: str, name: str, text: str, stays: bool) needs { bssh.os.Os, std.sys.Fs, Say } fails { vault.base.Error } {
     vault.base.check_file(name, text)?
     make_directories(dir)
     let real: [u8; 4096] = [0u8; 4096]
@@ -22,7 +24,7 @@ priv fn write_own(dir: str, name: str, text: str) needs { bssh.os.Os, std.sys.Fs
     if n <= 0 { fail vault.base.trouble(.InsecurePermissions, "bssh does not write to $dir: it has to be a directory of yours, and nobody else may write to it") }
     try {
         let f = std.sys.AtomicFile.create("${std.text.from_utf8_lossy(real[0..n.to_u64()])}/$name", 384)?
-        match try f.write_all(std.bytes.of_str(text)) { .Ok(_) => f.commit()?, .Err(e) => { f.abort(); fail e } }
+        match try f.write_all(std.bytes.of_str(text)) { .Ok(_) => if stays { f.commit()? } else { f.abort() }, .Err(e) => { f.abort(); fail e } }
     } catch { e => fail vault.base.trouble(.Io, "bssh cannot write $dir/$name: ${e.kind.message()}") }
 }
 priv fn read_vaults(dir: str) -> vault.base.Vaults needs { bssh.os.Os } fails { vault.base.Error } { vault.base.Vaults.read(read_own(dir, vault.base.VAULTS_FILE)?)? }

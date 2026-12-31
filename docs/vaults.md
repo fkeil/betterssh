@@ -435,16 +435,28 @@ one question and ends: a frame with a length and JSON on stdin, the same on stdo
 `bind`, `folders`, `list`, `read`, `create` and `delete`. It takes no arguments and no settings.
 
 - **bssh starts only the program beside itself**, by its absolute path, never through `PATH` or the current directory, with an empty environment (on Windows only `SystemRoot`),
-  stdin and stdout, and nothing else that is open. If others may change the program although they cannot change bssh, bssh does not use it. On Linux it ends with bssh, on Windows a
+  stdin and stdout, and nothing else that is open. On Linux it ends with bssh, on Windows a
   job object does that. bssh waits 3 seconds longer than the time that it has given it, takes no longer answer than it asked for, and then ends it. Whatever goes wrong is
   `HelperFailed` with one sentence, and what the program says on stderr goes nowhere.
+- **What bssh looked at is what it starts**, because the program gets the configuration with the first question. It has to be a file and no link, and nobody may be able to change it who cannot
+  change bssh as well. *Linux:* the file belongs to root, to the user or to the owner of bssh; not everybody may write to it or to its directory; if a group may write to it, the same group may write to
+  bssh. It is opened once, looked at and started from that descriptor (`execveat`), so its name does not matter any more. *Windows:* it is held open, so that nobody can write to it, rename
+  it or replace it until it runs, and is started under the name that Windows gives for the open file. Its libraries come only from the system's directory. A package works wherever somebody unpacks it: in a home directory, also with umask 002, in Downloads, in
+  `/usr/local/bin`, or in a directory with a link to bssh from somewhere else. **What is left:** whoever may change bssh itself needs no helper for anything. On Windows a directory
+  such as `C:\tools` often lets every user of the computer change everything in it, bssh too, and bssh does not refuse to work there. In a directory on a server, a link in the way to the file could
+  still be changed at the last moment. A drive without rights for users (FAT, `/mnt/c` in WSL) looks on Linux as if everybody could write to it, so there bssh does not use the helper.
 - **Without the program** everything else in bssh works. `bssh vault add` says so before anybody has to look for a token.
 - **In the helper:** no core dump, no other process of the user can look into it (`PR_SET_DUMPABLE`; not on Windows), nothing to stderr after a crash, every block of memory is wiped when it is
   given back, and the whole question may take only so long.
+- **A crash on Windows.** An exception ends the helper without a report. Rust's `abort` goes past every handler: tried on Windows 11, `WerFault.exe` started and took a picture of the process. No file with a secret was
+  found there afterwards, but a computer that is set up to keep dumps would have kept one. So the helper ends itself before Rust gets to that point (a second panic while the first one is cleaned up, a panic that may not go on, no
+  more memory), and `abort` of the C libraries tells nobody. **What is left:** Windows itself reports a damaged stack or heap, and a crate that calls `abort` on its own would be reported, too; then the memory of the heap stays out of the
+  report (`WerSetFlags`), and the stack does not.
 - **Only Keeper's own hosts** (`keepersecurity.com`, `.eu`, `.com.au`, `.jp`, `.ca`, `govcloud.` and `il5.keepersecurity.us`): the helper checks what is in the token or the configuration, and bssh what
   is in `vaults.toml`. Only a bssh with `BSSH_TEST_HOME` can be told another server (`BSSH_TEST_KEEPER`), only one on this computer, and without one a test asks nobody.
 - **A token is used by one request.** The SDK would make a second one at once; the helper refuses that one, so that the configuration is saved before anything else. If the answer gets
-  lost, the helper asks once more with the same key, which the SDKs do as well.
+  lost, the helper asks once more with the same key, which the SDKs do as well. What is good in the first answer is kept, whatever else is wrong with it: without a usable key of the owner the configuration
+  is good for reading only. If nothing can be made of it, bssh says whether the token is used up, or may be.
 
 **What the source of the SDK says** (18.0.1, git `70cc17e5818013b865fb546fc0d2bb8752bbcd9d`, `sdk/rust/src`):
 
@@ -468,15 +480,15 @@ Those texts are in `ksm/LICENCES.txt` (`ksm/licences.py` writes it, and `ksm/bui
 | | bssh-ksm | needs |
 | --- | --- | --- |
 | Linux x86_64 | 5.2 MB | glibc 2.34 |
-| Windows x86_64 | 5.2 MB | nothing that does not come with Windows |
+| Windows x86_64 | 5.0 MB | nothing that does not come with Windows |
 | Windows arm64 | 4.6 MB | the same. **Built, never started:** there is no such computer here |
 
 ### 2.9 What the tests show, and what only Keeper can show
 
 `client/keeper_server.py` stands for Keeper, with a P-256 key and a certificate of its own. `ksm/against_sdk.py` tries it with Keeper's official SDK for Python (18.0.0): what one side writes the other can read, both ways, with
 shared folders, folders in them, and Keeper Drive. `ksm/test.py` tries the helper with bad answers, slow ones and long ones, and `client/keeper.py` tries bssh: the cases that Infisical and Vaultwarden have to pass, and those of the token,
-the keychain, and a helper that is missing, hangs, crashes or talks too much. On Windows x64 `client/keeper.py` ran, too, without the cases that need a keychain, look into another process or
-put a script in the place of the helper: there it is a program. `test.sh` runs all of it but `ksm/against_sdk.py`, which needs Keeper's SDK, if the computer has Rust and Python's `cryptography`, and otherwise says that it did not.
+the keychain, and a helper that is missing, hangs, crashes, talks too much, or is one that somebody else could have changed. On Windows x64 `client/keeper.py` ran, too, without the cases that need a keychain, look into another
+process or put a script in the place of the helper, and with one of its own for the rights of files there. `test.sh` runs all of it but `ksm/against_sdk.py`, which needs Keeper's SDK, if the computer has Rust and Python's `cryptography`, and otherwise says that it did not.
 
 **Nothing of this has ever spoken to Keeper.** Only the real service can show:
 
@@ -632,6 +644,7 @@ Key files: XML v1/v2, 32 raw bytes, 64 hex characters, otherwise SHA-256 of the 
 **Built** (`vault/kdbx/`): KDBX 4.0 and 4.1 with a password, Argon2d, Argon2id and AES-KDF, AES-256 and ChaCha20, with and without gzip. Twofish, KDBX 3 and KDB are refused
 with a sentence that says which setting to change in KeePass. bssh cannot tell a file that also wants a key file or a security key from a wrong password, and says both.
 `KeeAgent.settings` may be UTF-8 or UTF-16. Without it the only attachment that looks like a private key is the one, and `?field=NAME` in the address chooses another.
+The password of an entry with a key is the passphrase of that key, also if bssh cannot read the key or it is a file somewhere else. bssh never sends it to a server as a password.
 References to other entries (`{REF:...}`) are not followed, and neither is a key in a file outside. What is in the recycle bin counts as gone.
 
 ### 4.5 Exposure risks
@@ -1105,9 +1118,10 @@ The login works, and so does reading. The application sees 15 records. New ones 
 The vault "work" is registered. New keys go there if you like, and: bssh vault save
 ```
 
-The configuration goes into the keychain and is read back before anything else happens. If something fails after that, such as a folder that is not shared yet, it stays there, and the next
-`bssh vault add` with the same name goes on with it. Without a keychain bssh says before it uses the token that the configuration will be shown once, on a page of its own that is not on the screen any more
-afterwards, that it is saved nowhere, and that it has to be pasted at each login; `no` leaves the token unused. The same page comes if the keychain fails after the token is spent.
+Right before the token is used bssh tries whether `vaults.toml` could be written with this vault in it. The configuration goes into the keychain and is read back before anything else happens. If something fails after that, such as a
+folder that is not shared yet, it stays there, and the next `bssh vault add` with the same name goes on with it. Whoever does not want that is asked whether it should be deleted. When `add` ends without a vault it says that the
+configuration is still there, and `bssh vault remove NAME` deletes it. `bssh vault list` does not show it: that reads only `vaults.toml`, and does not open the keychain, which could ask for a password. Without a keychain bssh says before it uses the token that the configuration will be shown once, on a page of its own that is not on the screen any more
+afterwards, that it is saved nowhere, and that it has to be pasted at each login; `no` leaves the token unused. Only a typed `yes` takes the page away, and not Enter or Ctrl-D. The same page comes if the keychain fails after the token is spent.
 A configuration in base64, as Keeper's own programs make it, is taken in place of a token.
 
 **List, test, remove**
@@ -1978,7 +1992,8 @@ Rules:
 - Prefer IDs over names; an ambiguous name is an error.
 - A plain path without a scheme means a local file (mind Windows drive letters).
 
-**Built:** `infisical`, `vaultwarden`, `ksm`, `kdbx` with `uuid` and files; `kdbx` with `path` is refused, since titles are not unique. In `ksm` the selector `?field=` is the label of a field, or its type if no label is the same. In
+**Built:** `infisical`, `vaultwarden`, `ksm`, `kdbx` with `uuid` and files; `kdbx` with `path` is refused, since titles are not unique. In `ksm` the selector `?field=` is the label of a field, or its type if no label is the same. Without it a record may have only one field of the type `password` or `keyPair`, among
+its own ones and those that somebody has added; with a key anywhere, or the type `sshKeys`, its password is a passphrase and goes to no server. `?field=password` is the usual one of the two lists. In
 `kdbx` the selector is `?field=`, for a key the name of the attachment. Wherever bssh takes a key file, a `resource_id` works only from hosts.toml, not
 with `-i` or `IdentityFile`: there bssh says that it uses a key in a vault only for the logins that it was saved for, and asks no vault.
 

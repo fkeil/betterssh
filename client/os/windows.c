@@ -703,6 +703,8 @@ void bssh_os_start(void) {
     /* No picture of the memory goes to a file or to Microsoft when the program crashes. */
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
+    /* `abort` would tell Windows of a crash in a way that no handler can stop. */
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     /* libcrypto locks 1 MiB of memory for private numbers, and Windows allows no more than the smallest working set. */
     SetProcessWorkingSetSize(GetCurrentProcess(), 8 << 20, 64 << 20);
     SetUnhandledExceptionFilter(on_crash);
@@ -921,6 +923,30 @@ static BOOL is_open(const WCHAR *file) {
     CloseHandle(f);
     return r;
 }
+/* Opens it so that nobody can write to it, rename it or put another one into its place until it runs, and looks at what is open. `file` becomes
+   the name of just that, without any links in the directories. A link itself would lead to a file that was not meant. */
+static HANDLE hold_helper(WCHAR *file, DWORD room, const WCHAR *own, int32_t *why) {
+    BY_HANDLE_FILE_INFORMATION about;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    for (int tries = 0; tries < 20; tries++) {
+        f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        /* Whoever has just written it may still look at it, as a virus scanner does. */
+        if (f != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+        Sleep(50);
+    }
+    if (f == INVALID_HANDLE_VALUE) { *why = GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND ? MISSING : FAILED; return f; }
+    /* It gets secrets, so nobody may change it who cannot change bssh itself. */
+    BOOL good = GetFileInformationByHandle(f, &about) && !(about.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) && (bssh_file_acl(f, THEY_READ) == 0 || is_open(own));
+    WCHAR *name = malloc(room * sizeof *name);
+    DWORD n = good && name ? GetFinalPathNameByHandleW(f, name, room, VOLUME_NAME_DOS) : 0;
+    /* \\?\C:\x is C:\x, except that it may be longer. What has another form, as on a server, keeps its name. */
+    if (n > 6 && n < room && wcsncmp(name, L"\\\\?\\", 4) == 0 && name[5] == L':') memcpy(file, n < MAX_PATH ? name + 4 : name, (n < MAX_PATH ? n - 3 : n + 1) * sizeof *name);
+    free(name);
+    if (good) return f;
+    CloseHandle(f);
+    *why = INSECURE;
+    return INVALID_HANDLE_VALUE;
+}
 /* Suspended, with these three handles and no others, and nothing in its environment but where Windows is. */
 static BOOL start_helper(const WCHAR *file, HANDLE in, HANDLE out, HANDLE none, PROCESS_INFORMATION *child) {
     STARTUPINFOEXW how = {.StartupInfo = {.cb = sizeof how, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = in, .hStdOutput = out, .hStdError = none}};
@@ -946,26 +972,24 @@ int32_t bssh_os_helper_start(void) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {.BasicLimitInformation = {.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, .ActiveProcessLimit = 1}};
     SECURITY_ATTRIBUTES hand_down = {sizeof hand_down, NULL, TRUE};
     PROCESS_INFORMATION child = {0};
-    HANDLE in[2] = {0}, out[2] = {0}, none;
-    int32_t r = FAILED;
+    HANDLE in[2] = {0}, out[2] = {0}, none, held;
+    int32_t r = FAILED, why;
     if (helper) return FAILED;
     WCHAR *own = malloc(32768 * sizeof *own), *file = malloc(32768 * sizeof *file), *end;
     DWORD n = own ? GetModuleFileNameW(NULL, own, 32768) : 0;
     if (!file || n == 0 || n >= 32000 || !(end = wcsrchr(own, L'\\'))) { free(own); free(file); return MISSING; }
     /* Only the one beside this program, wherever that was started from. */
     swprintf(file, 32768, L"%.*ls\\bssh-ksm.exe", (int)(end - own), own);
-    DWORD kind = GetFileAttributesW(file);
-    if (kind == INVALID_FILE_ATTRIBUTES || (kind & FILE_ATTRIBUTE_DIRECTORY)) { free(own); free(file); return MISSING; }
-    /* It would get secrets, so nobody may change it who cannot change bssh itself. */
-    if (is_open(file) && !is_open(own)) { free(own); free(file); return INSECURE; }
+    held = hold_helper(file, 32768, own, &why);
+    if (held == INVALID_HANDLE_VALUE) { free(own); free(file); return why; }
     none = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &hand_down, OPEN_EXISTING, 0, NULL);
     helper_job = CreateJobObjectW(NULL, NULL);
     if (none != INVALID_HANDLE_VALUE && helper_job && SetInformationJobObject(helper_job, JobObjectExtendedLimitInformation, &limit, sizeof limit) &&
         CreatePipe(&in[0], &in[1], &hand_down, 65536) && CreatePipe(&out[0], &out[1], &hand_down, 65536) &&
         SetHandleInformation(in[1], HANDLE_FLAG_INHERIT, 0) && SetHandleInformation(out[0], HANDLE_FLAG_INHERIT, 0) && start_helper(file, in[0], out[1], none, &child)) {
         if (AssignProcessToJobObject(helper_job, child.hProcess) && ResumeThread(child.hThread) != (DWORD)-1) {
-            helper = child.hProcess;
             r = keep(new_flow(out[0]), new_flow(in[1]));
+            helper = child.hProcess;
         } else {
             TerminateProcess(child.hProcess, 1);
             CloseHandle(child.hProcess);
@@ -981,6 +1005,7 @@ int32_t bssh_os_helper_start(void) {
     if (in[0]) CloseHandle(in[0]);
     if (out[1]) CloseHandle(out[1]);
     if (none != INVALID_HANDLE_VALUE) CloseHandle(none);
+    CloseHandle(held);
     free(own);
     free(file);
     return r;

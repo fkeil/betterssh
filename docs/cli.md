@@ -632,7 +632,7 @@ reads KeePass files and never changes one. **With Keeper it was tried only again
 | `bssh vault add` | registers one: asks for the kind, a name, the address and the login, tries the login and reading, and only then writes it to `vaults.toml` |
 | `bssh vault list`, `test [VAULT]` | shows them; tries certificate, login and reading |
 | `bssh vault favourite VAULT`, `--none` | the one that is offered first |
-| `bssh vault remove VAULT` | forgets it, and its login in the keychain. What is in the vault stays there |
+| `bssh vault remove VAULT` | forgets it, and its login in the keychain. What is in the vault stays there. For a name that is not registered it deletes what an `add` without an end has left in the keychain |
 | `bssh vault save key FILE` | puts a key file into a vault, and asks then whether to delete the file. Enter means no |
 | `bssh vault save password [NAME]`, `save api [NAME]` | asks for the secret without showing it, or reads it from another program with `--stdin` |
 | `bssh vault keygen [NAME]` | makes a new key in a vault and prints its public half |
@@ -654,13 +654,13 @@ first, for whoever wrote the file has chosen them. Ctrl+C stops the work.
 
 **The login of a vault** is kept in the system's keychain if there is one and the user wants that, otherwise it is typed each time.
 
-**Keeper** needs the program `bssh-ksm` beside `bssh`. It is in the packages, or `ksm/build.sh out/bssh-ksm` makes it (that needs Rust). bssh starts only the one beside itself, and without it everything else works.
+**Keeper** needs the program `bssh-ksm` beside `bssh`. It is in the packages, or `ksm/build.sh out/bssh-ksm` makes it (that needs Rust). bssh starts only the one beside itself, no link to one and none that others could change, and without it everything else works.
 In Keeper you need an application in the Secrets Manager, a shared folder that is shared with it with "Can Edit", and the one-time token of a new device. `bssh vault add` asks for the token and makes a configuration out of
 it, which is the login from then on. A token is good once and not for long, so:
 
 | What happens | What bssh does |
 | --- | --- |
-| There is a keychain, and you want it there | The configuration goes into the keychain and is read back before anything else is tried. If the rest fails, `bssh vault add` with the same name goes on with it |
+| There is a keychain, and you want it there | The configuration goes into the keychain and is read back before anything else is tried. If the rest fails, `bssh vault add` with the same name goes on with it, and `bssh vault remove` with that name deletes it |
 | No keychain, or you do not want that | Says before it uses the token that it will show the configuration once, for you to keep, and that you have to paste it at each login. `no` leaves the token unused |
 | You have a configuration in base64 already | Takes that in place of a token |
 | Keeper refuses the device later | Says so. Somebody has removed it, or "Lock external WAN IP Address" was on when it was made, and this computer has another address now. That needs a new device without the lock |

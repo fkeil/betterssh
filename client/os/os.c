@@ -347,36 +347,66 @@ static int own_place(char *dir, struct stat *own) {
     if (n <= 0) return 0;
     dir[n] = 0;
 #endif
-    /* After an update the file may be gone. */
-    if (stat(dir, own) != 0) { memset(own, 0, sizeof *own); own->st_uid = getuid(); }
+    /* After an update another file has this name, or none has. Linux still knows the one that runs. */
+#ifdef __linux__
+    if (stat("/proc/self/exe", own) != 0) return 0;
+#else
+    if (stat(dir, own) != 0) return 0;
+#endif
     char *end = strrchr(dir, '/');
     if (!end) return 0;
     *end = 0;
     return 1;
 }
+/* The bssh-ksm in this directory, if nobody can change it who cannot change bssh itself: it gets secrets. What was looked at is what is started
+   afterwards, so its name is used only once. A link would lead to a file that was not meant. */
+static int open_helper(const char *dir, const struct stat *own, int32_t *why) {
+    struct stat st;
+#ifdef __linux__
+    /* It is not read, so whoever may start it does not need to be able to read it, too. */
+    const int how = O_PATH | O_CLOEXEC;
+#else
+    const int how = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+#endif
+    *why = MISSING;
+    int d = open(dir, how | O_DIRECTORY);
+    if (d < 0) return -1;
+    int everybody = fstat(d, &st) != 0 || (st.st_mode & S_IWOTH), f = openat(d, "bssh-ksm", how | O_NOFOLLOW);
+    int linked = f < 0 && errno == ELOOP;
+    close(d);
+    if (f < 0) { if (linked) *why = INSECURE; return -1; }
+    int good = !everybody && fstat(f, &st) == 0 && S_ISREG(st.st_mode) && (st.st_uid == 0 || st.st_uid == getuid() || st.st_uid == own->st_uid) && !(st.st_mode & S_IWOTH) &&
+        /* A package that was unpacked with umask 002 has a group that may write, and so may it to bssh. */
+        (!(st.st_mode & S_IWGRP) || ((own->st_mode & S_IWGRP) && st.st_gid == own->st_gid));
+    /* Away from 0 to 3, which the new process needs for something else. */
+    int kept = good ? fcntl(f, F_DUPFD_CLOEXEC, 10) : -1;
+    close(f);
+    *why = good ? FAILED : INSECURE;
+    return kept;
+}
 /* A system call for each: between fork and exec nothing else is allowed. */
-static void close_others(void) {
+static void close_others(unsigned from) {
 #if defined(__linux__) && defined(SYS_close_range)
-    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0) return;
+    if (syscall(SYS_close_range, from, ~0u, 0u) == 0) return;
 #endif
     struct rlimit most;
     int n = getrlimit(RLIMIT_NOFILE, &most) == 0 && most.rlim_cur < 1048576 ? (int)most.rlim_cur : 1048576;
-    for (int fd = 3; fd < n; fd++) close(fd);
+    for (int fd = (int)from; fd < n; fd++) close(fd);
 }
 int32_t bssh_os_helper_start(void) {
     char p[PATH_MAX], file[PATH_MAX + 16];
     char *const args[] = {file, NULL}, *const nothing[] = {NULL};
     struct sigaction usual;
-    struct stat st, own;
+    struct stat own;
     sigset_t all, was;
+    int32_t why;
     int ends[2];
     if (helper) return FAILED;
     /* Only the one beside this program, wherever that was started from. */
     if (!own_place(p, &own) || snprintf(file, sizeof file, "%s/bssh-ksm", p) >= (int)sizeof file) return MISSING;
-    if (stat(file, &st) != 0 || !S_ISREG(st.st_mode)) return MISSING;
-    /* It would get secrets, so nobody may change it who cannot change bssh itself. */
-    if ((st.st_uid != 0 && st.st_uid != getuid() && st.st_uid != own.st_uid) || (st.st_mode & 022 & ~own.st_mode) != 0) return INSECURE;
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) return FAILED;
+    int program = open_helper(p, &own, &why);
+    if (program < 0) return why;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) { close(program); return FAILED; }
     for (int i = 0; i < 2; i++) fcntl(ends[i], F_SETFD, FD_CLOEXEC);
     fcntl(ends[0], F_SETFL, O_NONBLOCK);
     sigfillset(&all);
@@ -387,8 +417,8 @@ int32_t bssh_os_helper_start(void) {
         int none = open("/dev/null", O_RDWR);
         /* Away from the terminal: it cannot write there, and Ctrl+C is for bssh. */
         setsid();
-        if (none < 0 || dup2(ends[1], 0) < 0 || dup2(ends[1], 1) < 0 || dup2(none, 2) < 0) _exit(127);
-        close_others();
+        if (none < 0 || dup2(ends[1], 0) < 0 || dup2(ends[1], 1) < 0 || dup2(none, 2) < 0 || dup2(program, 3) < 0 || fcntl(3, F_SETFD, FD_CLOEXEC) < 0) _exit(127);
+        close_others(4);
 #ifdef __linux__
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent) _exit(127);
@@ -401,11 +431,17 @@ int32_t bssh_os_helper_start(void) {
         sigemptyset(&all);
         sigprocmask(SIG_SETMASK, &all, NULL);
         /* Nothing of what somebody has set for bssh, or for Keeper's own programs. */
+#ifdef __linux__
+        fexecve(3, args, nothing);
+#else
+        /* macOS starts nothing without a name. Between the look and this somebody could only do what they could do to bssh as well. */
         execve(file, args, nothing);
+#endif
         _exit(127);
     }
     pthread_sigmask(SIG_SETMASK, &was, NULL);
     close(ends[1]);
+    close(program);
     if (helper < 0) { helper = 0; close(ends[0]); return FAILED; }
     return ends[0];
 }
