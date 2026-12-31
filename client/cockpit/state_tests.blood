@@ -497,3 +497,143 @@ priv fn missing(app: tui.TestApp<Msg>, texts: Vec<str>) -> str {
     ""
 }
 priv fn chosen_vault(s: State) -> str { match s.vault() { .Some(r) => r.name.clone(), .None => "" } }
+
+priv fn themed_places() -> Paths { Paths { theme: "/own/theme", own_theme: "/own/theme.toml", ..places() } }
+priv fn kept(path: str) -> str needs { Shelf } { match Shelf.read(path) { .Bytes(t) => std.text.from_utf8_lossy(t.view_of()), _ => "(none)" } }
+priv fn ground(c: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(c) }
+priv fn ctrl(mut s: State, letter: u32) -> tui.Action needs { bssh.plan.Place, Shelf, Reach, crypto.Sys } { key(mut s, letter, terminal.MOD_CTRL) }
+priv fn theme_name(s: State) -> str { match s.themes.get_view(s.theme) { .Some(t) => t.name.clone(), .None => "" } }
+
+test "the themes: Ctrl+Y opens them, the list shows each at once, Enter keeps one and Esc goes back" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let s = State.new(me(), themed_places())
+        s.depth = .Truecolor
+        s.load()
+        // The look that bssh came with: nothing is painted behind the signs, and the text is the terminal's own.
+        assert theme_name(s) == "default" && s.theme_by == .Nobody && s.look.ground.is_default() && s.look.text.is_default() && s.look.accent == ground(0xff7b86)
+        let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100, 30)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        assert app.contains("^Y Theme") && app.contains("Tab Vaults: none") && !app.ansi_str().contains("48;2;46;52;64")
+        // The key is no letter of the search.
+        assert ctrl(mut s, 'y') == .Redraw && s.mode == .Themes && s.filter == ""
+        for _ in 0..3u64 { let _ = key(mut s, terminal.KEY_DOWN, 0) }
+        assert theme_name(s) == "nord" && s.look.ground == ground(0x2e3440) && s.look.text == ground(0xd8dee9)
+        let _ = app.draw({ mut v => draw(mut s, mut v, NOW) })
+        // The list is there beside the themes, on the ground of the one that is tried; so are the first and the last line.
+        assert app.contains("╭─ Themes ─") && app.contains("▸ Nord") && app.contains("▸ web1") && app.contains("Catppuccin     Mocha, Latte") && app.contains("● fine")
+        assert app.contains("Enter Keep it") && app.contains("Esc As before") && app.contains("bssh  Themes")
+        assert app.ansi_str().contains("48;2;46;52;64") && app.ansi_str().contains("38;2;216;222;233")
+        // Nothing is kept before Enter, and Esc brings back what was there.
+        assert kept("/own/theme") == "(none)"
+        assert key(mut s, terminal.KEY_ESCAPE, 0) == .Redraw && s.mode == .List && theme_name(s) == "default" && s.look.ground.is_default() && kept("/own/theme") == "(none)"
+        // Enter keeps it, in the file that sessions read as well.
+        let _ = ctrl(mut s, 'y')
+        let _ = key(mut s, terminal.KEY_DOWN, 0)
+        let _ = key(mut s, terminal.KEY_DOWN, 0)
+        assert key(mut s, terminal.KEY_ENTER, 0) == .Redraw && s.mode == .List && theme_name(s) == "dracula" && s.look.ground == ground(0x282a36)
+        assert kept("/own/theme") == "dracula\n" && s.note.text == "The theme is Dracula from now on, here and in sessions." && s.theme_by == .Kept
+        // The next list has it, and so has this one after a session in which another was chosen.
+        let next = State.new(me(), themed_places())
+        next.depth = .Truecolor
+        next.load()
+        assert theme_name(next) == "dracula" && next.look.ground == ground(0x282a36)
+        let _ = Shelf.write("/own/theme", "gruvbox\n")
+        s.load()
+        assert theme_name(s) == "gruvbox" && s.look.ground == ground(0x282828)
+        // The ends of the list, the wheel, a click; and the key that opened them closes them as Esc does.
+        let _ = ctrl(mut s, 'y')
+        let _ = key(mut s, terminal.KEY_END, 0)
+        assert theme_name(s) == "none" && s.look.invert && s.look.accent.is_default() && s.look.ground.is_default()
+        let _ = key(mut s, terminal.KEY_DOWN, 0)
+        assert theme_name(s) == "none"
+        let _ = key(mut s, terminal.KEY_HOME, 0)
+        let _ = key(mut s, terminal.KEY_UP, 0)
+        assert theme_name(s) == "default"
+        let _ = on_event(mut s, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 1, row: 1, mods: 0 }, [])
+        assert theme_name(s) == "catppuccin"
+        let _ = on_msg(mut s, .PickTheme(5))
+        assert theme_name(s) == "solarized" && s.mode == .Themes
+        assert ctrl(mut s, 'y') == .Redraw && s.mode == .List && theme_name(s) == "gruvbox" && kept("/own/theme") == "gruvbox\n"
+    }
+}
+
+test "the themes: the terminal's ground, BSSH_THEME, hosts.toml and the user's own file" {
+    let own = std.sync.Shared.new_mutex(own_files())
+    defer std.sync.Shared.release_mutex(move own)
+    provide { Files(ssh_files()), Kept(own), Nowhere, crypto.Sys } {
+        let _ = Shelf.write("/own/theme", "catppuccin\n")
+        let s = State.new(me(), themed_places())
+        s.depth = .Truecolor
+        s.load()
+        // A theme with two sides follows the ground that the terminal says it has.
+        assert theme_name(s) == "catppuccin" && s.look.ground == ground(0x1e1e2e)
+        assert on_event(mut s, terminal.Event.Background { light: true, rgb: .Some(0xffffff) }, []) == .Redraw && s.look.ground == ground(0xeff1f5)
+        let _ = ctrl(mut s, 'y')
+        let _ = key(mut s, terminal.KEY_DOWN, 0)
+        // One with a single side has that side on any ground.
+        assert theme_name(s) == "dracula" && s.look.ground == ground(0x282a36)
+        let _ = key(mut s, terminal.KEY_ESCAPE, 0)
+        // A side that is named with the theme stays, whatever the terminal says.
+        let _ = Shelf.write("/own/theme", "solarized-dark\n")
+        s.load()
+        assert theme_name(s) == "solarized" && s.look.ground == ground(0x002b36) && s.look_set
+        assert on_event(mut s, terminal.Event.Background { light: true, rgb: .None }, []) == .None && s.look.ground == ground(0x002b36)
+
+        // hosts.toml names one for all hosts: it counts before what is chosen, and the list says so and shows it.
+        let _ = Shelf.write("/own/hosts.toml", "theme = \"gruvbox\"\n$BOOK_TEXT")
+        let f = State.new(me(), themed_places())
+        f.depth = .Truecolor
+        f.load()
+        assert f.flaw is .None && theme_name(f) == "gruvbox" && f.theme_by == .File
+        let _ = ctrl(mut f, 'y')
+        let _ = key(mut f, terminal.KEY_UP, 0)
+        assert theme_name(f) == "nord" && key(mut f, terminal.KEY_ENTER, 0) == .Redraw
+        assert theme_name(f) == "gruvbox" && kept("/own/theme") == "nord\n" && f.note.text == "Nord is noted, but hosts.toml names the theme \"gruvbox\", which counts before it."
+        // The line stays where it is when the list writes the file.
+        assert f.book.header == ["theme = \"gruvbox\""] && Book { header: f.book.header.clone(), hosts: f.book.hosts.clone() }.text().starts_with("theme = \"gruvbox\"\nversion = 1\n")
+        // BSSH_THEME counts before both; `light` there is the side alone, as it always was.
+        f.theme_var = "tokyo-night"
+        f.load()
+        assert theme_name(f) == "tokyo-night" && f.theme_by == .Variable
+        f.theme_var = "light"
+        f.load()
+        assert theme_name(f) == "gruvbox" && f.look.ground == ground(0xfbf1c7) && f.look_set
+        // A word that names nothing is said in the list, once, and on the page of themes; the next one counts.
+        f.theme_var = "pink"
+        f.load()
+        assert theme_name(f) == "gruvbox" && f.theme_flaw == "BSSH_THEME names no theme that this bssh has"
+        assert f.note.text == "BSSH_THEME names no theme that this bssh has." && f.note.tone == .Bad
+        f.note = Note {}
+        f.load()
+        assert f.note.text == "" && f.theme_flaw.len() > 0
+
+        // The user's own colours: a tenth theme. A mistake in the file is named with its line, and the file is not used.
+        let _ = Shelf.write("/own/hosts.toml", BOOK_TEXT)
+        let _ = Shelf.write("/own/theme.toml", "ground = \"#101020\"\naccent = \"#ffcc00\"\n")
+        let _ = Shelf.write("/own/theme", "own\n")
+        let o = State.new(me(), themed_places())
+        o.depth = .Truecolor
+        o.load()
+        assert o.themes.len() == 10 && theme_name(o) == "own" && o.look.ground == ground(0x101020) && o.look.accent == ground(0xffcc00) && o.look.good == ground(0x9ed47a) && o.theme_flaw == ""
+        let _ = Shelf.write("/own/theme.toml", "ground = \"#101020\"\naccent = \"\x1b[31mred\"\n")
+        o.load()
+        assert o.themes.len() == 9 && theme_name(o) == "default" && o.look.ground.is_default()
+        assert o.theme_flaw == "theme.toml is not used: line 2: a colour is written as \"#rrggbb\", in quotes"
+        assert o.note.text == "theme.toml is not used: line 2: a colour is written as \"#rrggbb\", in quotes."
+        let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100, 30)
+        let _ = ctrl(mut o, 'y')
+        let _ = app.draw({ mut v => draw(mut o, mut v, NOW) })
+        assert app.contains("theme.toml is not used: line 2:") && !app.contains("red") && !app.contains("Your own")
+
+        // Without colours, and with the 16 of the terminal's own scheme, a theme paints nothing: the terminal's scheme is the theme.
+        let _ = Shelf.write("/own/theme", "nord\n")
+        for depth in [std.sys.ColorDepth.Mono, std.sys.ColorDepth.C16] {
+            let m = State.new(me(), themed_places())
+            m.depth = depth
+            m.load()
+            assert theme_name(m) == "nord" && m.look.ground.is_default() && m.look.text.is_default() && m.look.invert && m.look.chosen_ground.is_default()
+        }
+    }
+}

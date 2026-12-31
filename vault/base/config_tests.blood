@@ -205,3 +205,17 @@ test "hosts.toml: the panel beside the shell, for one host before all hosts" {
     // A file that is no TOML is not half read.
     assert panel("version = 1\npanel = true\n[host.web1\n", "web1", "y", 22) != "true"
 }
+
+priv fn theme(file: str, name: str, host: str, port: u16) -> str { match try theme_for(file, name, host, port) { .Ok(word) => word, .Err(e) => "${e.why}" } }
+test "hosts.toml: the theme, for one host before all hosts" {
+    let file = "version = 1\ntheme = \"nord\"\n\n[host.web1]\naddress = \"web1.example.lan\"\ntheme = \"dracula\"\n\n[host.db]\naddress = \"10.0.0.7\"\nport = 2222\n\n[host.odd]\ntheme = 5\n"
+    // By the name that was called, or by address and port; what says nothing leaves it to the line for all hosts.
+    assert theme(file, "web1", "web1.example.lan", 22) == "dracula" && theme(file, "WEB1", "x", 1) == "dracula" && theme(file, "x", "Web1.Example.Lan", 22) == "dracula"
+    assert theme(file, "db", "10.0.0.7", 2222) == "nord" && theme(file, "nobody", "example.org", 22) == "nord" && theme(file, "odd", "odd", 22) == "nord"
+    // Without a host only the line for all hosts counts: the list goes by that.
+    assert theme(file, "", "", 22) == "nord"
+    let quiet = "version = 1\n\n[host.web1]\ntheme = \"gruvbox\"\n"
+    assert theme(quiet, "web1", "web1", 22) == "gruvbox" && theme(quiet, "x", "y", 22) == "" && theme(quiet, "", "", 22) == "" && theme("", "x", "y", 22) == ""
+    // The word is the file's own, whatever it is.
+    assert theme("theme = \"no such\"\nversion = 1\n", "", "", 22) == "no such"
+}

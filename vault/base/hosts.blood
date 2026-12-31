@@ -16,15 +16,29 @@ priv fn entry_for(tables: Vec<Table>, user: str, host: str, port: u16) -> Option
 /// with its address and port.
 pub fn panel_for(file: [u8], name: str, host: str, port: u16) -> Option<bool> fails { Error } {
     let tables = read_toml(HOSTS_FILE, file)?
-    let (called, at) = (std.text.ascii_lower_str(name), std.text.ascii_lower_str(host))
-    let own = tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && std.text.ascii_lower_str(t.name[1]) == called })
-    let own = if own is .Some(_) { own } else {
-        tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == at &&
-            (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }) })
-    }
-    if own is .Some(i) { if tables[i].get("panel") is .Some(.Bool(wanted)) { return .Some(wanted) } }
+    if entry_called(tables, name, host, port) is .Some(i) { if tables[i].get("panel") is .Some(.Bool(wanted)) { return .Some(wanted) } }
     if tables[0].name.len() == 0 { if tables[0].get("panel") is .Some(.Bool(wanted)) { return .Some(wanted) } }
     .None
+}
+/// The entry with this name; or, for a host that was not called by a name of the file, the first one with its address and port.
+priv fn entry_called(tables: Vec<Table>, name: str, host: str, port: u16) -> Option<u64> {
+    let (called, at) = (std.text.ascii_lower_str(name), std.text.ascii_lower_str(host))
+    let own = tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && std.text.ascii_lower_str(t.name[1]) == called })
+    if own is .Some(_) { return own }
+    tables.find_index({ t => t.name.len() == 2 && t.name[0] == "host" && std.text.ascii_lower_str(t.text("address") ?? t.name[1].clone()) == at &&
+        (match t.get("port") { .Some(.Number(n)) => n == port.to_u64(), .None => port == 22, .Some(_) => false }) })
+}
+/// The colour theme of bssh's own pictures (docs/cli.md section 16): `theme = "name"` in the entry of this host, found as for
+/// [[panel_for]], or else in front of the first entry, for all hosts. Empty: the file does not say. Without a `name` and a `host` only
+/// the line for all hosts counts, which is what the list of hosts goes by. The word is the file's: whether it names a theme is not
+/// asked here.
+pub fn theme_for(file: [u8], name: str, host: str, port: u16) -> str fails { Error } {
+    let tables = read_toml(HOSTS_FILE, file)?
+    if name.len() > 0 || host.len() > 0 {
+        if entry_called(tables, name, host, port) is .Some(i) { if tables[i].text("theme") is .Some(word) { return word } }
+    }
+    if tables[0].name.len() == 0 { if tables[0].text("theme") is .Some(word) { return word } }
+    ""
 }
 
 /// What bssh notes about the secrets of a login: where its key is and where its password is, if they are in vaults, and the host keys of the

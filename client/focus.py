@@ -1138,6 +1138,221 @@ def pictures_of_the_panel():
     w.key("exit\r").end(0)
 
 
+# --- themes ---
+
+TITLES = ("Default", "Catppuccin", "Dracula", "Nord", "Gruvbox", "Solarized", "Tokyo Night", "High contrast", "No colour")
+
+
+def shell_cells(w):
+    """Every cell that is the shell's beside the panel, and the free column before the panel, with its colours."""
+    return [[(x.ch, x.fg, x.bg, x.attrs) for x in row[: w.screen.cols - PANEL + 1]] for row in w.screen.grid]
+
+
+def panel_ground(w, ground, what=""):
+    """The panel stands on this ground from the first row of the window to the last, every sign of it in a colour of the theme; or, with
+    None, on the terminal's own."""
+    at = w.screen.cols - PANEL + 1
+
+    def flaw():
+        found = grounds(w.screen, left=at)
+        if ground is None:
+            return None if found[0] is None else f"most of the panel stands on {found[0]}, not on the terminal's ground"
+        if found[0] != ground:
+            return f"most of the panel stands on {found[0]}, not on {ground}"
+        if own := its_own(w.screen, left=at):
+            return f"the terminal's own in the panel at {own[:6]}"
+        return None
+
+    try:
+        return w.until(lambda: flaw() is None, "", 6)
+    except Wrong:
+        raise Wrong(f"{what}: {flaw()}\n{w.screen.text()}") from None
+
+
+def chooser(w, title):
+    """The panel offers the themes, and the choice is on this one."""
+    return w.until(lambda: panel(w).startswith(" ╭─ Themes ─") and f"▸  {title}" in panel(w) and "Enter    keep it" in panel(w) and "Link" not in panel(w), f"the themes in the panel, at {title}")
+
+
+def page_ground(w, ground, what=""):
+    """A page stands on the ground of the theme, the whole window: no cell is left to the terminal."""
+    try:
+        return w.until(lambda: grounds(w.screen)[0] == ground and not its_own(w.screen), "", 6)
+    except Wrong:
+        raise Wrong(f"{what}: most cells stand on {grounds(w.screen)[0]}, not {ground}; the terminal's own at {its_own(w.screen)[:6]}\n{w.screen.text()}") from None
+
+
+def keep_theme(home, name):
+    out, err, code = run(home, "theme", name)
+    equal(code, 0, f"bssh theme {name}: {out}{err}")
+
+
+@case
+def a_theme_is_chosen_in_the_panel_and_never_paints_the_shell():
+    port, _ = real_server()
+    home = home_for(port)
+    kept = home / ".cache" / "bssh" / "theme"
+    w = beside(Window(home, "--panel", "box", size=(30, 123)))
+    # Colours of the shell's own, which stay what they are.
+    w.key("printf '\\033[32mgr''een\\033[0m and \\033[44;97mbl''ue\\033[0m\\n'\r").until(lambda: "green and blue\n$" in left(w), "the colours of the shell")
+    beside(w)
+    before = shell_cells(w)
+    panel_ground(w, None, "the look that bssh came with")
+    # Ctrl+] t: the themes stand in the panel, and each one is painted there at once. Beside it not one cell changes.
+    chooser(w.key(MENU + "t"), "Default").shot("panel-themes")
+    equal(all(t in panel(w) for t in TITLES), True, panel(w))
+    for name, title in zip(THEMES[1:-1], TITLES[1:-1]):
+        panel_ground(chooser(w.key(DOWN), title), GROUNDS[name][0][0], name).shot(f"panel-themes-{name}")
+        equal(shell_cells(w) == before, True, f"{name}: a cell of the shell changed")
+    chooser(w.key(DOWN), "No colour").until(lambda: {x for row in w.screen.grid for c in row[w.screen.cols - PANEL :] for x in (c.fg, c.bg)} == {None}, "a panel without colour")
+    equal(shell_cells(w) == before, True, "without colour: a cell of the shell changed")
+    # Nothing of what is typed meanwhile is for the shell; Esc is the theme of before, and nothing is noted.
+    w.key("xyz" + UP + UP)
+    panel_ground(chooser(w, "Tokyo Night"), GROUNDS["tokyo-night"][0][0])
+    panel_ground(stands(w.key(ESC)), None, "after Esc")
+    equal((shell_cells(w) == before, kept.exists() if not WINDOWS else False), (True, False), "after Esc")
+    # Enter keeps it: here, in the next session, and in the list.
+    chooser(w.key(MENU + "t"), "Default").key(DOWN + DOWN + DOWN)
+    panel_ground(chooser(w, "Nord"), GROUNDS["nord"][0][0])
+    panel_ground(stands(w.key("\r")), GROUNDS["nord"][0][0], "after Enter").shot("panel-nord")
+    equal(shell_cells(w) == before, True, "after Enter: a cell of the shell changed")
+    equal((text_of(kept), for_the_user_alone(kept)), ("nord\n", True), "what is kept, and for whom")
+    # The shell goes on in its own colours, in another size too, and scrolled back.
+    beside(w.key("clear; echo pla''in\r").until(lambda: left(w).startswith("plain\n$"), "a line"))
+    equal(its_own(w.screen, right=w.screen.cols - PANEL + 1) == [(r, c) for r in range(30) for c in range(123 - PANEL + 1)], True, "the shell has a colour of the theme")
+    beside(w.resize(24, 100))
+    panel_ground(w, GROUNDS["nord"][0][0], "at 100x24")
+    equal(GROUNDS["nord"][0][0] in grounds(w.screen, right=w.screen.cols - PANEL + 1), False, "the ground of the theme beside the panel")
+    beside(w.key("seq 1 80\r").until(lambda: "\n80\n$" in left(w), "lines to scroll back to"))
+    panel_ground(stands(w.key(MENU + PAGE_UP), "Scrolled back"), GROUNDS["nord"][0][0], "scrolled back")
+    equal(GROUNDS["nord"][0][0] in grounds(w.screen, right=w.screen.cols - PANEL + 1), False, "the ground of the theme in what is scrolled back")
+    beside(w.key(ESC))
+    # The pages over it have the same ground, the whole window; `t` there leads to the choice in the panel.
+    page_ground(page(w.key(MENU + "s"), "Session", "t Themes"), GROUNDS["nord"][0][0], "the page over the panel").shot("session-nord")
+    panel_ground(chooser(w.key("t"), "Nord"), GROUNDS["nord"][0][0])
+    panel_ground(stands(w.key(ESC)), GROUNDS["nord"][0][0])
+    # Without the panel the terminal is the shell's, and nothing of the theme is in it.
+    as_before(alone(w.key(MENU + "p")), "the panel is closed")
+    panel_ground(beside(w.key(MENU + "p")), GROUNDS["nord"][0][0], "the panel is open again")
+    w.key("exit\r").end(0)
+    as_before(w, "after the session")
+    # The next session has it at once; a theme with its side said shows that side.
+    w = panel_ground(beside(Window(home, "--panel", "box", size=(30, 123))), GROUNDS["nord"][0][0], "the next session")
+    w.key("exit\r").end(0)
+    w = panel_ground(beside(Window(home, "--panel", "box", size=(30, 123), env={"BSSH_THEME": "solarized-light"})), GROUNDS["solarized"][1][0], "BSSH_THEME with a side")
+    w.shot("panel-solarized-light").key("exit\r").end(0)
+    if not WINDOWS:
+        # Killed, or crashed, with a painted panel: the terminal has its own colours.
+        for sig, code in ((signal.SIGTERM, 255), (signal.SIGSEGV, 128 + signal.SIGSEGV)):
+            w = panel_ground(beside(Window(home, "--panel", "box", size=(30, 123))), GROUNDS["nord"][0][0])
+            w.p.send_signal(sig)
+            w.end(code)
+            equal((w.screen.modes & (PICTURE | {1003}), 25 in w.screen.modes), (set(), True), f"the terminal after {sig.name}")
+            as_before(w, f"after {sig.name}")
+
+
+@case
+def a_theme_on_the_pages_of_a_session():
+    port, _ = real_server()
+    home = home_for(port)
+    kept = home / ".cache" / "bssh" / "theme"
+    book = home / ".config" / "bssh" / "hosts.toml"
+    keep_theme(home, "gruvbox")
+    ground = lambda name, light=False: GROUNDS[name][1 if light else 0][0]
+    w = Window(home, "box").prompt()
+    w.key("echo it is $((6 * 7))\r").see("it is 42").prompt()
+    before = as_it_was(w)
+    # Both pages stand on the ground of the theme that was kept, the whole window, and the keys name the themes.
+    page_ground(page(w.key(MENU + "s"), "Session", "t Themes"), ground("gruvbox"), "the page of the session").shot("session-gruvbox")
+    page_ground(page(w.key("?"), "Keys", "  t               the colour themes of bssh's own pages"), ground("gruvbox"), "the keys")
+    # `t`: the themes on a page of their own, each painted at once.
+    page_ground(page(w.key("t"), "Themes", "▸  Gruvbox", *TITLES, "Enter Keep it"), ground("gruvbox")).shot("themes-page")
+    page_ground(page(w.key(DOWN), "Themes", "▸  Solarized"), ground("solarized"), "one further")
+    page(w.key(UP + UP + UP + UP + UP + UP), "Themes", "▸  Default").until(lambda: grounds(w.screen)[0] is None, "the terminal's own ground for the look that bssh came with")
+    # Esc: the shell to the letter, and the theme of before.
+    equal(as_it_was(shell(w.key(ESC))), before, "the shell after the themes")
+    as_before(w, "back in the shell")
+    equal(text_of(kept), "gruvbox\n")
+    # Ctrl+] t from the shell is the same page; Enter keeps the choice.
+    page_ground(page(w.key(MENU + "t"), "Themes", "▸  Gruvbox"), ground("gruvbox"))
+    page_ground(page(w.key(DOWN + DOWN), "Themes", "▸  Tokyo Night"), ground("tokyo-night"))
+    equal(as_it_was(shell(w.key("\r"))), before, "the shell after Enter")
+    equal(text_of(kept), "tokyo-night\n")
+    # Every size is painted whole.
+    page_ground(page(w.key(MENU + "s"), "Session"), ground("tokyo-night"))
+    for rows, cols in SIZES[1:] + SIZES[:1]:
+        w.resize(rows, cols)
+        for key, title in (("?", "Keys"), ("s", "Session")):
+            page_ground(page(w.key(key), title), ground("tokyo-night"), f"{title} at {cols}x{rows}")
+    shell(w.key(ESC)).key("\r").prompt()
+    w.key("exit\r").end(0)
+    as_before(w, "after the session")
+    # hosts.toml: a line for this host counts before the one for all hosts, and both before what was kept. What is chosen all the same
+    # is noted, and bssh says why it does not show.
+    book.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    write(book, f'version = 1\ntheme = "nord"\n\n[host.box]\naddress = "127.0.0.1"\nport = {port}\ntheme = "dracula"\n')
+    book.chmod(0o600)
+    w = Window(home, "box").prompt()
+    page_ground(page(w.key(MENU + "s"), "Session"), ground("dracula"), "the theme of this host")
+    page_ground(page(w.key("t"), "Themes", "▸  Dracula"), ground("dracula"))
+    shell(w.key(UP + "\r")).until(lambda: '[hosts.toml names the theme "dracula" here, which counts before this one.]' in w.screen.text().replace("\n", ""), "why the choice does not show")
+    w.key("\r").prompt().key("exit\r").end(0)
+    equal(text_of(kept), "catppuccin\n")
+    write(book, f'version = 1\ntheme = "nord"\n')
+    w = Window(home, "box").prompt()
+    page_ground(page(w.key(MENU + "s"), "Session"), ground("nord"), "the theme for all hosts")
+    shell(w.key(ESC)).key("exit\r").end(0)
+    unlink(book)
+    # BSSH_THEME before all of them; with 256 colours the nearest ones, with 16 or none the terminal's own.
+    w = Window(home, "box", env={"BSSH_THEME": "high-contrast"}).prompt()
+    page_ground(page(w.key(MENU + "s"), "Session"), "#000000", "BSSH_THEME").shot("session-high-contrast")
+    shell(w.key(ESC)).key("exit\r").end(0)
+    w = Window(home, "box", env={"COLORTERM": "", **OTHER}).prompt()
+    page(w.key(MENU + "s"), "Session").until(lambda: isinstance(grounds(w.screen)[0], int) and not its_own(w.screen), "a ground of the 256 colours")
+    equal(re.findall(rb"\x1b\[[0-9;]*[34]8;2;", w.out), [], "24 bits for a terminal with 256 colours")
+    shell(w.key(ESC)).key("exit\r").end(0)
+    for env, what in (({"COLORTERM": "", "TERM": "xterm", **OTHER}, "16 colours"), ({"NO_COLOR": "1"}, "no colour")):
+        w = Window(home, "box", env=env).prompt()
+        page(w.key(MENU + "s"), "Session")
+        equal(grounds(w.screen), [None], f"{what}: a ground was painted")
+        page(w.key("t"), "Themes", "16 colours of its own, or none")
+        shell(w.key(ESC)).key("exit\r").end(0)
+    # The user's own theme, and a mistake in it: said before the session, in bssh's words, and nothing of the file is in the terminal.
+    own = home / ".config" / "bssh" / "theme.toml"
+    write(own, 'ground = "#101820"\naccent = "#ffcc00"\n')
+    own.chmod(0o600)
+    keep_theme(home, "own")
+    w = Window(home, "box").prompt()
+    page_ground(page(w.key(MENU + "s"), "Session"), "#101820", "the user's own")
+    page(w.key("t"), "Themes", "▸  Your own")
+    shell(w.key(ESC)).key("exit\r").end(0)
+    write(own, 'ground = "#101820"\naccent = "\x1b]0;stolen\x07yellow"\n')
+    w = Window(home, "box").see('theme.toml is not used: line 2: a colour is written as "#rrggbb", in quotes.').prompt()
+    page(w.key(MENU + "s"), "Session")
+    equal((grounds(w.screen)[0], b"stolen" in w.out), (None, False), "a broken file")
+    shell(w.key(ESC)).key("exit\r").end(0)
+
+
+@case_if(bool(pictures) and not WINDOWS)
+def pictures_of_the_themes():
+    """The panel beside a shell in every theme, for docs/design/themes. The account is an invented one, so the server is the one of the
+    tests that asks no system who that is. `overview.py` puts the small ones together with those of cockpit.py."""
+    port = with_port_file("native-for-pictures", [hostile, dir / "host-ed25519", "PORT", "native", dir / "authorized"])
+    home = new_home([port], config=f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n  User anna\n")
+    looks = [(name, False) for name in THEMES] + [(name, True) for name in THEMES if name == "default" or (name in GROUNDS and GROUNDS[name][1])]
+    for name, light in looks:
+        env = {"BSSH_THEME": "light" if light and name == "default" else f"{name}-light" if light else name}
+        for size, part in (((30, 110), "theme"), ((17, 90), "small")):
+            w = Window(home, "--panel", "box", size=size, env=env, light=light)
+            w.until(lambda: "─ Link ─" in panel(w) and "Latency" in panel(w) and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the panel")
+            w.key(WORK).until(lambda: "\n日本語 ✓\n$" in left(w), "the lines")
+            w.until(lambda: re.search(r"Here for +[1-9]", panel(w)) or "Here for" not in panel(w), "a second").shot(f"{part}-panel-{name}")
+            if part == "theme":
+                page(w.key(MENU + "s"), "Session").shot(f"{part}-session-{name}")
+                stands(w.key(ESC))
+            w.key("exit\r").end(0)
+
+
 @case_if(bool(os.environ.get("SPEED")) and not WINDOWS)
 def how_fast_a_large_output_passes():
     """SPEED=1: the seconds that 21 MB of lines take until the terminal has them, and the processor time of bssh for it; then what bssh

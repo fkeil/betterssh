@@ -51,12 +51,14 @@ priv fn var(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "
 
 /// The colours to begin with. `BSSH_THEME=light` or `dark` says which ground the terminal has; without it the terminal is asked when the
 /// list is shown (`on_event`), and until it answers, or if it never does, `COLORFGBG` counts, and then a dark ground. `NO_COLOR` and a
-/// terminal without colours give none.
+/// terminal without colours give none. `BSSH_THEME` may name a theme as well, or in place of the ground ([[State.load_theme]]).
 priv fn choose_look(mut s: State) needs { std.sys.Env } {
     s.depth = terminal.caps_from_env().color
-    let set = theme_named(var("BSSH_THEME"))
+    s.theme_var = var("BSSH_THEME")
+    let set: Option<bool> = match bssh.plan.theme_wish(s.theme_var) { .Some(w) => w.light, .None => .None }
     s.look_set = set is .Some(_)
-    s.look = look_for(s.depth, set ?? (light_by_colorfgbg(var("COLORFGBG")) ?? false), signs_here())
+    s.light = set ?? (light_by_colorfgbg(var("COLORFGBG")) ?? false)
+    s.look = look_for(s.depth, s.light, signs_here())
 }
 
 /// One picture of the list until the user leaves it. What it is left for is in `s.leave`.

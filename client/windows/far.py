@@ -45,7 +45,7 @@ def take(n):
 
 def split(args):
     """The arguments as they are there, and the files, the ports of servers and the ports of forwards in them."""
-    if args[:1] == ["vault"]:
+    if args[:1] in (["vault"], ["theme"]):
         return [a.replace(here, there) for a in args], [a for a in args if a.startswith(here + "/")], set(), []
     # bssh's own word for the panel stands in front of everything, a task too.
     front = args[:1] if args[:1] in (["--panel"], ["--no-panel"]) else []

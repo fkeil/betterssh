@@ -8,6 +8,8 @@ pub enum Press {
     Leave, About, Keys,
     /// After Ctrl+]: the panel beside the shell, on and off; and, while it stands, a page back in what scrolled away.
     Panel, Back,
+    /// After Ctrl+]: the colour themes of bssh's own pages and panel.
+    Themes,
 }
 
 @derive(Copy)
@@ -80,6 +82,7 @@ pub fn Escapes.read(mut e: Escapes, typed: [u8], mut at: u64, mut out: std.bytes
                         's' => { at += 1; return .Some(.About) }
                         '?' => { at += 1; return .Some(.Keys) }
                         'p' => { at += 1; return .Some(.Panel) }
+                        't' => { at += 1; return .Some(.Themes) }
                         _ => {}
                     }
                     // Page Up, or the arrow up.

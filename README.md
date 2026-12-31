@@ -116,6 +116,7 @@ Type to search by name, address, user, group or tag.
 | `Ctrl+T` | test whether the host answers |
 | `Ctrl+A` `Ctrl+E` `Ctrl+R` | add, change, remove a host |
 | `Tab` | the vaults |
+| `Ctrl+Y` | the colour themes |
 | `?` | all keys |
 
 ### In a session
@@ -127,9 +128,20 @@ The shell has the whole window, and copying, pasting, scrolling and the mouse wo
 | `Ctrl+]` `p` | shows the link in a panel beside the shell, and hides it. It stays as you left it |
 | `Ctrl+]` `d` | leaves the session running on the server |
 | `Ctrl+]` `s` | a page about the session: how to come back, the way there, latency |
+| `Ctrl+]` `t` | the colour themes |
 | `Ctrl+]` `?` | all keys |
 
 ![A shell with the panel beside it: state of the link, latency, jitter, and how to come back](docs/images/session.png)
+
+### Themes
+
+Catppuccin, Dracula, Nord, Gruvbox, Solarized, Tokyo Night, high contrast, no colour, or your own colours in a small file. `Ctrl+Y` in
+the list, or `Ctrl+]` `t` in a session, shows each one at once while you choose. `bssh theme nord` does it without the list.
+
+![The list of hosts in four themes: Tokyo Night, Gruvbox light, Dracula and Nord](docs/images/themes.png)
+
+A theme colours only what is `bssh`'s own. Your shell keeps the colours of your terminal.
+[How to make your own](docs/cli.md#16-themes).
 
 ## Jump hosts (bastions)
 

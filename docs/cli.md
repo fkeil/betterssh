@@ -43,7 +43,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 
 ## 2. Host or subcommand
 
-bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `install`, `uninstall`, `update`, `help`, `version`.
+bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `theme`, `install`, `uninstall`, `update`, `help`, `version`.
 
 - They count only as the **very first** argument. After any option, or with `user@`, a word is a host:
   `bssh me@vault` and `bssh -- vault` connect to a host named `vault`.
@@ -522,7 +522,8 @@ too.
 
 On a light ground a second set with enough contrast is used. The list asks the terminal for its ground when it opens and does not wait for the
 answer: until it comes, or if it never does, `COLORFGBG` counts where it is set, and otherwise a dark ground. `BSSH_THEME=light` or
-`BSSH_THEME=dark` says it instead, and then the terminal's answer changes nothing. Frames have round corners where the terminal is known to
+`BSSH_THEME=dark` says it instead, and then the terminal's answer changes nothing. Other colours, and a ground of their own, come with a
+theme (section 16); this look is the one without. Frames have round corners where the terminal is known to
 show them (a UTF-8 locale, Windows Terminal), square ones in the older Windows console, and `+ - |` elsewhere.
 
 **Keys.** Typing filters, so the commands are Ctrl keys. Every key in the last line can be clicked, and so can `+ Add host` and the keys in
@@ -537,6 +538,7 @@ the panes.
 | Ctrl+G | ask the chosen server for the sessions it keeps (section 10), and go into one |
 | Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml |
 | Tab | the vaults, and back to the hosts |
+| Ctrl+Y | the colour themes: Up and Down show each on the list at once, Enter keeps one, Esc goes back (section 16) |
 | Ctrl+T | test whether the chosen host answers: the name is looked up and one TCP connection is opened and closed, with its time |
 | Ctrl+L | read the files again |
 | Ctrl+U, Ctrl+W | empty the search, take its last word away |
@@ -767,6 +769,7 @@ that it answers again. After `Ctrl+]` `d` bssh says that the session goes on, an
 | `Ctrl+]` `s` | the page about the session |
 | `Ctrl+]` `p` | the link in a panel beside the shell, and away again (15.1). It stays as you left it, in later sessions too |
 | `Ctrl+]` `PgUp` or `Up` | with the panel open: a page back in what scrolled away (15.1). Without the panel both keys go to the program |
+| `Ctrl+]` `t` | the colour themes, in the panel where it stands and on a page otherwise (section 16) |
 | `Ctrl+]` `?` | the page with the keys. `Ctrl+]` alone shows it after 0.7 seconds |
 | `Ctrl+]` `Ctrl+]` | one `Ctrl+]` for the program on the server |
 | `Ctrl+]` and any other key | both go to the program, which they were meant for then |
@@ -776,7 +779,7 @@ The `~` keys work as before. Where no session outlives its connection (an ordina
 
 **The two pages** take the terminal's other screen, so nothing of the shell is lost: after Esc it is there as it was, with its scrollback.
 While a page is open, the output of the server waits; nothing is dropped. A program that has the other screen itself (an editor, `less`)
-gives its place and paints again afterwards. On a page `d`, `s` and `?` work without `Ctrl+]`; Esc, `q`, Enter and Space close it; other
+gives its place and paints again afterwards. On a page `d`, `s`, `t` and `?` work without `Ctrl+]`; Esc, `q`, Enter and Space close it; other
 keys and the mouse do nothing, and nothing typed there reaches the server.
 
 ```
@@ -794,7 +797,7 @@ keys and the mouse do nothing, and nothing typed there reaches the server.
 │ Beside the shell  Ctrl+] p shows the link there, and hides it        │ │ If the link drops       │
 │                                                                      │ │ shell kept for 24 hours │
 ╰──────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯
- d Leave it running   ? Keys   Esc Back
+ d Leave it running   ? Keys   t Themes   Esc Back
 ```
 
 Every value is one that bssh has: the names and the port it connected to, the jump hosts (a line `via user@host` for each, in the frame
@@ -848,7 +851,7 @@ the one TCP connection that this test opens (section 13), as `Latency` too; that
 nothing about jitter.
 
 The colours are those of the list (section 13), with the same rules: `NO_COLOR`, 16 or 256 colours, `BSSH_THEME=light`, and frames of
-`+ - |` where the locale is not UTF-8.
+`+ - |` where the locale is not UTF-8. With a theme (section 16) the pages and the panel have its colours and its ground; the shell never has.
 
 **None of this** when bssh is called as `ssh` or with `--as-ssh`, when stdin, stdout or stderr is not the terminal (a pipe, a file, a
 script, also with `-tt`), with `TERM=dumb`, or in a session without a terminal. Then not a byte goes to the terminal that `ssh` would not
@@ -1003,3 +1006,161 @@ this was measured bssh had 22 MB without it and 30 to 32 MB with it. Both hold w
 terminal, and that can be a secret that a program printed. When the session ends bssh overwrites them, as far as it still has them:
 not what went back to the system before, with the oldest lines or after a new size of the window. bssh writes no core dumps.
 
+## 16. Themes
+
+A theme is a set of colours for what bssh shows of its own: the list of hosts with its pages and questions (section 13), and in a
+session the two pages and the panel beside the shell (section 15). The shell of a session, and everything a program on the server
+writes, is never painted with a theme: that is the terminal's, with the terminal's colours.
+
+All of them, in the list and in a session with the panel: [design/themes/overview.png](design/themes/overview.png). Each one larger,
+with its side for a light terminal: `docs/design/themes/`.
+
+| Name | Sides | What it is |
+| --- | --- | --- |
+| `default` | dark, light | the look that bssh came with (section 13). Text and ground are the terminal's own |
+| `catppuccin` | Mocha, Latte | [Catppuccin](https://github.com/catppuccin/palette) |
+| `dracula` | dark | [Dracula](https://draculatheme.com/spec) |
+| `nord` | dark | [Nord](https://www.nordtheme.com) |
+| `gruvbox` | dark, light | [Gruvbox](https://github.com/morhetz/gruvbox) |
+| `solarized` | dark, light | [Solarized](https://ethanschoonover.com/solarized/) |
+| `tokyo-night` | Night, Light | [Tokyo Night](https://github.com/tokyo-night/tokyo-night-vscode-theme) |
+| `high-contrast` | dark, light | bssh's own: black and white, and every text at least 7 to 1 on its ground |
+| `none` | | no colour at all: bold, faint and inverted only, as with `NO_COLOR` |
+| `own` | as the file says | your own colours, where there is a `theme.toml` (below) |
+
+**Choosing one.**
+
+- In the list: Ctrl+Y opens the themes beside the list. Up, Down, Home, End, the wheel and a click move the choice, and the whole
+  list is painted with that theme at once. Enter keeps it. Esc, or Ctrl+Y again, goes back to the one from before. The key stands in
+  the first line (`^Y Theme`, from 72 columns on) and in the help (`?`).
+- In a session: `Ctrl+]` `t`. Where the panel stands, the themes are offered in it and it is painted with each one at once, beside
+  the shell, which stays as it is. Without the panel they have a page of their own, as the other two; `t` on those pages leads there
+  too. Up and Down (or `k` and `j`), Enter, Esc.
+- Without the interface: `bssh theme` lists them, with a mark at the one that counts and who named it; `bssh theme NAME` keeps one.
+
+```
+$ bssh theme
+* default        Default: the terminal's own ground and text
+  catppuccin     Catppuccin: Mocha, Latte
+  dracula        Dracula: dark
+  nord           Nord: dark
+  gruvbox        Gruvbox: dark, light
+  solarized      Solarized: dark, light
+  tokyo-night    Tokyo Night: Night, Light
+  high-contrast  High contrast: dark, light
+  none           No colour: bold, faint and inverted only
+* the look that bssh came with: nothing names another theme
+$ bssh theme nord
+The theme is "nord" from now on: Nord (dark).
+```
+
+What is kept is one word in the file `theme` in bssh's cache directory, next to `panel` and `native_hosts`, which only the user can
+write. The list, every session and `bssh theme` read it, so a theme that is chosen in one place is the theme of the others.
+
+**Which one counts.** The first of these that names a theme:
+
+1. `BSSH_THEME=name`, for the programs that have it in their environment.
+2. `theme = "name"` in hosts.toml ([vaults.md](vaults.md) section 9): in the entry of a host for the sessions with that host, else in
+   front of the first entry for all hosts and for the list. The list keeps both lines when it writes the file.
+3. What was chosen last with the keys or with `bssh theme`.
+4. `default`.
+
+A choice with the keys or with `bssh theme` is noted also when 1 or 2 names another theme, and bssh says then that the other one counts
+before it. A name that this bssh does not have is said (in the list, before a session, by `bssh theme`), and the next of the four
+counts.
+
+**The sides.** A theme with two sides shows the one for the terminal's ground. The list asks the terminal for its ground, as before
+(section 13); `BSSH_THEME=light` or `dark` says it instead, as before. A side can be said with the theme: `solarized-light`,
+`gruvbox-dark`, `catppuccin-latte`, `catppuccin-mocha`, `tokyo-night-light`, `tokyo-night-night`, wherever a theme is named. A theme
+with one side (Dracula, Nord) shows it on every terminal.
+
+A session does not ask the terminal for its ground: the answer would arrive among the keys that are meant for the server. There the
+side is the one that was said with the theme or with `BSSH_THEME`, else what `COLORFGBG` says, else the dark one. So in a light
+terminal that sets no `COLORFGBG`, a theme with two sides can show its light side in the list and its dark side in a session, until
+the side is said with it (`bssh theme solarized-light`).
+
+**The ground.** A theme other than `default` and `none` has a ground and a text of its own, and paints them: the whole window of the
+list, the whole window of a page in a session, and the 29 columns of the panel, from the first row of the window to the last. The
+column between the shell and the panel, and the shell, keep the terminal's ground. `default` paints no ground, so a terminal with a
+picture or a see-through ground keeps it there.
+
+The ground is painted cell by cell, with the same orders that colour a letter. bssh never changes the colours of the terminal itself
+(its palette, its own text and ground), so there is nothing to put back: after quitting, after a session, and after a kill or a
+crash, the terminal has the colours that it had. What bssh paints stands on the terminal's other screen, which goes with it.
+
+**With fewer colours.** With 256 colours a theme uses the nearest of them, for the ground too. With 16 colours the terminal's own
+scheme is the theme already, and with `NO_COLOR` there is none: there a theme changes nothing, the look is the one of section 13, and
+the themes say so where they are chosen. `none` is that look without colour in every terminal.
+
+**Your own.** A file `theme.toml` beside hosts.toml (`~/.config/bssh`; the other systems as in [vaults.md](vaults.md) section 9)
+makes the theme `own`. It has lines of `name = "#rrggbb"`:
+
+| Name | What has this colour |
+| --- | --- |
+| `ground`, `text` | the ground that is painted, and ordinary text on it. Without `ground` both stay the terminal's own |
+| `strong` | names, titles, the keys in the last line |
+| `dim` | labels, the words beside keys, what is only good to know |
+| `accent` | bssh's mark, the chosen host's name, the frame of what is open |
+| `good`, `warning`, `bad` | what is in order; what waits or is worth a look; bad news |
+| `frame` | frames |
+| `bar` | the ground of the first and the last line |
+| `chosen`, `chosen_text` | the ground of the chosen line, and its text |
+| `button`, `button_text` | the ground of a button, and its text |
+
+```
+# ~/.config/bssh/theme.toml
+ground = "#101820"
+text   = "#e0e6f0"
+accent = "#ffcc00"
+
+[light]
+ground = "#fff8e8"
+accent = "#7a3b00"
+```
+
+Lines before the first section are for both sides; `[dark]` and `[light]` are for a terminal with such a ground. A colour that the
+file does not name is the one of `default` for a ground like the file's; a `ground` without a `text` gets a text that reads on it.
+bssh does not check the contrast of your colours. The file is read by the rules for hosts.toml: a plain file of yours, in a directory
+of yours, that nobody else can write to. A mistake is named with its line, in bssh's own words (`theme.toml is not used: line 3: a
+colour is written as "#rrggbb", in quotes`): in the list when it opens, before a session, by `bssh theme` and where the themes are
+chosen. Then the file is not used at all and the look is `default`. Nothing of the file reaches the terminal but the colours: no
+name, no value, no comment.
+
+**How well they read.** For every built-in theme and each of its sides a test works out the contrast (as WCAG 2 defines it) of:
+text, strong and dim text, the accent, good, warning and bad on the ground; text, strong and dim text and the accent on the bar; the
+text of the chosen line and of a button on theirs. Each is at least 4.5 to 1, in `high-contrast` 7 to 1. Frames may be less, and are
+at least 1.5 to 1. With 256 colours the text on the ground keeps 4.5 to 1 and everything else at least 3 to 1: the nearest of 240
+colours is not always near. A colour still never says something alone (section 13).
+
+So that this holds, some colours are not the ones of their palette. They keep the hue and are a little lighter on a dark ground, or
+darker on a light one:
+
+| Theme | What differs from its palette |
+| --- | --- |
+| `default`, light | warning `#8a5a00` is `#895900` and dim `#5f6673` is `#5d6370`: two shades that no eye tells apart |
+| Catppuccin Latte | accent (mauve) `#8839ef` is `#8738ed`, good (green) `#40a02b` is `#327d22`, warning (yellow) `#df8e1d` is `#7c4f10`, dim (subtext0) `#6c6f85` is `#65687c` |
+| Dracula | dim: the comment colour `#6272a4` has 3 to 1, so it is `#8390b7`; the comment colour itself is the frame. The bar is its ANSI black `#21222c` |
+| Nord | bad (nord11) `#bf616a` is `#cf888f`; dim: nord3 `#4c566a` is for comments on the editor's ground and too faint for labels, so it is `#a9aeb7` |
+| Gruvbox, dark | bad `#fb4934` is `#fb533f`, dim (light4) `#a89984` is `#aea08c` |
+| Gruvbox, light | accent (orange) `#af3a03` is `#ad3903`, good `#79740e` is `#75700e`, warning `#b57614` is `#724a0d`, dim (dark4) `#7c6f64` is `#6b5f56` |
+| Solarized, dark | text is base1 `#93a1a1` (base0 has 4.1 to 1 on base03); accent and button (blue) `#268bd2` is `#4b9fda`, warning (yellow) `#b58900` is `#c7a63e`, bad (red) `#dc322f` is `#e56462`, dim (base0) `#839496` is `#8b9b9d` |
+| Solarized, light | text (base01) `#586e75` is `#576c73`; accent and button (blue) `#268bd2` is `#1e6da5`, good (green) `#859900` is `#687800`, warning (yellow) `#b58900` is `#7c5e00`, bad (red) `#dc322f` is `#d5302e`, dim (base00) `#657b83` is `#586c73` |
+| Tokyo Night | dim: the comment colour `#565f89` is `#7b82a3`. The bar is the side bar of the editor theme, `#16161e` |
+| Tokyo Night Light | warning `#8f5e15` is `#784f12`, dim `#6c6e75` is `#5c5e64`; the bar is `#d6d8df`, the frame `#b5b7bd` is bssh's |
+
+The ground of the chosen line in Solarized and Tokyo Night is the theme's blue mixed into its ground, since the palettes have no
+colour for it.
+
+**Sources and licences.** bssh has only the colour values of these palettes, in `client/plan/theme.blood`, and none of their files.
+
+| Palette | Its authors and licence |
+| --- | --- |
+| Catppuccin | MIT. Copyright (c) 2021 Catppuccin. `palette.json` of github.com/catppuccin/palette |
+| Dracula | MIT. Copyright (c) 2023 Dracula Theme. The specification at draculatheme.com/spec |
+| Nord | MIT. Copyright (c) 2016-present Sven Greb. github.com/nordtheme/nord |
+| Gruvbox | MIT/X11, as its README says. Pavel Pertsev (morhetz). `colors/gruvbox.vim` of github.com/morhetz/gruvbox |
+| Solarized | MIT. Copyright (c) 2011 Ethan Schoonover. github.com/altercation/solarized |
+| Tokyo Night | MIT. Copyright (c) 2018-present Enkia. github.com/tokyo-night/tokyo-night-vscode-theme |
+
+**Not there.** A theme does not reach the questions that bssh asks as plain lines (a password, a host key, a code), nor `bssh vault`
+and the other commands that print: they are text in the terminal's colours, like `ssh`. Themes of other programs cannot be read in.

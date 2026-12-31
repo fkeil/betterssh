@@ -64,6 +64,9 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
                 let more = [std.text.from_utf8_lossy(a) for a in args.view_of()[1..args.len()]]
                 return provide { Say.To(.Info, 2, if bssh.os.Os.is_terminal(2) != 0 { "\r\n" } else { "\n" }) } { place_command(word, more, me) }
             }
+            if word == "theme" {
+                return provide { Say.To(.Info, 2, "\n") } { status(theme_command([std.text.from_utf8_lossy(a) for a in args.view_of()[1..args.len()]], me)) }
+            }
             std.sys.Stdio.eprintln("bssh: the command \"$word\" is not there yet")
             255
         }
