@@ -936,7 +936,8 @@ def with_the_panel_the_session_is_left_ended_or_killed():
     has(w.screen.history(), "\nlast\n")
     # In a program that has the whole screen: closing and opening repaints it, and after the end nothing of it is left behind.
     w = beside(Window(home, "--panel", "box", size=(30, 123)))
-    w.key("vi -n -u NONE /etc/services\r").until(lambda: "tcpmux" in left(w), "vi")
+    # (It draws from the top down, and then puts the cursor into the first cell.)
+    w.key("vi -n -u NONE /etc/services\r").until(lambda: "tcpmux" in left(w) and left(w).split("\n")[28].strip() and (w.screen.r, w.screen.c) == (0, 0), "vi")
     before = left(w)
     w.key(MENU + "p").until(lambda: w.screen.other is not None and "Link" not in w.screen.text() and "tcpmux" in w.screen.text() and not (w.screen.modes & {1002, 1006}), "vi with the whole window")
     w.until(lambda: len(w.screen.line(2)) > 93 or "service-names-port-numbers.xhtml ." in w.screen.line(2), "vi in the window's width")
