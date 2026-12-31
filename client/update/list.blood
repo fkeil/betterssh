@@ -6,7 +6,9 @@
 ///     version 0.2.0
 ///     date 2026-12-31
 ///     package linux-x86_64 9237461 <SHA-256 in hex> bssh-linux-x86_64.pack
+///     download 5399589 <SHA-256 in hex> bssh-linux-x86_64.tar.gz
 ///
+/// The last one is for people who check by hand what they have downloaded, and bssh does not read it.
 /// Everything below the empty line is signed. Until a signature is right nothing of it means anything.
 namespace bssh.update
 

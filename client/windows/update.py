@@ -150,12 +150,22 @@ class There:
     def end_left(self):
         self.sh.do("$left.StandardInput.WriteLine(''); $left.WaitForExit(); $left.ExitCode")
 
-    def killed_at(self, step, program, *args):
+    def begin(self, program, *args):
+        """Starts it and does not wait."""
+        self.sh.do(f"$global:p = Start-Process '{program}' -ArgumentList '{' '.join(args)}' -PassThru -WindowStyle Hidden; $null = $p.Handle")
+
+    def ended(self):
+        return int(self.sh.do("if ($p.WaitForExit(30000)) { $p.ExitCode } else { 'it goes on' }"))
+
+    def stopped_at(self, step, program, *args):
         self.told(f"{self.world}stop {step}\n")
-        self.sh.do(f"""$p = Start-Process '{program}' -ArgumentList '{' '.join(args)}' -PassThru -WindowStyle Hidden
-            for ($i = 0; $i -lt 300 -and -not (Test-Path '{self.home}/world.stopped'); $i++) {{ Start-Sleep -Milliseconds 50 }}
-            if (-not (Test-Path '{self.home}/world.stopped')) {{ throw 'it did not stop at {step}' }}
-            Stop-Process -Force $p; $p.WaitForExit(); Remove-Item '{self.home}/world.stopped'""")
+        self.begin(program, *args)
+        self.sh.do(f"""for ($i = 0; $i -lt 300 -and -not (Test-Path '{self.home}/world.stopped'); $i++) {{ Start-Sleep -Milliseconds 50 }}
+            if (-not (Test-Path '{self.home}/world.stopped')) {{ throw 'it did not stop at {step}' }}; Remove-Item '{self.home}/world.stopped'""")
+
+    def killed_at(self, step, program, *args):
+        self.stopped_at(step, program, *args)
+        self.sh.do("Stop-Process -Force $p; $p.WaitForExit()")
         self.told(self.world)
 
 
@@ -173,6 +183,7 @@ def installs_and_removes():
     t.set_path("%USERPROFILE%\\x;C:\\b")
     said = t.good(t.package("0.1.0"), "install")
     has(said, f"bssh 0.1.0 is installed: {back(t.bin)}\\bssh.exe", "its directory is on your PATH now. Open a new terminal, and type: bssh")
+    equal("may be able to write" in said, False, said)
     equal(t.path(), ("ExpandString", f"%USERPROFILE%\\x;C:\\b;{back(t.bin)}"))
     equal(t.sh.do(f"(Get-ChildItem '{t.root}/versions/0.1.0').Name -join ' '"), "bssh-ksm.exe bssh.exe README.txt vcruntime140.dll")
     equal(t.sh.do(f"$i = Get-Item '{t.bin}'; [string]$i.LinkType + ' ' + $i.Target"), f"Junction {back(t.root)}\\versions\\0.1.0")
@@ -309,6 +320,61 @@ def updates_by_itself_and_says_so_once():
     equal(["is now 0.2.0" in s for s in seen], [False, True, False])
     t.behind()
     equal(t.app()["DisplayVersion"], "0.2.0")
+
+
+@case
+def a_slow_server_holds_up_nothing_there():
+    hub = Hub().publish("0.2.0", windows_files("0.2.0"))
+    t = There(hub, "slow").installed("0.1.0")
+    packed, gate = hub.files[f"/download/v0.2.0/bssh-{linux.COMPUTER}.pack"], threading.Event()
+
+    def slowly(s, c, *a):
+        c.sendall(vs.answer(200, packed)[:5000])
+        gate.wait(60)
+        c.sendall(vs.answer(200, packed)[5000:])
+    hub.store.trick("pack", slowly)
+    t.begin(f"{t.bin}/bssh.exe", "update", "--behind")
+    t.wait(lambda: any("pack" in p for _, p, _, _ in hub.store.asked), "the package")
+    # It has begun with the package, and everybody else can do what they want.
+    t.installed("0.3.0")
+    gate.set()
+    equal((t.ended(), t.counts(), [v for v in t.versions() if v.startswith("0.2")]), (0, "0.3.0", []))
+    # What it has seen is remembered, whoever looked.
+    hub.store.tricks.clear()
+    hub.publish("0.5.0", windows_files("0.5.0")).publish("0.4.0", windows_files("0.4.0"))
+    hub.latest = "0.5.0"
+    equal(t.bssh("update", "--check")[1], 1)
+    hub.latest = "0.4.0"
+    text, code = t.bssh("update")
+    equal((code, t.counts()), (255, "0.3.0"), text)
+    has(text, "this is bssh 0.4.0, but bssh 0.5.0 was there before")
+
+
+@case
+def nothing_comes_into_an_uninstall_there():
+    hub = Hub().publish("0.2.0", windows_files("0.2.0"))
+    t = There(hub, "into").installed("0.1.0")
+    program, other = f"{t.root}/versions/0.1.0/bssh.exe", t.package("0.3.0")
+    t.stopped_at("unlinked", program, "uninstall")
+    # The junction is gone, and the rest is about to. Others have a world without the stop.
+    t.sh.do(f"[IO.File]::WriteAllText('{t.home}/world2', '{t.world}'); $env:BSSH_TEST_UPDATE='{t.home}/world2'")
+    for what in ((other, "install"), (program, "update")):
+        text, code = t.run(*what)
+        equal(code, 255, text)
+        has(text, "another bssh is installing something at this moment")
+    t.told(t.world)
+    equal(t.ended(), 0)
+    equal((t.exists(t.root), t.path(), t.app()), (False, None, {}))
+    t.wait(lambda: t.sh.do(f"(Get-ChildItem -Force '{t.root}/..').Name -join ' '") == "", "the end of the files")
+
+
+@case
+def others_who_can_write_above_it():
+    t = There(None, "above")
+    t.sh.do(f"New-Item -ItemType Directory '{t.home}/AppData/Local/Programs' | Out-Null; icacls '{t.home}/AppData/Local/Programs' /grant '*S-1-1-0:(OI)(CI)M' | Out-Null")
+    has(t.good(t.package("0.1.0"), "install"), f"somebody else may be able to write to {back(t.home)}\\AppData\\Local\\Programs, ", f'icacls "{back(t.home)}\\AppData\\Local\\Programs"')
+    # What is bssh's own has rules of its own.
+    equal("WD" in t.sh.do(f"(Get-Acl '{t.root}').Sddl.Split('D:')[1]"), False)
 
 
 @case

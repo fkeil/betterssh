@@ -34,6 +34,7 @@ priv layer Source.Tried: bssh.Source needs { std.sys.Env, std.sys.Fs, bssh.os.Os
     }
     fn address(version: str, file: str) -> str { "${one("at")}/${if version.len() == 0 { "latest/download" } else { "download/v$version" }}/$file" }
     fn registry(what: str) -> str { "${one("registry")}$what" }
+    fn patience(package: bool) -> u64 { std.num.parse_u64(one("patience")) ?? (if package { 60000 } else { 30000 }) }
     fn step(done: str) {
         if one("stop") != done { return }
         // Until it is killed, or the file says something else.

@@ -11,6 +11,7 @@ import pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "cockpit"))
 from window import *
+import grp, itertools, pwd
 import vault_servers as vs
 
 tried = os.environ.get("BSSH_TRIED", str(root / "out" / "bssh-tried"))
@@ -142,15 +143,20 @@ def looked(home, days=0, seen=None):
     (share(home) / "looked").chmod(0o644)
 
 
-def quiet(home):
-    """Nobody has the lock any more, so what went on behind has ended."""
-    def free():
-        with open(share(home) / ".versions.lock", "a") as f:
-            with contextlib.suppress(OSError):
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+def goes_on_behind(home):
+    """Whether a bssh of this home looks for a new version."""
+    for p in pathlib.Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            if b"\0update\0--behind\0" in (p / "cmdline").read_bytes() and f"BSSH_TEST_HOME={home}\0".encode() in (p / "environ").read_bytes():
                 return True
+    return False
 
-    return wait_for(free, "the end of what goes on behind")
+
+def quiet(home):
+    # Twice, because it has another name for a moment when it begins.
+    for _ in range(2):
+        wait_for(lambda: not goes_on_behind(home), "the end of what goes on behind", 60)
+        time.sleep(0.1)
 
 
 def at_terminal(home, port, *args, **more):
@@ -162,6 +168,78 @@ def at_terminal(home, port, *args, **more):
 
 
 @case
+def an_update_leaves_a_link_that_is_not_its_own():
+    hub = Hub().publish("0.2.0")
+    home = bare(world(hub), "0.1.0")
+    old = share(home) / "versions" / "0.1.0" / "bssh"
+    own = home / "my-own-build"
+    for what in ("link", "file"):
+        link(home).unlink()
+        link(home).symlink_to(own) if what == "link" else link(home).write_text("mine")
+        out, err, code = run(home, "update", program=old)
+        equal(code, 255, err)
+        has(err, f"{link(home)} is there already, and it does not come from `bssh install`")
+        looked(home, days=2)
+        run(home, "update", "--behind", program=old)
+        has((share(home) / "looked").read_text(), "it does not come from `bssh install`")
+        equal((os.readlink(link(home)) == str(own) if what == "link" else link(home).read_text() == "mine", versions(home)), (True, ["0.1.0"]))
+    # Nobody has asked for a package that has no place.
+    equal({n for n in hub.asked()}, {LIST})
+
+
+@case
+def who_can_write_above_it():
+    # What was missing is new, and nobody else can write there, whatever the umask says.
+    for mask, want in (("000", 0o755), ("002", 0o755), ("027", 0o750), ("077", 0o700)):
+        home = world(Hub())
+        subprocess.run(["sh", "-c", f'umask {mask}; exec "$@"', "sh", package(home, "0.1.0"), "install"], env=home_env(home), check=True, capture_output=True)
+        equal([stat.S_IMODE((home / p).stat().st_mode) for p in (".local", ".local/bin", ".local/share")], [want] * 3, mask)
+        equal([stat.S_IMODE((share(home) / p).stat().st_mode) for p in (".", "versions", "versions/0.1.0", "versions/0.1.0/bssh", "versions/0.1.0/LICENSE")], [0o700] * 3 + [0o755, 0o644], mask)
+    # Others who can write to one of them could put anything into the place of bssh.
+    for bad in (".local", ".local/bin", ".local/share"):
+        home = world(Hub())
+        (home / ".local/bin").mkdir(parents=True), (home / ".local/share").mkdir()
+        (home / bad).chmod(0o777)
+        has(install(home, "0.1.0", code=255), f"others can write to {home / bad}, so they could put another program into the place of bssh. To repair that:   chmod go-w {home / bad}\n")
+        equal((share(home).exists(), link(home).exists()), (False, False))
+        sh("chmod", "go-w", home / bad)
+        equal("can write to" in install(home, "0.1.0"), False)
+    # Where a link leads, and what is above that.
+    home = world(Hub())
+    far = home.parent / f"{home.name} far"
+    (far / "bin").mkdir(parents=True), (home / ".local").mkdir()
+    (home / ".local/bin").symlink_to(far / "bin")
+    far.chmod(0o777)
+    has(install(home, "0.1.0", code=255), f"others can write to {far}, ", f"chmod go-w '{far}'")
+    far.chmod(0o755)
+    install(home, "0.1.0")
+    # A group: this user's own is no other, one with somebody else in it is, and of one that only looks empty nobody can be sure.
+    me = pwd.getpwuid(os.getuid())
+    tried_kinds = set()
+    for gid in os.getgroups():
+        with contextlib.suppress(KeyError):
+            about = grp.getgrgid(gid)
+            others = {m for m in about.gr_mem if m != me.pw_name} | {p.pw_name for p in pwd.getpwall() if p.pw_gid == gid and p.pw_uid != me.pw_uid}
+            kind = "others" if others else "own" if gid == me.pw_gid and about.gr_name == me.pw_name else "perhaps"
+            if kind in tried_kinds:
+                continue
+            tried_kinds.add(kind)
+            home = world(Hub())
+            (home / ".local/bin").mkdir(parents=True), (home / ".local/share").mkdir()
+            os.chown(home / ".local/bin", -1, gid)
+            (home / ".local/bin").chmod(0o775)
+            err = install(home, "0.1.0", code=255 if kind == "others" else 0)
+            equal((f"others can write to {home}/.local/bin" in err, f"the group of {home}/.local/bin can write to it, and bssh cannot tell" in err), (kind == "others", kind == "perhaps"), f"{about.gr_name}: {err}")
+    if shutil.which("setfacl"):
+        home = world(Hub())
+        (home / ".local/bin").mkdir(parents=True, mode=0o755)
+        if subprocess.run(["setfacl", "-m", "u:nobody:rwx", home / ".local/bin"], capture_output=True).returncode == 0:
+            tried_kinds.add("list")
+            has(install(home, "0.1.0"), f"the group of {home}/.local/bin can write to it, and bssh cannot tell")
+    print(f"     groups that were there to try: {', '.join(sorted(tried_kinds))}")
+
+
+@case
 def installs_and_removes_and_leaves_the_rest():
     home = world(Hub())
     err = install(home, "0.1.0")
@@ -170,8 +248,8 @@ def installs_and_removes_and_leaves_the_rest():
     equal(os.readlink(link(home)), str(share(home) / "versions" / "0.1.0" / "bssh"))
     there = share(home) / "versions" / "0.1.0"
     equal(sorted((p.name, stat.S_IMODE(p.stat().st_mode)) for p in there.iterdir()), sorted([("bssh", 0o755), ("bssh-ksm", 0o755), *((n, 0o644) for n in LICENCES)]))
-    # Nobody else may write there, or bssh would not start its bssh-ksm.
-    equal([stat.S_IMODE(p.stat().st_mode) for p in (share(home), there.parent, there)], [0o755] * 3)
+    # Nobody else may write there, or bssh would not start its bssh-ksm, and nobody else has to get in.
+    equal([stat.S_IMODE(p.stat().st_mode) for p in (share(home), there.parent, there)], [0o700] * 3)
     equal(counts(home), "0.1.0")
     has(run(home, "install", program=link(home))[1], "bssh 0.1.0 is installed already")
     equal(versions(home), ["0.1.0"])
@@ -213,6 +291,7 @@ def replaces_nothing_that_is_not_its_own():
     has(install(home, "0.1.0", code=255), f"{share(home)} has to be a directory of yours that nobody else may write to")
     share(home).chmod(0o755)
     install(home, "0.1.0")
+    equal(stat.S_IMODE(share(home).stat().st_mode), 0o700)
     # An older one is what somebody wants who starts it.
     install(home, "0.3.0")
     has(install(home, "0.2.0"), "this is older than bssh 0.3.0")
@@ -321,6 +400,49 @@ def the_list_says_it_too():
     w = Window(home, program=link(home)).see("bssh")
     w.send(ESC)
     equal("is now" in w.end(0), False)
+
+
+@case
+def only_a_person_is_told_and_looks():
+    port, there = real_server()
+    hub = Hub().publish("0.1.0")
+    home = bare(world(hub, new_home([port])), "0.1.0")
+    (home / "ssh").symlink_to(link(home))
+    news = share(home) / "news"
+
+    def looks(session):
+        looked(home, days=2)
+        news.write_text("quiet 0.1.0\n")
+        news.chmod(0o600)
+        hub.front.asked.clear()
+        session()
+        quiet(home)
+        return (len(hub.front.asked) > 0, not news.exists())
+
+    def script(*args, program=link(home), **more):
+        """As cron and other programs start it: no terminal anywhere, and somebody who says `exit`."""
+        def go():
+            p = subprocess.run([program, *map(str, args), "-p", str(port), "127.0.0.1"], env=home_env(home, **more), input="exit\n", capture_output=True, text=True, timeout=30, start_new_session=True)
+            equal((p.returncode, "bssh is now" in p.stderr), (0, False), p.stderr)
+        return go
+
+    def person(*args, shell=None, program=link(home)):
+        return lambda: Terminal(home, *args, "-p", port, "127.0.0.1", program=program, shell=shell, env={"TERM": "xterm-256color"}).expect("$ ").send("exit\r").end(0)
+    nobody = [("no terminal", script()), ("-tt", script("-tt")), ("-tt and BatchMode", script("-tt", "-o", "BatchMode=yes")), ("--as-ssh -tt", script("--as-ssh", "-tt")), ("ssh -tt", script("-tt", program=home / "ssh")),
+        ("BatchMode at a terminal", person("-o", "BatchMode=yes")), ("--as-ssh at a terminal", person("--as-ssh")), ("ssh at a terminal", person(program=home / "ssh")), ("stderr elsewhere", person(shell='exec "$@" 2>/dev/null')),
+        ("stdin from elsewhere", lambda: Terminal(home, "-tt", "-p", port, "127.0.0.1", program=link(home), shell='echo exit | "$@"', env={"TERM": "xterm-256color"}).end(0))]
+    for name, session in nobody:
+        equal(looks(session), (False, False), name)
+    equal(looks(person()), (True, True), "a person")
+    # The list of hosts goes by the same rule.
+    def shows(shell):
+        def go():
+            w = Terminal(home, program=link(home), shell=shell, env={"TERM": "xterm-256color"}).expect("bssh")
+            time.sleep(0.3)
+            w.send(ESC).end(0)
+        return go
+    equal(looks(shows('exec "$@" 2>/dev/null')), (False, False), "the list with stderr elsewhere")
+    equal(looks(shows('exec "$@"')), (True, True), "the list")
 
 
 @case
@@ -480,6 +602,109 @@ def nothing_older_comes_back():
 
 
 @case
+def what_was_seen_once_is_never_forgotten():
+    hub = Hub().publish("0.1.0").publish("0.2.0").publish("0.3.0").publish("0.4.0")
+    seen = lambda home: re.findall(r"^seen (.*)$", (share(home) / "looked").read_text(), re.M)
+
+    def old_list(home, version="0.2.0"):
+        """What whoever has the account shows from now on."""
+        hub.latest = version
+        err, code = update(home)
+        equal(code, 255, err)
+        has(err, f"this is bssh {version}, but bssh 0.3.0 was there before")
+        equal((counts(home), seen(home)), ("0.1.0", ["0.3.0"]))
+    # Somebody only looked.
+    hub.latest = "0.3.0"
+    home = bare(world(hub), "0.1.0")
+    equal((update(home, "--check")[1], seen(home)), (1, ["0.3.0"]))
+    old_list(home)
+    # An update that came no further than the list.
+    hub.latest = "0.3.0"
+    home = bare(world(hub), "0.1.0")
+    hub.store.trick("pack", (500, b"no"))
+    equal((update(home)[1], seen(home)), (255, ["0.3.0"]))
+    hub.store.tricks.clear()
+    old_list(home)
+    # An old list for one that has the newest already: nobody would install it, and it changes nothing.
+    hub.latest = "0.3.0"
+    home = bare(world(hub), "0.3.0")
+    looked(home, days=2, seen="0.3.0")
+    (share(home) / "looked").chmod(0o664)
+    hub.latest = "0.1.0"
+    run(home, "update", "--behind", program=link(home))
+    equal(seen(home), ["0.3.0"])
+    equal((update(home)[1], update(home, "--check")[1], seen(home)), (0, 0, ["0.3.0"]))
+    # Many at once that are shown different ones.
+    home = bare(world(hub), "0.1.0")
+    turns = itertools.count()
+    shown = ["0.2.0", "0.4.0", "0.1.0", "0.3.0"]
+    hub.front.trick("latest", lambda s, t, *a: t.sendall(vs.answer(302, b"", f"Location: https://localhost:{hub.front.port}/download/v{shown[next(turns) % 4]}/{LIST}")))
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: update(home, "--check"), range(24)))
+    hub.front.tricks.clear()
+    equal(seen(home), ["0.4.0"])
+
+
+@case
+def a_slow_server_holds_up_nothing():
+    hub = Hub().publish("0.2.0")
+    home = bare(world(hub), "0.1.0")
+    gate = threading.Event()
+    packed = hub.files[f"/download/v0.2.0/bssh-{COMPUTER}.pack"]
+
+    def slowly(s, t, *a):
+        t.sendall(vs.answer(200, packed)[:5000])
+        gate.wait(60)
+        t.sendall(vs.answer(200, packed)[5000:])
+    hub.store.trick("pack", slowly)
+    behind = subprocess.Popen([link(home), "update", "--behind"], env=home_env(home), stdin=subprocess.DEVNULL)
+    wait_for(lambda: any("pack" in p for _, p, _, _ in hub.store.asked), "the package")
+    # It has begun with the package, and everybody else can do what they want.
+    install(home, "0.3.0")
+    equal((counts(home), behind.poll()), ("0.3.0", None))
+    gate.set()
+    behind.wait(30)
+    equal((counts(home), [v for v in versions(home) if v.startswith("0.2")]), ("0.3.0", []), "what came too late")
+    # So also an uninstall, and what comes afterwards does not bring anything back.
+    hub.publish("0.4.0")
+    packed = hub.files[f"/download/v0.4.0/bssh-{COMPUTER}.pack"]
+    gate.clear()
+    hub.store.asked.clear()
+    looked(home, days=2)
+    behind = subprocess.Popen([link(home), "update", "--behind"], env=home_env(home), stdin=subprocess.DEVNULL)
+    wait_for(lambda: any("pack" in p for _, p, _, _ in hub.store.asked), "the package")
+    equal(run(home, "uninstall", program=link(home))[2], 0)
+    gate.set()
+    behind.wait(30)
+    equal((share(home).exists(), os.path.lexists(link(home))), (False, False))
+    # However many servers there are on the way, all of them together have one time.
+    home = bare(world(hub, patience=3000), "0.1.0")
+    hub.store.tricks.clear()
+    for s in (hub.front, hub.store):
+        s.trick(".", lambda s, t, *asked: (time.sleep(1.4), t.sendall(vs.answer(*s.answer(*asked)))))
+    begun = time.time()
+    err, code = update(home)
+    took = time.time() - begun
+    equal((code, "all of it together takes too long" in err, took >= 2.9), (255, True, True), f"{took:.1f} s: {err}")
+
+
+@case
+def a_reader_keeps_no_old_version():
+    hub = Hub().publish("0.2.0")
+    home = bare(world(hub), "0.1.0")
+    equal(update(home)[1], 0)
+    old = share(home) / "versions" / "0.1.0"
+    # Everybody who can read a program can do that, and only its user can say that it runs.
+    with open(old / "bssh", "rb") as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        run(home, "update", "--behind", program=link(home))
+        equal(versions(home), ["0.2.0"])
+    equal(stat.S_IMODE((share(home) / "versions" / "0.2.0" / ".running").stat().st_mode), 0o600)
+    # Nor can others get at the lock of an update.
+    equal(stat.S_IMODE(share(home).stat().st_mode), 0o700)
+
+
+@case
 def certificates_and_keys():
     hub = Hub().publish("0.2.0", key="two")
     home = bare(world(hub), "0.1.0")
@@ -571,11 +796,11 @@ def two_at_once():
         f.write("stop made\n")
     p = subprocess.Popen([link(home), "update"], env=home_env(home), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_for((home / "world.stopped").exists, "the first one")
-    for args in (("update",), ("uninstall",)):
-        out, err, code = run(home, *args, program=link(home))
-        equal(code, 255)
-        has(err, "another bssh is installing something at this moment")
-    has(run(home, "install", program=package(home, "0.2.0"))[1], "another bssh is installing something at this moment")
+    other = package(home, "0.2.0")
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        for out, err, code in pool.map(lambda a: run(home, a[0], program=a[1]), (("update", link(home)), ("uninstall", link(home)), ("install", other))):
+            equal(code, 255)
+            has(err, "another bssh is installing something at this moment")
     n = len(hub.front.asked)
     equal((run(home, "update", "--behind", program=link(home)), len(hub.front.asked)), (("", "", 0), n))
     p.kill()
@@ -585,7 +810,7 @@ def two_at_once():
         results = list(pool.map(lambda _: update(home), range(6)))
     equal(counts(home), "0.2.0")
     for err, code in results:
-        equal((code == 0 and ("is installed and counts" in err or "is the newest" in err)) or (code == 255 and "another bssh is installing" in err), True, err)
+        equal((code == 0 and ("is installed and counts" in err or "is the newest" in err or "in the meantime" in err)) or (code == 255 and "another bssh is installing" in err), True, err)
     equal([v for v in versions(home) if v.startswith(".")], [])
 
 
@@ -594,13 +819,35 @@ def an_update_that_comes_too_late():
     hub = Hub().publish("0.2.0")
     home = bare(world(hub), "0.1.0")
     with (home / "world").open("a") as f:
-        f.write("stop decided\n")
+        f.write("stop got\n")
     p = subprocess.Popen([link(home), "update"], env=home_env(home), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     wait_for((home / "world.stopped").exists, "the first one")
     has(run(home, "install", program=package(home, "0.3.0"))[1], "0.3.0 is installed")
     world(hub, home)
     has(p.communicate(timeout=30)[1], "another bssh has installed bssh 0.3.0")
     equal((p.returncode, counts(home)), (0, "0.3.0"))
+
+
+@case
+def nothing_comes_into_an_uninstall():
+    hub = Hub().publish("0.2.0")
+    home = bare(world(hub), "0.1.0")
+    program = share(home) / "versions" / "0.1.0" / "bssh"
+    before = (home / "world").read_text()
+    (home / "world").write_text(before + "stop unlinked\n")
+    p = subprocess.Popen([program, "uninstall"], env=home_env(home), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    wait_for((home / "world.stopped").exists, "the uninstall")
+    # The link is gone, and the rest is about to. Others have a world without the stop.
+    (home / "world2").write_text(before)
+    env = home_env(home, BSSH_TEST_UPDATE=str(home / "world2"))
+    others = [subprocess.Popen(a, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for a in ([program, "update"], [package(home, "0.3.0"), "install"])]
+    said = [(o.communicate(timeout=40)[1], o.returncode) for o in others]
+    for err, code in said:
+        equal(code, 255, err)
+        has(err, "another bssh is installing something at this moment")
+    (home / "world").write_text(before)
+    has(p.communicate(timeout=30)[1], "bssh is removed")
+    equal((p.returncode, share(home).exists(), os.path.lexists(link(home))), (0, False, False))
 
 
 # --- the bssh that people get ---
@@ -700,6 +947,21 @@ def what_make_sh_makes_is_what_a_bssh_takes():
     home = bare(world(hub), "0.1.0")
     err, code = update(home)
     equal((code, counts(home)), (0, "0.2.0"), err)
+    # What docs/install.md tells people to enter who want to check the first download themselves.
+    text = (root / "docs" / "install.md").read_text()
+    commands = re.search(r"```\n(printf [^`]*)```", text)[1]
+    has(commands, "THE PUBLIC KEY", "bssh-linux-x86_64.tar.gz")
+
+    def check(key="one", change=None):
+        there = pathlib.Path(tempfile.mkdtemp(dir=dir))
+        for name in (LIST, "bssh-linux-x86_64.tar.gz"):
+            shutil.copy(made / name, there / name)
+        if change:
+            (there / change).write_bytes((there / change).read_bytes().replace(b"0.2.0", b"0.3.0") if change == LIST else b"x")
+        p = subprocess.run(["bash", "-c", commands.replace("THE PUBLIC KEY", public[key])], cwd=there, capture_output=True, text=True)
+        return "Signature Verified Successfully" in p.stdout, p.stdout.splitlines()[-1].startswith("download ") if p.stdout else False
+    equal((check(), check("two"), check(change=LIST), check(change="bssh-linux-x86_64.tar.gz")), ((True, True), (False, True), (False, True), (True, False)))
+    equal(sorted(l.split()[3] for l in (made / LIST).read_text().splitlines() if l.startswith("download ")), ["bssh-linux-x86_64.tar.gz", "bssh-windows-arm64.zip", "bssh-windows-x86_64.zip"])
     equal(sorted((p.name, p.read_bytes()[:20]) for p in (share(home) / "versions" / "0.2.0").iterdir() if p.name != "bssh"), sorted((n, f"bssh-linux-x86_64 {n}".encode()[:20]) for n in ("bssh-ksm", *LICENCES)))
 
 

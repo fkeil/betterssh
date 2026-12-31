@@ -55,7 +55,7 @@ bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`
 - bssh never replaces the system's `ssh` by itself. Doing that is the user's choice.
 
 `install`, `uninstall [--wait]` and `update [--check]` are about bssh itself, and install.md has everything about them. `--wait`, which `install` knows as well, waits for Enter at the end, for a window that closes with the program. After an update the next `bssh` that a person starts for a
-shell or for the list says one line, `bssh is now 0.2.0`, before the server has said anything. Nothing about updates ever appears in a session, in a command (`bssh host uptime`), when bssh is called as `ssh`, or with `-q`.
+shell or for the list says one line, `bssh is now 0.2.0`, before the server has said anything. Nothing about updates ever appears in a session, in a command (`bssh host uptime`), with `BatchMode`, when bssh is called as `ssh`, without a terminal for the keyboard and the messages, or with `-q`.
 
 ## 3. Options
 

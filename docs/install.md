@@ -18,8 +18,14 @@ The same in a terminal: `.\bssh.exe install`. The unpacked folder is not needed 
 
 - `bssh install` again, with the same or another version, takes the place of the one before. An older version does that, too, and bssh says that it is older.
 - If the PATH comes to another `bssh` first, bssh says where that one is. This is so for everybody who has put a folder with bssh on the PATH by hand before: take that folder off.
-- If there is a `~/.local/bin/bssh` that `bssh install` has not put there, nothing happens but a message.
+- If there is a `~/.local/bin/bssh` that `bssh install` has not put there, nothing happens but a message. An update leaves it alone as well.
+- **Others who can write to a directory on the way** (`~/.local`, `~/.local/bin`, `~/.local/share`) could put another program into the place of bssh. So `bssh install` stops there, says which directory it is, and shows the command that repairs it: `chmod go-w ~/.local/bin`.
+  Directories that are missing are made so that only you can write to them, and only you can get into bssh's own.
 - On macOS the code is that of Linux. Nobody has tried it yet.
+
+**A group that can write there** is usual on Debian, Ubuntu and Fedora, and no danger: each user has a group of their own, and new directories belong to it (`drwxrwxr-x you you`). bssh says nothing about a group if all of this is so: it is your main group, it has your name, and
+the lists of groups and users have nobody else in it. If somebody else is in it, bssh does not install. If bssh cannot know, because the group has another name, is not your main one, or the directory has a list of its own for who may do what (ACL), it installs, and says once which directory it is and how to close it.
+On Windows it warns if the rules of such a directory name anybody but you, the system and the administrators.
 
 **What Windows may ask.** bssh has no certificate for signing programs, which costs money every year. So Windows does not know who made it. A file that came with
 a browser has a mark that says so, and with this mark
@@ -48,7 +54,8 @@ bssh update              gets and installs it
 
 The exit status is 0 if this is the newest or the new one is installed now, 1 if there is a newer one that was not installed, and 255 if something went wrong.
 
-**By itself.** When a person uses bssh at a terminal, for a shell on a server or with the list of hosts, it looks for a new version, at most once in 24 hours. Another process does this in the background, with less
+**By itself.** When a person uses bssh at a terminal, for a shell on a server or with the list of hosts, it looks for a new version, at most once in 24 hours. A person is where the keyboard and the messages are both a terminal, `BatchMode` is not set, and nobody called bssh `ssh`: a script or a timer never
+looks, also not with `-tt`. Another process does this in the background, with less
 right to the processor, after the login. No login and no session waits for it, and nothing of it appears in a session. Without a network nothing happens. The new version counts from the next start, which says one line:
 `bssh is now 0.2.0`. What went wrong the last time is in `bssh update --check`.
 
@@ -67,7 +74,7 @@ tells of the new version. bssh-server is never updated this way. That is for the
 
 **How one takes the place of the other.** Each version has a directory of its own in `versions`, with everything that belongs to it. One link says which one counts: on Linux `~/.local/bin/bssh`, on Windows `bin`, which is a
 junction. The new directory is made beside the old one, its bssh has to run there and say its number, and only then the link changes, in one step. So a crash, a full disk or a computer that goes off leaves a bssh that works, at any moment.
-Only one bssh at a time does this, and others say so or leave it. A session that is open goes on with its own version, also with its own `bssh-ksm`. The old directory goes when the new version has started once and nobody runs the old one any more.
+Only one bssh at a time does this, and others say so or leave it. It does not count as such while it waits for a server: a download that takes long keeps nobody from installing or removing bssh, and what has changed meanwhile counts. All of a download together may take 15 minutes, and the list 30 seconds. A session that is open goes on with its own version, also with its own `bssh-ksm`. The old directory goes when the new version has started once and nobody runs the old one any more.
 
 ## 4. Whom you trust
 
@@ -77,7 +84,7 @@ So each release has a list, `bssh-release.txt`, with an Ed25519 signature on it.
 The list says the version, the date, and for each kind of computer the name, the size and the SHA-256 of the package. bssh checks in this order:
 
 1. The list is not longer than 64 KiB, and one of the two keys in bssh has signed it. Before that nothing in it is read.
-2. The version is newer than the installed one, and not older than the newest that this computer has ever seen in a signed list.
+2. The version is newer than the installed one, and not older than the newest that this computer has ever seen in a signed list. Every signed list counts for that, also if you only looked, or if the update went wrong.
 3. The package has exactly the size and the SHA-256 of the list. Before that nothing in it is read. More than 128 MiB is not even asked for.
 4. The package has only plain file names in it, without directories, and its lengths fit. It is a simple list with the files behind it, uncompressed, because a program for zip files would be more to attack.
 5. The new program runs, and says the version of the list.
@@ -93,9 +100,29 @@ The list says the version, the date, and for each kind of computer the name, the
 **Keeping you on an old version** ("freeze") is what bssh cannot see: a list that says "0.2.0 is the newest" looks the same whether that is true or a year old. That is why `bssh update` always shows the date of the last release. The date helps only a person:
 a program could refuse a list that is too old only if there was a new signature every few weeks, also without a new version, and the key would have to be used all the time. We decided against that.
 
-**The very first download** has no bssh that could check it. Get it from the releases page of the project.
+**The very first download** has no bssh that could check it. The signed list has a line for each archive too, so you can do it yourself. Put `bssh-release.txt` of the same release beside the archive, and the public key of the project into the first line:
 
-**What GitHub learns.** Each look is one HTTPS request to `github.com`, and one to `release-assets.githubusercontent.com` (or `objects.githubusercontent.com`, as in earlier years), to which GitHub sends everybody for the file itself. An update is two more, for the package. bssh asks no other server, whatever it is told.
+```
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA%s\n-----END PUBLIC KEY-----\n' 'THE PUBLIC KEY' >key.pem
+sed -n 's/^signature //p' bssh-release.txt | head -n 1 | base64 -d >signature
+sed '1,/^$/d' bssh-release.txt >list
+openssl pkeyutl -verify -rawin -pubin -inkey key.pem -in list -sigfile signature
+grep " $(sha256sum <bssh-linux-x86_64.tar.gz | cut -d ' ' -f 1) bssh-linux-x86_64.tar.gz$" list
+```
+
+It is good if you see **both** `Signature Verified Successfully` and a line that begins with `download`. This needs OpenSSL 3. The public key is in `client/update/keys.blood`. The check is worth as much as the place where you have the key from: whoever has the account of the project on GitHub could also show another key there.
+So take it from somebody who has bssh already, or compare it with a copy from an earlier time.
+
+*On Windows* the signature cannot be checked with what Windows brings along: neither it nor PowerShell knows Ed25519. If you have Git for Windows, its "Git Bash" has these programs, and the commands are the same with `bssh-windows-x86_64.zip` or `bssh-windows-arm64.zip`. Without it, PowerShell can only compare the archive with the list:
+
+```
+Select-String -SimpleMatch (Get-FileHash bssh-windows-x86_64.zip).Hash bssh-release.txt
+```
+
+If a line that begins with `download` appears, the archive came whole and is the one that the list means. It does **not** say who wrote the list.
+
+**What GitHub learns.** Each look is three HTTPS requests: `github.com` sends bssh from "the newest release" to the release with its number, this one sends it to `release-assets.githubusercontent.com` (or `objects.githubusercontent.com`, as in earlier years), and there is the list. An update is two more, for the package: one to `github.com`, and one to where that sends it.
+bssh asks no other server, whatever it is told. This is how GitHub does it for other projects, and the tests have servers that do the same. With releases of this project on GitHub itself nobody has tried it yet, because there are none.
 GitHub sees your address on the network, the time, which file it is (so with an update also the kind of computer), and the word `bssh` for the program. There is no number of the version, no name, no cookie and no token in it. Whoever does not want that writes `update = "off"`.
 
 bssh uses the certificates that the system trusts, and no proxy. In a network that only lets a proxy out, the update does not work.
@@ -116,7 +143,7 @@ The public key goes into `KEYS` in `client/update/keys.blood`, and into a commit
 1. `release/version.sh 0.2.0`, and commit. It writes the number to every place that has it.
 2. `./test.sh`
 3. `./release.sh` and `windows/release.sh`. Both have to be built from this same commit.
-4. `release/make.sh bssh-release-key.pem`. It checks that every bssh in the packages has this number, this commit and this public key, makes the packages and the list, signs the list, and puts everything into `out/release-0.2.0`. It uploads nothing.
+4. `release/make.sh bssh-release-key.pem`. It checks that every bssh in the packages has this number, this commit and this public key, makes the packages and the list, in which the archives for the first download are as well, signs the list, and puts everything into `out/release-0.2.0`. It uploads nothing.
 5. On GitHub: a new release as a **draft**, with the tag `v0.2.0` on this commit and every file of that directory. Then publish it as the latest release, not as a pre-release. The tag has to have this form, because bssh asks for `releases/download/v0.2.0/…`.
 
 A release that turns out to be bad is not taken back: every bssh that has seen its number refuses an older one. Make a new one with a higher number.
@@ -126,5 +153,5 @@ has to install by hand. If the old key is in the wrong hands, this does not help
 
 ## 6. Tests
 
-`client/update.py` runs all of this against a place for releases of its own: forged, cut and old lists, servers that send us elsewhere, a full disk, a kill at every step, two at once. `client/windows/update.py` does the same in the Windows VM,
+`client/update.py` runs all of this against a place for releases of its own: forged, cut and old lists, servers that send us elsewhere or take their time, a full disk, a kill at every step, two at once, directories that others can write to, sessions without a person, and the commands above for the first download. `client/windows/update.py` does the same in the Windows VM,
 with the PATH in all its forms. Both use `bssh-tried` (`client/tried.blood`), which is bssh with another place, another key and another part of the registry. A bssh that people get has no way to be told another place or key, and the tests and `release/make.sh` look for that.

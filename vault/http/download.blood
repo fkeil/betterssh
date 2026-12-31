@@ -10,16 +10,17 @@ priv const MOST_HOPS: u64 = 5
 priv const LONGEST: u64 = 4096
 
 /// Gets what is at `address`, as long as it is on the servers of `p` and over https, and so on for every address that they send us to. `most`: so
-/// many bytes, and `ms`: so long may each step take.
+/// many bytes, and `ms`: so long may all of it take together, with every name, connection and server on the way.
 ///
 /// They learn that a program called "bssh" asks, for which file, and from which address on the network. Nothing else is said.
 pub fn download(p: Places, address: str, most: u64, ms: u64, wait: (i32, i32, u64) -> i32) -> vault.base.Reply needs { bssh.os.Os, crypto.Sys } fails { vault.base.Error } {
     let next = address.clone()
+    let end = bssh.os.Os.now() + ms
     for _ in 0..MOST_HOPS {
         let (url, path) = allowed(p, next)?
-        let a = vault.base.Ask { method: "GET", path, accept: "*/*", sealed: true, most, ms }
+        let a = vault.base.Ask { method: "GET", path, accept: "*/*", sealed: true, most, ms: left(end) }
         let out = request(url, a, [], [])?
-        let r = try send_and_receive(Server { url: vault.base.Url { host: url.host.clone(), port: url.port, prefix: "" }, ca: p.ca.clone(), public: true }, a, out, wait)
+        let r = try send_and_receive(Server { url: vault.base.Url { host: url.host.clone(), port: url.port, prefix: "" }, ca: p.ca.clone(), public: true }, a, out, { fd, events, most_ms => if left(end) == 0 { -1 } else { wait(fd, events, std.num.min(most_ms, left(end))) } })
         out.close()
         match move r {
             .Ok(x) => {
@@ -31,11 +32,15 @@ pub fn download(p: Places, address: str, most: u64, ms: u64, wait: (i32, i32, u6
                 if status == 404 { fail vault.base.trouble(.NotFound, "${url.place()}: there is nothing at this address") }
                 fail vault.base.trouble(.ServerError, "${url.place()}: the server does not give it to us (HTTP $status)")
             }
-            .Err(e) => fail vault.base.trouble(e.why, "${url.place()}: ${e.text}"),
+            .Err(e) => {
+                if left(end) == 0 { fail vault.base.trouble(.Timeout, "${url.place()}: all of it together takes too long") }
+                fail vault.base.trouble(e.why, "${url.place()}: ${e.text}")
+            }
         }
     }
     fail vault.base.trouble(.Protocol, "the servers send us from one to the next without an end")
 }
+priv fn left(end: u64) -> u64 needs { bssh.os.Os } { let now = bssh.os.Os.now(); if now >= end { 0 } else { end - now } }
 /// The server of an address and what to ask it for, if it is one of `p`.
 priv fn allowed(p: Places, address: str) -> (vault.base.Url, str) fails { vault.base.Error } {
     let b: [u8] = address

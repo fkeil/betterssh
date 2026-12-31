@@ -28,8 +28,8 @@ fn show_list() -> u8
     provide { HerePlace } {
         let .Ok(me) = try here() else { return 255 }
         let tidies = false
-        let hello = greeting(me, mut tidies)
-        look_behind(me, tidies)
+        let hello = ""
+        if somebody_reads() { hello = greeting(me, mut tidies); look_behind(me, tidies) }
         bssh.cockpit.run(me, hello)
     }
 }
@@ -89,6 +89,10 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
         }
     }
 }
+
+/// Whether a person sits here, as far as a program can know it: only then bssh says something about itself, or looks for a new version. A script can ask for a
+/// terminal on the server (`-tt`) without having one itself.
+priv fn somebody_reads() -> bool needs { bssh.os.Os } { bssh.os.Os.is_terminal(0) != 0 && bssh.os.Os.is_terminal(2) != 0 }
 
 /// `bssh install`, `bssh uninstall` and `bssh update`.
 priv fn place_command(word: str, args: Vec<str>, me: bssh.plan.Local) -> u8
@@ -160,9 +164,10 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
     let trip = Trip { route, home: me.home.clone(), way: c.way.clone() }
     if here { enter(mut w, s)? }
     let saves = program is .Some(.Shell) && terminal
-    // A person sits here. What there is to say about bssh itself comes before the server has a word, and not to whoever called it `ssh`.
+    // For a person, and not for whoever called it `ssh`. What there is to say about bssh itself comes before the server has a word.
+    let person = saves && !c.as_ssh && !s.batch && somebody_reads()
     let tidies = false
-    if saves && !c.as_ssh && Say.shows(.Info) && bssh.os.Os.is_terminal(2) != 0 {
+    if person && Say.shows(.Info) {
         let hello = greeting(me, mut tidies)
         if hello.len() > 0 { info("bssh: $hello") }
     }
@@ -181,7 +186,7 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
         .Sessions => { show_sessions(mut w, s.host)?; return 0 }
         .Attach(name) => { program = .Some(attach(mut w, s, me.home, name, bssh.plan.again("attach", c.way))?) }
     }
-    if saves { look_behind(me, tidies) }
+    if person { look_behind(me, tidies) }
     run_session(mut w, s, program, terminal, trip, !c.as_ssh, c.panel)?
 }
 /// The file of `-E`, which messages are added to.

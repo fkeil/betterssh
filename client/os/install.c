@@ -28,7 +28,9 @@ int64_t bssh_os_computer(uint8_t *out, size_t n) {
 #ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +41,8 @@ int64_t bssh_os_computer(uint8_t *out, size_t n) {
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#else
+#include <sys/xattr.h>
 #endif
 
 static int c_path(char *to, const uint8_t *path, size_t n) {
@@ -66,32 +70,111 @@ int64_t bssh_os_program(uint8_t *out, size_t n) {
     memcpy(out, p, strlen(p));
     return (int64_t)strlen(p);
 }
+/* Whoever runs a program holds a lock on this file beside it, and not on the program: everybody who can read a file can hold a lock on it for as long
+   as they like, and this one only its owner can open. */
+static int beside(char *p) {
+    static const char name[] = ".running";
+    char *end = strrchr(p, '/');
+    if (!end || (size_t)(end + 1 - p) + sizeof name > PATH_MAX) return 0;
+    memcpy(end + 1, name, sizeof name);
+    return 1;
+}
 /* The descriptor stays open on purpose. No program that bssh starts inherits it. */
 void bssh_os_use_program(void) {
     char p[PATH_MAX];
-#ifdef __linux__
-    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-    (void)p;
-#else
-    int fd = own_path(p) ? open(p, O_RDONLY | O_CLOEXEC) : -1;
-#endif
+    if (!own_path(p) || !beside(p)) return;
+    int fd = open(p, O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY, 0600);
     if (fd >= 0 && flock(fd, LOCK_SH | LOCK_NB) != 0) close(fd);
 }
 int32_t bssh_os_in_use(const uint8_t *path, size_t pn) {
     char p[PATH_MAX];
-    if (!c_path(p, path, pn)) return FAILED;
+    if (!c_path(p, path, pn) || !beside(p)) return FAILED;
     int fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno == ENOENT ? MISSING : FAILED;
     int used = flock(fd, LOCK_EX | LOCK_NB) != 0;
     close(fd);
     return used;
 }
-int64_t bssh_os_make_directory(const uint8_t *path, size_t pn) {
+int64_t bssh_os_make_directory(const uint8_t *path, size_t pn, int32_t ours) {
     char p[PATH_MAX];
+    struct stat st;
     if (!c_path(p, path, pn)) return FAILED;
-    if (mkdir(p, 0755) != 0) return failed();
-    /* Whatever the umask says: the group could put another program there. */
-    return chmod(p, 0755) == 0 ? 0 : FAILED;
+    /* The umask can only take something away from that. */
+    if (!ours) return mkdir(p, 0755) == 0 ? 0 : failed();
+    if (mkdir(p, 0700) != 0) {
+        int64_t why = failed();
+        /* Nobody else has to get in, or could hold a lock there for ever. One that others could write to stays as it is, and the caller refuses it: who
+           knows what they have put there. */
+        if (why == EXISTS && stat(p, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 022) == 0 && (st.st_mode & 077) != 0 && chmod(p, 0700) != 0) {}
+        return why;
+    }
+    return chmod(p, 0700) == 0 ? 0 : FAILED;
+}
+
+/* Whether a group is this user's alone. Debian, Ubuntu, Fedora and others make a group for each user, with the name of the user and nobody else in it,
+   and let the group write to every new file: that shares nothing. It is no such group if the list of users has somebody else in it. That list may not
+   be complete, as with users that come from a server, so a group that only looks empty is one of which bssh is not sure. */
+enum { ALONE, PERHAPS, SHARED };
+static int who_is_in(gid_t g) {
+    char name[256];
+    const struct passwd *p = getpwuid(getuid());
+    if (!p || strlen(p->pw_name) >= sizeof name) return PERHAPS;
+    strcpy(name, p->pw_name);
+    int r = p->pw_gid == g ? ALONE : PERHAPS;
+    const struct group *about = getgrgid(g);
+    if (!about) return PERHAPS;
+    if (strcmp(about->gr_name, name) != 0) r = PERHAPS;
+    for (char **m = about->gr_mem; m && *m; m++) if (strcmp(*m, name) != 0) return SHARED;
+    setpwent();
+    while ((p = getpwent())) if (p->pw_gid == g && p->pw_uid != getuid()) r = SHARED;
+    endpwent();
+    return r;
+}
+/* Why somebody else could put something into this directory, or NULL. `inside`: it is only on the way to one that is checked, too. */
+static const char *open_to(const char *p, int inside) {
+    struct stat st;
+    if (stat(p, &st) != 0) return NULL;
+    if (st.st_uid != getuid() && st.st_uid != 0) return "owner";
+    /* As in /tmp: everybody can add something, and nobody can take away what is somebody else's. */
+    if (inside && (st.st_mode & S_ISVTX)) return NULL;
+    if (st.st_mode & S_IWOTH) return "others";
+    if (!(st.st_mode & S_IWGRP)) return NULL;
+#ifdef __linux__
+    /* With a list of its own for who may do what, this bit is the most that anybody in there has. */
+    if (getxattr(p, "system.posix_acl_access", NULL, 0) > 0) return "perhaps";
+#endif
+    if (st.st_uid == 0 && st.st_gid == 0) return NULL;
+    int who = who_is_in(st.st_gid);
+    return who == SHARED ? "others" : who == PERHAPS ? "perhaps" : NULL;
+}
+int64_t bssh_os_open_way(const uint8_t *home, size_t hn, const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
+    char h[PATH_MAX], p[PATH_MAX], real_home[PATH_MAX], real[PATH_MAX], worst[PATH_MAX + 16] = "";
+    if (!c_path(h, home, hn) || !c_path(p, path, pn) || !realpath(h, real_home)) return FAILED;
+    size_t whole = strlen(real_home);
+    for (size_t at = hn + 1; at <= pn && worst[0] != 'o'; at++) {
+        if (at < pn && p[at] != '/') continue;
+        /* The next directory, wherever a link in there leads, and if that is elsewhere, everything above it as well. */
+        char was = p[at];
+        p[at] = 0;
+        int there = realpath(p, real) != NULL;
+        p[at] = was;
+        if (!there) break;
+        for (int inside = 0;; inside = 1) {
+            size_t len = strlen(real);
+            /* The home itself and what is above it: whoever can write there has everything of this user's anyway. */
+            if (len <= 1 || (len <= whole && memcmp(real_home, real, len) == 0 && (real_home[len] == 0 || real_home[len] == '/'))) break;
+            const char *why = open_to(real, inside);
+            if (why && (worst[0] == 0 || *why == 'o')) snprintf(worst, sizeof worst, "%s %s", why, real);
+            if (worst[0] == 'o') break;
+            char *end = strrchr(real, '/');
+            if (!end) break;
+            *end = 0;
+        }
+    }
+    size_t len = strlen(worst);
+    if (len > n) return FAILED;
+    memcpy(out, worst, len);
+    return (int64_t)len;
 }
 static int sync_path(const char *p) {
     int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -215,6 +298,9 @@ int64_t bssh_os_remove_later(const uint8_t *path, size_t pn) { (void)path, (void
 #define FAILED (-2)
 
 #define LONG_PATH 32768
+/* As in windows.c. */
+#define THEY_READ 1
+int32_t bssh_file_acl(void *file, int32_t others);
 int32_t bssh_file_wide(const uint8_t *path, size_t n, wchar_t *to, size_t room);
 
 static int64_t why_not(DWORD e) {
@@ -273,13 +359,15 @@ int32_t bssh_os_in_use(const uint8_t *path, size_t pn) {
     return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? MISSING : 1;
 }
 /* Only this user and the system, whatever the directory above hands down, and the same for everything in it. */
-int64_t bssh_os_make_directory(const uint8_t *path, size_t pn) {
+int64_t bssh_os_make_directory(const uint8_t *path, size_t pn, int32_t ours) {
     union { TOKEN_USER user; uint8_t room[256]; } me;
     SECURITY_ATTRIBUTES rule = {.nLength = sizeof rule};
     WCHAR *sid = NULL, text[600], *w = wide_path(path, pn);
     HANDLE token;
     DWORD n;
     int64_t r = FAILED;
+    /* One of the user's, with the rules of the directory above. */
+    if (w && !ours) { r = CreateDirectoryW(w, NULL) ? 0 : why_not(GetLastError()); free(w); return r; }
     if (!w || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) { free(w); return FAILED; }
     if (GetTokenInformation(token, TokenUser, &me, sizeof me, &n) && ConvertSidToStringSidW(me.user.User.Sid, &sid)) {
         swprintf(text, 600, L"O:%lsD:P(A;OICI;FA;;;%ls)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", sid, sid);
@@ -292,6 +380,27 @@ int64_t bssh_os_make_directory(const uint8_t *path, size_t pn) {
     CloseHandle(token);
     free(w);
     return r;
+}
+/* Whoever is named in the rules of a directory may be a service or an administrator of the company, so nothing here is certain. */
+int64_t bssh_os_open_way(const uint8_t *home, size_t hn, const uint8_t *path, size_t pn, uint8_t *out, size_t n) {
+    static const char why[] = "perhaps ";
+    (void)home;
+    for (size_t at = hn + 1; at <= pn; at++) {
+        if (at < pn && path[at] != '/') continue;
+        WCHAR *w = wide_path(path, at);
+        if (!w) return FAILED;
+        HANDLE f = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        free(w);
+        if (f == INVALID_HANDLE_VALUE) return 0;
+        int bad = bssh_file_acl(f, THEY_READ) != 0;
+        CloseHandle(f);
+        if (!bad) continue;
+        if (sizeof why - 1 + at > n) return FAILED;
+        memcpy(out, why, sizeof why - 1);
+        memcpy(out + sizeof why - 1, path, at);
+        return (int64_t)(sizeof why - 1 + at);
+    }
+    return 0;
 }
 int64_t bssh_os_put(const uint8_t *path, size_t pn, const uint8_t *b, size_t n, int32_t runs) {
     WCHAR *w = wide_path(path, pn);

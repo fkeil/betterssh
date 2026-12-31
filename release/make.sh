@@ -67,6 +67,8 @@ END
     [ "$(stat -c %s "$to/$name")" -le 134217728 ] || no "$name is longer than a bssh takes"
     echo "package $computer $(stat -c %s "$to/$name") $(sha256sum <"$to/$name" | cut -d ' ' -f 1) $name" >>"$body"
     cp "$archive" "$to/"
+    # For people who check the first download themselves (docs/install.md section 4). No bssh reads this line.
+    echo "download $(stat -c %s "$archive") $(sha256sum <"$archive" | cut -d ' ' -f 1) $(basename "$archive")" >>"$body"
 }
 package linux-x86_64 out/bssh-linux-x86_64.tar.gz bssh xbssh xbssh-ksm LICENSE NOTICE THIRD-PARTY.txt bssh-ksm-licences.txt
 for a in x86_64 arm64; do package windows-$a out/bssh-windows-$a.zip bssh.exe xbssh.exe xbssh-ksm.exe vcruntime140.dll README.txt LICENSE NOTICE THIRD-PARTY.txt bssh-ksm-licences.txt; done

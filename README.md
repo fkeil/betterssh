@@ -66,11 +66,16 @@ repeats it, and [bench/results.txt](bench/results.txt) has every run.
 
 There is no release to download yet: build it from source (below), or use a package that somebody gave you.
 
-**Windows.** Unpack the zip to a folder where it can stay, and follow `README.txt` in it. `check.cmd` tests whether everything works on
-your computer; it needs no server and changes nothing.
+**Windows.** Unpack the whole zip, double-click `install.cmd`, open a new terminal, and type `bssh`. `check.cmd` tests whether everything
+works on your computer; it needs no server and changes nothing.
 
-**Linux.** Unpack `bssh-linux-x86_64.tar.gz` and put `bssh` and `bssh-ksm` into a directory of your `PATH`, such as `~/.local/bin`.
-Needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12) and OpenSSL 3.
+**Linux.** Unpack `bssh-linux-x86_64.tar.gz`, and enter `./bssh install` in its folder. Needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12)
+and OpenSSL 3.
+
+You need no administrator rights for either. `bssh uninstall` removes bssh and leaves your settings and keys.
+
+An installed bssh looks for a new version once a day, checks its signature, and uses it from the next start on. The line `update = "off"`
+in `settings.toml` stops that. [docs/install.md](docs/install.md) says more: what Windows may ask, whom you trust, and what GitHub learns.
 
 **From source.** Needs [Blood](https://blood-lang.org) 0.0.26, a C compiler and the headers of OpenSSL 3; Rust only for Keeper.
 
