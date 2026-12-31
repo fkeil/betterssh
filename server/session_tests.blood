@@ -263,15 +263,14 @@ priv fn fill_up(mut x: Session, mut s: ssh2.Conn, mut c: ssh2.Conn, mut w: Wire)
     x.tasks[i].fds[1] = -1
     // Each gets a no, because something runs already.
     let asked: u64 = 0
-    while asked < 5000 {
-        c.start_exec(ch, "x")?
-        asked += 1
-        if asked % 500 == 0 { assert w.push(mut c) && turn(mut x, mut s, 0)? }
+    // How much the system takes meanwhile is not always the same, so it goes on until the output is full.
+    while asked < 5000 || s.output().len() <= 300000 {
+        assert asked < 100000
+        for k in 0u64..500 { c.start_exec(ch, "x")? }
+        asked += 500
+        while c.output().len() > 0 { assert w.push(mut c) && turn(mut x, mut s, 0)? }
+        if asked >= 5000 { for k in 0u64..20 { assert turn(mut x, mut s, 0)? } }
     }
-    while c.output().len() > 0 { assert w.push(mut c) && turn(mut x, mut s, 0)? }
-    for k in 0u64..20 { assert turn(mut x, mut s, 0)? }
-    let full = s.output().len()
-    assert full > 300000
     let answers: u64 = 0
     let idle = false
     while answers < asked {
