@@ -65,7 +65,8 @@ priv fn untrusted_cookie(name: str, s: bssh.plan.Settings) -> Vec<u8> needs { bs
     let dir = "$above/bssh-x11-${std.enc.hex_str(n)}"
     if bssh.os.Os.make_directory(dir, 1) != 0 { fail wrong("bssh cannot make a directory in ${bssh.plan.harmless_line(above, 200)}.") }
     let file = "$dir/cookie"
-    defer { let _ = bssh.os.Os.remove(file); let _ = bssh.os.Os.remove(dir) }
+    // An xauth that had to be stopped leaves its locks.
+    defer { for more in ["", "-c", "-l", "-n"] { let _ = bssh.os.Os.remove("$file$more") }; let _ = bssh.os.Os.remove(dir) }
     let make: Vec<str> = ["-f", file.clone(), "generate", name.clone(), "MIT-MAGIC-COOKIE-1", "untrusted"]
     // A minute more than bssh takes programs, as ssh does it.
     if s.x11.timeout > 0 { make.push("timeout"); make.push("${s.x11.timeout / 1000 + 60}") }

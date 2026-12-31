@@ -132,6 +132,13 @@ def off():
         out, err, code = ask("-X", env=d.env())
         equal((out, code), ("d=\n", 3), err)
         has(err, "X11 is off: this display gives no untrusted access", "-Y asks for that")
+        # An xauth that had to be stopped leaves its locks beside the file. bssh takes them away.
+        stopped = dir / "stopped-xauth"
+        stopped.write_text('#!/bin/sh\ntouch "$2" "$2-c" "$2-l"\nexit 1\n')
+        stopped.chmod(0o755)
+        out, err, code = ask("-X", f"-oXAuthLocation={stopped}", env=d.env())
+        equal((out, code, list((dir / "tmp").glob("bssh-x11-*"))), ("d=\n", 3, []), err)
+        has(err, "xauth failed")
         # Nobody is at the display.
         out, err, code = run(home, "-Y", "-p", port, AT, program("stay"), env={"DISPLAY": f"{AT}:{free_port() - 6000}"})
         equal((out, code), ("\nended\n", 0), err)
