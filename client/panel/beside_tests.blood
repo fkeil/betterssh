@@ -321,3 +321,23 @@ test "another size of the window keeps every line, and too much history is throw
     real.feed(b.out.view_of())
     assert real.format_plain(5000) == control.format_plain(5000)
 }
+
+test "a sign whose bytes come in two pieces is one sign, also at the shell's edge and inside a sequence" {
+    let b = opened("", false)
+    let text = "wide 日本語, and a tick ✓ é"
+    // Every way of cutting it in two.
+    for cut in 1..text.len() {
+        b.take("\x1b[H\x1b[2J")
+        b.take(std.bytes.of_str(text)[0..cut])
+        b.take(std.bytes.of_str(text)[cut..text.len()])
+        assert part(b.t, 0, 0, S) == text
+    }
+    // The last sign of a row is a wide one, and the next row begins with half of the bytes of another.
+    let row = "${std.text.repeat("x", S - 4)}日本語"
+    for cut in (S - 4)..row.len() {
+        b.take("\x1b[H\x1b[2J")
+        b.take(std.bytes.of_str(row)[0..cut])
+        b.take(std.bytes.of_str(row)[cut..row.len()])
+        assert part(b.t, 0, 0, S) == "${std.text.repeat("x", S - 4)}日本" && part(b.t, 1, 0, S) == "語"
+    }
+}

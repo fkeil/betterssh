@@ -674,10 +674,12 @@ def beside_the_panel_the_shell_is_what_a_terminal_of_its_width_shows():
     both("\x16", what="nano, a page on")
     both("\x18", what="after nano", shell=True)
     both("clear; echo fi''fth\r", "fifth", what="an empty screen")
-    # What no program would write, in an order that a number decides.
-    for number in range(1, 13):
+    # What no program would write, in an order that a number decides. Not in the VM: there the other window is the console of Windows,
+    # which reads some of it in its own way (italics, to begin with), and the terminal inside bssh is the same code as here.
+    for number in range(1, 1 if WINDOWS else 13):
         for w in (p, q):
-            w.key(f"python3 {home}/noise.py {number} 400\r")
+            # (Named from the shell's own directory beside it: the way to the VM gives every whole path the name that it has there.)
+            w.key(f"python3 ../{home.name}/noise.py {number} 400\r")
         for w in (p, q):
             w.until(lambda: f"number {number} is through" in w.screen.title, f"the end of number {number}")
         alike(p, q, f"number {number}")
@@ -754,7 +756,9 @@ def with_the_panel_the_wheel_scrolls_back_and_a_drag_copies():
     mouse(w, 0, 1, 1)
     mouse(w, 32, 120, 2).until(lambda: turned(w, 1)[-1:] == [92] and max(turned(w, 0)) <= 92, "the selection up to the shell's edge")
     mouse(w, 0, 120, 2, down=False)
-    if not WINDOWS:
+    if WINDOWS:
+        w.until(lambda: vm("Get-Clipboard").split() == ["one", "two", "three", "four"], "two lines in the clipboard of Windows")
+    else:
         w.until(lambda: copied(w, at) == ["one two  three\nfour"], f"two lines without the panel, not {copied(w, at)!r}")
     # A click takes the selection away; two select a word, three the line.
     mouse(w, 0, 20, 10)
@@ -779,6 +783,12 @@ def with_the_panel_the_wheel_scrolls_back_and_a_drag_copies():
     beside(w.key("read -rsn1 x; echo go''t $x. | cat -v\rx").until(lambda: "got x." in left(w), "the key after the mouse in the panel"))
     # What is pasted goes on as the terminal marks it.
     beside(w.key("\x1b[200~echo pas''ted\x1b[201~\r").until(lambda: "\npasted\n" in left(w), "what was pasted"))
+    if WINDOWS:
+        # The right button types what the clipboard of Windows has, as the console does, and marks it as pasted for a shell that asked.
+        vm("Set-Clipboard -Value 'echo right-button'")
+        mouse(w, 2, 10, 5)
+        mouse(w, 2, 10, 5, down=False).until(lambda: left(w).rstrip().endswith("$ echo right-button"), "what the right button pasted")
+        beside(w.key("\r").until(lambda: "\nright-button\n" in left(w), "the pasted line, run"))
     # A program that asks for the mouse gets it, with the shell's own columns and rows, and only from the shell's part.
     w.key("printf '\\033[?1000h\\033[?1006h'; echo rea''dy; cat -v\r").until(lambda: "\nready" in left(w), "the program that wants the mouse")
     mouse(w, 0, 110, 5)
@@ -865,7 +875,9 @@ def with_the_panel_the_session_is_left_ended_or_killed():
     lines = w.screen.history().split("\n")
     equal(([x for x in lines if re.fullmatch(r"\d+", x)], lines.count("marker"), lines.count("$ half a line")), ([str(i) for i in range(1, 41)], 1, 1), "the terminal's own history after leaving")
     # Back in it with the panel: the screen of the session, in the shell's width.
-    w = stands(Window(home, "--panel", "attach", "box", name[1], size=(30, 123)), f"bssh attach {BOX} {name[1]}")
+    w = stands(Window(home, "--panel", "attach", "box", name[1], size=(30, 123)), "Come back with")
+    # (With the account's name, as in the VM, the command has two rows.)
+    has(" ".join(x.strip(" │") for x in panel(w).split("\n")), f"Come back with bssh attach {BOX} {name[1]}")
     w.until(lambda: "marker\n$ half a line" in left(w), "the session's screen")
     # From a page, with the panel behind it.
     page(w.key(MENU + "s"), "Session").key("d")
@@ -967,7 +979,7 @@ def with_the_panel_through_a_jump_host():
     in_order(w, "after the end")
 
 
-WORK = "ls --color=always -d /usr/*; printf '\\033[32mok\\033[0m  %s\\n' build tests; echo 'wide 日本語, and a tick ✓'\r"
+WORK = "ls --color -d /usr/*; printf '\\033[32mok\\033[0m  %s\\n' build tests; echo '日本語 ✓'\r"
 
 
 @case_if(bool(pictures))
@@ -981,7 +993,7 @@ def pictures_of_the_panel():
         w = Window(home, "--panel", "box", size=size, env=env, light=light)
         # (Outside Windows Terminal the corners are square.)
         w.until(lambda: "─ Link ─" in panel(w) and "Latency" in panel(w) and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the panel")
-        w.key(WORK).until(lambda: "a tick ✓\n$" in left(w), "the lines")
+        w.key(WORK).until(lambda: "\n日本語 ✓\n$" in left(w), "the lines")
         w.until(lambda: re.search(r"Here for +[1-9]", panel(w)) or "Here for" not in panel(w), "a second").shot(name)
         w.key("exit\r").end(0)
     # In a window of the drawing's size (docs/design/tui-final.html), with lines like its own.

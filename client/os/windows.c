@@ -371,6 +371,7 @@ void bssh_os_canvas(int32_t on) { InterlockedExchange(&canvas, on != 0); asides_
    part. */
 static char aside[16384];
 static size_t aside_len;
+int32_t bssh_os_is_terminal(int32_t fd);
 int64_t bssh_os_aside(int32_t fd, const uint8_t *text, size_t n) {
     if (!canvas || !asides_wait || !bssh_os_is_terminal(fd)) return FAILED;
     if (n > sizeof aside - aside_len) n = sizeof aside - aside_len;

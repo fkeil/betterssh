@@ -122,6 +122,21 @@ The client must be a native Arm program, not the x64 one under Windows' emulatio
   its title of before again (`[Console]::Title` says the same before and after). Under `cmd` a terminal that keeps titles then shows
   `cmd.exe - bssh ...`, which is cmd's own: cmd names the window after each program that it runs, and the console does not pass on the
   title that cmd sets when the program has ended. `ping` leaves the same behind. So nothing was changed for it.
+- **The panel beside the shell** (cli.md section 15.1) on Windows x64, in a pseudo console of the VM, 2026-12-31:
+  `client/windows/run.py focus.py` runs the cases of Linux there, all of them with the panel too. Checked there: the panel from the start
+  and with `Ctrl+]` `p`, the width that the server is told, the window that is too narrow and grows, the choice that is remembered in
+  `%LOCALAPPDATA%\bssh\panel`, and `panel` in hosts.toml; the wheel, a page back with the keys, a drag that selects in the shell only
+  and puts the text into the clipboard of Windows (`Get-Clipboard` says what was selected, also two rows), the right button that types
+  what the clipboard has, the mouse for a program that asks for it, a paste with its marks; `vi`, `less` and `nano` beside the panel,
+  as the same window without the panel shows them; a lost connection, a jump host, the pages over the panel, leaving, the end and a
+  session that is attached with the panel; the pictures at every size of the test. `cockpit.py` ran there whole after it, 19 cases.
+  **Not checked:** the stream of random sequences against the other window, which is only compared on Linux: in the VM the other
+  window is the console of Windows, and that reads some of them in its own way (italics, to begin with); a real Windows Terminal
+  window, where the mouse, the wheel, `OSC 52` and the right button are the terminal's to report; the Arm program, which builds
+  (`--target windows-arm64`) and was not run. **Seen there, with and without the panel:** when a line is typed faster than a person
+  can and a wide sign meets the end of the row, the shell on the server shows that row wrong while it is typed. Every byte arrives
+  as it was typed (253 of 253 in a line with `ç`, `ã` and CJK signs); the console hands over one key at a time, and the shell there
+  paints as they come.
   **Not checked:** Arm; a real Windows Terminal window or the older console window, so not whether those keep titles and what they
   draw for an empty one; how `Ctrl+]` comes from keyboards where `]` needs AltGr; bssh called by
   the name `ssh`, and input or output of a pipe (both are checked on Linux only); a key from a vault on the page.
