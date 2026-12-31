@@ -110,6 +110,9 @@ any number of connections, and replay old traffic. The attacker may also:
   accepted on first use without checking the fingerprint, or a compromised server, learns the password
   and can use it wherever else it is valid. No protocol can prevent this while the server has to check
   the password against the system's own database. This is the main reason to move to a key.
+- **The person's display, from programs with trusted X11** (`-Y`, §6.8). They read every window and every key and can type
+  into other windows. Whoever has root on that server, or the person's account there, can do that with their connection. `-X` lets the X server
+  at the client keep them apart, as far as its SECURITY extension does.
 - **Weak passwords.** The limits of auth.md §A5 slow guessing down; they do not make a guessable password
   safe. An internet-facing server with `PasswordLogin always` is as strong as its weakest password.
 - **That a password login takes place**, and how many prompt rounds it has, is visible from frame sizes
@@ -434,6 +437,12 @@ that was not asked for, that comes with an accepted resume, or that chooses some
 messages are in the transcript, so nobody on the way can add the offer or take it away without the handshake failing. That a client asks for
 compression can be seen on the wire.
 
+Extension `0x0003` **x11**: one byte, `1`: this side knows the messages of §6.8. Every client that knows them sends it, whether its user wants X11 or
+not, so what an observer learns is the version of the client and no wish. A server that knows them answers with the same extension and the same byte, also
+if `X11Forwarding` is `no`: the answer says that a question may be asked, not what comes back. When it accepts a resume it never answers, as
+above. An answer that was not asked for, that comes with an accepted resume, or that is something else, ends the connection attempt. If a server answers
+several extensions, they stand in the order of their numbers, each once.
+
 **ServerHello** (type `0x02`, clear)
 
 | Field | Type | Notes |
@@ -691,10 +700,10 @@ protocols.
   line refused by `from=` or `expiry-time=` does not end the search.
 - `expiry-time=` without a trailing `Z` is in the server's local time zone, as in OpenSSH.
 - Options honoured: `command=`, `from=`, `restrict`, `no-pty`, `pty`, `no-port-forwarding`,
-  `port-forwarding`, `permitopen=`, `environment=` (only if the server allows it), `expiry-time=`,
+  `port-forwarding`, `no-X11-forwarding`, `X11-forwarding`, `permitopen=`, `environment=` (only if the server allows it), `expiry-time=`,
   and for FIDO keys `no-touch-required` and `verify-required` (auth.md §A11.2).
 - Options accepted with no effect, because the feature does not exist: `no-agent-forwarding`,
-  `no-X11-forwarding`, `no-user-rc`, `agent-forwarding`, `X11-forwarding`, `user-rc`.
+  `no-user-rc`, `agent-forwarding`, `user-rc`.
 - **Any other option makes that line unusable** (fail closed). A line that restricts a key must never
   be read as unrestricted. This differs from OpenSSH for `permitlisten=` and `tunnel=`, which it accepts:
   such a key works in sshd and not here. The server logs the line and the option.
@@ -741,18 +750,20 @@ After decryption a Data frame (PacketType `0x03`) is:
 
 Fixed overhead per frame: 6 header + 13 + 16 tag = 35 bytes.
 
-Only the client opens channels in v1 (there is no remote forwarding, agent forwarding or X11). The
-client picks the id. Ids start at 1, increase, and are never reused within a session. Both sides use
-the same id. The highest id is `0xFFFFFFFE`, so that there is always a `next_channel` (§8.8.4) above it;
-a CH_OPEN with `0xFFFFFFFF` is a protocol error.
+The client opens channels, with one exception: X11 connections, which the server opens and only for a client that asked for
+them in this session (§6.8). There is no remote forwarding and no agent forwarding.
+
+Whoever opens a channel picks its id. Ids increase and are never reused within a session. Both sides use the same id. The
+highest bit says who opened it: the client's ids go from 1 to `0x7FFFFFFE`, so that there is always a `next_channel` (§8.8.4) above
+them, the server's from `0x80000001` to `0xFFFFFFFE`. A CH_OPEN with another id is a protocol error.
 
 ### 6.2 Channel messages
 
 | msg | Name | Sender | Body |
 | --- | --- | --- | --- |
-| `0x01` | CH_OPEN | client | See §6.3 |
-| `0x02` | CH_OPEN_OK | server | `window u32` |
-| `0x03` | CH_OPEN_FAIL | server | `reason u16`, `text opaque8` |
+| `0x01` | CH_OPEN | client; server for X11 (§6.8) | See §6.3 |
+| `0x02` | CH_OPEN_OK | the side that did not open the channel | `window u32` |
+| `0x03` | CH_OPEN_FAIL | the side that did not open the channel | `reason u16`, `text opaque8` |
 | `0x04` | CH_DATA | both | `stream u8` (0: stdin/stdout or the TCP stream, 1: stderr), then the data bytes (1 to 32768) |
 | `0x05` | CH_WINDOW | both | `add u32` |
 | `0x06` | CH_EOF | both | empty. No more CH_DATA from this side. |
@@ -761,6 +772,7 @@ a CH_OPEN with `0xFFFFFFFF` is a protocol error.
 | `0x09` | CH_SIGNAL | client | `name opaque8` |
 | `0x0A` | CH_EXIT | server | `kind u8` (0: exited, 1: killed by signal), `status u32`, `signal opaque8`, `core u8`, `text opaque8` |
 | `0x0B` | CH_GAP | server | `lost u64`: bytes of output that were dropped here (§8.6) |
+| `0x0C` | CH_X11 | server | `status u8`: the answer to a wish for X11 (§6.8) |
 
 `CH_OPEN_FAIL` reasons (as RFC 4254 §5.1): 1 prohibited, 2 connect failed, 3 unknown kind, 4 resource
 shortage.
@@ -780,8 +792,8 @@ Three rules keep this free of races:
 - The client sends **nothing** for a channel between its CH_OPEN and the server's CH_OPEN_OK, not
   even CH_CLOSE. It has no window before that (§6.4), and after a CH_OPEN_FAIL the id is unknown to
   the server, so a message sent early would be a protocol error and end the session. A client that
-  no longer wants the channel waits for the answer and closes it then.
-- The server answers every CH_OPEN with exactly one CH_OPEN_OK or CH_OPEN_FAIL. The answers may come in
+  no longer wants the channel waits for the answer and closes it then. The same holds for the server and an X11 channel.
+- The receiver answers every CH_OPEN with exactly one CH_OPEN_OK or CH_OPEN_FAIL. The answers may come in
   another order than the requests, because the id says which one is meant: a forwarded connection to a
   host that does not answer may take minutes, and must not keep a new terminal waiting.
 
@@ -795,8 +807,8 @@ One message carries everything that SSH spreads over `channel open`, `pty-req`, 
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| kind | u8 | 1: session, 2: direct TCP |
-| window | u32 | Bytes the client will accept from the server |
+| kind | u8 | 1: session, 2: direct TCP, 3: X11, from the server only (§6.8) |
+| window | u32 | Bytes that the sender of this message will accept |
 
 Kind 1, session:
 
@@ -809,6 +821,7 @@ Kind 1, session:
 | cols, rows, xpixel, ypixel | 4 × u16 | Zero without pty |
 | modes | opaque16 | Terminal modes in the encoding of RFC 4254 §8. Ignored on Windows. |
 | env | u8 n, then n × { name opaque8, value opaque16 } | Server applies only names it allows (like `AcceptEnv`) |
+| x11 | the rest, or nothing | A wish for X11 (§6.8). Only if the server answered extension `x11` (§4.7) at the login or attach: an older one takes it for a protocol error. |
 
 Kind 2, direct TCP (local port forwarding):
 
@@ -867,7 +880,7 @@ and not paid by volume. `bssh -C`, `Compression yes` in ssh_config or a line in 
 server's settings forbids it for everybody.
 
 What is **never** packed: anything before the login is through, anything from the client (what is typed), sftp and other subsystems, forwarded
-connections, and everything on a local attach (§8.8.8).
+connections, X11 connections (§6.8), and everything on a local attach (§8.8.8).
 
 **The danger.** Usual compression replaces what it has seen before by a short reference. Somebody who sees the lengths **and** can get text of
 their own onto the same screen as a secret (a line in a log, a message in a chat, the name of a file) can then guess: text that repeats a part of the
@@ -973,6 +986,82 @@ piece at once, and if it has 64 bytes or more, it reads this terminal again only
 SFTP is the subsystem `sftp`, protocol version 3 (`draft-ietf-secsh-filexfer-02`), the version
 OpenSSH speaks. `bssh scp` uses SFTP, as OpenSSH's `scp` does by default since 9.0. For old `scp`
 clients on the SSH-2 side the server MAY also provide the legacy `scp -t`/`-f` command.
+
+### 6.8 X11
+
+Graphical programs on the server show their windows on the client's display. This is the only thing for which a server opens a channel
+to the client, so the rules are narrow:
+
+1. The client asks, once for each session channel, in the CH_OPEN of that channel. Without that wish nothing of this section exists.
+2. The server answers it with CH_X11. Until that has come with status 0, a CH_OPEN from the server is a protocol error.
+3. Every CH_OPEN from the server names the session channel that it belongs to, and that must be one with status 0.
+4. No more than 32 X11 connections are open at a time in a session. They do not count among the 64 channels of §11.3. A server that has 32 closes a further program's connection
+   itself; a CH_OPEN that would be the 33rd is a protocol error.
+5. Nothing of it exists before the login is through, on a connection without a session, or on a local attach (§8.8.8), where the client asks for nothing.
+
+**The wish**, at the end of a CH_OPEN of kind 1:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| screen | u16 | The number behind the dot in the client's `DISPLAY`, 0 if there is none; at most 400 |
+| cookie | 16 bytes | A random number that the client has made for this channel: the **false cookie** |
+
+**CH_X11**, `status u8`, on the same channel, directly behind the CH_OPEN_OK. The server sends it exactly if there was a wish. The program starts either way:
+
+| status | Meaning |
+| --- | --- |
+| 0 | X11 is on for this channel. |
+| 1 | `X11Forwarding yes` is missing in the server's settings. |
+| 2 | The key's line in `authorized_keys` does not allow it (`restrict`, `no-X11-forwarding`). |
+| 3 | The program `xauth` is missing (`XAuthLocation`). |
+| 4 | No display number is free, or 8 channels of this session have X11 already. |
+
+The client makes the sentence for the person itself. A status that it does not know counts as a refusal without a reason.
+
+**What the server does**, all of it as the user, after the login: it listens on 127.0.0.1 and ::1, on port 6000 + N for the first N from `X11DisplayOffset` up where
+both are free. The program gets `DISPLAY=localhost:N.S`, and before it starts, `xauth` writes the false cookie into the user's file, as `sshd` does it. With
+`command=` the forced command gets all this in place of the requested one. For each connection that comes in there, the server sends:
+
+CH_OPEN, kind 3:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| kind, window | u8, u32 | §6.3 |
+| session | u32 | The session channel that it belongs to |
+
+The client answers with CH_OPEN_OK, or with CH_OPEN_FAIL reason 1 if the time of an untrusted display is over. After that both sides send CH_DATA, stream 0,
+CH_EOF and CH_CLOSE as for a direct TCP channel.
+
+**The cookie.** The real cookie of the client's display never leaves the client's computer. An X11 connection begins with a message of at most 12 bytes and two
+fields that are filled up to a multiple of 4: name and data of the authorisation. The client holds the first bytes back until that message is whole, and checks:
+
+- The first byte is `0x42` (numbers with the highest byte first) or `0x6C` (lowest first).
+- The name's length is exactly that of `MIT-MAGIC-COOKIE-1`, the data's exactly 16. This is checked as soon as the first 12 bytes are there, so never more than 48 bytes are held.
+- The name is that, and the data are the false cookie of the channel that `session` names. The data are compared in constant time.
+
+Only then does it connect to the display, and sends the same message with the real cookie in it. Without a real one (a display that needs none) both fields are
+empty; the false one never goes to the display. Anything else: CH_CLOSE, nothing reaches the display, and the person is told once.
+This is what keeps other accounts of the server out, because everybody there can connect to 127.0.0.1.
+
+**Untrusted and trusted.** The server does not learn which it is. For `-X` the client asks its X server for an untrusted cookie (`xauth generate ... untrusted`), and
+if it gets none, X11 stays **off** with a sentence that says so; it never goes on with the trusted one. An untrusted cookie has an end: after `ForwardX11Timeout` the client
+refuses new connections. For `-Y` it takes the cookie of the user's own programs (§2.3).
+
+**The shell goes first.** A window that draws must not make typing slow. Four rules, for both directions:
+
+- The window of an X11 channel is 64 KiB.
+- A side takes data for X11 channels only after those for all other channels.
+- It takes them only while less than 128 KiB of X11 data altogether are not acknowledged (§7.2), so that never more than this stands before a key's echo.
+- They are never packed (§6.6).
+
+**Resume** keeps the X11 connections: they are channels like the others, nothing is lost or doubled, and while the connection is away the programs wait.
+
+**What ends them.** A detach and an attach (§8.8.2, §8.8.4) close every X11 connection; a program that is still in the terminal then loses its display and mostly ends. The client SHOULD tell the person
+before. `DISPLAY` in a shell that goes on after that leads nowhere, also after a new attach: its environment cannot be changed from outside, and the display
+of the next client is another one, with another cookie. So the server closes every new connection there at once. It **keeps the port**
+as long as the shell's channel is there: otherwise another account could take it and get to see whatever the shell's programs would show. Who wants X11 again opens a new session.
+When the program of a session channel ends, its port closes. Connections that are open then stay until their programs end (a program in the background), and so does the client.
+
 
 ## 7. Reliable stream, acks, keepalive
 
@@ -1614,7 +1703,7 @@ lost; it still shows output that arrives before the Close.
 The server, having handled all earlier frames:
 
 1. closes every channel that is not a pty session, as if the client had sent CH_CLOSE (§8.8.4 explains
-   why);
+   why), X11 connections among them, and closes from now on what comes in at the ports of §6.8;
 2. wipes the session's resume credentials, so the session can from now on only be reached by attach, and
    aborts a resume handshake in progress (§8.3);
 3. if at least one pty channel remains: marks the session detached, starts the expiry timer (§8.6)
@@ -1693,7 +1782,7 @@ Otherwise it does all of the following as one step:
    client had sent but the server had not yet received is gone for good and is **never** delivered
    later. Input the server already handled stays handled.
 4. **Non-pty channels.** Every channel that is not a pty session (commands without pty, sftp, direct
-   TCP) is closed as if the client had sent CH_CLOSE: stdin closed and `HUP` to the process, the TCP
+   TCP, X11) is closed as if the client had sent CH_CLOSE: stdin closed and `HUP` to the process, the TCP
    connection closed. Their byte streams had a consumer in the old process (a file being written, a
    local socket) that the new process cannot take over, and replaying part of a stream to nobody
    would corrupt it.
@@ -1712,7 +1801,7 @@ Otherwise it does all of the following as one step:
    not suppress it. The server then drops the rest of the history and still sends the three
    messages. All of this is ordinary Data from `rseq` 0, and the history obeys the windows.
 
-The client continues with new channel ids from `next_channel`.
+The client continues with new channel ids from `next_channel`. The server's own ids (§6.8) go on as well; the new client takes any as the first.
 
 The connection gets from the process of its login to the process of the session through a socket pair
 between the two, whose ends the helper hands out once it has allowed the attach. The helper tells the
@@ -1872,7 +1961,7 @@ What follows from that:
   daemons, and the shells inside `tmux` or `screen`. There the user attaches from the login's own shell.
 - A session that the command runs in has state 2 in the list ("you are here").
 
-**Not here:** channels and forwards of its own (`CH_OPEN` is refused, and a connection that begins with one is ended), registering or
+**Not here:** channels and forwards of its own (`CH_OPEN` is refused, and a connection that begins with one is ended), X11 (§6.8), registering or
 removing keys (status 3), setting up or changing a second factor (status 4; `MfaStatus` works).
 
 **Takeover** as §8.8.4, steps 1 to 6, with these differences:
@@ -1926,7 +2015,7 @@ macOS `LOCAL_PEERCRED` and the audit token. All of that is **unconfirmed** (Q30)
 | Attach attempted on a resumed connection, or `SessionAttach` replayed | Protocol error: attach is only valid on a connection that did its own full login, whose signature covers this connection's `session_id` or whose password dialog ran inside this connection's keys. Frames cannot be replayed across connections (§8.7). |
 | Keystrokes queued in the old client are executed later, after someone else attached | Cannot happen: the reliable stream restarts and the old client's credentials are wiped (§8.8.4). |
 | The old client keeps resuming and the new one keeps attaching | Cannot loop: the old client cannot resume (credentials wiped) and MUST NOT attach by itself. |
-| Attach used to grab a running file transfer or port forward | They are closed at attach, never handed over. |
+| Attach used to grab a running file transfer, port forward or graphical program | They are closed at attach, never handed over. |
 | Two holders of valid keys force-attach against each other | Both are authorised. Limited to one forced attach per second per session; each one is a user action. |
 | A session's processes outlive the user's wish (explicit detach forgotten) | Bounded by `resume_timeout` and the per-user limits (§8.6). |
 | The history ring keeps secrets that were on screen | True, like the replay buffer. It is in server memory only, wiped when the channel closes, and can be set to 0. |
@@ -2084,6 +2173,7 @@ times longer than before; the per-source and total limits of §11.3 are what bou
 | Wrong one-time codes per account | See auth.md §A8.2 |
 | `KeyRegister` and `KeyRemove` requests | 4 per connection, and 4 more after an attach; then NOT_ALLOWED. One at a time (auth.md §A6.1) |
 | Channels per session | 64, of which pty channels 8. A channel counts from its CH_OPEN until both sides have sent CH_CLOSE. |
+| X11 connections per session (§6.8) | 32, besides those 64 |
 | Sessions per user (attached and detached) | 32, of which at most 16 created by restricted keys (§8.8.5) and at most 8 by any one of these. A CH_OPEN that would create one more first makes the oldest **detached** session give way by the rule of §8.6 (a restricted key: only one of its own). If none can, it gets CH_OPEN_FAIL reason 4 and creates nothing. |
 | Detached sessions | §8.6, with the rule who gives way |
 | Resume handshakes in progress per session | 1. A newer accepted one aborts the older (§8.3). |
@@ -2301,7 +2391,7 @@ OpenSSH's current defaults (`myproposal.h`, master).
 | Compression | `none` | |
 | Extensions | `ext-info-c` / `ext-info-s` with `server-sig-algs` and, from the server, `publickey-hostbound@openssh.com` = `0` (without it OpenSSH clients never use the host-bound method; `kex.c`); `kex-strict-c-v00@openssh.com` / `kex-strict-s-v00@openssh.com` | RFC 8308; `draft-miller-sshm-strict-kex` |
 | User authentication | `publickey` and `publickey-hostbound-v00@openssh.com` with the algorithms of §5.6, including the two `sk-*` types; `password` and `keyboard-interactive` by policy (below); `none` only to return the method list | RFC 4252, RFC 4256, OpenSSH `PROTOCOL`, `PROTOCOL.u2f` |
-| Channels | `session` with `pty-req`, `env`, `shell`, `exec`, `subsystem` (`sftp`), `window-change`, `signal`, `exit-status`, `exit-signal`; `direct-tcpip` | RFC 4254 |
+| Channels | `session` with `pty-req`, `env`, `shell`, `exec`, `subsystem` (`sftp`), `window-change`, `signal`, `exit-status`, `exit-signal`; `direct-tcpip`; `x11-req` and `x11` (below) | RFC 4254 |
 | Re-key | After 1 GiB or 1 hour, and whenever the peer starts one | RFC 4253 §9, RFC 4344 §3 |
 
 Not offered: `sntrup761x25519-sha512` (OpenSSH's second default; libcrypto has no sntrup761, and the
@@ -2309,9 +2399,18 @@ rule is no primitives outside libcrypto), `diffie-hellman-group-exchange-*`, any
 (`ssh-rsa`, `hmac-sha1`, `diffie-hellman-group14-sha1`), `ssh-dss`, CBC ciphers, `zlib`, UMAC, the
 ML-DSA host key types OpenSSH has started to list.
 
-Refused **by the bssh server** with the proper failure reply: `tcpip-forward`, `x11-req`, `auth-agent-req@openssh.com`, unknown channel types and global requests. A global request
+Refused **by the bssh server** with the proper failure reply: `tcpip-forward`, `auth-agent-req@openssh.com`, unknown channel types and global requests. A global request
 with `want reply` (for example `keepalive@openssh.com`) MUST get `SSH_MSG_REQUEST_FAILURE`, because
 OpenSSH uses the reply as its liveness check.
+
+**X11** follows RFC 4254 §6.3 with the rules of §6.8, as server and as client: false cookie, check at the client, listener, limits, order of the data. Different are:
+
+- `x11-req` comes before `shell`, `exec` or `subsystem`, once for a channel; a second one is refused. `single connection` is honoured by the server and never asked for by the client. The server takes
+  only `MIT-MAGIC-COOKIE-1` with a cookie of 16 bytes.
+- A refusal has no reason on the wire. The bssh server sends one beside it in an `SSH_MSG_DEBUG`, which `ssh -v` shows; the bssh client says what the usual ones are.
+- The client takes a CHANNEL_OPEN `x11` only after its own `x11-req` was granted, and refuses it otherwise with reason 1, as every other channel that a server wants to open. OpenSSH does the same.
+- There is no field that says to which session channel a connection belongs. The false cookie does.
+- There is no acknowledgement for data. In place of the 128 KiB of §6.8, X11 data are taken only when nothing else waits to be sent.
 
 **Password login on the SSH-2 side, server.** The bssh server offers `password` (RFC 4252 §8) and
 `keyboard-interactive` (RFC 4256) under exactly the policy, checks and limits of auth.md §A2, auth.md §A4 and auth.md §A5.
