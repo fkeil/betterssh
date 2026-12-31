@@ -872,7 +872,9 @@ connections, and everything on a local attach (§8.8.8).
 **The danger.** Usual compression replaces what it has seen before by a short reference. Somebody who sees the lengths **and** can get text of
 their own onto the same screen as a secret (a line in a log, a message in a chat, the name of a file) can then guess: text that repeats a part of the
 secret makes the output shorter. One character after the other, this finds the whole secret, as CRIME and BREACH did in TLS and "Crossing the Streams"
-(arXiv 2609.07709, 2026) did in SSH, across channels too. OpenSSH 10.6 therefore makes no such references any more (CVE-2026-106582), and announces that compression will go. Two usual remedies do
+(arXiv 2609.07709, 2026) did in SSH, between the channels of one connection. OpenSSH 10.6 therefore makes no such references any more
+(CVE-2026-106582); its notes say that compression is less effective now and recommend that applications compress by themselves. The notes of 10.7
+announce that support for it will be removed step by step, beginning with the server's default. Two usual remedies do
 not help: a history that begins anew with each piece, because the secret and the guess are in the same picture, and lengths that go
 up in steps, because the attacker can add noise to find where a step ends. `bench/guess.py` does the attack. Size is of the pictures that it draws,
 found is how many characters of a secret it gets right one by one; by chance it is 3 %:
@@ -886,33 +888,49 @@ found is how many characters of a secret it gets right one by one; by chance it 
 | One history, lengths in steps of 64 | 16 % | 52 % | 73 % |
 | Each piece alone, steps of 64 | 33 % | 32 % | 47 % |
 | The format below, but with references to text too | 19 % | 36 % | 60 % |
-| **The format below** | 51 % | 3 % | 3 % |
+| **The format below** | 54 % | 3 % | 3 % |
 
 The line about `ssh -C` has a weakness of its own that this attack does not ask for: its codes are made from the letters of each piece, so the length says something about
 which letters are there. The tables of the format below never change.
 
-**What bssh does instead.** The packing knows terminals. It makes references only to what is **no text**: control characters, escape sequences, runs
-of two and more blanks, and the characters for lines and boxes (U+2500 to U+25BF). Every byte of text is written by itself, with a number of bits that a
+**What bssh does instead.** The packing knows terminals. It makes references only to what is **no text**: control characters, whole escape sequences, runs
+of two and more blanks, and the characters for lines and boxes (U+2500 to U+25BF). An escape sequence counts only if it is one that programs send to
+terminals, stands whole in the piece and has at most 48 bytes, and a reference covers all of it or nothing: otherwise text behind an ESC that somebody else wrote
+would be compared character by character. What stands in a window title or in another string for the terminal (OSC, DCS) is text. The appendix has the
+exact rule. Every byte of text is written by itself, with a number of bits that a
 fixed table gives it, and all of `a-z0-9` have the same number, as have all of `A-Z`. So the length does not depend on whether a text on the
-screen is the same as another. The price is that text itself gets only a quarter smaller. With recordings of real programs in a terminal of 120x40,
+screen is the same as another. The price is that text itself gets only a little more than a quarter smaller. With recordings of real programs in a terminal of 120x40,
 in percent of the bytes that they wrote:
 
 | | `htop` | `top` | `less` | `nano` | shell | `ls -lR` | long text | `git log --stat` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Deflate, one history of 32 KiB | 19 | 7 | 32 | 20 | 29 | 14 | 35 | 20 |
-| Deflate, each piece alone | 32 | 20 | 45 | 36 | 31 | 16 | 38 | 30 |
-| Deflate without references, as `ssh -C` now | 62 | 49 | 64 | 67 | 56 | 61 | 61 | 63 |
-| **bssh** | 48 | 37 | 70 | 50 | 61 | 71 | 72 | 63 |
+| Deflate, one history of 32 KiB | 18 | 6 | 35 | 27 | 40 | 14 | 35 | 24 |
+| Deflate, each piece alone | 35 | 21 | 54 | 39 | 54 | 18 | 39 | 39 |
+| Deflate without references, as `ssh -C` now | 62 | 49 | 65 | 67 | 73 | 61 | 61 | 63 |
+| **bssh** | 50 | 35 | 72 | 54 | 70 | 70 | 72 | 66 |
 
 **What an observer can learn more than without it**, if it is on:
 
 - That the user asked for it, and which frames are packed. Both are in clear.
 - About the text of a piece, one number: the sum of the lengths that the table gives to its bytes. For a password, a hash or a token of small letters
-  and digits, that is only its length, which could be seen before. With capitals or signs it says about how many of them there are, not which
-  and not where: for a random base64 token of 40 characters about 3 bits.
+  and digits, that is only its length, which could be seen before. With capitals or signs it says about how many of them there are, and inside one piece not
+  which and not where: for a random base64 token of 40 characters about 3.7 bits.
+- **Where long output is cut.** Without a terminal, and mostly on one too, long output is cut every 32768 bytes. A cut through a token gives a sum for each of its
+  two sides. Who can see the same token again and again and decides how much is written in front of it can move the cut through it, and learns
+  a sum for each place. All of them together are the length of every single character: for that base64 token 39 bits of its 240. The characters
+  themselves are still not found, only their kinds, and small letters and digits still say nothing.
+- **How long a field is that is filled up with blanks.** A table with columns of a fixed width hides how long a name or a token in it is, since each row has the same
+  number of bytes. Compressed, the blanks cost almost nothing, and the row's length follows the content: a row of 93 bytes became 47 to 58 for
+  contents of 6 to 24 characters.
+- **A short number directly behind somebody else's raw `ESC [`.** If a letter follows it (any byte from `0x40` to `0x7E`), the three together are an escape
+  sequence like any other, and one can see whether the same one was there before: the whole number with its letter, not one digit after the other. The
+  same goes for a single `7`, `8`, `=`, `>`, `M` or `\` directly behind a raw `ESC`. Besides, digits behind `ESC [` have 4 to 6 bits each, sequence or not, so
+  that their sum says a little about them.
 - About what is no text, everything that usual compression tells: whether colours, columns and blanks repeat those of the 4 KiB before. So a picture that
   looks like the one before can be told from one with another layout, better than by its plain length. A secret that is drawn as blanks, colours
   or blocks (a QR code) is not protected.
+- **Binary data** that a program writes (`cat` of a file that is no text, a command whose output is a file) are not protected: whatever in them has the
+  bytes of control characters, sequences or runs of blanks is compared.
 - Other alphabets than Latin mostly go as they are, because their bytes have long codes, and one learns nothing new about them.
 
 **Messages.** A CH_DATA with the flag COMP has, after `channel` and `stream`:
@@ -2498,9 +2516,17 @@ byte is zero.
 - **Classes.** A length class `c` below 8 is the length `c + 3`. From 8 on take `v = c - 2`: `length = ((2 + v mod 2) << (v / 2 - 1)) + (v / 2 - 1 further bits) + 3`.
   A distance class `d` below 4 is the distance `d + 1`. From 4 on: `distance = ((2 + d mod 2) << (d / 2 - 1)) + (d / 2 - 1 further bits) + 1`.
 
-What a sender refers to is not a matter of the format, but it MUST keep to this: a reference covers and copies only bytes that are no text. These are
-the ones that come in the state `escape`, `sequence` or `one more`; bytes below `0x20` and `0x7F`; a blank with another blank beside it; and the three bytes of a
-character from U+2500 to U+25BF. A sender that does otherwise loses the protection of §6.6, and the client cannot see it.
+What a sender refers to is not a matter of the format, but it MUST keep to this: a reference covers and copies only bytes that are no text. These are:
+
+- An escape sequence that stands whole in the piece: `ESC` and one of `7 8 = > M \`; `ESC`, one of `( ) * +` and `B` or `0`; or `ESC [`, any number of bytes
+  `0x30` to `0x3F`, any number of bytes `0x20` to `0x2F` and one from `0x40` to `0x7E`, together at most 48 bytes. A reference covers and copies such a sequence
+  whole or not at all: it neither begins nor ends inside one, on either side.
+- Any other byte below `0x20`, and `0x7F`. But not an `ESC` that begins none of these sequences; what follows it is judged like any
+  other byte, whatever the state is and in whichever code it is written.
+- A blank with another blank beside it.
+- The three bytes `E2`, `94` to `96`, `80` to `BF` of a character from U+2500 to U+25BF.
+
+A sender that does otherwise loses the protection of §6.6, and the client cannot see it.
 
 ```
 TEXT        0  ccccccccb97cc7cccccccccccccacccc3c8bbaca7796755666666666667a988b

@@ -90,7 +90,7 @@ bssh can have what programs write compressed on its way from the server. **It is
 | `compression = true` or `false` in `hosts.toml` in front of the first entry | for all hosts |
 | `Compression yes` or `no` in ssh_config | as there |
 
-**What you get:** less traffic. With `htop` more than half of it, with plain text about a quarter. That pays on a slow line, or one where you pay for
+**What you get:** less traffic. With `htop` about half of it, with plain text about a quarter. That pays on a slow line, or one where you pay for
 volume. On a fast network it changes nothing that you would notice, and bssh stops it there by itself.
 
 **Why it is off:** somebody who watches the line sees how long each piece of output is, never what is in it. Of compressed output the length says a
@@ -98,12 +98,21 @@ little more. With the usual ways of compressing, such as `ssh -C` before OpenSSH
 somebody who watches the line and also gets text of their own onto the same screen, by a line in a log for example. bssh compresses in a way that does not allow
 that: it never compares one text with another, only colours, movements of the cursor, blanks and boxes. That is why it saves much less than it could. The `ssh -C` of today avoids the danger in another way; it saves more
 than bssh with plain text and less with full-screen programs.
-What is left is small. Somebody who watches the line learns that you asked for compression, roughly how many capitals and signs are among the letters, and more about
-the layout of what you see: whether a picture looks like the one before. [protocol.md](protocol.md) 6.6 has it exactly, with measurements. If you do not need less
-traffic, there is no reason to tell anybody even that.
+What is left is less, but not nothing. Somebody who watches the line learns
+
+- that you asked for compression;
+- roughly how many capitals and signs are among the letters of each piece of output. Long output goes in pieces of 32768 bytes. Who can make the same
+  secret come again and again, with more or less text in front of it, can learn this for its parts as well, and in the end which of its characters are
+  capitals or signs, but not which letters they are;
+- how long a name or a token in a table is, although the table fills it up with blanks to a fixed width. Without compression the blanks hide that;
+- more about the layout of what you see: whether a picture looks like the one before.
+
+Binary data are not protected at all, such as a file that is no text and that `cat` writes to the terminal. [protocol.md](protocol.md) 6.6 has all of it exactly,
+with measurements. If you do not need less traffic, there is no reason to tell anybody even that.
 
 What you type is never compressed, nor are files (`scp`, `sftp`) and forwarded connections. It works only with a bssh server, and only if its administrator
-has not forbidden it. `-v` says whether output comes compressed, and why not. With an ordinary SSH server bssh never compresses. On the page of `Ctrl+] s` and
+has not forbidden it. A session that was started before the server got the update that brought compression refuses to be attached with `-C`; without `-C` it
+works as before. `-v` says whether output comes compressed, and why not. With an ordinary SSH server bssh never compresses. On the page of `Ctrl+] s` and
 in the panel a line `Received` then says how much of that came over the line, beside `Shown`.
 
 ## 4. ssh_config
