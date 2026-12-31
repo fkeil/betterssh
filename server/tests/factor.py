@@ -550,9 +550,17 @@ def broken():
 
         d = login(s, codes[1])
         f = hold()
-        d.do("newcodes")
-        eventually(lambda: s.role("=mfa"))
-        os.kill(s.role("=mfa")[0], signal.SIGKILL)
+        for _ in range(5):  # It waits for the lock for 5 s. On a busy computer it may have ended before it is found and killed.
+            d.do("newcodes")
+            found = []
+            eventually(lambda: found.extend(s.role("=mfa")) or found, 5)
+            try:
+                os.kill(found[0], signal.SIGKILL)
+                break
+            except (IndexError, ProcessLookupError):
+                d.wait("codes .*")
+        else:
+            check("broken: the process that changes it was there to be killed", False, d.said)
         check("broken: the process that changes it is killed", d.wait("codes .*") == "codes 5", d.said)
         check("broken: the lock is held for too long", ask(d, "newcodes", "codes") == "codes 5", d.said)
         d.do("newcodes")
