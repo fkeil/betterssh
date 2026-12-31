@@ -82,6 +82,8 @@ priv fn new_focus(s: bssh.plan.Settings, trip: Trip, wanted: bool) -> Focus need
     // The theme, and its side: a session asks the terminal nothing, so the ground is what was said, or what `COLORFGBG` says.
     let place = ThemePlace { own: s.own.clone(), home: trip.home.clone(), typed: s.typed.clone(), host: s.host.clone(), port: s.port }
     let chosen = theme_now(place)
+    // A theme that was named and is not to be had, as a mistake in the user's own file: said before the session, in bssh's words.
+    if chosen.wrong.len() > 0 { info("${chosen.wrong}.") }
     let base = bssh.plan.Ink { colours: colours_here(), light: light_here(chosen.light), signs: bssh.cockpit.signs_here() }
     let ink = bssh.plan.ink_for(base.colours, base.light, base.signs, chosen.scheme)
     let through: Vec<str> = []

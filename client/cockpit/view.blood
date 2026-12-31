@@ -31,7 +31,7 @@ pub fn ago(then: u64, now: u64) -> str {
 /// A line of text and where the next character would go.
 priv fn field_text(mut v: tui.View<Msg>, k: Look, text: str, hint: str, active: bool) {
     v.row(width: .Fill, height: .fixed(1)) { mut v =>
-        if text.len() == 0 && !active { v.text(hint, foreground: k.dim, dim: k.faint) } else { v.text_untrusted(text, cut: .Left) }
+        if text.len() == 0 && !active { v.text(hint, foreground: k.dim, dim: k.faint) } else { v.text_untrusted(text, cut: .Left, foreground: k.text) }
         if active { v.text(" ", reverse: true, foreground: k.text) }
     }
 }

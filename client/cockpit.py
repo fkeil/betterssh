@@ -177,7 +177,7 @@ def every_size_gives_a_whole_picture():
 
 
 DARK = {"accent": "#ff7b86", "good": "#9ed47a", "amber": "#efbd63", "bad": "#ff5f5f", "dim": "#8b93a3", "edge": "#4a5160", "strong": "#ffffff", "chosen": "#3a1d24", "bar": "#1c202a", "button": "#16080a"}
-LIGHT = {"accent": "#b8233a", "good": "#2a7218", "amber": "#8a5a00", "bad": "#b00020", "dim": "#5f6673", "edge": "#a3a9b5", "strong": "#000000", "chosen": "#f9d7dc", "bar": "#e6e8ee", "button": "#ffffff"}
+LIGHT = {"accent": "#b8233a", "good": "#2a7218", "amber": "#895900", "bad": "#b00020", "dim": "#5d6370", "edge": "#a3a9b5", "strong": "#000000", "chosen": "#f9d7dc", "bar": "#e6e8ee", "button": "#ffffff"}
 
 
 def inks(w):
@@ -599,10 +599,10 @@ def a_keepass_file_and_the_key_files_from_the_page():
 @case
 def the_keys_of_the_list_stop_no_shell():
     """A key of the list that is pressed a moment late, or by habit, lands in the shell of a session. After each of them the next command
-    still runs and is seen: Ctrl+G, Q, R, T, W, U, E, A, O and L, and Tab. (Ctrl+S, which the list had for the sessions, stopped the output.)"""
+    still runs and is seen: Ctrl+G, Q, R, T, W, U, E, A, O, L and Y, and Tab. (Ctrl+S, which the list had for the sessions, stopped the output.)"""
     port, _ = real_server()
     w = Window(home_with(f"Host box\n  HostName 127.0.0.1\n  Port {port}\n  HostKeyAlias [127.0.0.1]:{port}\n", [port]), "box").prompt()
-    for n, key in enumerate("\x07\x11\x12\x14\x17\x15\x05\x01\x0f\x0c\t"):
+    for n, key in enumerate("\x07\x11\x12\x14\x17\x15\x05\x01\x0f\x0c\x19\t"):
         # Ctrl+R begins a search in what was typed before, and Ctrl+G leaves it.
         w.key(key + ("\x07" if key == "\x12" else "") + f"echo st''ill {n}\r").see(f"still {n}")
     w.key("exit\r").end(0)
@@ -762,6 +762,215 @@ def a_kill_leaves_the_terminal_usable():
     w.in_list().see("sshd: bssh was ended by signal 9.")
     equal(w.echoes(), False)
     w.quit()
+
+
+# --- themes ---
+
+TITLES = ("Default", "Catppuccin", "Dracula", "Nord", "Gruvbox", "Solarized", "Tokyo Night", "High contrast", "No colour")
+THEME_KEY = "\x19"
+
+
+def painted(w, name, light=False, what=""):
+    """The whole list stands on the ground of the theme and every sign has a colour of the theme: nothing is the terminal's own."""
+    ground, text = GROUNDS[name][1 if light else 0] if isinstance(name, str) else name
+    try:
+        w.until(lambda: grounds(w.screen)[0] == ground and not its_own(w.screen), "", 5)
+    except Wrong:
+        raise Wrong(f"{what or name}: most cells stand on {grounds(w.screen)[0]}, not {ground}; the terminal's own at {its_own(w.screen)[:6]}\n{w.screen.text()}") from None
+    return w
+
+
+def unpainted(w, what=""):
+    """The look that bssh came with: ground and text are the terminal's own, and the colours are those of the drawing."""
+    try:
+        w.until(lambda: grounds(w.screen)[0] is None and inks(w) <= set(DARK.values()), "", 5)
+    except Wrong:
+        raise Wrong(f"{what}: most cells stand on {grounds(w.screen)[0]}, other colours {inks(w) - set(DARK.values())}\n{w.screen.text()}") from None
+    return w
+
+
+def keep_theme(home, name):
+    """`bssh theme NAME`, which notes the same as Enter on the page of themes."""
+    out, err, code = run(home, "theme", name)
+    equal(code, 0, f"bssh theme {name}: {out}{err}")
+    return out + err
+
+
+@case
+def themes_are_tried_on_the_list_and_kept():
+    home = sample()
+    kept = home / ".cache" / "bssh" / "theme"
+    # The key stands in the first line, and in the help.
+    w = unpainted(Window(home).in_list().see("^Y Theme"), "at first")
+    w.key(THEME_KEY).see("─ Themes ─", *TITLES).in_keys("Enter Keep it", "Esc As before").whole()
+    equal(("native" in w.screen.text(), "▸ Default" in w.screen.text()), (True, True), "the list stands beside the themes, and the choice is on the one that counts")
+    # Each one at once, on the whole screen: the list, the page and both lines.
+    for name, title in zip(THEMES[1:-1], TITLES[1:-1]):
+        painted(w.key(DOWN).see(f"▸ {title}"), name).whole().shot(f"themes-{name}")
+        equal(cell(w, f"▸ {title}", 2).fg != GROUNDS[name][0][0], True, "the chosen line reads")
+    # Without colour: bold, faint and inverted, as with NO_COLOR.
+    w.key(DOWN).see("▸ No colour").until(lambda: inks(w) == set(), "no colour at all").shot("themes-none")
+    equal(turned(w, "▸ native") if False else "reverse" in cell(w, "▸ No colour").attrs, True, "the chosen line is inverted")
+    # The wheel and a click choose as the keys do; Esc is the theme of before, and nothing is noted.
+    painted(w.wheel("No colour", down=False).see("▸ High contrast"), "high-contrast")
+    painted(w.click("Nord").see("▸ Nord"), "nord")
+    unpainted(w.key(ESC).in_list(), "after Esc")
+    if not WINDOWS:
+        equal(kept.exists(), False, "Esc notes nothing")
+    # Enter keeps it: for this list, the next one, and sessions.
+    painted(w.key(THEME_KEY).see("─ Themes ─").key(DOWN + DOWN).see("▸ Dracula"), "dracula")
+    painted(w.key("\r").in_list().see("The theme is Dracula from now on, here and in sessions."), "dracula").whole().shot("list-dracula")
+    equal((cell(w, "● bssh").fg, cell(w, "╭─ Hosts").fg, cell(w, "╭─ Hosts").bg), ("#bd93f9", "#6272a4", "#282a36"), "the mark of bssh and a frame, in the colours of Dracula")
+    # Every page of the list stands on the same ground.
+    painted(w.key("?").see("╭─ Keys ─", "Ctrl+Y"), "dracula", what="the keys").key(ESC).gone("╭─ Keys ─")
+    painted(w.key("\x01").see("╭─ Add a host").key("typed").see("typed"), "dracula", what="the form").key(ESC).gone("╭─ Add a host")
+    painted(w.pick("closed", "closed").key("\x14").see("Reachable  no"), "dracula", what="a test that failed")
+    painted(w.key("\x12").see("Remove a host"), "dracula", what="the question before a host is removed").key(ESC).in_keys("Enter Connect")
+    w.key("\x15")
+    painted(w.key(TAB).in_keys("Esc Hosts"), "dracula", what="the vaults").key(ESC).in_keys("Enter Connect")
+    as_before(w.quit() and w, "after quitting")
+    equal((text_of(kept), for_the_user_alone(kept)), ("dracula\n", True), "what is kept, and for whom")
+    # The next list has it from its first picture: nothing is painted in the look of before.
+    w = painted(Window(home).in_list(), "dracula")
+    equal(b"255;123;134" in w.out, False, "a picture in the colours of before")
+    # A session from there: the shell is the terminal's own, cell for cell, and the list has its ground again afterwards.
+    w.pick("sshd").key("\r").in_session().prompt()
+    w.key("printf 'pla''in %s\\n' text\r").see("plain text").prompt()
+    equal((its_own(w.screen) == [(r, c) for r in range(w.screen.rows) for c in range(w.screen.cols)], inks(w)), (True, set()), "the shell of a session has a colour of the theme")
+    painted(w.key("exit\r").in_list(), "dracula", what="back from the session")
+    as_before(w.quit() and w, "after a session")
+    # A theme with one side keeps it on a light ground; one with two follows the terminal. (The pseudo console of the VM keeps the
+    # terminal's answer to itself, so there the user's setting says it.)
+    says_light = {"BSSH_THEME": "light"} if WINDOWS else {}
+    w = painted(Window(home, light=True, env=says_light).in_list(), "dracula")
+    w.quit()
+    equal("solarized" in keep_theme(home, "solarized"), True)
+    w = painted(Window(home, light=True, env=says_light).in_list(), "solarized", light=True).whole().shot("list-solarized")
+    w.quit()
+    w = painted(Window(home).in_list(), "solarized")
+    as_before(w.quit() and w, "solarized")
+
+
+@case
+def who_names_the_theme():
+    home = sample()
+    book = home / ".config" / "bssh" / "hosts.toml"
+    keep_theme(home, "dracula")
+    # BSSH_THEME counts before what was kept, and the page says so; what is chosen there is noted all the same.
+    w = painted(Window(home, env={"BSSH_THEME": "nord"}).in_list(), "nord")
+    w.key(THEME_KEY).see("─ Themes ─", "▸ Nord", "BSSH_THEME names the theme now")
+    painted(w.key(DOWN).see("▸ Gruvbox"), "gruvbox").key("\r").in_list().see('Gruvbox is noted, but BSSH_THEME names the theme "nord", which counts before it.')
+    painted(w, "nord").quit()
+    equal(text_of(home / ".cache" / "bssh" / "theme"), "gruvbox\n")
+    # With its side, whatever the terminal says; and light or dark alone says the side of the theme that was kept.
+    w = painted(Window(home, env={"BSSH_THEME": "solarized-light"}).in_list(), "solarized", light=True)
+    w.quit()
+    w = painted(Window(home, env={"BSSH_THEME": "light"}).in_list(), "gruvbox", light=True)
+    w.quit()
+    w = painted(Window(home, light=True, env={"BSSH_THEME": "dark"}).in_list(), "gruvbox")
+    w.quit()
+    # A name that this bssh does not have: said, and the one that was kept counts.
+    w = painted(Window(home, env={"BSSH_THEME": "no-such"}).in_list().see("BSSH_THEME names no theme that this bssh has."), "gruvbox")
+    w.quit()
+    # hosts.toml: the line before the first host is for all of them, and counts before what was kept, too.
+    text = book.read_text()
+    write(book, text.replace("version = 1\n", 'version = 1\ntheme = "tokyo-night"\n'))
+    w = painted(Window(home).in_list(), "tokyo-night")
+    w.key(THEME_KEY).see("─ Themes ─", "▸ Tokyo Night", "hosts.toml names the theme for all hosts")
+    w.key(ESC).gone("─ Themes ─")
+    # The list writes hosts.toml when a host changes, and leaves the line where it is.
+    w.key("\x01").see("╭─ Add a host").key("later\tlater.example.net\r").in_keys("Enter Connect").see("later")
+    w.quit()
+    after = text_of(book)
+    equal(('theme = "tokyo-night"\n' in after.split("[host.")[0], "[host.later]" in after), (True, True), f"the line after the list wrote the file:\n{after}")
+    write(book, text)
+
+
+@case
+def a_theme_where_the_terminal_has_fewer_colours():
+    home = sample()
+    keep_theme(home, "dracula")
+    # 256 colours: the nearest of them for every colour and for the ground, and none given as 24 bits.
+    w = Window(home, env={"COLORTERM": "", **OTHER}).in_list().see("─ Network ─")
+    w.until(lambda: not its_own(w.screen), "the ground of the theme")
+    equal((re.findall(rb"\x1b\[[0-9;]*[34]8;2;", w.out), all(isinstance(x, int) and x >= 16 for x in inks(w)), isinstance(grounds(w.screen)[0], int), len(inks(w)) >= 6), ([], True, True, True), f"256 colours: {inks(w)}")
+    as_before(w.shot("list-dracula-256").quit() and w, "256 colours")
+    # 16 colours are the terminal's own scheme already, and no colour is no colour: a theme changes nothing there. The page says so.
+    for env, what in (({"COLORTERM": "", "TERM": "xterm", **OTHER}, "16 colours"), ({"NO_COLOR": "1"}, "no colour")):
+        w = Window(home, env=env).in_list().see("─ Network ─")
+        with_theme = [[(x.ch, x.fg, x.bg, x.attrs) for x in row] for row in w.screen.grid]
+        equal((grounds(w.screen)[0], all(isinstance(x, int) and x < 16 for x in inks(w))), (None, True), f"{what}: {inks(w)}")
+        w.key(THEME_KEY).see("─ Themes ─", "With 16 colours or none").key(ESC).gone("─ Themes ─")
+        w.quit()
+        w = Window(home, env={**env, "BSSH_THEME": "default"}).in_list().see("─ Network ─")
+        w.more(0.3)
+        equal([[(x.ch, x.fg, x.bg, x.attrs) for x in row] for row in w.screen.grid] == with_theme, True, f"{what}: the list with a theme is another one than without")
+        w.quit()
+    # The theme without colour, in a terminal that has all of them.
+    w = Window(home, env={"BSSH_THEME": "none"}).in_list().see("╭─ Network ─")
+    w.more(0.3)
+    painted_at_all = [s for s in re.findall(rb"\x1b\[([0-9;]*)m", w.out) if any(p and (30 <= int(p) <= 49 or 90 <= int(p) <= 107) for p in s.split(b";"))]
+    equal((painted_at_all, turned(w, "▸ native" if "▸ native" in w.screen.text() else "▸ " + w.chosen())), ([], True), "the theme without colour")
+    w.quit()
+
+
+@case
+def the_users_own_theme():
+    home = sample()
+    file = home / ".config" / "bssh" / "theme.toml"
+
+    def own(text):
+        write(file, text)
+        if not WINDOWS:
+            file.chmod(0o600)
+
+    # A few colours under their names; the others are those that bssh came with, for a ground like this one.
+    own('# mine\nground = "#101820"\ntext = "#e0e6f0"\naccent = "#ffcc00"\n\n[light]\nground = "#fff8e8"\naccent = "#7a3b00"\n')
+    equal("own" in keep_theme(home, "own"), True)
+    w = painted(Window(home).in_list(), ("#101820", "#e0e6f0"), what="the user's own")
+    equal((cell(w, "● bssh").fg, cell(w, "Enter Connect", 6).fg), ("#ffcc00", DARK["dim"]), "the user's colour, and one that is not in the file")
+    w.key(THEME_KEY).see("─ Themes ─", "▸ Your own").shot("themes-own").key(ESC).in_list()
+    as_before(w.quit() and w, "the user's own")
+    w = painted(Window(home, env={"BSSH_THEME": "light"}).in_list(), ("#fff8e8", "#1a1a1a"), what="the user's own, light")
+    equal(cell(w, "● bssh").fg, "#7a3b00")
+    w.quit()
+    # A mistake: its line, in bssh's words, and the look that bssh came with. Nothing of the file reaches the terminal, whatever it is.
+    own('ground = "#101820"\n\ntext = "\x1b]0;stolen\x07\x1b[31mred"\naccent = "#ffcc00"\n')
+    w = unpainted(Window(home).in_list().see('theme.toml is not used: line 3: a colour is written as "#rrggbb", in quotes.'), "a mistake in the file")
+    w.key(THEME_KEY).see("─ Themes ─", "theme.toml is not used: line 3")
+    equal((re.findall(r"Your own +theme", w.screen.text()), b"stolen" in w.out, "stolen" in w.screen.title), ([], False, False), "a broken file is offered, or its text is in the terminal")
+    w.key(ESC).in_list().quit()
+    out, err, code = run(home, "theme")
+    equal(("line 3" in out + err, "stolen" in out + err, code), (True, False, 0), f"bssh theme: {out}{err}")
+    own('ground = "#101820"\npaper = "#ffffff"\n')
+    w = Window(home).in_list().see("theme.toml is not used: line 2: no colour of bssh has this name")
+    w.quit()
+    if not WINDOWS:
+        # A file that somebody else can write is not read, as hosts.toml would not be.
+        own('ground = "#101820"\n')
+        file.chmod(0o666)
+        w = unpainted(Window(home).in_list().see("theme.toml is not used: it must be a plain file of yours"), "a file that others can write")
+        w.quit()
+        file.chmod(0o600)
+        w = painted(Window(home).in_list(), ("#101820", "#e6e6e6"), what="the same file, for the user alone")
+        w.quit()
+
+
+@case_if(not WINDOWS)
+def a_kill_with_a_theme_leaves_the_terminal_its_colours():
+    home = sample()
+    keep_theme(home, "gruvbox")
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGSEGV, signal.SIGABRT):
+        w = painted(Window(home).in_list(), "gruvbox").key(THEME_KEY).see("─ Themes ─")
+        os.kill(w.p.pid, sig)
+        try:
+            w.end(-sig)
+        except Wrong as e:
+            raise Wrong(f"after {sig.name}: {str(e)[:300]}") from None
+        equal((sig.name, w.screen.modes & ITS_MODES, w.screen.keyboard), (sig.name, set(), 0), "what is left switched on")
+        as_before(w, f"after {sig.name}")
+        # Not only because the terminal keeps its colours with the usual screen: the colours are switched off in so many words.
+        equal(re.search(rb"\x1b\[0?m[^m]*$", w.out) is not None, True, f"after {sig.name}: the last colour that was set is none")
 
 
 # --- Windows ---

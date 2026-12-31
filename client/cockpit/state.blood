@@ -200,9 +200,13 @@ priv fn kept_word(path: str) -> str needs { Shelf } {
 /// session. Read with the files, so the list has a theme that was chosen in a session when it comes back from there.
 pub fn State.load_theme(mut s: State) needs { Shelf } {
     let own = bssh.plan.own_theme(if s.paths.own_theme.len() > 0 { Shelf.read(s.paths.own_theme) } else { .Missing })
-    s.theme_flaw = match own { .Wrong(why) => why.clone(), _ => "" }
+    let before = std.mem.replace(mut s.theme_flaw, match own { .Wrong(why) => why.clone(), _ => "" })
     let chosen = bssh.plan.choose_theme(s.theme_var, s.book.theme, kept_word(s.paths.theme), own)
-    if chosen.wrong.len() > 0 { s.theme_flaw = chosen.wrong.clone() }
+    if chosen.wrong.len() > 0 {
+        // A theme that somebody named and that is not to be had: said once, where it is seen without opening the page of themes.
+        if chosen.wrong != before { say(mut s, "${chosen.wrong}.", .Bad) }
+        s.theme_flaw = chosen.wrong.clone()
+    }
     s.themes = bssh.plan.themes_with(own)
     s.theme = s.themes.find_index({ t => t.name == chosen.scheme.name }) ?? 0
     s.theme_by = chosen.by
