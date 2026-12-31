@@ -27,6 +27,8 @@ struct Session {
     detach: Detach
     /// What became of the session after that.
     fate: Fate = .Unknown
+    /// Since when it is over, while graphical programs are still here.
+    over: Option<u64> = .None
     /// The programs that are still here after its end were mentioned.
     waits: bool = false
     /// What the terminal has shown before this client came, and how much of `out` is that, for which the server has its room back already.
@@ -171,7 +173,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         x.write_out(mut w)?
         // The answer to a detach is worth waiting for, even if the program has ended meanwhile.
         if x.closed && x.detach != .Said && (!f.is_busy() || x.detach == .Done) { return }
-        x.note_windows(f)
+        let word = x.note_windows(f)
         x.pass_on(mut w)?
         if w.broken() is .Some(from) {
             // Whoever is asked for a password now has a page for that.
@@ -191,7 +193,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         f.watch(w, mut fds, mut events)
         if w.silent_since() is .Some(t) { x.silent = t }
         let through = x.me.typed.len() == 0 && w.silent_since() is .None
-        let next = sooner(sooner(sooner(f.patience(), x.me.find_again(through)), x.tell_silence(mut w)?), x.attend(mut w))
+        let next = sooner(sooner(sooner(sooner(f.patience(), word), x.me.find_again(through)), x.tell_silence(mut w)?), x.attend(mut w))
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
         if x.me.terminal && x.talks() && bssh.os.Os.resized() != 0 { x.window_changed(mut w)? }
@@ -273,13 +275,22 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
         other => f.handle(mut w, other)?,
     }
 }
-/// What the page and the panel say about graphical programs. The session waits for them when its own program is over, which is worth a word.
-fn Session.note_windows(mut x: Session, f: Forwards) needs { Say } {
-    let now: Option<(bool, u64)> = match f.display { .Some(d) if d.on => .Some((d.trusted, f.windows())), _ => .None }
-    if now != x.focus.x11 { x.focus.x11 = now; x.focus.stale = true }
+/// What the page and the panel say about graphical programs. The session waits for them when its own program is over, which is worth a word. But the end
+/// of a program comes a moment before that of its connection to the display, so the word waits, too. Returns how long still.
+fn Session.note_windows(mut x: Session, f: Forwards) -> Option<u64> needs { bssh.os.Os, Say } {
+    let shown: Option<(bool, u64)> = match f.display { .Some(d) if d.on => .Some((d.trusted, f.windows())), _ => .None }
+    if shown != x.focus.x11 { x.focus.x11 = shown; x.focus.stale = true }
     if f.no_display != x.focus.no_x11 { x.focus.no_x11 = f.no_display.clone(); x.focus.stale = true }
-    if x.closed && !x.waits && f.windows() > 0 { x.waits = true; info("The session is over, and graphical programs of it are still here. bssh stays for them. Ctrl-C ends them.") }
+    if !x.closed || x.waits || f.windows() == 0 { return .None }
+    let time = now()
+    let since = x.over ?? time
+    x.over = .Some(since)
+    if time < since + A_MOMENT_MORE { return .Some(since + A_MOMENT_MORE - time) }
+    x.waits = true
+    info("The session is over, and graphical programs of it are still here. bssh stays for them. Ctrl-C ends them.")
+    .None
 }
+priv const A_MOMENT_MORE: u64 = 1000
 /// Whether something can be said in the session.
 fn Session.talks(x: Session) -> bool { x.running && !x.closing && !x.closed }
 /// The session is over. Forwarded connections may still be open, and Ctrl-C ends them.
