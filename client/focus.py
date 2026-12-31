@@ -431,9 +431,10 @@ def beside(w, *texts, seconds=10):
     return w.until(lambda: panel_flaw(w) is None and w.screen.c > 1 and w.screen.line(w.screen.r)[: w.screen.c].rstrip().endswith("$"), "the prompt beside the panel", seconds)
 
 
-def alone(w):
-    """No panel: the terminal is the program's, on its usual screen, and the mouse is the terminal's own."""
-    return w.until(lambda: w.screen.other is None and not (w.screen.modes & {1049, 1000, 1002, 1003, 1006}) and "╭─ Link ─" not in w.screen.text(), "the shell without the panel").prompt()
+def alone(w, seconds=10):
+    """No panel: the terminal is the program's, on its usual screen, and the mouse is the terminal's own. `seconds`: more when it gets a long
+    history back, which bssh writes in a tenth of a second and this rig may need ten to read."""
+    return w.until(lambda: w.screen.other is None and not (w.screen.modes & {1049, 1000, 1002, 1003, 1006}) and "╭─ Link ─" not in w.screen.text(), "the shell without the panel", seconds).prompt(seconds)
 
 
 @case
@@ -984,7 +985,7 @@ def with_the_panel_nothing_is_lost_by_closing_it():
     w = beside(Window(home_for(port), "--panel", "box", size=(30, 123)))
     # More than bssh keeps: the oldest lines are gone, and every other one is in the terminal once.
     w.key("seq 1 20000\r").until(lambda: "\n20000\n$" in left(w), "the numbers", 30)
-    alone(w.key(MENU + "p"))
+    alone(w.key(MENU + "p"), 30)
     got = numbers_of(w.screen.history())
     equal((got == list(range(got[0], 20001)), len(got) > 4000), (True, True), f"the numbers after closing: {len(got)} from {got[0]} on, of 20000")
     # An order that the server has begun: the terminal gets its start when the panel goes, and reads its end itself.
