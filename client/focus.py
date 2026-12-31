@@ -1039,7 +1039,8 @@ def with_the_panel_the_answers_to_a_program_are_few_and_in_order():
         # (A terminal that does not say that it works: bssh waits a second for it, and no longer.)
         w.screen.status = status
         w.key("clear; sh two.sh\r").until(lambda: re.search(r"got .*\.\n", left(w)), "the answers")
-        has(left(w), "got E]11;rgb:0f0f/1111/1717E\\E[1;1R.\n")
+        # (The console of Windows keeps the question about the colour to itself, so there is one answer there.)
+        has(left(w), "got E[1;1R.\n" if WINDOWS else "got E]11;rgb:0f0f/1111/1717E\\E[1;1R.\n")
         # Nothing of it was left for the shell to read as typed.
         beside(w).key("exit\r").end(0)
         in_order(w, "after the end")
