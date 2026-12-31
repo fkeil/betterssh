@@ -881,6 +881,8 @@ def what_make_sh_makes_is_what_a_bssh_takes():
     git = lambda *a: sh("git", "-C", repo, "-c", "user.name=x", "-c", "user.email=x@localhost", "-c", "commit.gpgsign=false", *a, env={"PATH": os.environ["PATH"], "HOME": str(dir), "GIT_CONFIG_NOSYSTEM": "1"})
     sh(repo / "release" / "version.sh", "0.2.0")
     keys = repo / "client/update/keys.blood"
+    # It begins without the project's own key.
+    keys.write_text(re.sub(r"(pub const KEYS.* = ).*", r'\1["", ""]', keys.read_text()))
     empty = keys.read_text()
     git("init", "-q")
 
@@ -950,7 +952,7 @@ def what_make_sh_makes_is_what_a_bssh_takes():
     # What docs/install.md tells people to enter who want to check the first download themselves.
     text = (root / "docs" / "install.md").read_text()
     commands = re.search(r"```\n(printf [^`]*)```", text)[1]
-    has(commands, "THE PUBLIC KEY", "bssh-linux-x86_64.tar.gz")
+    has(commands, real_keys()[0], "bssh-linux-x86_64.tar.gz")
 
     def check(key="one", change=None):
         there = pathlib.Path(tempfile.mkdtemp(dir=dir))
@@ -958,7 +960,7 @@ def what_make_sh_makes_is_what_a_bssh_takes():
             shutil.copy(made / name, there / name)
         if change:
             (there / change).write_bytes((there / change).read_bytes().replace(b"0.2.0", b"0.3.0") if change == LIST else b"x")
-        p = subprocess.run(["bash", "-c", commands.replace("THE PUBLIC KEY", public[key])], cwd=there, capture_output=True, text=True)
+        p = subprocess.run(["bash", "-c", commands.replace(real_keys()[0], public[key])], cwd=there, capture_output=True, text=True)
         return "Signature Verified Successfully" in p.stdout, p.stdout.splitlines()[-1].startswith("download ") if p.stdout else False
     equal((check(), check("two"), check(change=LIST), check(change="bssh-linux-x86_64.tar.gz")), ((True, True), (False, True), (False, True), (True, False)))
     equal(sorted(l.split()[3] for l in (made / LIST).read_text().splitlines() if l.startswith("download ")), ["bssh-linux-x86_64.tar.gz", "bssh-windows-arm64.zip", "bssh-windows-x86_64.zip"])
