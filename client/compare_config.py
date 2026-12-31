@@ -68,7 +68,7 @@ SAME = [
     ("KexAlgorithms -diffie*", "foo"), ("KexAlgorithms x", "foo"), ("HostKeyAlgorithms ^ssh-ed25519,rsa*", "foo"), ("MACs +hmac-sha1", "foo"), ("MACs +x", "foo"), ("ForwardAgent no\nForwardX11 no\nTunnel no", "foo"),
     ("ServerAliveInterval 10\nCompression yes\nGSSAPIAuthentication yes\nUseRoaming no", "foo"), ("ExitOnForwardFailure yes", "foo"), ("StdinNull yes", "foo"), ("CanonicalizeHostname no\nKnownHostsCommand none\nForkAfterAuthentication no", "foo"),
     ("RefuseConnection \"go away\"", "foo"), ("Host bar\nRefuseConnection \"go away\"", "foo"), ("RevokedHostKeys /x", "foo"), ("Host bar\nProxyCommand nc %h %p", "foo"),
-    ("", "-x -a -k -C foo"), ("", "-xoPermitLocalCommand=no -oClearAllForwardings=yes -oRemoteCommand=none -oRequestTTY=no -oControlMaster=no -oForwardAgent=no -p 22 -l user -s -- host sftp"),
+    ("", "-x -a -k -C foo"), ("Compression no", "-C foo"), ("Compression no\nCompression yes", "foo"), ("Compression yes", "-o Compression=no foo"), ("Compression delayed", "foo"), ("", "-xoPermitLocalCommand=no -oClearAllForwardings=yes -oRemoteCommand=none -oRequestTTY=no -oControlMaster=no -oForwardAgent=no -p 22 -l user -s -- host sftp"),
     ("", "-o SendEnv=GIT_PROTOCOL -p 2222 git@host"), ("", "-l user host rsync --server -vlogDtpre.iLsfxCIvu . x"), ("", "-o bogus=1 foo"), ("", "-o Host=x foo"), ("", "-o foo"), ("", "-Z foo"), ("", ""), ("", "-p 5"),
 ]
 # bssh stops here: the message must have these words.
@@ -127,6 +127,8 @@ def same(job):
     theirs, ours = settings(a[1]), settings(b[1])
     # Debian's own default for BatchMode.
     if theirs.get("batchmode") == ["yes"] and "alive" not in config.lower() and "debian" in open("/etc/os-release").read(): theirs["serveraliveinterval"] = ["0"]
+    # `ssh -C` compresses, but -G has no name for the number that -C sets (ssh.c and readconf.c of 10.2p1).
+    if theirs.get("compression") == ["UNKNOWN"] and " -C " in f" {line} ": theirs["compression"] = ["yes"]
     wrong = [f"{k}: ssh {theirs.get(k)}, bssh {ours[k]}" for k in ours if k not in OWN and theirs.get(k) != ours[k]]
     wrong += [f"bssh lacks {k}" for k in ("proxyjump", "localforward", "sendenv", "setenv", "hostkeyalias", "bindaddress", "remotecommand", "identityagent") if k in theirs and k not in ours]
     return "; ".join(wrong) or None

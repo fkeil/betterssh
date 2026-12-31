@@ -871,7 +871,8 @@ connections, and everything on a local attach (§8.8.8).
 
 **The danger.** Usual compression replaces what it has seen before by a short reference. Somebody who sees the lengths **and** can get text of
 their own onto the same screen as a secret (a line in a log, a message in a chat, the name of a file) can then guess: text that repeats a part of the
-secret makes the output shorter. One character after the other, this finds the whole secret, as CRIME and BREACH did in TLS. Two usual remedies do
+secret makes the output shorter. One character after the other, this finds the whole secret, as CRIME and BREACH did in TLS and "Crossing the Streams"
+(arXiv 2609.07709, 2026) did in SSH, across channels too. OpenSSH 10.6 therefore makes no such references any more (CVE-2026-106582), and announces that compression will go. Two usual remedies do
 not help: a history that begins anew with each piece, because the secret and the guess are in the same picture, and lengths that go
 up in steps, because the attacker can add noise to find where a step ends. `bench/guess.py` does the attack. Size is of the pictures that it draws,
 found is how many characters of a secret it gets right one by one; by chance it is 3 %:
@@ -881,10 +882,14 @@ found is how many characters of a secret it gets right one by one; by chance it 
 | Not compressed | 100 % | 3 % | 3 % |
 | Deflate, one history for the stream | 14 % | 68 % | 96 % |
 | Deflate, each piece alone | 31 % | 71 % | 88 % |
+| Deflate without references, only short codes for frequent letters (`ssh -C` since OpenSSH 10.6) | 56 % | 3 % | 3 % |
 | One history, lengths in steps of 64 | 16 % | 52 % | 73 % |
 | Each piece alone, steps of 64 | 33 % | 32 % | 47 % |
 | The format below, but with references to text too | 19 % | 36 % | 60 % |
 | **The format below** | 51 % | 3 % | 3 % |
+
+The line about `ssh -C` has a weakness of its own that this attack does not ask for: its codes are made from the letters of each piece, so the length says something about
+which letters are there. The tables of the format below never change.
 
 **What bssh does instead.** The packing knows terminals. It makes references only to what is **no text**: control characters, escape sequences, runs
 of two and more blanks, and the characters for lines and boxes (U+2500 to U+25BF). Every byte of text is written by itself, with a number of bits that a
@@ -896,6 +901,7 @@ in percent of the bytes that they wrote:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Deflate, one history of 32 KiB | 19 | 7 | 32 | 20 | 29 | 14 | 35 | 20 |
 | Deflate, each piece alone | 32 | 20 | 45 | 36 | 31 | 16 | 38 | 30 |
+| Deflate without references, as `ssh -C` now | 62 | 49 | 64 | 67 | 56 | 61 | 61 | 63 |
 | **bssh** | 48 | 37 | 70 | 50 | 61 | 71 | 72 | 63 |
 
 **What an observer can learn more than without it**, if it is on:
@@ -939,6 +945,7 @@ channels say goes as it is. It is wiped when the channel ends, at a detach and a
 account, after the login; the process that talks to strangers has only the few lines that read the offer.
 
 **Fast networks.** The server stops packing while the client acknowledges more than 800 000 bytes in 100 ms (64 Mbit/s), and starts again below that.
+So a flood on a fast network is as fast as without. On a slow one it is faster: 20 MB of coloured text over 4 MB/s took 3.3 s instead of 5.1 s.
 
 **Gathering.** Programs write a picture in several pieces, and each would become a frame. While packing, the server sends the first
 piece at once, and if it has 64 bytes or more, it reads this terminal again only 3 ms later. An echo never waits.

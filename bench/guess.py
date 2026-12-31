@@ -10,6 +10,9 @@ After each character the right one is put in, so that every character is counted
 ask more often for that. With padding, lengths go up to a multiple of 64, and the
 attacker writes 0 to 85 more characters of noise before the guess, which finds the edge of a step.
 
+"deflate, no references" makes its codes from the letters of the piece itself. So its length does say something about which letters the secret
+has. This attack does not ask for that: 3 % there means only that repeating the secret is no help.
+
 The packing of native/press.blood is done again here, with its tables, once as it is and once with references to everything. That the real one
 does not tell a guess from another is a test of its own in native/press_tests.blood. Takes about a minute, needs nothing but Python."""
 import multiprocessing, os, random, re, string, sys, zlib
@@ -76,6 +79,12 @@ def stream(pieces):
     return [len(z.compress(p) + z.flush(zlib.Z_SYNC_FLUSH)) - 4 for p in pieces][-1]
 
 
+def letters(pieces):
+    """What `ssh -C` does since OpenSSH 10.6: no references at all, only short codes for frequent letters, made anew for each block."""
+    z = zlib.compressobj(1, zlib.DEFLATED, 15, 8, zlib.Z_HUFFMAN_ONLY)
+    return [len(z.compress(p) + z.flush(zlib.Z_PARTIAL_FLUSH)) for p in pieces][-1]
+
+
 def alone(pieces):
     z = zlib.compressobj(6, zlib.DEFLATED, -15)
     return len(z.compress(pieces[-1]) + z.flush())
@@ -90,6 +99,7 @@ WAYS = {
     "not compressed": (lambda pieces: len(pieces[-1]), 8),
     "deflate, one history": (stream, 16),
     "deflate, each alone": (alone, 16),
+    "deflate, no references": (letters, 16),
     "one history, steps of 64": (padded(stream), 86),
     "each alone, steps of 64": (padded(alone), 86),
     "press, references to all": (lambda pieces: press(pieces, True), 3),

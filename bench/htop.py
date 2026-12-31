@@ -4,6 +4,7 @@
 What it counts is what the network cards see: every packet and byte in both directions. Everything runs in a small virtual machine
 (server/tests/machine.py). For each case and each program it has two computers with a cable of their own between them, and the kernel's netem
 makes that cable slow, uneven or deaf. `ssh` talks to OpenSSH's sshd and `bssh` to bssh-server, both with their defaults.
+Since OpenSSH 10.6, and in older versions with the correction for CVE-2026-106582, `ssh -C` compresses much less than before (docs/protocol.md 6.6).
 
 PACKAGE is out/bssh-linux-x86_64. BENCH_KERNEL: a kernel with network name spaces. BENCH_MODULES: a directory with veth.ko and sch_netem.ko for it.
 BENCH_HTOP: the program, if it is not installed. Needs iproute2, and what machine.py needs. A run takes a minute and a half."""

@@ -85,13 +85,14 @@ bssh can have what programs write compressed on its way from the server. **It is
 | `compression = true` or `false` in `hosts.toml` in front of the first entry | for all hosts |
 | `Compression yes` or `no` in ssh_config | as there |
 
-**What you get:** less traffic. With `htop` about half of it, with most other programs a quarter to a half less. That pays on a slow line, or one where you pay for
+**What you get:** less traffic. With `htop` more than half of it, with plain text about a quarter. That pays on a slow line, or one where you pay for
 volume. On a fast network it changes nothing that you would notice, and bssh stops it there by itself.
 
 **Why it is off:** somebody who watches the line sees how long each piece of output is, never what is in it. Of compressed output the length says a
-little more. With the usual ways of compressing, such as `ssh -C`, it can be enough to find out a password or a token that is on your screen, for
+little more. With the usual ways of compressing, such as `ssh -C` before OpenSSH 10.6, it can be enough to find out a password or a token that is on your screen, for
 somebody who watches the line and also gets text of their own onto the same screen, by a line in a log for example. bssh compresses in a way that does not allow
-that: it never compares one text with another, only colours, movements of the cursor, blanks and boxes. That is why it saves less than `ssh -C` with plain text; with full-screen programs it is about even.
+that: it never compares one text with another, only colours, movements of the cursor, blanks and boxes. That is why it saves much less than it could. The `ssh -C` of today avoids the danger in another way; it saves more
+than bssh with plain text and less with full-screen programs.
 What is left is small. Somebody who watches the line learns that you asked for compression, roughly how many capitals and signs are among the letters, and more about
 the layout of what you see: whether a picture looks like the one before. [protocol.md](protocol.md) 6.6 has it exactly, with measurements. If you do not need less
 traffic, there is no reason to tell anybody even that.
