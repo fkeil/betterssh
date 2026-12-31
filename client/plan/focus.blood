@@ -125,7 +125,8 @@ pub struct About {
     pub typed: u64
     /// If the server packs what programs write: how many bytes of it came, and what that is unpacked.
     pub packed: Option<(u64, u64)> = .None
-    pub forwards: u64 = 0
+    /// Whether graphical programs show their windows here: with full access to the display (`-Y`), and how many connections there are.
+    pub x11: Option<(bool, u64)> = .None
     /// The vault that gave the key of this login, if one did.
     pub key: str = ""
     /// How long the last answers of the server took whose time was taken, in ms, the newest last, and how many seconds ago that one came.
@@ -180,7 +181,7 @@ priv fn way_out(a: About, mut facts: Vec<Fact>) {
     facts.push(Fact { label: "Leave it running", text: "Ctrl+] d$also", tone: .Strong })
     facts.push(Fact { label: "Come back", text: if a.name.len() > 0 { "${a.back} ${a.name}" } else { a.back.clone() }, tone: .Strong })
     facts.push(Fact { label: "See what runs", text: a.list.clone(), extra: true })
-    let lost = match a.forwards { 0 => "", 1 => " The forwarded connection ends.", n => " The $n forwarded connections end." }
+    let lost = match a.x11 { .Some((_, n)) if n > 0 => " Graphical programs lose their windows here.", _ => "" }
     facts.push(Fact { label: "Kept for", text: "${duration(a.keeps)} without bssh, also if the connection is lost: bssh connects again by itself.$lost", extra: true })
 }
 priv fn state_of(a: About) -> (str, Tone) { match a.silent { .Some(s) => ("No answer for ${clock(s)}", .Amber), .None => ("Connected", .Good) } }
@@ -212,6 +213,8 @@ priv fn if_drops(a: About) -> str {
     if a.way_keeps > 0 { return "the way through ${harmless_line(a.way_name, 64)} comes back by itself, for up to ${duration(a.way_keeps)}" }
     "the session ends"
 }
+/// Every program that shows windows has a connection, and some have more than one.
+priv fn x11_words(trusted: bool, n: u64) -> str { "${if trusted { "trusted" } else { "untrusted" }}, $n open" }
 /// The time of the last answer of the first server on the way. Empty: there is none, or the way is silent.
 priv fn way_latency(a: About) -> str { if a.way_trips.len() == 0 || a.silent is .Some(_) { "" } else { ms_words(a.way_trips[a.way_trips.len() - 1]) } }
 
@@ -232,6 +235,7 @@ priv fn link(a: About, k: Ink, calm: bool) -> Frame {
     // Of the first server on the way only: the time above is the whole way.
     if first.len() > 0 { facts.push(fact("First hop", first)) }
     facts.push(fact("Protocol", if a.native { "bssh" } else { "SSH" }))
+    if a.x11 is .Some((trusted, n)) { facts.push(fact("X11", x11_words(trusted, n))) }
     facts.push(fact("Here for", if calm && a.here >= 60 { if a.here < 3600 { "${a.here / 60} min" } else { "${a.here / 3600} h ${two(a.here / 60 % 60)} min" } } else { clock(a.here) }))
     // Beside the shell, how to come back counts for more than these two.
     facts.push(Fact { label: "Shown", text: amount(a.shown), extra: calm })

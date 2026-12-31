@@ -4,6 +4,9 @@ namespace bssh.plan
 
 /// What a server may send on one channel before it has to wait.
 pub const WINDOW: u32 = 2097152
+/// The same for a program that shows its windows here, and how many of these there may be at a time (protocol.md section 6.8).
+pub const X11_WINDOW: u32 = 65536
+priv const X11_MOST: u64 = 32
 
 /// What a message of the server comes to. The bytes of `Data` stay in the engine.
 pub enum News {
@@ -15,6 +18,10 @@ pub enum News {
     Exited(u32),
     Killed(Vec<u8>),
     Eof(u32),
+    /// Whether graphical programs of the channel can show their windows here: 0, or why not.
+    X11(u8),
+    /// One wants to: [[Channels.accept]] or [[Channels.refuse]]. `session`: the channel that it belongs to.
+    OpenX11 { ch: u32, session: u32 },
     /// The channel is gone.
     Closed(u32),
 }
@@ -26,6 +33,8 @@ pub enum Notice {
     Eof,
     Close,
     Resize(ssh2.Size),
+    Accept,
+    Refuse,
 }
 
 /// The server broke the rules.
@@ -47,17 +56,27 @@ priv struct Channel {
     ended: bool = false
     closed: bool = false
     their_end: bool = false
+    /// It is one that the server opened for a graphical program.
+    graphical: bool = false
+    /// Of a session: the server was asked for X11 and has not answered yet, and it has said yes.
+    asked: bool = false
+    shows: bool = false
 }
+priv fn window_of(c: Channel) -> u32 { if c.graphical { X11_WINDOW } else { WINDOW } }
 
 pub struct Channels {
     priv all: Vec<Channel>
     priv last: u32
+    /// The server's own numbers go up as well.
+    priv last_theirs: u32 = 0
     priv notices: std.VecDeque<(u32, Notice)>
 }
 
 pub fn Channels.new() -> Channels { Channels { all: [], last: 0, notices: std.VecDeque.new<(u32, Notice)>() } }
 priv fn Channels.at(c: Channels, id: u32) -> Option<u64> { c.all.find_index({ x => x.id == id }) }
-pub fn Channels.len(c: Channels) -> u64 { c.all.len() }
+/// How many of the channels there are that this client opened, which are the ones that the server counts.
+pub fn Channels.len(c: Channels) -> u64 { c.all.count({ x => !x.graphical }) }
+pub fn Channels.is_empty(c: Channels) -> bool { c.all.len() == 0 }
 
 /// A channel that the caller asks the server for. Numbers are never used again.
 pub fn Channels.add(mut c: Channels, session: bool) -> u32 {
@@ -75,6 +94,33 @@ pub fn Channels.add_tcp(mut c: Channels, host: str, port: u16, from: str, from_p
     let id = c.add(false)
     c.notices.push_back((id, .Tcp { host: host.clone(), port, from: from.clone(), from_port }))
     id
+}
+
+/// The session of channel `id` was opened with a wish for X11.
+pub fn Channels.wish_x11(mut c: Channels, id: u32) { if c.at(id) is .Some(i) { c.all[i].asked = true } }
+/// The answers to [[News.OpenX11]].
+pub fn Channels.accept(mut c: Channels, id: u32) {
+    let .Some(i) = c.at(id) else { return }
+    if !c.all[i].graphical || c.all[i].open { return }
+    c.all[i].open = true
+    c.notices.push_back((id, .Accept))
+}
+pub fn Channels.refuse(mut c: Channels, id: u32) {
+    let .Some(i) = c.at(id) else { return }
+    if !c.all[i].graphical || c.all[i].open { return }
+    c.forget(id)
+    c.notices.push_back((id, .Refuse))
+}
+/// The server opens a channel, which it may only do for a program of a session that has X11.
+priv fn Channels.let_in(mut c: Channels, id: u32, window: u32, session: u32) -> Option<News> fails { Foul } {
+    if id < native.FROM_SERVER || id <= c.last_theirs { fail Foul {} }
+    let .Some(i) = c.at(session) else { fail Foul {} }
+    if !c.all[i].shows || c.all.count({ x => x.graphical }) >= X11_MOST { fail Foul {} }
+    c.last_theirs = id
+    // It crossed our Close on the way.
+    if c.all[i].closed { c.notices.push_back((id, .Refuse)); return .None }
+    c.all.push(Channel { id, session: false, graphical: true, grant: X11_WINDOW, credit: window })
+    .Some(.OpenX11 { ch: id, session })
 }
 
 /// The next thing to say. The caller gives it back with [[Channels.unsaid]] if it cannot be sent yet.
@@ -95,7 +141,7 @@ pub fn Channels.consumed(mut c: Channels, id: u32, n: u64) {
     let .Some(i) = c.at(id) else { return }
     if n == 0 || c.all[i].closed { return }
     c.all[i].used += n.to_u32()
-    if c.all[i].used < WINDOW / 2 || c.all[i].their_end { return }
+    if c.all[i].used < window_of(c.all[i]) / 2 || c.all[i].their_end { return }
     c.notices.push_back((id, .Window(c.all[i].used)))
     c.all[i].grant += c.all[i].used
     c.all[i].used = 0
@@ -121,7 +167,10 @@ pub fn Channels.resize(mut c: Channels, id: u32, size: ssh2.Size) {
 
 /// A message of the server. `.None`: nothing to do.
 pub fn Channels.take(mut c: Channels, id: u32, m: native.ChannelMsg) -> Option<News> fails { Foul } {
+    if m is .OpenX11 { window, session } { return c.let_in(id, window, session)? }
     let .Some(i) = c.at(id) else { fail Foul {} }
+    // The answer to one of theirs is ours.
+    if !c.all[i].open && c.all[i].graphical { fail Foul {} }
     if !c.all[i].open {
         match m {
             .OpenOk { window } => {
@@ -158,6 +207,7 @@ pub fn Channels.take(mut c: Channels, id: u32, m: native.ChannelMsg) -> Option<N
         .Eof if !c.all[i].their_end => { c.all[i].their_end = true; .Some(.Eof(id)) }
         .Exit { signalled, status, signal, .. } if session => .Some(if signalled { News.Killed(signal.to_vec()) } else { News.Exited(status) }),
         .Gap { lost } if session => .Some(.Gap(lost)),
+        .X11 { status } if c.all[i].asked => { c.all[i].asked = false; c.all[i].shows = status == 0; .Some(.X11(status)) }
         _ => fail Foul {}
     }
 }

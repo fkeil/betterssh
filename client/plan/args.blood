@@ -57,15 +57,15 @@ priv const OWN_WORDS: [str; 7] = ["vault", "scp", "sftp", "theme", "install", "u
 /// Letters that take a value, as OpenSSH's `getopt` has them.
 priv const WITH_VALUE: str = "bceilmopBDEFIJLOPQRSWw"
 /// Letters for things that bssh cannot do. Those without a row in docs/cli.md are here, too.
-priv const REFUSED: str = "AXYRDwfgMSOIKcmBPQy1"
+priv const REFUSED: str = "ARDwfgMSOIKcmBPQy1"
 /// Letters about what runs on the server, for which it is too late in a session that is there already.
-priv const FOR_RUNNING: str = "GNnstTW"
+priv const FOR_RUNNING: str = "GNnstTWXY"
 /// Letters that decide which server it is and how to get there.
 priv const FOR_THE_WAY: str = "46FJbilop"
 
 pub const USAGE: str = """
     usage: bssh [--panel | --no-panel]
-                [-46aCGkNnqsTtVvx] [-b bind_address] [-E log_file] [-e escape_char]
+                [-46aCGkNnqsTtVvXxY] [-b bind_address] [-E log_file] [-e escape_char]
                 [-F configfile] [-i identity_file] [-J destination] [-L address]
                 [-l login_name] [-o option] [-p port] [-W host:port]
                 destination [command [argument ...]]
@@ -213,9 +213,12 @@ priv fn letter_alone(mut c: Command, letter: u8) -> bool fails { Wrong } {
         'N' => { session_type(mut c, "none")?; c.options.set("requesttty", ["false"], LINE) }
         's' => session_type(mut c, "subsystem")?,
         'C' => c.options.set("compression", ["yes"], LINE),
+        'X' => c.options.set("forwardx11", ["yes"], LINE),
+        'Y' => { c.options.set("forwardx11", ["yes"], LINE); c.options.set("forwardx11trusted", ["yes"], LINE) }
+        'x' => c.options.set("forwardx11", ["no"], LINE),
         'G' => { c.print = true }
         // They switch off what bssh does not have, or stand for the only protocol there is.
-        'a' | 'x' | 'k' | '2' => {}
+        'a' | 'k' | '2' => {}
         _ => { return false }
     }
     true

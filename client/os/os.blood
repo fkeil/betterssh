@@ -127,6 +127,8 @@ pub extern service Os {
     /// For a socket that carries a connection: small pieces go out at once, and the system asks now and then whether the other
     /// computer is still there.
     fn tune(fd: i32) = "bssh_os_tune"
+    /// The system holds only a little of what is written there and not sent yet, where it can be told so.
+    fn send_little(fd: i32) = "bssh_os_send_little"
 
     /// Looks a name up without making anybody wait. The descriptor gives an address per line, or a `!` and why there is none.
     fn look_up(host: [u8]) -> i32 = "bssh_os_look_up"

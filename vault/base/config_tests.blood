@@ -222,3 +222,10 @@ test "hosts.toml: the theme, for one host before all hosts" {
     // The word is the file's own, whatever it is.
     assert theme("theme = \"no such\"\nversion = 1\n", "", "", 22) == "no such"
 }
+
+priv fn graphics(file: str, name: str) -> str { x11_for(file, name, name, 22) ?? "bad" }
+test "hosts.toml: graphical programs, for one host before all hosts" {
+    let file = "version = 1\nx11 = true\n[host.web1]\nx11 = false\n[host.cad]\nx11 = \"trusted\"\n[host.db]\n[host.odd]\nx11 = 5\n"
+    assert graphics(file, "web1") == "false" && graphics(file, "CAD") == "trusted" && graphics(file, "db") == "true" && graphics(file, "x") == "true" && graphics(file, "odd") == "?"
+    assert graphics("version = 1\n[host.a]\nx11 = true\n", "a") == "true" && graphics("version = 1\n[host.a]\nx11 = true\n", "b") == "" && graphics("", "a") == ""
+}

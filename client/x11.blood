@@ -1,0 +1,186 @@
+/// X11 at this end (docs/cli.md section 18): graphical programs of the server show their windows on this computer's display. The rules are those of
+/// docs/protocol.md section 6.8: the real cookie stays here, and whoever comes without the false one never gets to the display.
+namespace bssh
+
+/// The display of this connection. [[open_display]] finds it out before the session begins, [[Display.dial]] connects one program to it, and
+/// [[Display.end]] cleans up. Only `dial` needs the X server itself, so one that bssh brings along could be started there, for the first program.
+struct Display {
+    trusted: bool
+    door: bssh.plan.Door
+    /// Of a [[bssh.plan.Door.Net]].
+    places: Vec<std.sys.SocketAddr> = []
+    screen: u16
+    /// What opens the display, or nothing if it needs none.
+    real: Vec<u8> = []
+    /// What the server was given in its place.
+    ours: Vec<u8> = []
+    /// From then on it takes no more programs.
+    until: Option<u64> = .None
+    /// The server has granted it.
+    on: bool = false
+}
+
+/// The display for programs of this session, if the user wants one and it can be had. Why not, is said.
+priv fn display_for(w: Way, s: bssh.plan.Settings) -> Option<Display> needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Dns, std.sys.Process, Say } {
+    let wanted = s.x11.wanted(x11_in_file(s))
+    if wanted == .Off { return .None }
+    let asked = s.x11.on is .Some(a) && a.typed
+    let name = std.sys.Env.var("DISPLAY") ?? ""
+    if name.len() == 0 {
+        let what = if std.os.windows() { "X11 is off: no X server is known here. When one runs, DISPLAY says where, for example 127.0.0.1:0.0" } else { "X11 is off: DISPLAY is not set here, so there is no display for programs of the server" }
+        // A line in a file is for all the places that it is used from.
+        if asked { info("$what.") } else { debug(what) }
+        return .None
+    }
+    if !w.hops[w.last()].engine.knows_x11() { info("X11 is off: the bssh-server on ${s.host} is too old for it."); return .None }
+    match move try open_display(name, wanted == .Trusted, s) {
+        .Ok(d) => .Some(move d),
+        .Err(e) => { info("X11 is off: ${e.text}"); .None }
+    }
+}
+/// Why not: whole sentences.
+priv fn open_display(name: str, trusted: bool, s: bssh.plan.Settings) -> Display needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Dns, std.sys.Process, Say } fails { bssh.plan.Wrong } {
+    let .Some(place) = bssh.plan.read_display(name, !std.os.windows()) else { fail wrong("bssh cannot read DISPLAY \"${bssh.plan.harmless_line(name, 100)}\".") }
+    let d = Display { trusted, door: place.door.clone(), screen: place.screen }
+    if place.door is .Net { host, port } { d.places = addresses(host, port, .Any) catch { e => { fail wrong("${e.text}.") } } }
+    let ours: [u8; 16] = [0u8; 16]
+    crypto.random(mut ours) catch { _ => { fail wrong("there are no random numbers.") } }
+    d.ours = ours[0..16].to_vec()
+    if !trusted {
+        d.real = untrusted_cookie(place.name, s)?
+        if s.x11.timeout > 0 { d.until = .Some(now() + s.x11.timeout) }
+        return move d
+    }
+    // Some displays need none.
+    d.real = match try ask_xauth(s, ["list", place.name.clone()]) { .Ok(said) => bssh.plan.cookie_in(said) ?? [], .Err(e) => { debug(e.text); [] } }
+    if d.real.len() == 0 { debug("there is no cookie for ${place.name}, so bssh tries it without") }
+    move d
+}
+/// A cookie for programs that may do little, made by the X server for this session. It is for `xauth` that it lies in a file for a moment, in a
+/// directory of its own: the user's own file has the trusted one, and must keep it.
+priv fn untrusted_cookie(name: str, s: bssh.plan.Settings) -> Vec<u8> needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Process } fails { bssh.plan.Wrong } {
+    let n: [u8; 16] = [0u8; 16]
+    crypto.random(mut n) catch { _ => fail wrong("there are no random numbers.") }
+    let above = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+    let dir = "$above/bssh-x11-${std.enc.hex_str(n)}"
+    if bssh.os.Os.make_directory(dir, 1) != 0 { fail wrong("bssh cannot make a directory in ${bssh.plan.harmless_line(above, 200)}.") }
+    let file = "$dir/cookie"
+    defer { let _ = bssh.os.Os.remove(file); let _ = bssh.os.Os.remove(dir) }
+    let make: Vec<str> = ["-f", file.clone(), "generate", name.clone(), "MIT-MAGIC-COOKIE-1", "untrusted"]
+    // A minute more than bssh takes programs, as ssh does it.
+    if s.x11.timeout > 0 { make.push("timeout"); make.push("${s.x11.timeout / 1000 + 60}") }
+    let hint = "bssh does not go on with full access by itself. -Y asks for that: programs on ${s.host} can then read your keys and your screen."
+    let _ = ask_xauth(s, make) catch { e => fail wrong("this display gives no untrusted access (${e.text}). $hint") }
+    let said = ask_xauth(s, ["-f", file.clone(), "list", name.clone()]) catch { e => fail wrong("this display gives no untrusted access (${e.text}). $hint") }
+    bssh.plan.cookie_in(said) ?? fail wrong("this display gives no untrusted access. $hint")
+}
+/// What `xauth` prints. Fails with why it did not work.
+priv fn ask_xauth(s: bssh.plan.Settings, args: Vec<str>) -> str needs { std.sys.Process } fails { bssh.plan.Wrong } {
+    if s.x11.xauth.len() == 0 { fail wrong("there is no program xauth here, and XAuthLocation names none") }
+    let c = std.sys.Command { program: s.x11.xauth.clone(), args: args.clone(), cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 60000000000 }
+    match try std.sys.Process.run_status(c) {
+        .Ok(o) => {
+            if o.status == .Code(0) { return o.stdout.clone() }
+            let lines = [l.clone() for l in std.text.split(std.text.trim(o.stderr), "\n") if l.len() > 0]
+            fail wrong(if lines.len() == 0 { "xauth failed" } else { bssh.plan.harmless_line(lines[lines.len() - 1], 200) })
+        }
+        .Err(e) => fail wrong("${s.x11.xauth}: ${e.kind.message()}")
+    }
+}
+
+/// Begins to connect to the display, at its address number `at` or one after that: the socket, and the number. It can be written to when that is over.
+/// Below zero: there is none.
+fn Display.dial(d: Display, at: u64) -> (i32, u64) needs { bssh.os.Os } {
+    if d.door is .Socket(path) { return (if at == 0 { bssh.os.Os.agent(path) } else { -1 }, 0) }
+    for i in at..d.places.len() {
+        let fd = begin(Spot { to: d.places[i].clone(), from: .None })
+        if fd >= 0 { return (fd, i) }
+    }
+    (-1, 0)
+}
+fn Display.end(mut d: Display) needs { crypto.Sys } {
+    crypto.cleanse(mut d.real)
+    crypto.cleanse(mut d.ours)
+    d.on = false
+}
+
+/// How many programs show windows here, or are about to.
+fn Forwards.windows(f: Forwards) -> u64 { f.pipes.count({ p => p.graphical }) }
+/// Whether anything goes on that is worth waiting for once the session itself is over. Somebody who connected and never said who they are is not.
+fn Forwards.is_busy(f: Forwards) -> bool { f.pipes.any({ p => !p.graphical || p.fd >= 0 }) }
+
+/// The server's answer.
+fn Forwards.x11_is(mut f: Forwards, mut w: Way, why: Option<str>) needs { bssh.os.Os, crypto.Sys, Say } {
+    let .Some(d) = std.mem.replace(mut f.display, .None) else { return }
+    if why is .Some(text) { info("X11 is off: $text."); d.end(); return }
+    d.on = true
+    // Or the system would hold a lot of it in front of what is typed.
+    for l in w.hops[0].lines { if l.fd >= 0 { bssh.os.Os.send_little(l.fd) } }
+    debug("X11 is on, ${if d.trusted { "trusted" } else { "untrusted" }}")
+    f.display = .Some(move d)
+}
+/// A program on the server wants to the display.
+fn Forwards.let_in(mut f: Forwards, mut w: Way, ch: u32) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    let e = w.last()
+    let late = f.display is .Some(d) && d.until is .Some(t) && now() >= t
+    let on = f.display is .Some(d) && d.on
+    if !on || late {
+        if late && !f.said_late {
+            f.said_late = true
+            info("A graphical program was turned away: an untrusted display takes new ones only for the time of ForwardX11Timeout. A new session has it again.")
+        }
+        w.hops[e].engine.refuse_x11(ch)?
+        return
+    }
+    w.hops[e].engine.accept_x11(ch)?
+    f.pipes.push(Pipe { fd: -1, ch, open: true, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false, graphical: true, gate: .Some(bssh.plan.Gate.new()) })
+}
+/// The first bytes of a program. Nothing goes to the display before it has shown the false cookie.
+fn Forwards.at_gate(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    let bytes = w.hops[w.last()].engine.data().to_vec()
+    let .Some(g) = std.mem.replace(mut f.pipes[i].gate, .None) else { return }
+    let .Some(d) = f.display else { return f.turn_away(mut w, i)? }
+    match g.take(bytes, d.ours, d.real) {
+        .Wait => { f.pipes[i].gate = .Some(move g) }
+        .Wrong => {
+            if !f.said_wrong { f.said_wrong = true; info("X11 connection rejected because of wrong authentication: somebody on the server without this session's cookie tried to get to your display.") }
+            f.turn_away(mut w, i)?
+        }
+        .Right { hello, used } => {
+            w.hops[w.last()].engine.consumed(f.pipes[i].ch, bssh.plan.swallowed(hello))?
+            f.pipes[i].hello = hello
+            f.pipes[i].out.push(bytes[used..])
+            f.dial(mut w, i, 0)?
+        }
+    }
+}
+/// It never got to the display, or the display is not there.
+fn Forwards.turn_away(mut f: Forwards, mut w: Way, i: u64) needs { crypto.Sys } fails { bssh.plan.Wrong } {
+    f.pipes[i].gate = .None
+    crypto.cleanse(mut f.pipes[i].hello)
+    f.pipes[i].hello = []
+    f.pipes[i].out = new_queue()
+    if !f.pipes[i].gone { w.hops[w.last()].engine.close_channel(f.pipes[i].ch)? }
+}
+fn Forwards.dial(mut f: Forwards, mut w: Way, i: u64, at: u64) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    let (fd, which) = match f.display { .Some(d) => d.dial(at), .None => (-1i32, 0u64) }
+    if fd < 0 { info("A graphical program cannot be shown: the display here does not answer."); return f.turn_away(mut w, i)? }
+    f.pipes[i].fd = fd
+    f.pipes[i].dialing = .Some(which)
+}
+/// The connection to the display is there, or it is not to be had at this address.
+fn Forwards.dialed(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    let fd = f.pipes[i].fd
+    let which = std.mem.replace(mut f.pipes[i].dialing, .None) ?? 0
+    if bssh.os.Os.connected(fd) != 0 {
+        bssh.os.Os.close(fd)
+        f.pipes[i].fd = -1
+        return f.dial(mut w, i, which + 1)?
+    }
+    // A new socket has room for these few bytes.
+    let n = bssh.os.Os.write(fd, f.pipes[i].hello)
+    let whole = n == f.pipes[i].hello.len().to_i64()
+    crypto.cleanse(mut f.pipes[i].hello)
+    f.pipes[i].hello = []
+    if whole { f.serve(mut w, i)? } else { f.give_up(mut w, i)? }
+}

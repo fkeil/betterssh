@@ -57,7 +57,7 @@ def has(text, *parts):
 def private():
     """Size and time of what no test may touch."""
     seen = {}
-    for name in (".bash_history", ".ssh", ".cache/bssh", ".cache/bssh/native_hosts", ".config/bssh", ".local/bin/bssh", ".local/share/bssh", *(f".ssh/{n}" for n in ("known_hosts", "config", "authorized_keys"))):
+    for name in (".bash_history", ".Xauthority", ".ssh", ".cache/bssh", ".cache/bssh/native_hosts", ".config/bssh", ".local/bin/bssh", ".local/share/bssh", *(f".ssh/{n}" for n in ("known_hosts", "config", "authorized_keys"))):
         with contextlib.suppress(OSError):
             st = os.stat(os.path.join(REAL_HOME, name))
             seen[name] = (st.st_size, st.st_mtime_ns)
@@ -122,7 +122,7 @@ PidFile none
 UseDNS no
 LogLevel DEBUG1
 AcceptEnv LANG XX_*
-SetEnv HOME={dir}/remote HISTFILE=/dev/null
+SetEnv HOME={dir}/remote HISTFILE=/dev/null XAUTHORITY={dir}/remote/.Xauthority
 Subsystem sftp {SFTP}
 {more}
 """)

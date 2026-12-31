@@ -1,0 +1,132 @@
+/// Which display it is, and who gets to it.
+namespace bssh.plan
+
+priv fn read(text: str) -> str {
+    match read_display(text, true) {
+        .Some(p) => "${match p.door { .Socket(s) => s.clone(), .Net { host, port } => "$host $port" }} ${p.name} ${p.screen}",
+        .None => "no"
+    }
+}
+test "DISPLAY is read as ssh reads it" {
+    let all: [(str, str); 13] = [
+        (":0", "/tmp/.X11-unix/X0 :0 0"), (":10.2", "/tmp/.X11-unix/X10 :10.2 2"), ("unix:3.0", "/tmp/.X11-unix/X3 unix:3.0 0"), ("::1", "/tmp/.X11-unix/X1 ::1 0"),
+        ("localhost:10.0", "localhost 6010 unix:10.0 0"), ("127.0.0.1:0.0", "127.0.0.1 6000 127.0.0.1:0.0 0"), ("pc.example:1", "pc.example 6001 pc.example:1 0"),
+        ("/private/tmp/launch.x1/org.xquartz:0", "/private/tmp/launch.x1/org.xquartz:0 /private/tmp/launch.x1/org.xquartz:0 0"),
+        (":0.401", "/tmp/.X11-unix/X0 :0.401 0"), (":59535", "/tmp/.X11-unix/X59535 :59535 0"), (":59536", "no"), ("a:59535.1", "a 65535 a:59535.1 1"), (":99999999999999999999", "no"),
+    ]
+    for (text, want) in all { assert read(text) == want }
+    for bad in ["", ":", "0", ":x", ":0;id", "`id`:0", ":0 ", "a b:0", "host/unix:0", "-:", ":-1", "\n:0", ":+1", "$(id):0"] { assert read(bad) == "no" }
+    // A system without such sockets.
+    assert read_display(":2.1", false) is .Some(p) && p.door == .Net { host: "127.0.0.1", port: 6002 } && p.screen == 1
+    assert read_display("/tmp/x:0", false) is .None
+}
+priv fn say(yes: bool, typed: bool) -> Option<Asked> { .Some(Asked { yes, typed }) }
+test "the command line comes before hosts.toml, and that before ssh_config" {
+    let none = X11 {}
+    assert none.wanted(.None) == .Off && none.wanted(.Some(.Untrusted)) == .Untrusted && none.wanted(.Some(.Trusted)) == .Trusted
+    // ssh_config says yes, or yes and trusted.
+    let file = X11 { on: say(true, false) }
+    assert file.wanted(.None) == .Untrusted && file.wanted(.Some(.Off)) == .Off && file.wanted(.Some(.Trusted)) == .Trusted
+    let full = X11 { on: say(true, false), trusted: say(true, false) }
+    assert full.wanted(.None) == .Trusted && full.wanted(.Some(.Untrusted)) == .Untrusted
+    // -x, -X and -Y.
+    assert (X11 { on: say(false, true), trusted: say(true, false) }).wanted(.Some(.Trusted)) == .Off
+    assert (X11 { on: say(true, true) }).wanted(.Some(.Off)) == .Untrusted && (X11 { on: say(true, true) }).wanted(.None) == .Untrusted
+    assert (X11 { on: say(true, true), trusted: say(true, true) }).wanted(.Some(.Untrusted)) == .Trusted
+    // Whether it is on at all is another question.
+    assert (X11 { trusted: say(true, false) }).wanted(.None) == .Off
+}
+test "the cookie that xauth shows" {
+    let hex = "00112233445566778899aabbccddeeff"
+    let want: Vec<u8> = [0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+    assert cookie_in("pc/unix:0  MIT-MAGIC-COOKIE-1  $hex\n") == .Some(want.clone())
+    assert cookie_in("pc/unix:0  XDM-AUTHORIZATION-1  $hex\npc:0\tMIT-MAGIC-COOKIE-1\t$hex\r\npc:0 MIT-MAGIC-COOKIE-1 ${std.text.repeat("ff", 16)}") == .Some(want)
+    for bad in ["", "\n\n", "MIT-MAGIC-COOKIE-1 $hex", "x MIT-MAGIC-COOKIE-1 ${hex}00", "x MIT-MAGIC-COOKIE-1 0g${hex[2..32]}", "x mit-magic-cookie-1 $hex"] { assert cookie_in(bad) is .None }
+}
+
+priv const OURS: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+priv const REAL: [u8; 16] = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0]
+/// The first message of a program.
+priv fn hello(low_first: bool, name: [u8], data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [if low_first { 'l' } else { 'B' }, 0]
+    for n in [11u64, 0, name.len(), data.len(), 0] {
+        let (hi, lo) = ((n >> 8).to_u8(), (n & 255).to_u8())
+        if low_first { b.push(lo); b.push(hi) } else { b.push(hi); b.push(lo) }
+    }
+    for part in [name, data] { b.push_bytes(part); while b.len() % 4 != 0 { b.push(0) } }
+    b
+}
+priv fn at_once(bytes: [u8], real: [u8]) -> Verdict needs { crypto.Sys } { let g = Gate {}; g.take(bytes, OURS, real) }
+
+test "the false cookie opens the gate, and the real one goes on in the same order of bytes" {
+    provide { crypto.Sys } {
+        for low_first in [true, false] {
+            let sent = hello(low_first, "MIT-MAGIC-COOKIE-1", OURS)
+            assert sent.len() == 48
+            let more = sent.clone()
+            more.push_bytes("and more")
+            let .Right { hello: went, used } = at_once(more, REAL) else { assert false; return }
+            assert used == 48 && went == hello(low_first, "MIT-MAGIC-COOKIE-1", REAL) && swallowed(went) == 0
+            // A display that needs none gets none.
+            let .Right { hello: went, .. } = at_once(more, []) else { assert false; return }
+            assert went == hello(low_first, "", []) && swallowed(went) == 36
+            // Byte by byte, with an end behind it.
+            let g = Gate {}
+            for i in 0..47u64 { assert g.take(more[i..i + 1], OURS, REAL) is .Wait }
+            assert g.take(more[47..more.len()], OURS, REAL) is .Right { used: 1, .. }
+        }
+    }
+}
+test "everything else stays outside, as soon as it can be known" {
+    provide { crypto.Sys } {
+        for i in 0..16u64 {
+            for low_first in [true, false] {
+                let almost: Vec<u8> = OURS[0..16].to_vec()
+                almost[i] ^= 0x80
+                assert at_once(hello(low_first, "MIT-MAGIC-COOKIE-1", almost), REAL) is .Wrong
+            }
+        }
+        assert at_once(hello(true, "MIT-MAGIC-COOKIE-2", OURS), REAL) is .Wrong && at_once(hello(true, "XDM-AUTHORIZATION1", OURS), REAL) is .Wrong
+        // Twelve bytes are enough for all of these: nobody waits for what they promise.
+        for (name, n) in [(0u64, 0u64), (18, 0), (0, 16), (18, 15), (18, 17), (17, 16), (19, 16), (65535, 65535), (18, 65535), (0x1200, 0x1000)] {
+            for low_first in [true, false] {
+                let b = hello(low_first, "", [])
+                for (at, v) in [(6u64, name), (8u64, n)] { b[if low_first { at } else { at + 1 }] = (v & 255).to_u8(); b[if low_first { at + 1 } else { at }] = (v >> 8).to_u8() }
+                assert at_once(b, REAL) is .Wrong
+            }
+        }
+        for first in 0..256u64 { if first != 'l' && first != 'B' { assert at_once([first.to_u8()], REAL) is .Wrong } }
+        assert at_once("", REAL) is .Wait
+    }
+}
+test "whatever comes in whatever pieces, only the false cookie gets through" (seed: u64, noise: [u8; 64], len: u8) {
+    provide { crypto.Sys } {
+        let junk: [u8] = noise[0..len.to_u64() % 65]
+        // Random bytes behind a good start, a good message with a few bytes changed, and a good one, each in pieces of any size.
+        for kind in 0..3u32 {
+            for start in 0..13u64 {
+                let b = hello(seed % 2 == 0, "MIT-MAGIC-COOKIE-1", OURS)
+                if kind == 0 { b.truncate(start); b.push_bytes(junk) }
+                if kind == 1 { for i in 0..start { b[noise[2 * i].to_u64() % 48] ^= noise[2 * i + 1] } }
+                let g = Gate {}
+                let at: u64 = 0
+                let step = start
+                let through = false
+                while at < b.len() {
+                    let n = std.num.min(b.len() - at, noise[step % 64].to_u64() % 13 + 1)
+                    step += 1
+                    match g.take(b[at..at + n], OURS, REAL) {
+                        .Wait => { at += n; assert at < 48 }
+                        .Wrong => { break }
+                        .Right { hello: went, used } => {
+                            assert at + used == 48 && went.len() == 48 && std.bytes.eq(went[32..48], REAL)
+                            through = true
+                            break
+                        }
+                    }
+                }
+                if through { assert std.bytes.eq(b[32..48], OURS) && std.bytes.eq(b[12..30], "MIT-MAGIC-COOKIE-1") } else { assert kind != 2 }
+            }
+        }
+    }
+}

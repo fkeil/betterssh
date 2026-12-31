@@ -76,6 +76,7 @@ pub struct Settings {
     pub own: str
     /// Whether to pack output, if anything says so.
     pub compression: Option<Asked>
+    pub x11: X11
 }
 /// `typed`: on the command line, which counts more than hosts.toml.
 @derive(Copy, Eq, Show)
@@ -107,8 +108,7 @@ priv fn judge(o: Options, mut warnings: Vec<str>, mut remarks: Vec<str>) fails {
             .Lacking => {
                 if is_off(e) || (e.key == "localcommand" && !is_on(o, "permitlocalcommand", false)) { continue }
                 if !forwards && (e.key == "remoteforward" || e.key == "dynamicforward") { continue }
-                // X11 forwarding itself is what matters.
-                if e.key == "forwardx11trusted" || (e.key == "securitykeyprovider" && e.args[0] == "internal") { continue }
+                if e.key == "securitykeyprovider" && e.args[0] == "internal" { continue }
                 warnings.push("${e.at}: bssh does not support ${e.key}; the connection is made without it")
             }
         }
@@ -207,9 +207,13 @@ pub fn Options.settle(o: Options, typed: str, local: Local) -> Settings needs { 
         rekey_bytes, rekey_ms: rekey_s * 1000,
         level: match word_of(o, "loglevel") ?? "INFO" { "SILENT" => .Quiet, "FATAL" | "ERROR" => .Error, "INFO" => .Info, "VERBOSE" => .Verbose, _ => .Debug },
         jumps, warnings, remarks, own: local.own.clone(),
-        compression: match o.entry("compression") { .Some(e) => .Some(Asked { yes: is_on(o, "compression", false), typed: e.at == LINE }), .None => .None },
+        compression: asked_in(o, "compression"),
+        x11: X11 { on: asked_in(o, "forwardx11"), trusted: asked_in(o, "forwardx11trusted"), timeout: number(o, "forwardx11timeout", 1200) * 1000, xauth: word_of(o, "xauthlocation") ?? USUAL_XAUTH },
     }
 }
+priv fn asked_in(o: Options, key: str) -> Option<Asked> { match o.entry(key) { .Some(e) => .Some(Asked { yes: is_on(o, key, false), typed: e.at == LINE }), .None => .None } }
+/// Windows has none, and OpenSSH has no place for it there either.
+priv const USUAL_XAUTH: str = if std.os.windows() { "" } else if std.os.macos() { "/opt/X11/bin/xauth" } else { "/usr/bin/xauth" }
 priv fn number(o: Options, key: str, default: u64) -> u64 { whole(word_of(o, key) ?? "", 2147483647) ?? default }
 
 priv fn known_files(o: Options, key: str, usual: Vec<str>, tokens: Vec<(str, str)>, local: Local) -> Vec<str> needs { Place } fails { Wrong } {

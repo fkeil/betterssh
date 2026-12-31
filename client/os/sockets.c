@@ -37,6 +37,7 @@ static void never_wait(sock s) { u_long on = 1; ioctlsocket(s, FIONBIO, &on); }
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 typedef int sock;
@@ -104,6 +105,14 @@ int32_t bssh_os_listen(const uint8_t *at, size_t n, uint32_t scope, uint16_t por
     if (bind(s, (struct sockaddr *)&a, len) != 0 || listen(s, 128) != 0) return give_up(s);
     never_wait(s);
     return (int32_t)s;
+}
+void bssh_os_send_little(int32_t fd) {
+#ifdef TCP_NOTSENT_LOWAT
+    int most = 65536;
+    setsockopt((sock)fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, (void *)&most, sizeof most);
+#else
+    (void)fd;
+#endif
 }
 int32_t bssh_os_accept(int32_t fd) {
     sock s = accept((sock)fd, NULL, NULL);

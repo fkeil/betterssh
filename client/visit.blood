@@ -88,5 +88,5 @@ fn Way.pass_time(mut w: Way, ms: u64) needs { bssh.os.Os, crypto.Sys, std.sys.Dn
 }
 /// Whether the user wants a session that somebody is in.
 priv fn may_take(mut w: Way, s: bssh.plan.Settings, name: str) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Dns, Say } fails { bssh.plan.Wrong } {
-    can_ask(s) && confirm(mut w, "Another client is in session $name on ${s.host}. Take it over? It goes on here, and ends there")?
+    can_ask(s) && confirm(mut w, "Another client is in session $name on ${s.host}. Take it over? It goes on here, and ends there, with the windows of its graphical programs")?
 }

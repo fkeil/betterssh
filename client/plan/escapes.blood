@@ -136,10 +136,18 @@ pub fn escape_help(key: u8, detaches: bool) -> str {
 pub fn escape_missing(key: u8, c: u8) -> str { "${shown_key(key)}${shown_key(c)} is not available in bssh" }
 priv fn shown_key(c: u8) -> str { if c < ' ' { "^${std.text.from_utf8_lossy([c + 64])}" } else if c < 0x7f { std.text.from_utf8_lossy([c]) } else { "\\$c" } }
 
+/// What ends if the user leaves the session: forwarded connections, and those of graphical programs.
+@derive(Copy, Eq, Show)
+pub struct Ending { pub forwards: u64 = 0, pub windows: u64 = 0 }
+pub fn Ending.is_something(e: Ending) -> bool { e.forwards + e.windows > 0 }
+priv fn Ending.words(e: Ending) -> str {
+    let plain = match e.forwards { 0 => "", 1 => " The forwarded connection ends.", n => " The $n forwarded connections end." }
+    // Whoever comes back has another display.
+    "$plain${if e.windows > 0 { " Graphical programs lose their windows here for good, and most of them end." } else { "" }}"
+}
 /// Before the first time: there may be more to lose than it seems. `seconds`: how long the server keeps a session that nobody is in.
-pub fn detach_warning(host: str, key: u8, seconds: u32, forwards: u64) -> str {
-    let more = match forwards { 0 => "", 1 => " The forwarded connection ends.", n => " The $n forwarded connections end." }
-    "[${shown_key(key)}d leaves the session on $host running without bssh, for up to ${duration(seconds)}.$more bssh attach brings you back to it. To do it, press ${shown_key(key)}d again.]"
+pub fn detach_warning(host: str, key: u8, seconds: u32, ending: Ending) -> str {
+    "[${shown_key(key)}d leaves the session on $host running without bssh, for up to ${duration(seconds)}.${ending.words()} bssh attach brings you back to it. To do it, press ${shown_key(key)}d again.]"
 }
 /// The program may never read what was typed.
 pub fn detach_waits(key: u8) -> str { "[detaches as soon as the program has read what you typed. To leave without that, press ${shown_key(key)}d again.]" }
@@ -154,9 +162,8 @@ pub fn cannot_leave(host: str, native: bool, key: Option<u8>) -> str {
     "[This session cannot be left running: $why. To end it: $end]"
 }
 /// Before Ctrl+] d ends connections that are forwarded: once, as for the other key.
-pub fn leave_warning(host: str, seconds: u32, forwards: u64) -> str {
-    let more = if forwards == 1 { "The forwarded connection ends." } else { "The $forwards forwarded connections end." }
-    "[Ctrl+] d leaves the session on $host running without bssh, for up to ${duration(seconds)}. $more bssh attach brings you back to it. To do it, press Ctrl+] d again.]"
+pub fn leave_warning(host: str, seconds: u32, ending: Ending) -> str {
+    "[Ctrl+] d leaves the session on $host running without bssh, for up to ${duration(seconds)}.${ending.words()} bssh attach brings you back to it. To do it, press Ctrl+] d again.]"
 }
 /// The server answers again after so many seconds.
 pub fn back_line(host: str, seconds: u64, width: u64) -> str {

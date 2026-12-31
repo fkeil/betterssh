@@ -214,6 +214,6 @@ test "the key to detach is one only where that works" {
     // Twice in a row, without Enter in between.
     assert e.read("ls\r~d~d", mut at, mut out) == .Some(.Detach) && at == 5 && e.read("ls\r~d~d", mut at, mut out) == .Some(.Detach) && at == 7
     assert std.text.from_utf8_lossy(out) == "ls\r"
-    assert detach_warning("h", '~', 86400, 2).contains("on h running without bssh, for up to 24 hours. The 2 forwarded connections end. bssh attach")
+    assert detach_warning("h", '~', 86400, Ending { forwards: 2 }).contains("on h running without bssh, for up to 24 hours. The 2 forwarded connections end. bssh attach")
     assert detached_line("h", 604800, "x").ends_with("for up to 7 days. To come back to it:\nx") && detached_line("h", 90, "x").contains("90 seconds.")
 }

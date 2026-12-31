@@ -107,7 +107,7 @@ fn Native.next(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, cr
             }
             .Ready { session_lost } => {
                 let untouched = c.attaching
-                if session_lost && !untouched && c.channels.len() == 0 && c.session == 0 { fail passing("Connection to $name was lost") }
+                if session_lost && !untouched && c.channels.is_empty() && c.session == 0 { fail passing("Connection to $name was lost") }
                 c.lists = 0
                 c.attaching = false
                 let event = if session_lost { Event.SessionLost { maybe_started: c.asked, untouched } } else { Event.LoginReady }
@@ -245,6 +245,8 @@ fn Native.speak(mut c: Native) {
             .Tcp { host, port, from, from_port } => c.client.send(n.0, .OpenTcp { window: bssh.plan.WINDOW, host, port, origin_host: from, origin_port: from_port }),
             .Window(add) => c.client.send(n.0, .Window { add }),
             .Eof => c.client.send(n.0, .Eof),
+            .Accept => c.client.send(n.0, .OpenOk { window: bssh.plan.X11_WINDOW }),
+            .Refuse => c.client.send(n.0, .OpenFail { reason: 1, text: "" }),
             .Close => c.client.send(n.0, .Close),
             .Resize(s) => c.client.send(n.0, .Resize { cols: small(s.cols), rows: small(s.rows), xpixel: small(s.width), ypixel: small(s.height) }),
         }
@@ -272,8 +274,22 @@ fn Native.takes(mut c: Native, name: str) -> Option<Event> needs { bssh.os.Os, c
         .Gap(lost) => .Gap(lost),
         .Exited(code) => .Exited(code),
         .Killed(signal) => .Killed(bssh.plan.harmless_line(signal, 64)),
+        .X11(status) => .X11Is(x11_refusal(status, name)),
+        .OpenX11 { ch: id, .. } => .OpenX11(id),
         .Eof(id) => .Eof(id),
         .Closed(id) => .Closed(id),
+    })
+}
+
+/// Protocol.md section 6.8.
+priv fn x11_refusal(status: u8, name: str) -> Option<str> {
+    .Some(match status {
+        0 => { return .None }
+        1 => "$name does not allow it. Its administrator can, with the line \"X11Forwarding yes\" in bssh-server's settings",
+        2 => "the line of your key in authorized_keys on $name does not allow it",
+        3 => "$name has no xauth, the program that it needs for that",
+        4 => "$name has no display number free",
+        _ => "$name refuses it"
     })
 }
 
@@ -383,10 +399,12 @@ fn Native.open_session(mut c: Native, w: Wanted) -> u32 fails { bssh.plan.Wrong 
         .Some(s) => .Some(native.Pty { term: s.term, cols: small(s.size.cols), rows: small(s.size.rows), xpixel: small(s.size.width), ypixel: small(s.size.height), modes: s.modes }),
         .None => .None,
     }
+    let x11: Option<native.WantX11> = match w.x11 { .Some(x) => .Some(native.WantX11 { screen: x.screen, cookie: x.cookie }), .None => .None }
     c.session = c.channels.add(true)
+    if x11 is .Some(_) { c.channels.wish_x11(c.session) }
     c.asked = true
     c.stirred = true
-    if !c.client.send(c.session, .OpenSession { window: bssh.plan.WINDOW, mode, command, pty, env: native.List { n, raw } }) {
+    if !c.client.send(c.session, .OpenSession { window: bssh.plan.WINDOW, mode, command, pty, env: native.List { n, raw }, x11 }) {
         fail wrong("the command and the variables are too long for bssh's own protocol: ${command.len() + raw.len()} bytes, and 32000 are the limit")
     }
     c.session
@@ -397,6 +415,9 @@ fn Native.open_tcp(mut c: Native, host: str, port: u16, from: str, from_port: u1
 }
 fn Native.resize(mut c: Native, ch: u32, size: ssh2.Size) { c.stirred = true; c.channels.resize(ch, size) }
 fn Native.room(c: Native, ch: u32) -> u64 { if c.detaching { 0 } else { std.num.min(c.channels.room(ch), c.client.send_room()) } }
+fn Native.x11_room(c: Native, ch: u32) -> u64 { std.num.min(c.room(ch), c.client.x11_room()) }
+fn Native.accept_x11(mut c: Native, ch: u32) { c.channels.accept(ch); c.stirred = true }
+fn Native.refuse_x11(mut c: Native, ch: u32) { c.channels.refuse(ch); c.stirred = true }
 fn Native.send(mut c: Native, ch: u32, bytes: [u8]) -> u64 {
     let at: u64 = 0
     while at < bytes.len() {
@@ -421,4 +442,4 @@ fn Native.goodbye(mut c: Native) needs { bssh.os.Os, crypto.Sys } {
     // It would end the session if this client has it by now. Without a goodbye the session goes on.
     if !c.attaching { c.client.leave(now(), .Normal) }
 }
-fn Native.survives(c: Native) -> bool { c.logged_in && !c.detaching && c.channels.len() > 0 && c.client.grant().resume_timeout > 0 }
+fn Native.survives(c: Native) -> bool { c.logged_in && !c.detaching && !c.channels.is_empty() && c.client.grant().resume_timeout > 0 }

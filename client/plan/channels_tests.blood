@@ -10,6 +10,8 @@ priv fn notices(mut c: Channels) -> str {
             .Eof => "${n.0} eof",
             .Close => "${n.0} close",
             .Resize(s) => "${n.0} ${s.cols}x${s.rows}",
+            .Accept => "${n.0 - native.FROM_SERVER} let in",
+            .Refuse => "${n.0 - native.FROM_SERVER} sent away",
         })
     }
     std.text.join(out, ", ")
@@ -127,4 +129,104 @@ test "a terminal that was there before this client: it has its room, and new num
     let .Some(.Gap(7)) = c.take(4, .Gap { lost: 7 })? else { assert false; return }
     let .Some(.Data { ch: 4, .. }) = c.take(4, .Data { stderr: false, bytes: "x" })? else { assert false; return }
     let .Some(.Closed(4)) = c.take(4, .Close)? else { assert false; return }
+}
+
+// X11: the only channels that a server opens.
+
+priv const FIRST: u32 = 0x8000_0001
+/// A session on channel 1 that has X11.
+priv fn graphical_session() -> Channels fails { Foul } {
+    let c = Channels.new()
+    let id = c.add(true)
+    c.wish_x11(id)
+    let _ = c.take(id, .OpenOk { window: 100 })?
+    assert c.take(id, .X11 { status: 0 })? is .Some(.X11(0))
+    c
+}
+priv fn is_foul(r: Result<Option<News>, Foul>) -> bool { r is .Err(_) }
+
+test "a server opens a channel only for X11 that was asked for and granted" {
+    // Nobody asked.
+    let c = opened(100)?
+    assert is_foul(try c.take(1, .X11 { status: 0 }))
+    assert is_foul(try c.take(FIRST, .OpenX11 { window: 5, session: 1 }))
+    // Asked, and not answered yet; then refused.
+    let c = Channels.new()
+    let id = c.add(true)
+    c.wish_x11(id)
+    assert is_foul(try c.take(id, .X11 { status: 0 }))
+    let _ = c.take(id, .OpenOk { window: 100 })?
+    assert is_foul(try c.take(FIRST, .OpenX11 { window: 5, session: 1 }))
+    assert c.take(id, .X11 { status: 1 })? is .Some(.X11(1))
+    assert is_foul(try c.take(FIRST, .OpenX11 { window: 5, session: 1 }))
+    // One answer to one question.
+    assert is_foul(try c.take(id, .X11 { status: 0 }))
+}
+
+test "a channel for X11 belongs to a session that has it, and has a number that was never there" {
+    let c = graphical_session()?
+    let other = c.add(true)
+    let _ = c.take(other, .OpenOk { window: 100 })?
+    for session in [0u32, 7, other, FIRST] { assert is_foul(try c.take(FIRST, .OpenX11 { window: 5, session })) }
+    for ch in [1u32, 2, 3, native.FROM_SERVER - 1] { assert is_foul(try c.take(ch, .OpenX11 { window: 5, session: 1 })) }
+    assert c.take(FIRST + 4, .OpenX11 { window: 5, session: 1 })? is .Some(.OpenX11 { ch: 0x8000_0005, session: 1 })
+    c.accept(FIRST + 4)
+    assert notices(mut c) == "5 let in" && c.room(FIRST + 4) == 5
+    for ch in [FIRST + 4, FIRST + 3, FIRST] { assert is_foul(try c.take(ch, .OpenX11 { window: 5, session: 1 })) }
+    // It is gone, and its number with it.
+    c.close(FIRST + 4)
+    assert c.take(FIRST + 4, .Close)? is .Some(.Closed(_))
+    assert is_foul(try c.take(FIRST + 4, .OpenX11 { window: 5, session: 1 }))
+    assert c.take(FIRST + 5, .OpenX11 { window: 5, session: 1 })? is .Some(.OpenX11 { .. })
+    // Before the answer nothing may come in it, and it is not the server's to give.
+    let c = graphical_session()?
+    let _ = c.take(FIRST, .OpenX11 { window: 5, session: 1 })?
+    for m in [native.ChannelMsg.OpenOk { window: 5 }, .Eof, .Close, .Window { add: 1 }] { assert is_foul(try c.take(FIRST, m)) }
+    c.refuse(FIRST)
+    assert notices(mut c) == "1 sent away" && c.room(FIRST) == 0
+    assert is_foul(try c.take(FIRST, .Eof))
+}
+
+test "32 of them at a time, which do not count among the channels of this client" {
+    let c = graphical_session()?
+    for i in 0..32u32 {
+        assert c.take(FIRST + i, .OpenX11 { window: 5, session: 1 })? is .Some(.OpenX11 { .. })
+        c.accept(FIRST + i)
+    }
+    assert c.len() == 1
+    assert is_foul(try c.take(FIRST + 32, .OpenX11 { window: 5, session: 1 }))
+    let _ = c.take(FIRST + 3, .Close)?
+    assert c.take(FIRST + 32, .OpenX11 { window: 5, session: 1 })? is .Some(.OpenX11 { .. })
+    let _ = c.take(1, .Close)?
+    assert c.len() == 0 && !c.is_empty()
+}
+
+test "the window of a channel for X11 is a small one, and it has no second stream and no exit status" {
+    let c = graphical_session()?
+    let _ = c.take(FIRST, .OpenX11 { window: 5, session: 1 })?
+    c.accept(FIRST)
+    let _ = notices(mut c)
+    let all = data(32768)
+    for _ in 0..2u32 { assert c.take(FIRST, .Data { stderr: false, bytes: all })? is .Some(.Data { .. }) }
+    assert is_foul(try c.take(FIRST, .Data { stderr: false, bytes: "x" }))
+    c.consumed(FIRST, 32767)
+    assert notices(mut c) == ""
+    c.consumed(FIRST, 1)
+    assert notices(mut c) == "2147483649 +32768"
+    for m in [native.ChannelMsg.Data { stderr: true, bytes: "x" }, .Exit { signalled: false, core: false, status: 0, signal: "", text: "" }, .Gap { lost: 1 }, .X11 { status: 0 }] {
+        assert is_foul(try c.take(FIRST, m))
+    }
+}
+
+test "a session that is over here lets no more programs in, and that is no fault of the server's" {
+    let c = graphical_session()?
+    let _ = c.take(FIRST, .OpenX11 { window: 5, session: 1 })?
+    c.accept(FIRST)
+    c.close(1)
+    assert c.take(FIRST + 1, .OpenX11 { window: 5, session: 1 })? is .None
+    assert notices(mut c) == "1 let in, 1 close, 2 sent away"
+    let _ = c.take(1, .Close)?
+    // The one that was open goes on.
+    assert c.take(FIRST, .Data { stderr: false, bytes: "x" })? is .Some(.Data { .. })
+    assert is_foul(try c.take(FIRST + 2, .OpenX11 { window: 5, session: 1 }))
 }

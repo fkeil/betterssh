@@ -72,6 +72,14 @@ priv fn wish_in_file(s: bssh.plan.Settings, key: str) -> Option<bool> needs { bs
     let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
     vault.base.wish_for(file, key, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); .None } }
 }
+/// The same for the line `x11 = ...`.
+priv fn x11_in_file(s: bssh.plan.Settings) -> Option<bssh.plan.Graphical> needs { bssh.os.Os, Say } {
+    let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
+    let word = vault.base.x11_for(file, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); "" } }
+    let found = bssh.plan.graphical_word(word)
+    if word.len() > 0 && found is .None { info("bssh: ${vault.base.HOSTS_FILE}: x11 = \"${bssh.plan.harmless_line(word, 40)}\" means nothing. It can be true, false or \"trusted\".") }
+    found
+}
 /// One word: `open` or `closed`, as the user left the panel with Ctrl+] p.
 priv const PANEL_FILE: str = "panel"
 /// That it cannot be written is no reason to say anything.

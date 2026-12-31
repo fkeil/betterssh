@@ -1,4 +1,5 @@
-/// `-L`: connections to this computer that go on from the server.
+/// `-L`: connections to this computer that go on from the server; and those of graphical programs there, which come from the server and go on to the
+/// display of this computer (x11.blood).
 namespace bssh
 
 struct Listener { fd: i32, to: bssh.plan.Forward }
@@ -17,6 +18,12 @@ struct Pipe {
     their_end: bool
     our_end: bool
     told: bool
+    /// It is one of a graphical program. `gate`: it has not shown yet that it may go to the display, so `fd` is -1. `dialing`: `fd` is on the way to
+    /// this address of the display, and `hello` goes there first.
+    graphical: bool = false
+    gate: Option<bssh.plan.Gate> = .None
+    dialing: Option<u64> = .None
+    hello: Vec<u8> = []
 }
 
 /// So many at a time, or fewer if the server says so; the rest waits in the system's queue. The engine has 64 channels.
@@ -49,9 +56,11 @@ priv fn listen(f: bssh.plan.Forward, family: bssh.plan.Family, mut out: Vec<List
     any
 }
 
-struct Forwards { listeners: Vec<Listener>, pipes: Vec<Pipe> }
+/// `turn`: who of the graphical programs is served first. `said_wrong` and `said_late`: these were said, and once is enough, as somebody may try all day.
+struct Forwards { listeners: Vec<Listener>, pipes: Vec<Pipe>, display: Option<Display> = .None, turn: u64 = 0, said_wrong: bool = false, said_late: bool = false }
 
-fn Forwards.close(mut f: Forwards) needs { bssh.os.Os } {
+fn Forwards.close(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
+    f.end_display()
     for l in f.listeners { bssh.os.Os.close(l.fd) }
     for p in f.pipes { bssh.os.Os.close(p.fd) }
     f.listeners.clear()
@@ -75,8 +84,15 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys
     f.pipes.push(Pipe { fd, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
 }
 fn Forwards.find(f: Forwards, ch: u32) -> Option<u64> { f.pipes.find_index({ p => p.ch == ch && !p.gone }) }
+fn Forwards.end_display(mut f: Forwards) needs { crypto.Sys } {
+    for i in 0..f.pipes.len() { crypto.cleanse(mut f.pipes[i].hello) }
+    if std.mem.replace(mut f.display, .None) is .Some(d) { d.end() }
+}
+/// The forwarded connections without the graphical programs.
+fn Forwards.plain(f: Forwards) -> u64 { f.pipes.len() - f.windows() }
 /// The server has forgotten all of them.
-fn Forwards.lose_all(mut f: Forwards) needs { bssh.os.Os } {
+fn Forwards.lose_all(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
+    f.end_display()
     for p in f.pipes { bssh.os.Os.cut(p.fd) }
     f.pipes.clear()
 }
@@ -88,8 +104,14 @@ fn Forwards.handle(mut f: Forwards, mut w: Way, e: Event) needs { bssh.os.Os, cr
     match e {
         .Opened(ch) => { if f.find(ch) is .Some(i) { f.pipes[i].open = true } }
         .Refused { ch, why } => { if f.find(ch) is .Some(i) { info("a forwarded connection was refused: $why"); f.end(mut w, i)? } }
-        .Data { ch, .. } => { if f.find(ch) is .Some(i) { f.pipes[i].out.push(w.hops[w.last()].engine.data()); f.serve(mut w, i)? } }
-        .Eof(ch) => { if f.find(ch) is .Some(i) { f.pipes[i].their_end = true; f.serve(mut w, i)? } }
+        .X11Is(why) => f.x11_is(mut w, why),
+        .OpenX11(ch) => f.let_in(mut w, ch)?,
+        .Data { ch, .. } => {
+            let .Some(i) = f.find(ch) else { return }
+            if f.pipes[i].gate is .Some(_) { return f.at_gate(mut w, i)? }
+            if f.pipes[i].fd >= 0 { f.pipes[i].out.push(w.hops[w.last()].engine.data()); f.serve(mut w, i)? }
+        }
+        .Eof(ch) => { if f.find(ch) is .Some(i) { f.pipes[i].their_end = true; if f.pipes[i].gate is .Some(_) { f.turn_away(mut w, i)? } else { f.serve(mut w, i)? } } }
         .Closed(ch) => { if f.find(ch) is .Some(i) { f.end(mut w, i)? } }
         _ => {}
     }
@@ -114,7 +136,7 @@ fn Forwards.patience(f: Forwards) -> Option<u64> needs { bssh.os.Os } {
 /// Moves what came from the server on.
 fn Forwards.serve(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     let ch = f.pipes[i].ch
-    if f.pipes[i].fd < 0 || !f.pipes[i].open { return }
+    if f.pipes[i].fd < 0 || !f.pipes[i].open || f.pipes[i].dialing is .Some(_) { return }
     let fd = f.pipes[i].fd
     let n = f.pipes[i].out.write_to(fd)
     if n < 0 { f.give_up(mut w, i)?; return }
@@ -128,11 +150,13 @@ fn Forwards.give_up(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, cry
     f.pipes[i].fd = -1
     if !f.pipes[i].gone { w.hops[w.last()].engine.close_channel(f.pipes[i].ch)? }
 }
+/// How much the server takes now of what comes from this end.
+fn Pipe.room(p: Pipe, w: Way) -> u64 { let e: view Engine = w.hops[w.last()].engine; if p.graphical { e.x11_room(p.ch) } else { e.room(p.ch) } }
 /// Takes what the program at this end wrote.
 fn Forwards.read(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     let ch = f.pipes[i].ch
     let e = w.last()
-    let most = std.num.min(w.hops[e].engine.room(ch), PORTION)
+    let most = std.num.min(f.pipes[i].room(w), PORTION)
     if most == 0 { return }
     let got = new_queue()
     let .Some(n) = got.read_from(f.pipes[i].fd, most) else { return }
@@ -144,14 +168,14 @@ fn Forwards.read(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto
 }
 
 /// Whether to look at the listeners. Where the server has no room, a connection waits for the end of another one, if there is one.
-fn Forwards.has_room(f: Forwards, w: Way) -> bool { f.pipes.len() < MAX_PIPES && (f.pipes.len() == 0 || w.hops[w.last()].engine.may_open()) }
+fn Forwards.has_room(f: Forwards, w: Way) -> bool { f.plain() < MAX_PIPES && (f.plain() == 0 || w.hops[w.last()].engine.may_open()) }
 /// What to wait for: first the listeners, then the connections.
 fn Forwards.watch(f: Forwards, w: Way, mut fds: Vec<i32>, mut events: Vec<i32>) {
     for l in f.listeners { fds.push(l.fd); events.push(if f.has_room(w) { bssh.os.READ } else { 0 }) }
     for p in f.pipes {
         fds.push(p.fd)
-        let reads = p.open && !p.our_end && w.hops[w.last()].engine.room(p.ch) > 0
-        events.push(if p.fd < 0 { 0 } else { (if reads { bssh.os.READ } else { 0 }) | (if p.out.len() > 0 { bssh.os.WRITE } else { 0 }) })
+        let reads = p.open && !p.our_end && p.room(w) > 0
+        events.push(if p.fd < 0 { 0 } else if p.dialing is .Some(_) { bssh.os.WRITE } else { (if reads { bssh.os.READ } else { 0 }) | (if p.out.len() > 0 { bssh.os.WRITE } else { 0 }) })
     }
 }
 /// `events` as [[Forwards.watch]] made them, from `at` on.
@@ -159,8 +183,14 @@ fn Forwards.react(mut f: Forwards, mut w: Way, events: Vec<i32>, at: u64) needs 
     let first = at + f.listeners.len()
     for i in 0..f.pipes.len() {
         let ready = events[first + i]
-        if ready & bssh.os.WRITE != 0 { f.serve(mut w, i)? }
-        if ready & bssh.os.READ != 0 && f.pipes[i].fd >= 0 { f.read(mut w, i)? }
+        if ready & bssh.os.WRITE != 0 { if f.pipes[i].dialing is .Some(_) { f.dialed(mut w, i)? } else { f.serve(mut w, i)? } }
+        if ready & bssh.os.READ != 0 && f.pipes[i].fd >= 0 && !f.pipes[i].graphical { f.read(mut w, i)? }
+    }
+    // What the display says comes after everything else, and one program does not always come before another.
+    f.turn += 1
+    for k in 0..f.pipes.len() {
+        let i = (k + f.turn) % f.pipes.len()
+        if events[first + i] & bssh.os.READ != 0 && f.pipes[i].fd >= 0 && f.pipes[i].graphical { f.read(mut w, i)? }
     }
     let time = now()
     for i in 0..f.pipes.len() {

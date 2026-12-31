@@ -45,15 +45,15 @@ priv fn honoured(key: str, kind: Kind) -> Option<Row> { .Some(Row { key: key.clo
 priv fn row(name: str) -> Option<Row> {
     match name {
         "batchmode" | "identitiesonly" | "clearallforwardings" | "hashknownhosts" | "passwordauthentication" | "exitonforwardfailure" | "stdinnull"
-            | "compression"
+            | "compression" | "forwardx11" | "forwardx11trusted"
             => honoured(name, .Flag),
         "kbdinteractiveauthentication" | "challengeresponseauthentication" | "skeyauthentication" | "tisauthentication"
             => honoured("kbdinteractiveauthentication", .Flag),
         "pubkeyauthentication" | "dsaauthentication" => honoured("pubkeyauthentication", .Choice),
         "addressfamily" | "stricthostkeychecking" | "requesttty" | "sessiontype" | "loglevel" => honoured(name, .Choice),
         "numberofpasswordprompts" | "connectionattempts" | "requiredrsasize" | "serveralivecountmax" => honoured(name, .Number),
-        "connecttimeout" | "serveraliveinterval" => honoured(name, .Time),
-        "hostname" | "user" | "identityagent" | "hostkeyalias" | "bindaddress" | "preferredauthentications" | "revokedhostkeys" => honoured(name, .One),
+        "connecttimeout" | "serveraliveinterval" | "forwardx11timeout" => honoured(name, .Time),
+        "hostname" | "user" | "identityagent" | "hostkeyalias" | "bindaddress" | "preferredauthentications" | "revokedhostkeys" | "xauthlocation" => honoured(name, .One),
         "identityfile" | "identityfile2" => honoured("identityfile", .One),
         "userknownhostsfile" | "globalknownhostsfile" => honoured(name, .Many),
         "port" | "localforward" | "sendenv" | "setenv" | "escapechar" | "rekeylimit" | "refuseconnection" | "ignoreunknown" | "include" | "host" | "match"
@@ -65,7 +65,7 @@ priv fn row(name: str) -> Option<Row> {
 
         "canonicalizehostname" | "knownhostscommand" | "bindinterface" | "forkafterauthentication" => .Some(Row { key: name.clone(), kind: .Free, use: .Stop }),
 
-        "forwardagent" | "forwardx11" | "forwardx11trusted" | "remoteforward" | "dynamicforward" | "tunnel" | "localcommand" | "certificatefile"
+        "forwardagent" | "remoteforward" | "dynamicforward" | "tunnel" | "localcommand" | "certificatefile"
             | "securitykeyprovider" | "checkhostip" | "obscurekeystroketiming"
             => .Some(Row { key: name.clone(), kind: .Free, use: .Lacking }),
         "pkcs11provider" | "smartcarddevice" => .Some(Row { key: "pkcs11provider", kind: .Free, use: .Lacking }),
@@ -78,7 +78,7 @@ priv fn row(name: str) -> Option<Row> {
             | "nohostauthenticationforlocalhost" | "hostbasedauthentication" | "hostbasedacceptedalgorithms" | "hostbasedkeytypes" | "enablesshkeysign"
             | "kbdinteractivedevices" | "casignaturealgorithms" | "syslogfacility" | "logverbose" | "warnweakcrypto" | "versionaddendum"
             | "channeltimeout" | "enableescapecommandline" | "proxyusefdpass" | "streamlocalbindmask" | "streamlocalbindunlink" | "tunneldevice"
-            | "gatewayports" | "permitremoteopen" | "xauthlocation" | "forwardx11timeout" | "tag"
+            | "gatewayports" | "permitremoteopen" | "tag"
             | "canonicaldomains" | "canonicalizefallbacklocal" | "canonicalizemaxdots" | "canonicalizepermittedcnames"
             // Deprecated or unsupported in OpenSSH itself.
             | "afstokenpassing" | "cipher" | "compressionlevel" | "fallbacktorsh" | "globalknownhostsfile2" | "kerberosauthentication"

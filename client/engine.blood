@@ -46,6 +46,10 @@ enum Event {
     Data { ch: u32, stderr: bool },
     /// So many bytes of output are lost.
     Gap(u64),
+    /// The answer to a wish for X11. `.None`: graphical programs of the session can show their windows here. Else why not.
+    X11Is(Option<str>),
+    /// One of them wants to: [[Engine.accept_x11]] or [[Engine.refuse_x11]].
+    OpenX11(u32),
     Eof(u32),
     Closed(u32),
 
@@ -111,7 +115,9 @@ enum Answer {
 }
 
 /// What a session should be.
-struct Wanted { program: bssh.plan.Program, screen: Option<Screen>, env: Vec<(str, Vec<u8>)> }
+struct Wanted { program: bssh.plan.Program, screen: Option<Screen>, env: Vec<(str, Vec<u8>)>, x11: Option<ForX11> = .None }
+/// `cookie`: the false one (docs/protocol.md section 6.8).
+struct ForX11 { screen: u16, cookie: Vec<u8> }
 /// `modes` is in the encoding of RFC 4254 section 8.
 struct Screen { term: str, size: ssh2.Size, modes: Vec<u8> }
 
@@ -258,6 +264,13 @@ fn Engine.answer(mut e: Engine, answers: Vec<Vec<u8>>) needs { bssh.os.Os, crypt
 fn Engine.open_session(mut e: Engine, move w: Wanted) -> u32 needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {
     if e.is_native() { e.native[0].open_session(w)? } else { e.ordinary[0].open_session(move w)? }
 }
+/// Whether the server knows X11 at all. An ordinary one says so only when it is asked.
+fn Engine.knows_x11(e: Engine) -> bool { !e.is_native() || e.native[0].client.knows_x11() }
+/// The answers to [[Event.OpenX11]].
+fn Engine.accept_x11(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { if e.is_native() { e.native[0].accept_x11(ch) } else { e.ordinary[0].accept_x11(ch)? } }
+fn Engine.refuse_x11(mut e: Engine, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { if e.is_native() { e.native[0].refuse_x11(ch) } else { e.ordinary[0].refuse_x11(ch)? } }
+/// [[Engine.room]] for a channel of X11, which goes last: what is typed never waits behind much of it.
+fn Engine.x11_room(e: Engine, ch: u32) -> u64 { if e.is_native() { e.native[0].x11_room(ch) } else { e.ordinary[0].x11_room(ch) } }
 /// How many channels the server lets this client have at a time, and whether there can be another one now.
 fn Engine.channels(e: Engine) -> u64 { if e.is_native() { e.native[0].client.grant().max_channels.to_u64() } else { MAX_CHANNELS } }
 fn Engine.may_open(e: Engine) -> bool { !e.is_native() || e.native[0].channels.len() < e.channels() }

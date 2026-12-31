@@ -27,6 +27,8 @@ struct Session {
     detach: Detach
     /// What became of the session after that.
     fate: Fate = .Unknown
+    /// The programs that are still here after its end were mentioned.
+    waits: bool = false
     /// What the terminal has shown before this client came, and how much of `out` is that, for which the server has its room back already.
     past: bssh.plan.Past
     replayed: u64 = 0
@@ -62,7 +64,7 @@ priv const TURN: u64 = 64
 /// `trip`: how to get to the servers again. `own`: the program was called as bssh, so it may show what `ssh` does not have.
 /// `panel`: what `--panel` or `--no-panel` said.
 priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan.Program>, terminal: bool, trip: Trip, own: bool, panel: Option<bool>) -> u8
-    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads } fails { bssh.plan.Wrong }
+    needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads, std.sys.Process } fails { bssh.plan.Wrong }
 {
     let f = Forwards { listeners: [], pipes: [] }
     defer f.close()
@@ -100,7 +102,10 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
     match program {
         .Some(.Through { host, port }) => { x.ch = w.hops[w.last()].engine.open_tcp(host, port, "127.0.0.1", 65535)? }
         .Some(.Attached { ch, history }) => x.join(mut w, s, ch, history)?,
-        .Some(p) => x.begin(mut w, s, p)?,
+        .Some(p) => {
+            f.display = display_for(w, s)
+            x.begin(mut w, s, p, match f.display { .Some(d) => .Some(ForX11 { screen: d.screen, cookie: d.ours.clone() }), .None => .None })?
+        }
         .None => {}
     }
     x.name_window()
@@ -163,7 +168,8 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         } else { true }
         x.write_out(mut w)?
         // The answer to a detach is worth waiting for, even if the program has ended meanwhile.
-        if x.closed && x.detach != .Said && (f.pipes.len() == 0 || x.detach == .Done) { return }
+        if x.closed && x.detach != .Said && (!f.is_busy() || x.detach == .Done) { return }
+        x.note_windows(f)
         x.pass_on(mut w)?
         if w.broken() is .Some(from) {
             // Whoever is asked for a password now has a page for that.
@@ -187,7 +193,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
         if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
         if x.me.terminal && x.talks() && bssh.os.Os.resized() != 0 { x.window_changed(mut w)? }
-        if events[0] != 0 { if !x.read_in(mut w, f.pipes.len())? { return } }
+        if events[0] != 0 { if !x.read_in(mut w, bssh.plan.Ending { forwards: f.plain(), windows: f.windows() })? { return } }
         f.react(mut w, events, 3)?
     }
 }
@@ -265,6 +271,12 @@ fn Session.handle(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.plan.Sett
         other => f.handle(mut w, other)?,
     }
 }
+/// What the page and the panel say about graphical programs. The session waits for them when its own program is over, which is worth a word.
+fn Session.note_windows(mut x: Session, f: Forwards) needs { Say } {
+    let now: Option<(bool, u64)> = match f.display { .Some(d) if d.on => .Some((d.trusted, f.windows())), _ => .None }
+    if now != x.focus.x11 { x.focus.x11 = now; x.focus.stale = true }
+    if x.closed && !x.waits && f.windows() > 0 { x.waits = true; info("The session is over, and graphical programs of it are still here. bssh stays for them. Ctrl-C ends them.") }
+}
 /// Whether something can be said in the session.
 fn Session.talks(x: Session) -> bool { x.running && !x.closing && !x.closed }
 /// The session is over. Forwarded connections may still be open, and Ctrl-C ends them.
@@ -289,7 +301,7 @@ priv fn terminal_here() -> Option<str> needs { std.sys.Env } {
     if t is .None && std.os.windows() { .Some("xterm-256color") } else { t }
 }
 /// Opens the session and says what runs in it.
-fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan.Program) needs { bssh.os.Os, crypto.Sys, std.sys.Env } fails { bssh.plan.Wrong } {
+fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan.Program, move x11: Option<ForX11>) needs { bssh.os.Os, crypto.Sys, std.sys.Env } fails { bssh.plan.Wrong } {
     let screen: Option<Screen> = .None
     if x.me.terminal {
         let modes: [u8; 1024] = [0u8; 1024]
@@ -298,7 +310,7 @@ fn Session.begin(mut x: Session, mut w: Way, s: bssh.plan.Settings, p: bssh.plan
         screen = .Some(Screen { term: bssh.plan.terminal_name(s, terminal_here()), size: x.shell_size() ?? ssh2.Size { cols: 0, rows: 0 }, modes: modes[0..std.num.max(n, 1)].to_vec() })
     }
     let here = [(std.text.from_utf8_lossy(v.key.view_of()), v.value.view_of().to_vec()) for v in std.sys.Env.vars_bytes()]
-    x.ch = w.hops[w.last()].engine.open_session(Wanted { program: p.clone(), screen: move screen, env: bssh.plan.variables(s, here) })?
+    x.ch = w.hops[w.last()].engine.open_session(Wanted { program: p.clone(), screen: move screen, env: bssh.plan.variables(s, here), x11: move x11 })?
     // Fails without a terminal, for `-tt`. From here on Ctrl-C is a key like any other, so the escape keys have to work.
     if x.me.terminal && bssh.os.Os.raw(0) == 0 { x.me.reading = !s.no_input }
 }
@@ -427,8 +439,8 @@ fn Session.takes(x: Session, w: Way) -> u64 {
     if x.me.escape.is_some() { return x.me.takes() }
     if x.me.typed.len() > 0 { 0 } else { std.num.min(w.hops[w.last()].engine.room(x.ch), TYPED) }
 }
-/// Reads stdin once. False if the user ends the connection. `forwards`: how many forwarded connections there are.
-fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
+/// Reads stdin once. False if the user ends the connection. `ending`: what ends if the user leaves the session.
+fn Session.read_in(mut x: Session, mut w: Way, ending: bssh.plan.Ending) -> bool needs { bssh.os.Os, crypto.Sys, std.sys.Env, std.sys.Fs, Say } fails { bssh.plan.Wrong } {
     // There was room when the wait began. New keys may have started since.
     let most = x.takes(w)
     if most == 0 { return true }
@@ -443,7 +455,7 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
         got.push(rest)
     }
     if x.focus.page != .None {
-        if x.read_page(mut w, got.bytes())? { x.leave(mut w, forwards, true) }
+        if x.read_page(mut w, got.bytes())? { x.leave(mut w, ending, true) }
         x.pass_on(mut w)?
         return true
     }
@@ -471,8 +483,8 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
                 if w.silent_since() is .Some(_) { x.me.serve(.Disconnect) }
                 return false
             }
-            .Some(.Detach) => x.leave(mut w, forwards, false),
-            .Some(.Leave) => x.leave(mut w, forwards, true),
+            .Some(.Detach) => x.leave(mut w, ending, false),
+            .Some(.Leave) => x.leave(mut w, ending, true),
             // The rest of what was typed with it was not meant for the shell.
             .Some(.About) => { x.open_page(mut w, .About); break }
             .Some(.Keys) => { x.open_page(mut w, .Keys); break }
@@ -490,14 +502,14 @@ fn Session.read_in(mut x: Session, mut w: Way, forwards: u64) -> bool needs { bs
 }
 /// The user wants to leave the session running. `menu`: with Ctrl+] d, which says what it means in a place of its own, and not with `~d`,
 /// which says it the first time.
-fn Session.leave(mut x: Session, mut w: Way, forwards: u64, menu: bool) needs { bssh.os.Os, crypto.Sys } {
+fn Session.leave(mut x: Session, mut w: Way, ending: bssh.plan.Ending, menu: bool) needs { bssh.os.Os, crypto.Sys } {
     let i = w.last()
     let keeps = w.hops[i].engine.keeps()
     if !x.me.terminal || keeps == 0 { x.me.say(bssh.plan.cannot_leave(x.me.host, w.hops[i].engine.is_native(), x.me.escape)); return }
     match x.detach {
-        .No if !menu => { x.detach = .Warned; x.me.say(bssh.plan.detach_warning(x.me.host, x.me.escape ?? 0, keeps, forwards)) }
+        .No if !menu => { x.detach = .Warned; x.me.say(bssh.plan.detach_warning(x.me.host, x.me.escape ?? 0, keeps, ending)) }
         // Only what goes lost with it is worth a question.
-        .No if forwards > 0 => { x.detach = .Warned; x.me.say(bssh.plan.leave_warning(x.me.host, keeps, forwards)) }
+        .No if ending.is_something() => { x.detach = .Warned; x.me.say(bssh.plan.leave_warning(x.me.host, keeps, ending)) }
         .No | .Warned => {
             x.detach = .Wanted
             if w.silent_since() is .Some(_) { x.me.say("[detaches as soon as ${x.me.host} answers]") }

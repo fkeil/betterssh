@@ -126,6 +126,10 @@ fn Ordinary.next(mut e: Ordinary, name: str) -> Option<Event> needs { bssh.os.Os
                 continue
             }
             .Some(.OpenRefused { ch, reason, text }) => .Refused { ch, why: refusal(reason, text) },
+            .Some(.Reply { to: .X11, ok, .. }) => .X11Is(if ok { .None } else {
+                .Some("$name refused it. The usual reasons: \"X11Forwarding yes\" is missing in its sshd_config, the program xauth is missing there, or the line of your key forbids it")
+            }),
+            .Some(.OpenX11 { ch }) => .OpenX11(ch),
             .Some(.Reply { to: .Pty, ok, .. }) => { if ok { continue }; Event.NoTerminal }
             .Some(.Reply { to, ok, .. }) => if ok { Event.Started } else { .NotStarted("$name refused to start ${match to { .Shell => "a shell", .Exec => "the command", _ => "the subsystem" }}") },
             .Some(.Exited { code, .. }) => .Exited(code),
@@ -202,6 +206,7 @@ fn Ordinary.open_session(mut e: Ordinary, move w: Wanted) -> u32 needs { bssh.os
 fn Ordinary.start(mut e: Ordinary, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } {
     let .Some(w) = std.mem.replace(mut e.wanted, .None) else { return }
     try {
+        if w.x11 is .Some(x) { e.conn.request_x11(ch, "MIT-MAGIC-COOKIE-1", x.cookie, x.screen.to_u32())? }
         if w.screen is .Some(t) { e.conn.request_pty(ch, t.term, t.size, t.modes)? }
         for v in w.env { e.conn.set_env(ch, v.0, v.1)? }
         match w.program {
@@ -222,6 +227,10 @@ fn Ordinary.room(e: Ordinary, ch: u32) -> u64 { e.conn.room(ch) }
 fn Ordinary.send(mut e: Ordinary, ch: u32, bytes: [u8]) -> u64 needs { crypto.Sys } fails { bssh.plan.Wrong } {
     e.conn.send_data(ch, false, bytes) catch { x => fail inside(x) }
 }
+/// There is no acknowledgement for data here, so it waits until nothing else does.
+fn Ordinary.x11_room(e: Ordinary, ch: u32) -> u64 { if e.conn.output().len() > 0 { 0 } else { e.conn.room(ch) } }
+fn Ordinary.accept_x11(mut e: Ordinary, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.accept_channel(ch) catch { x => fail inside(x) } }
+fn Ordinary.refuse_x11(mut e: Ordinary, ch: u32) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.refuse_channel(ch, 1) catch { x => fail inside(x) } }
 /// The server may send `n` bytes more.
 fn Ordinary.consumed(mut e: Ordinary, ch: u32, n: u64) needs { crypto.Sys } fails { bssh.plan.Wrong } { e.conn.consumed(ch, n) catch { x => fail inside(x) } }
 /// No more data comes from here.

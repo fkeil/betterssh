@@ -1,0 +1,120 @@
+/// X11 at this end (docs/protocol.md section 6.8, docs/cli.md section 18): where the user's display is, which cookie opens it, and the gate that
+/// lets in only the programs of this client's own session.
+namespace bssh.plan
+
+/// `trusted`: the programs may do what the user's own may. Untrusted ones see and disturb only each other.
+@derive(Copy, Eq, Show)
+pub enum Graphical { Off, Untrusted, Trusted }
+
+/// What the command line and ssh_config say. The word of hosts.toml comes in between: [[X11.wanted]].
+pub struct X11 {
+    pub on: Option<Asked> = .None
+    pub trusted: Option<Asked> = .None
+    /// How long an untrusted display takes new programs, in ms. 0: as long as the session lives.
+    pub timeout: u64 = 1200000
+    /// The program that knows the cookies. Empty: none.
+    pub xauth: str = ""
+}
+/// `file`: what hosts.toml says, `.None` for nothing. Each of the two questions, whether and how much, goes to the first who says something: the
+/// command line, hosts.toml, ssh_config.
+pub fn X11.wanted(x: X11, file: Option<Graphical>) -> Graphical {
+    let on = first_word(x.on, match file { .Some(g) => .Some(g != .Off), .None => .None })
+    let trusted = first_word(x.trusted, match file { .Some(.Trusted) => .Some(true), .Some(.Untrusted) => .Some(false), _ => .None })
+    if !on { .Off } else if trusted { .Trusted } else { .Untrusted }
+}
+priv fn first_word(a: Option<Asked>, own: Option<bool>) -> bool { match a { .Some(t) if t.typed => t.yes, .Some(t) => own ?? t.yes, .None => own ?? false } }
+/// `x11 = ...` in hosts.toml. `.None` for another word.
+pub fn graphical_word(word: str) -> Option<Graphical> { match word { "true" => .Some(.Untrusted), "trusted" => .Some(.Trusted), "false" => .Some(.Off), _ => .None } }
+
+/// Where a display takes connections.
+@derive(Eq, Show)
+pub enum Door { Socket(str), Net { host: str, port: u16 } }
+/// `name`: how `xauth` calls it. `screen`: the number behind the dot.
+@derive(Eq, Show)
+pub struct Place11 { pub door: Door, pub name: str, pub screen: u16 }
+
+priv const FIRST_PORT: u64 = 6000
+/// The value of `DISPLAY`, as ssh reads it: `:0`, `unix:0.0`, `host:10.0`, or the path of a socket, which macOS has. `sockets`: this system has displays at
+/// sockets in the file system; else `:0` means this computer's port. `.None`: that is no display.
+pub fn read_display(text: str, sockets: bool) -> Option<Place11> {
+    let b: [u8] = text
+    if b.len() == 0 || b.len() > 512 { return .None }
+    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is ':' | '/' | '.' | '-' | '_') { return .None } }
+    let at = last(text, ':')
+    if at >= b.len() { return .None }
+    let rest = text[at + 1..text.len()].clone()
+    let dot = std.bytes.find_byte(rest, 0, rest.len(), '.')
+    let .Some(number) = whole(rest[0..dot].clone(), 65535 - FIRST_PORT) else { return .None }
+    let screen = if dot < rest.len() { whole(rest[dot + 1..rest.len()].clone(), 400) ?? 0 } else { 0 }
+    let host = text[0..at].clone()
+    let port = (FIRST_PORT + number).to_u16()
+    let name = if host == "localhost" { "unix:$rest" } else { text.clone() }
+    let door: Door = if b[0] == '/' { if !sockets { return .None }; .Socket(text.clone()) }
+        else if host is "" | "unix" | ":" { if sockets { .Socket("/tmp/.X11-unix/X$number") } else { .Net { host: "127.0.0.1", port } } }
+        else if host.contains("/") || !is_host_name(host) { return .None }
+        else { .Net { host, port } }
+    .Some(Place11 { door, name, screen: screen.to_u16() })
+}
+
+priv const COOKIE_NAME: str = "MIT-MAGIC-COOKIE-1"
+/// The first cookie in what `xauth list` says: lines of a display, the kind of its key, and the key in hexadecimal digits.
+pub fn cookie_in(said: [u8]) -> Option<Vec<u8>> {
+    for line in std.text.split(std.text.from_utf8_lossy(said), "\n") {
+        let words = [w.clone() for w in std.text.split(std.text.replace(std.text.trim(line), "\t", " "), " ") if w.len() > 0]
+        if words.len() != 3 || words[1] != COOKIE_NAME || words[2].len() != 2 * native.COOKIE_LEN { continue }
+        let raw = std.enc.hex_decode_vec(words[2]) ?? []
+        if raw.len() == native.COOKIE_LEN { return .Some(raw) }
+    }
+    .None
+}
+
+/// The first bytes of a program that wants to the display, until it is certain that it is one of this session.
+pub struct Gate { priv held: Vec<u8> = [] }
+pub fn Gate.new() -> Gate { Gate {} }
+pub enum Verdict {
+    /// More has to come first.
+    Wait,
+    /// Nothing of it may reach the display.
+    Wrong,
+    /// This goes to the display, and then everything from byte `used` on of what [[Gate.take]] got.
+    Right { hello: Vec<u8>, used: u64 },
+}
+/// The message that every X11 connection begins with: the order of the bytes, 0, two numbers for the version, the lengths of name and data,
+/// 0, 0, and then the two, each filled up to a multiple of 4.
+priv const HEAD: u64 = 12
+priv const NAME_ROOM: u64 = 20
+priv const WHOLE: u64 = HEAD + NAME_ROOM + native.COOKIE_LEN
+
+/// `ours`: the cookie that the server was given. `real`: that of the display, or nothing if it has none.
+pub fn Gate.take(mut g: Gate, bytes: [u8], ours: [u8], real: [u8]) -> Verdict needs { crypto.Sys } {
+    let used = std.num.min(WHOLE - g.held.len(), bytes.len())
+    g.held.push_bytes(bytes[0..used])
+    if g.held.len() == 0 { return .Wait }
+    let low_first = g.held[0] == 'l'
+    if !low_first && g.held[0] != 'B' { return g.no() }
+    if g.held.len() < HEAD { return .Wait }
+    let b = g.held.view_of()
+    if two_bytes(b, 6, low_first) != COOKIE_NAME.len() || two_bytes(b, 8, low_first) != native.COOKIE_LEN { return g.no() }
+    if b.len() < WHOLE { return .Wait }
+    let name: [u8] = COOKIE_NAME
+    if !std.bytes.eq(b[HEAD..HEAD + name.len()], name) || !crypto.ct_eq(b[HEAD + NAME_ROOM..WHOLE], ours) { return g.no() }
+    let hello = b[0..if real.len() == native.COOKIE_LEN { WHOLE } else { HEAD }].to_vec()
+    // Nothing that the server can fill in as it likes.
+    hello[1] = 0
+    hello[10] = 0
+    hello[11] = 0
+    if hello.len() == WHOLE {
+        hello[HEAD + name.len()] = 0
+        hello[HEAD + name.len() + 1] = 0
+        for i in 0..real.len() { hello[HEAD + NAME_ROOM + i] = real[i] }
+    } else {
+        for i in 6..10u64 { hello[i] = 0 }
+    }
+    crypto.cleanse(mut g.held)
+    g.held = []
+    .Right { hello, used }
+}
+priv fn two_bytes(b: [u8], at: u64, low_first: bool) -> u64 { let (x, y) = (b[at].to_u64(), b[at + 1].to_u64()); if low_first { x | y << 8 } else { x << 8 | y } }
+priv fn Gate.no(mut g: Gate) -> Verdict needs { crypto.Sys } { crypto.cleanse(mut g.held); g.held = []; .Wrong }
+/// How many bytes were held back and are no part of what went on.
+pub fn swallowed(hello: [u8]) -> u64 { WHOLE - hello.len() }

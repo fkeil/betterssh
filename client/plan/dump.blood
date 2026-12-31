@@ -21,6 +21,8 @@ pub fn Settings.dump(s: Settings, o: Options) -> str {
     out.push(("clearallforwardings", yes(is_on(o, "clearallforwardings", false))))
     if s.compression is .Some(c) { out.push(("compression", yes(c.yes))) }
     out.push(("exitonforwardfailure", yes(is_on(o, "exitonforwardfailure", false))))
+    out.push(("forwardx11", yes(is_on(o, "forwardx11", false))))
+    out.push(("forwardx11trusted", yes(is_on(o, "forwardx11trusted", false))))
     out.push(("hashknownhosts", yes(is_on(o, "hashknownhosts", false))))
     out.push(("identitiesonly", yes(is_on(o, "identitiesonly", false))))
     out.push(("kbdinteractiveauthentication", yes(is_on(o, "kbdinteractiveauthentication", true))))
@@ -32,6 +34,7 @@ pub fn Settings.dump(s: Settings, o: Options) -> str {
     out.push(("stricthostkeychecking", word_of(o, "stricthostkeychecking") ?? "ask"))
     out.push(("connectionattempts", word_of(o, "connectionattempts") ?? "1"))
     out.push(("numberofpasswordprompts", "${s.prompts}"))
+    out.push(("forwardx11timeout", "${s.x11.timeout / 1000}"))
     out.push(("requiredrsasize", "${s.min_rsa}"))
     out.push(("serveraliveinterval", "${s.alive_ms / 1000}"))
     out.push(("serveralivecountmax", "${s.alive_max}"))
@@ -57,6 +60,7 @@ pub fn Settings.dump(s: Settings, o: Options) -> str {
     out.push(("connecttimeout", word_of(o, "connecttimeout") ?? "none"))
     out.push(("escapechar", match s.escape { .Some(c) => if c > ' ' && c < 0x7f { std.text.from_utf8_lossy([c]) } else { "\\^${std.text.from_utf8_lossy([c + 64])}" }, .None => "none" }))
     out.push(("rekeylimit", "${s.rekey_bytes} ${s.rekey_ms / 1000}"))
+    if s.x11.xauth.len() > 0 { out.push(("xauthlocation", s.x11.xauth.clone())) }
     if s.jumps.len() > 0 { out.push(("proxyjump", std.text.join([jump_text(j) for j in s.jumps], ","))) }
     std.text.join(["${l.0} ${l.1}\n" for l in out], "")
 }
