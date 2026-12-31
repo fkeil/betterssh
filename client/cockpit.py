@@ -459,6 +459,12 @@ def a_host_whose_key_is_in_a_vault():
     w.quit()
 
 
+def wrote(w, text):
+    """bssh wrote this line. A command that asks nothing is over at once, and the list is back over the line before a busy computer has
+    read the screen: so the line is looked for in what was written, not on the screen."""
+    return w.until(lambda: text.encode() in w.out, f"{text!r}")
+
+
 def in_vaults(w):
     """The page of the vaults is there, on the other screen."""
     return w.until(lambda: 1049 in w.screen.modes and "Esc Hosts" in w.screen.line(w.screen.rows - 1), "the vaults")
@@ -507,7 +513,7 @@ def the_vaults_and_what_bssh_vault_does_from_there():
     w.see("The vault home is registered.", "╭─ home ─", "Kind       Vaultwarden", more.url, "No host of the list has its key or its password here.")
     equal((w.chosen(), w.screen.text().count("Vaultwarden")), ("home", 2))
     # The favourite says nothing that the page does not say, so nobody has to press Enter for it. The same key takes it back.
-    in_vaults(w.key("f").see("bssh: bssh vault favourite home")).see("The vault home is offered first for a new key from now on.", "Favourite  yes: offered first for a new key", "Vaultwarden  favourite")
+    in_vaults(wrote(w.key("f"), "bssh: bssh vault favourite home")).see("The vault home is offered first for a new key from now on.", "Favourite  yes: offered first for a new key", "Vaultwarden  favourite")
     has(text_of(toml), 'favourite = "home"')
     # With 16 colours and with none the chosen vault is inverted, and its whole row is. In a home of their own: what a program changes
     # in the VM comes back when it has ended, and the list above goes on.
@@ -519,7 +525,7 @@ def the_vaults_and_what_bssh_vault_does_from_there():
         v.shot(name).quit()
     w.resize(20, 60).see("╭─ home ─", "Login typed each time, the favourite", "Tested not since the list was started").whole().shot("vaults")
     w.resize(36, 120).see("Favourite  yes").whole()
-    in_vaults(w.key("f").see("bssh: bssh vault favourite --none")).see("No vault is the favourite any more.", "Favourite  no")
+    in_vaults(wrote(w.key("f"), "bssh: bssh vault favourite --none")).see("No vault is the favourite any more.", "Favourite  no")
     equal("favourite" in text_of(toml), False)
     # The mouse chooses, and letters do nothing: what is pasted here by mistake starts no program.
     w.click("lab  ").until(lambda: w.chosen() == "lab", "the click").key("atxr\x1b[200~f\r\x1b[201~").more(0.3)
