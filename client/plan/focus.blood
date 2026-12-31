@@ -12,26 +12,57 @@ pub struct Ink {
     pub light: bool = false
     /// As in the list of hosts: 2 round corners, 1 the signs every Windows font has, 0 only `+ - |`.
     pub signs: u8 = 0
+    /// The colours of the theme that counts (theme.blood). `.None`: the look that bssh came with, for a ground as `light` says.
+    pub shades: Option<Shades> = .None
+}
+/// What a terminal with so many colours, such a ground and such signs shows of a theme: nothing of it with 16 colours or none, where the
+/// terminal's own scheme is the theme.
+pub fn ink_for(colours: u8, light: bool, signs: u8, theme: Scheme) -> Ink {
+    if theme.plain { return Ink { colours: 0, light, signs } }
+    Ink { colours, light, signs, shades: if colours >= 2 { .Some(theme.side(light)) } else { .None } }
 }
 @derive(Copy, Eq)
-priv enum Tone { Plain, Accent, Good, Amber, Dim, Edge, Strong }
+priv enum Tone { Plain, Accent, Good, Amber, Dim, Edge, Strong, Chosen }
 
-/// The colours of the list of hosts (client/cockpit/look.blood). Text and ground stay the terminal's own.
+priv fn shades_of(k: Ink) -> Shades { k.shades ?? old_shades(k.light) }
+/// The order that makes this colour the one of the text (38), or the one behind it (48).
+priv fn colour(k: Ink, rgb: u32, which: u8) -> str {
+    let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+    if k.colours >= 3 { "\x1b[$which;2;$r;$g;${b}m" } else { "\x1b[$which;5;${of_256(r, g, b)}m" }
+}
+priv fn fore(k: Ink, rgb: u32) -> str { colour(k, rgb, 38) }
+priv fn back(k: Ink, rgb: u32) -> str { colour(k, rgb, 48) }
+/// The colours of the list of hosts (client/cockpit/look.blood). In the look that bssh came with, text and ground stay the terminal's own.
 priv fn tone(k: Ink, t: Tone) -> str {
     if t == .Plain { return "" }
-    if t == .Strong { return "\x1b[1m" }
     if k.colours < 2 {
+        if t == .Strong { return "\x1b[1m" }
+        // Without a ground of its own the chosen line is turned.
+        if t == .Chosen { return "\x1b[7m" }
         // The grey of a scheme can be its ground, so dim text is the terminal's faint one.
         if t is .Dim | .Edge { return "\x1b[2m" }
         if k.colours == 0 { return if t == .Accent { "\x1b[1m" } else { "" } }
         let n: u64 = match t { .Accent => 5, .Good => 2, _ => 3 }
         return if k.light { "\x1b[3${n}m" } else { "\x1b[9${n}m" }
     }
-    let rgb: u32 = if k.light { match t { .Accent => 0xb8233a, .Good => 0x2a7218, .Amber => 0x8a5a00, .Dim => 0x5f6673, _ => 0xa3a9b5 } }
-        else { match t { .Accent => 0xff7b86, .Good => 0x9ed47a, .Amber => 0xefbd63, .Dim => 0x8b93a3, _ => 0x4a5160 } }
-    let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
-    if k.colours >= 3 { "\x1b[38;2;$r;$g;${b}m" } else { "\x1b[38;5;${of_256(r, g, b)}m" }
+    let s = shades_of(k)
+    // On the terminal's own text only bold says it, as before there were themes.
+    if t == .Strong { return if s.text is .Some(_) { "\x1b[1m${fore(k, s.strong)}" } else { "\x1b[1m" } }
+    if t == .Chosen { return "${back(k, s.chosen_ground)}${fore(k, s.chosen_text)}" }
+    fore(k, match t { .Accent => s.accent, .Good => s.good, .Amber => s.amber, .Dim => s.dim, _ => s.edge })
 }
+/// Whether the theme paints a ground of its own.
+priv fn has_ground(k: Ink) -> bool { k.colours >= 2 && shades_of(k).ground is .Some(_) }
+/// Everything off, and then the ground and the text of the theme, where it has them: every sign of a page and of the panel stands on
+/// that ground. Only colours of single signs are ever set, never those of the terminal itself: when bssh is gone, or was killed, nothing
+/// of a theme is left.
+priv fn off(k: Ink) -> str {
+    if k.colours < 2 { return "\x1b[0m" }
+    let s = shades_of(k)
+    "\x1b[0m${match s.ground { .Some(g) => back(k, g), .None => "" }}${match s.text { .Some(t) => fore(k, t), .None => "" }}"
+}
+/// So many columns of the theme's ground. Written as blanks: not every terminal erases in the colour that is set.
+priv fn ground_run(k: Ink, n: u64) -> str { "${off(k)}${std.text.repeat(" ", n)}\x1b[0m" }
 /// The nearest of the 216 colours and 24 greys that every terminal with 256 has in the same place.
 priv fn of_256(r: u32, g: u32, b: u32) -> u32 {
     let (cr, cg, cb) = (step(r), step(g), step(b))
@@ -125,7 +156,8 @@ priv struct Fact {
 priv fn fact(label: str, text: str) -> Fact { Fact { label: label.clone(), text: text.clone() } }
 priv fn gap() -> Fact { fact("", "") }
 /// A frame with a title, and how wide the column of its labels is.
-priv struct Frame { title: str, labels: u64, facts: Vec<Fact> }
+/// `alone`: where the frame about the link has no room beside it, its facts do not come into this one either.
+priv struct Frame { title: str, labels: u64, facts: Vec<Fact>, alone: bool = false }
 
 /// How to leave and how to come back, first on both pages: it is what people forget.
 priv fn way_out(a: About, mut facts: Vec<Fact>) {
@@ -229,6 +261,7 @@ pub fn side_panel(a: About, rows: u64, k: Ink) -> Vec<str> {
     if a.keeps > 0 { f.facts.push(fact("", "d     leave it running")) }
     f.facts.push(fact("", "p     hide this panel"))
     f.facts.push(fact("", "s ?   more, and all keys"))
+    f.facts.push(Fact { label: "", text: "t     colour themes", extra: true })
     f.facts.push(Fact { label: "", text: "PgUp  scroll back", extra: true })
     f.facts.push(Fact { label: "", text: "Drag selects and copies", tone: .Dim, extra: true })
     if a.keeps > 0 {
@@ -237,7 +270,14 @@ pub fn side_panel(a: About, rows: u64, k: Ink) -> Vec<str> {
         f.facts.push(fact("", if a.name.len() > 0 { "${a.back} ${a.name}" } else { a.back.clone() }))
     }
     let body = fitted(lines_of(f, PANEL_WIDE), rows - 2)
-    in_frame(f.title, body, PANEL_WIDE, body.len(), k)
+    on_ground(in_frame(f.title, body, PANEL_WIDE, body.len(), k), rows, k)
+}
+/// The lines of the panel, and below them the theme's ground down to the last row, where it has one.
+priv fn on_ground(lines: Vec<str>, rows: u64, k: Ink) -> Vec<str> {
+    if !has_ground(k) { return lines.clone() }
+    let out = lines.clone()
+    while out.len() < rows { out.push(ground_run(k, PANEL_WIDE)) }
+    out
 }
 
 /// The page about the session, for a terminal of `cols` by `lines`. It leaves the first line as it is.
@@ -253,8 +293,51 @@ pub fn about_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
     facts.push(Fact { label: "Beside the shell", text: "Ctrl+] p shows the link there, and hides it", extra: true })
     let keys: Vec<(str, str, str)> = if a.keeps > 0 { [("d", "Leave it running", "Leave")] } else { [] }
     keys.push(("?", "Keys", "Keys"))
+    keys.push(("t", "Themes", "Themes"))
     keys.push(("Esc", "Back", "Back"))
     page(a, Frame { title: "Session", labels: 16, facts }, keys, cols, lines, k)
+}
+
+/// The themes to choose from, with the one at `at` chosen: so many of them as there is room for, and that one among them. The mark says
+/// which it is, also where nothing can be shown in a colour. `sides`: with what the sides of each are called.
+priv fn offers(all: Vec<Scheme>, at: u64, room: u64, sides: bool, k: Ink) -> Vec<Fact> {
+    let n = std.num.min(all.len(), std.num.max(room, 1))
+    let from = if at < n / 2 { 0 } else { std.num.min(at - n / 2, all.len() - n) }
+    let out: Vec<Fact> = []
+    for i in from..from + n {
+        let title = harmless_line(all[i].title, 24)
+        let text = if sides { "$title${std.text.repeat(" ", 15u64.saturating_sub(cells(title)))}${harmless_line(all[i].sides, 40)}" } else { title }
+        out.push(Fact { label: if i == at { sign(k, "▸", "►", ">") } else { " " }, text, tone: if i == at { .Chosen } else { .Plain } })
+    }
+    out
+}
+/// The panel beside the shell while a theme is chosen in it: the themes in place of the link, and the keys. It is painted with the ink
+/// of the one at `at`, so every step is seen at once, on the real panel. `note`: what else there is to say about the choice.
+pub fn theme_panel(all: Vec<Scheme>, at: u64, note: str, rows: u64, k: Ink) -> Vec<str> {
+    if rows < 3 { return [] }
+    let room = rows - 2
+    // The keys below them, where there is room for these and for a few themes.
+    let hints: Vec<Fact> = if room >= 7 { [gap(), fact("", "Up Down  try one"), fact("", "Enter    keep it"), fact("", "Esc      as before")] } else { [] }
+    let f = Frame { title: "Themes", labels: 1, facts: offers(all, at, room - hints.len(), false, k) }
+    for h in hints { f.facts.push(h.clone()) }
+    if note.len() > 0 {
+        f.facts.push(gap())
+        f.facts.push(Fact { label: "", text: note.clone(), tone: .Dim, extra: true })
+    }
+    let body = fitted(lines_of(f, PANEL_WIDE), room)
+    on_ground(in_frame(f.title, body, PANEL_WIDE, body.len(), k), rows, k)
+}
+/// The page with the themes, where no panel stands: painted with the ink of the one at `at`.
+pub fn themes_page(a: About, all: Vec<Scheme>, at: u64, note: str, cols: u64, lines: u64, k: Ink) -> str {
+    let room = lines.saturating_sub(5)
+    let width = std.num.min(cols, 100)
+    let frame = if width >= 90 && room >= 9 { width - 28 } else { width }
+    let f = Frame { title: "Themes", labels: 1, facts: offers(all, at, room.saturating_sub(if note.len() > 0 { 2 } else { 0 }), frame >= 60, k), alone: true }
+    if note.len() > 0 {
+        f.facts.push(gap())
+        f.facts.push(Fact { label: "", text: note.clone(), tone: .Dim, extra: true })
+    }
+    page(a, f, [("Up Down", "Try one", "Try"), ("Enter", "Keep it", "Keep"), ("Esc", "As before", "Back")], cols, lines, k)
 }
 
 /// The page with the keys.
@@ -268,6 +351,7 @@ pub fn keys_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
     facts.push(fact("  s", "the session: host, connection, second factor"))
     facts.push(fact("  ?", "these keys"))
     facts.push(fact("  p", "the link in a panel beside the shell, or away"))
+    facts.push(fact("  t", "the colour themes of bssh's own pages"))
     if a.panel { facts.push(fact("  PgUp", "scroll back: PgUp PgDn, arrows; Esc returns")) }
     facts.push(fact("  Ctrl+]", "Ctrl+] itself, for the program there"))
     if a.escape is .Some(e) {
@@ -306,6 +390,20 @@ priv fn cells(s: str) -> u64 {
     for c in std.bytes.of_str(s) { if c & 0xc0 != 0x80 { n += 1 } }
     n
 }
+/// The same for a line with its colours in it, which take no column.
+priv fn shown_cells(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0x1b {
+            i += 2
+            while i < b.len() && b[i] < '@' { i += 1 }
+        } else if b[i] & 0xc0 != 0x80 { n += 1 }
+        i += 1
+    }
+    n
+}
 /// At most `width` columns of it.
 priv fn cut(s: str, width: u64) -> str {
     let b: [u8] = s
@@ -339,7 +437,23 @@ priv fn wrapped(text: str, width: u64) -> Vec<str> {
 /// One page: a line for the server's silence that stays free, a head, a frame with the rows, and the keys below it. Every line is written whole,
 /// so painting it again changes only what is different.
 /// A whole line of the page at row `at`, which moves on. `full`: it reaches the last column, where nothing may be erased after it.
-priv fn line(mut out: str, mut at: u64, text: str, full: bool) { out.push("\x1b[$at;1H\x1b[0m$text\x1b[0m${if full { "" } else { "\x1b[K" }}"); at += 1 }
+/// On a ground of the theme the line is written to the last of the `cols` columns.
+priv fn line(mut out: str, mut at: u64, text: str, full: bool, cols: u64, k: Ink) {
+    if has_ground(k) {
+        out.push("\x1b[$at;1H${off(k)}$text${ground_run(k, cols.saturating_sub(shown_cells(text)))}")
+    } else { out.push("\x1b[$at;1H\x1b[0m$text\x1b[0m${if full { "" } else { "\x1b[K" }}") }
+    at += 1
+}
+/// What is below the last line of a page: nothing, or the theme's ground down to the last row. The cursor goes where it disturbs least.
+priv fn below(mut out: str, at: u64, cols: u64, lines: u64, k: Ink) {
+    if !has_ground(k) { out.push("\x1b[J\x1b[$at;1H"); return }
+    // The last sign of the last row would move the picture in a terminal that wraps at once: there the terminal erases it.
+    for row in at..lines + 1 { out.push("\x1b[$row;1H${off(k)}${std.text.repeat(" ", cols.saturating_sub(1))}\x1b[K\x1b[0m") }
+    out.push("\x1b[$at;1H")
+}
+/// The first row of the window, which a page leaves to what bssh says about the server: the theme's ground, where it has one. Written
+/// when a page comes, not with every picture of it.
+pub fn page_top(cols: u64, k: Ink) -> str { if has_ground(k) { "\x1b[1;1H${ground_run(k, cols)}" } else { "" } }
 
 /// A line in a frame: the label, the text, the tone of the text, and whether it is the first to go.
 priv struct Inside { label: str, text: str, tone: Tone, extra: bool, head: bool = false }
@@ -368,13 +482,16 @@ priv fn lines_of(f: Frame, width: u64) -> Vec<Inside> {
 }
 /// The frame as lines of exactly `width` columns, `high` of them between its first and its last.
 priv fn in_frame(title: str, body: Vec<Inside>, width: u64, high: u64, k: Ink) -> Vec<str> {
-    let off = "\x1b[0m"
-    let edge = tone(k, .Edge)
+    let off = off(k)
+    // A line begins on the theme's ground, where there is one.
+    let edge = "${if has_ground(k) { off } else { "" }}${tone(k, .Edge)}"
     let (flat, side) = (sign(k, "─", "─", "-"), sign(k, "│", "│", "|"))
-    let out: Vec<str> = ["$edge${sign(k, "╭", "┌", "+")}$flat$off \x1b[1m$title$off $edge${std.text.repeat(flat, width.saturating_sub(5 + cells(title)))}${sign(k, "╮", "┐", "+")}$off"]
+    let out: Vec<str> = ["$edge${sign(k, "╭", "┌", "+")}$flat$off ${tone(k, .Strong)}$title$off $edge${std.text.repeat(flat, width.saturating_sub(5 + cells(title)))}${sign(k, "╮", "┐", "+")}$off"]
     for i in 0..high {
         let (label, text, ink): (str, str, Tone) = if i < body.len() { (body[i].label.clone(), body[i].text.clone(), body[i].tone) } else { ("", "", .Plain) }
         let free = (width - 4).saturating_sub(cells(label) + cells(text))
+        // The chosen line has its ground from the first column inside the frame to the last.
+        if ink == .Chosen { out.push("$edge$side$off ${tone(k, ink)}$label$text${std.text.repeat(" ", free)}$off $edge$side$off"); continue }
         out.push("$edge$side$off ${tone(k, .Dim)}$label$off${tone(k, ink)}$text$off${std.text.repeat(" ", free)} $edge$side$off")
     }
     out.push("$edge${sign(k, "╰", "└", "+")}${std.text.repeat(flat, width - 2)}${sign(k, "╯", "┘", "+")}$off")
@@ -409,16 +526,16 @@ priv const SMALLEST: (u64, u64) = (24, 7)
 /// One page: a line for the server's silence that stays free, a head, the frame with `main` and beside it the one about the link where there is
 /// room, and the keys below. Every line is written whole, so painting it again changes only what is different.
 priv fn page(a: About, main: Frame, keys: Vec<(str, str, str)>, cols: u64, lines: u64, k: Ink) -> str {
-    let off = "\x1b[0m"
+    let off = off(k)
     let out = ""
     let at: u64 = 2
     let state = state_of(a)
     let width = std.num.min(cols, 100)
     if cols < SMALLEST.0 || lines < SMALLEST.1 {
-        line(mut out, mut at, cut(" bssh  ${harmless_line(a.host, 64)}", cols.saturating_sub(1)), false)
-        line(mut out, mut at, cut(" ${state.0}", cols.saturating_sub(1)), false)
-        line(mut out, mut at, cut(" Esc Back", cols.saturating_sub(1)), false)
-        out.push("\x1b[J")
+        line(mut out, mut at, cut(" bssh  ${harmless_line(a.host, 64)}", cols.saturating_sub(1)), false, cols, k)
+        line(mut out, mut at, cut(" ${state.0}", cols.saturating_sub(1)), false, cols, k)
+        line(mut out, mut at, cut(" Esc Back", cols.saturating_sub(1)), false, cols, k)
+        if has_ground(k) { below(mut out, at, cols, lines, k) } else { out.push("\x1b[J") }
         return out
     }
     // The first line, the head, the frame's two, and the keys.
@@ -427,7 +544,7 @@ priv fn page(a: About, main: Frame, keys: Vec<(str, str, str)>, cols: u64, lines
     let side = link(a, k, false)
     let wide = if beside { width - 28 } else { width }
     let all = main.facts.clone()
-    if !beside {
+    if !beside && !main.alone {
         // In one frame, then, and without what the head says already.
         all.push(gap())
         for f in side.facts.view_of()[1..] { if f.label.len() > 0 { all.push(Fact { label: f.label.clone(), text: f.text.clone(), extra: true }) } }
@@ -441,8 +558,8 @@ priv fn page(a: About, main: Frame, keys: Vec<(str, str, str)>, cols: u64, lines
 
     let name = cut(harmless_line(a.host, 64), width.saturating_sub(10 + cells(state.0)))
     let free = width.saturating_sub(9 + cells(name) + cells(state.0) + 1)
-    line(mut out, mut at, " ${tone(k, state.1)}${sign(k, "●", "●", "*")}$off \x1b[1mbssh$off  $name${std.text.repeat(" ", free)}${tone(k, state.1)}${state.0}", false)
-    for i in 0..left.len() { line(mut out, mut at, if beside { "${left[i]} ${panel[i]}" } else { left[i].clone() }, width == cols) }
+    line(mut out, mut at, " ${tone(k, state.1)}${sign(k, "●", "●", "*")}$off ${tone(k, .Strong)}bssh$off  $name${std.text.repeat(" ", free)}${tone(k, state.1)}${state.0}", false, cols, k)
+    for i in 0..left.len() { line(mut out, mut at, if beside { "${left[i]} ${panel[i]}" } else { left[i].clone() }, width == cols, cols, k) }
     // The keys with their whole names, or with short ones where those do not fit; the last one leads out, and is there in any case.
     let long: u64 = 0
     for key in keys { long += cells(key.0) + cells(key.1) + 4 }
@@ -456,9 +573,9 @@ priv fn page(a: About, main: Frame, keys: Vec<(str, str, str)>, cols: u64, lines
         from -= 1
     }
     let foot = ""
-    for key in keys.view_of()[from..] { foot.push(" \x1b[1m${key.0}$off ${tone(k, .Dim)}${if short { key.2 } else { key.1 }}$off${if short { " " } else { "  " }}") }
-    line(mut out, mut at, foot, false)
+    for key in keys.view_of()[from..] { foot.push(" ${tone(k, .Strong)}${key.0}$off ${tone(k, .Dim)}${if short { key.2 } else { key.1 }}$off${if short { " " } else { "  " }}") }
+    line(mut out, mut at, foot, false, cols, k)
     // Nothing below it, and the cursor where it disturbs least.
-    out.push("\x1b[J\x1b[$at;1H")
+    below(mut out, at, cols, lines, k)
     out
 }

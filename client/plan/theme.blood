@@ -1,0 +1,309 @@
+/// The colour themes of bssh's own pictures (docs/cli.md section 16): the list of hosts with its pages, and the pages and the panel of a
+/// session. Here is which colours a theme has and which theme counts; the list (client/cockpit/look.blood) and the pages (focus.blood)
+/// paint with them. With 16 colours or none a theme changes nothing: there the terminal's own scheme is the theme. What a program on the
+/// server shows is never painted with any of this.
+namespace bssh.plan
+
+/// The colours of one side of a theme, each as 0xrrggbb.
+@derive(Copy, Eq)
+pub struct Shades {
+    /// The ground of the list and of the panel, and the text on it. `.None`: the terminal's own, as in the look that bssh came with.
+    pub ground: Option<u32> = .None
+    pub text: Option<u32> = .None
+    /// Titles and keys.
+    pub strong: u32
+    pub dim: u32
+    /// The mark of bssh, of the chosen line and of the dialog that is open.
+    pub accent: u32
+    pub good: u32
+    /// Waiting, or worth a look.
+    pub amber: u32
+    pub bad: u32
+    /// The frames.
+    pub edge: u32
+    /// The ground of the first and the last line of the list.
+    pub bar: u32
+    pub chosen_ground: u32
+    pub chosen_text: u32
+    pub button_ground: u32
+    pub button_text: u32
+}
+
+/// A theme: a name, and one side or two.
+pub struct Scheme {
+    /// The word for it in `BSSH_THEME`, in hosts.toml and behind `bssh theme`.
+    pub name: str
+    /// As people call it, and what its sides are called.
+    pub title: str
+    pub sides: str = ""
+    pub dark: Shades
+    /// The side for a terminal with a light ground. `.None`: it has the one side, whatever the terminal's ground is.
+    pub light: Option<Shades> = .None
+    /// It has no colour at all.
+    pub plain: bool = false
+}
+/// The side for a terminal whose ground is light, or dark.
+pub fn Scheme.side(s: Scheme, light: bool) -> Shades { if light { s.light ?? s.dark } else { s.dark } }
+
+/// The look that bssh came with, on the terminal's own ground and with its own text. Each colour has 4.5 to 1 against black, or white.
+priv const OLD_DARK: Shades = Shades {
+    strong: 0xffffff, dim: 0x8b93a3, accent: 0xff7b86, good: 0x9ed47a, amber: 0xefbd63, bad: 0xff5f5f, edge: 0x4a5160, bar: 0x1c202a,
+    chosen_ground: 0x3a1d24, chosen_text: 0xffffff, button_ground: 0xff7b86, button_text: 0x16080a,
+}
+priv const OLD_LIGHT: Shades = Shades {
+    strong: 0x000000, dim: 0x5f6673, accent: 0xb8233a, good: 0x2a7218, amber: 0x895900, bad: 0xb00020, edge: 0xa3a9b5, bar: 0xe6e8ee,
+    chosen_ground: 0xf9d7dc, chosen_text: 0x000000, button_ground: 0xb8233a, button_text: 0xffffff,
+}
+/// The colours of that look, for a light ground or a dark one.
+pub fn old_shades(light: bool) -> Shades { if light { OLD_LIGHT } else { OLD_DARK } }
+
+/// The name of the look that bssh came with, of the theme without colours, and of the user's own (`theme.toml`).
+pub const THEME_DEFAULT: str = "default"
+pub const THEME_PLAIN: str = "none"
+pub const THEME_OWN: str = "own"
+
+/// The themes that bssh has, in the order in which they are shown. The colours are those of the schemes that people know by these names
+/// (docs/cli.md section 16 names where each comes from, and its licence). Where a colour of a scheme has less than 4.5 to 1 on the
+/// scheme's ground, it is the same hue, lighter or darker, until it has: the comments of Dracula and Tokyo Night, the yellows and greens
+/// of the light sides, most of Solarized. `themes_tests.blood` holds all of them to that.
+pub fn themes() -> Vec<Scheme> {
+    [
+        Scheme { name: THEME_DEFAULT, title: "Default", sides: "the terminal's own ground and text", dark: OLD_DARK, light: .Some(OLD_LIGHT) },
+        Scheme {
+            name: "catppuccin", title: "Catppuccin", sides: "Mocha, Latte",
+            dark: Shades { ground: .Some(0x1e1e2e), text: .Some(0xcdd6f4), strong: 0xcdd6f4, dim: 0x9399b2, accent: 0xcba6f7, good: 0xa6e3a1, amber: 0xf9e2af, bad: 0xf38ba8, edge: 0x585b70, bar: 0x181825, chosen_ground: 0x313244, chosen_text: 0xcdd6f4, button_ground: 0xcba6f7, button_text: 0x11111b },
+            light: .Some(Shades { ground: .Some(0xeff1f5), text: .Some(0x4c4f69), strong: 0x4c4f69, dim: 0x65687c, accent: 0x8738ed, good: 0x327d22, amber: 0x7c4f10, bad: 0xd20f39, edge: 0xacb0be, bar: 0xe6e9ef, chosen_ground: 0xccd0da, chosen_text: 0x4c4f69, button_ground: 0x8839ef, button_text: 0xeff1f5 }),
+        },
+        Scheme {
+            name: "dracula", title: "Dracula", sides: "dark",
+            dark: Shades { ground: .Some(0x282a36), text: .Some(0xf8f8f2), strong: 0xf8f8f2, dim: 0x8390b7, accent: 0xbd93f9, good: 0x50fa7b, amber: 0xffb86c, bad: 0xff5555, edge: 0x6272a4, bar: 0x21222c, chosen_ground: 0x44475a, chosen_text: 0xf8f8f2, button_ground: 0xbd93f9, button_text: 0x282a36 },
+        },
+        Scheme {
+            name: "nord", title: "Nord", sides: "dark",
+            dark: Shades { ground: .Some(0x2e3440), text: .Some(0xd8dee9), strong: 0xeceff4, dim: 0xa9aeb7, accent: 0x88c0d0, good: 0xa3be8c, amber: 0xebcb8b, bad: 0xcf888f, edge: 0x4c566a, bar: 0x3b4252, chosen_ground: 0x434c5e, chosen_text: 0xeceff4, button_ground: 0x88c0d0, button_text: 0x2e3440 },
+        },
+        Scheme {
+            name: "gruvbox", title: "Gruvbox", sides: "dark, light",
+            dark: Shades { ground: .Some(0x282828), text: .Some(0xebdbb2), strong: 0xfbf1c7, dim: 0xaea08c, accent: 0xfe8019, good: 0xb8bb26, amber: 0xfabd2f, bad: 0xfb533f, edge: 0x665c54, bar: 0x3c3836, chosen_ground: 0x504945, chosen_text: 0xfbf1c7, button_ground: 0xfe8019, button_text: 0x282828 },
+            light: .Some(Shades { ground: .Some(0xfbf1c7), text: .Some(0x3c3836), strong: 0x282828, dim: 0x6b5f56, accent: 0xad3903, good: 0x75700e, amber: 0x724a0d, bad: 0x9d0006, edge: 0xbdae93, bar: 0xebdbb2, chosen_ground: 0xd5c4a1, chosen_text: 0x282828, button_ground: 0xaf3a03, button_text: 0xfbf1c7 }),
+        },
+        Scheme {
+            name: "solarized", title: "Solarized", sides: "dark, light",
+            dark: Shades { ground: .Some(0x002b36), text: .Some(0x93a1a1), strong: 0xfdf6e3, dim: 0x8b9b9d, accent: 0x4b9fda, good: 0x859900, amber: 0xc7a63e, bad: 0xe56462, edge: 0x586e75, bar: 0x073642, chosen_ground: 0x0a435d, chosen_text: 0xfdf6e3, button_ground: 0x4b9fda, button_text: 0x002b36 },
+            light: .Some(Shades { ground: .Some(0xfdf6e3), text: .Some(0x576c73), strong: 0x002b36, dim: 0x586c73, accent: 0x1e6da5, good: 0x687800, amber: 0x7c5e00, bad: 0xd5302e, edge: 0x93a1a1, bar: 0xeee8d5, chosen_ground: 0xd2e1e0, chosen_text: 0x002b36, button_ground: 0x1e6da5, button_text: 0xfdf6e3 }),
+        },
+        Scheme {
+            name: "tokyo-night", title: "Tokyo Night", sides: "Night, Light",
+            dark: Shades { ground: .Some(0x1a1b26), text: .Some(0xa9b1d6), strong: 0xc0caf5, dim: 0x7b82a3, accent: 0x7aa2f7, good: 0x9ece6a, amber: 0xe0af68, bad: 0xf7768e, edge: 0x414868, bar: 0x16161e, chosen_ground: 0x2d3650, chosen_text: 0xc0caf5, button_ground: 0x7aa2f7, button_text: 0x1a1b26 },
+            light: .Some(Shades { ground: .Some(0xe6e7ed), text: .Some(0x343b58), strong: 0x343b58, dim: 0x5c5e64, accent: 0x2959aa, good: 0x385f0d, amber: 0x784f12, bad: 0x8c4351, edge: 0xb5b7bd, bar: 0xd6d8df, chosen_ground: 0xc4cde1, chosen_text: 0x343b58, button_ground: 0x2959aa, button_text: 0xe6e7ed }),
+        },
+        // Not a scheme of somebody else: black and white, and colours that are 7 to 1 from the ground at least.
+        Scheme {
+            name: "high-contrast", title: "High contrast", sides: "dark, light",
+            dark: Shades { ground: .Some(0x000000), text: .Some(0xffffff), strong: 0xffffff, dim: 0xc8c8c8, accent: 0x00ffff, good: 0x00ff00, amber: 0xffff00, bad: 0xff8080, edge: 0xffffff, bar: 0x262626, chosen_ground: 0x0000a0, chosen_text: 0xffffff, button_ground: 0xffffff, button_text: 0x000000 },
+            light: .Some(Shades { ground: .Some(0xffffff), text: .Some(0x000000), strong: 0x000000, dim: 0x3a3a3a, accent: 0x0000c0, good: 0x005000, amber: 0x6a3c00, bad: 0xa00000, edge: 0x000000, bar: 0xe0e0e0, chosen_ground: 0xffe680, chosen_text: 0x000000, button_ground: 0x000000, button_text: 0xffffff }),
+        },
+        Scheme { name: THEME_PLAIN, title: "No colour", sides: "bold, faint and inverted only", dark: OLD_DARK, plain: true },
+    ]
+}
+
+/// How bright a colour is for the eye, from 0 to 1 (WCAG 2).
+priv fn brightness(c: u32) -> f64 {
+    let sum: f64 = 0.0
+    let weights: [f64; 3] = [0.2126, 0.7152, 0.0722]
+    for i in 0..3u64 {
+        let part = ((c >> (16 - 8 * i.to_u32())) & 255).to_f64() / 255.0
+        sum += weights[i] * (if part <= 0.04045 { part / 12.92 } else { std.f64.pow((part + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+/// How far apart two colours are for the eye, as WCAG 2 counts it: from 1 to 21, here times 100. Text wants 450.
+pub fn contrast(a: u32, b: u32) -> u64 {
+    let (x, y) = (brightness(a), brightness(b))
+    let (more, less) = if x > y { (x, y) } else { (y, x) }
+    ((more + 0.05) / (less + 0.05) * 100.0).to_u64()
+}
+/// What text needs to be read.
+pub const READABLE: u64 = 450
+/// Whether the ground is a light one: black reads better on it than white.
+pub fn is_light(ground: u32) -> bool { contrast(ground, 0x000000) > contrast(ground, 0xffffff) }
+/// `wanted` on the chosen line, where it may be too close to that line's ground: then the text of the line.
+pub fn Shades.on_chosen(s: Shades, wanted: u32) -> u32 { if contrast(wanted, s.chosen_ground) >= READABLE { wanted } else { s.chosen_text } }
+
+/// What a word asks for: a side, a theme, or both. `name` is empty where only the side is said.
+pub struct Wish { pub name: str = "", pub light: Option<bool> = .None }
+
+/// What `BSSH_THEME`, the line in hosts.toml and `bssh theme` take: `light` or `dark` for the side alone; the name of a theme; or a theme
+/// with its side, as in `solarized-light`, `catppuccin-latte`. `.None`: it is none of these.
+pub fn theme_wish(word: str) -> Option<Wish> {
+    let w = std.text.replace(std.text.replace(std.text.ascii_lower_str(std.text.trim(word)), "_", "-"), " ", "-")
+    if w == "light" { return .Some(Wish { light: .Some(true) }) }
+    if w == "dark" { return .Some(Wish { light: .Some(false) }) }
+    // The sides that have names of their own.
+    for (ending, light) in [("-light", true), ("-latte", true), ("-dark", false), ("-mocha", false), ("-night", false)] {
+        if !w.ends_with(ending) || w == "tokyo-night" { continue }
+        let name = w[0..w.len() - ending.len()].clone()
+        if is_theme_name(name) { return .Some(Wish { name, light: .Some(light) }) }
+    }
+    if is_theme_name(w) { .Some(Wish { name: w }) } else { .None }
+}
+priv fn is_theme_name(name: str) -> bool { name == THEME_OWN || themes().any({ t => t.name == name }) }
+
+/// What is wrong in the user's theme.toml, and in which line. The words are bssh's: nothing of the file is in them.
+pub struct ThemeFlaw { pub line: u64, pub why: str }
+pub fn ThemeFlaw.text(f: ThemeFlaw) -> str { if f.line == 0 { f.why.clone() } else { "line ${f.line}: ${f.why}" } }
+
+/// The names of the colours in theme.toml, in the order of [[Shades]].
+pub const SHADE_NAMES: [str; 14] = ["ground", "text", "strong", "dim", "accent", "good", "warning", "bad", "frame", "bar", "chosen", "chosen_text", "button", "button_text"]
+/// A file that is longer was not written by hand.
+priv const THEME_LINES: u64 = 200
+
+/// `#rrggbb` between quotes, and nothing behind it but a comment.
+priv fn colour_value(b: [u8]) -> Option<u32> {
+    if b.len() < 9 || b[0] != '"' || b[1] != '#' || b[8] != '"' { return .None }
+    let c: u32 = 0
+    for i in 2..8u64 {
+        let d = b[i]
+        let n: u8 = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10 } else if d >= 'A' && d <= 'F' { d - 'A' + 10 } else { return .None }
+        c = c * 16 + n.to_u32()
+    }
+    let rest = std.text.trim(std.text.from_utf8_lossy(b[9..b.len()]))
+    if rest.len() > 0 && !rest.starts_with("#") { return .None }
+    .Some(c)
+}
+
+/// The colours that one part of the file names: before the first section, in `[dark]`, in `[light]`.
+priv fn overlay(base: Shades, given: [Option<u32>; 14]) -> Shades {
+    Shades {
+        ground: if given[0] is .Some(_) { given[0] } else { base.ground }, text: if given[1] is .Some(_) { given[1] } else { base.text },
+        strong: given[2] ?? base.strong, dim: given[3] ?? base.dim, accent: given[4] ?? base.accent, good: given[5] ?? base.good,
+        amber: given[6] ?? base.amber, bad: given[7] ?? base.bad, edge: given[8] ?? base.edge, bar: given[9] ?? base.bar,
+        chosen_ground: given[10] ?? base.chosen_ground, chosen_text: given[11] ?? base.chosen_text,
+        button_ground: given[12] ?? base.button_ground, button_text: given[13] ?? base.button_text,
+    }
+}
+/// One side of the user's theme: what the file says, and for the rest the look that bssh came with, for a ground like this one. A ground
+/// of its own without a text gets one that reads on it: the terminal's own text may not.
+priv fn side_of(given: [Option<u32>; 14], light: bool) -> Shades {
+    let .Some(ground) = given[0] else { return overlay(old_shades(light), given) }
+    let on_light = is_light(ground)
+    let s = overlay(old_shades(on_light), given)
+    if s.text is .None { s.text = .Some(if on_light { 0x1a1a1a } else { 0xe6e6e6 }) }
+    s
+}
+
+/// The user's own theme (docs/cli.md section 16): lines of `name = "#rrggbb"` with the names of [[SHADE_NAMES]]. Before the first section
+/// they are for both sides; `[dark]` and `[light]` are for the terminal's ground. What is missing is as in the look that bssh came with.
+/// Nothing of the file but these colours is ever shown.
+pub fn read_theme(text: [u8]) -> Scheme fails { ThemeFlaw } {
+    // For both, for the dark side, for the light side.
+    let given: [[Option<u32>; 14]; 3] = [[.None; 14]; 3]
+    let part: u64 = 0
+    let sided = false
+    let at: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let n: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        n += 1
+        if n > THEME_LINES { fail ThemeFlaw { line: n, why: "more than $THEME_LINES lines" } }
+        let raw = std.bytes.to_str(text[start..end]) catch { _ => fail ThemeFlaw { line: n, why: "not valid UTF-8" } }
+        let line = std.text.trim(raw)
+        if line.len() == 0 || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            part = if line == "[dark]" { 1 } else if line == "[light]" { 2 } else { fail ThemeFlaw { line: n, why: "the sections are [dark] and [light]" } }
+            sided = true
+            continue
+        }
+        let b: [u8] = line
+        let k: u64 = 0
+        while k < b.len() && (b[k] == '_' || (b[k] >= 'a' && b[k] <= 'z')) { k += 1 }
+        let v = k
+        while v < b.len() && (b[v] == ' ' || b[v] == '\t') { v += 1 }
+        if k == 0 || v == b.len() || b[v] != '=' { fail ThemeFlaw { line: n, why: "expected `name = \"#rrggbb\"`" } }
+        v += 1
+        while v < b.len() && (b[v] == ' ' || b[v] == '\t') { v += 1 }
+        let .Some(which) = SHADE_NAMES.find_index({ name => name == line[0..k] }) else { fail ThemeFlaw { line: n, why: "no colour of bssh has this name; they are ${std.text.join(SHADE_NAMES.to_vec(), ", ")}" } }
+        let .Some(colour) = colour_value(b[v..b.len()]) else { fail ThemeFlaw { line: n, why: "a colour is written as \"#rrggbb\", in quotes" } }
+        if given[part][which] is .Some(_) { fail ThemeFlaw { line: n, why: "this colour is there twice" } }
+        given[part][which] = .Some(colour)
+    }
+    let both = given[0]
+    let (dark, light) = (both, both)
+    for i in 0..14u64 {
+        if given[1][i] is .Some(_) { dark[i] = given[1][i] }
+        if given[2][i] is .Some(_) { light[i] = given[2][i] }
+    }
+    // One ground for both, and no sections: one side, whatever the terminal's ground is.
+    let one = !sided && both[0] is .Some(_)
+    Scheme { name: THEME_OWN, title: "Your own", sides: "theme.toml", dark: side_of(dark, false), light: if one { .None } else { .Some(side_of(light, true)) } }
+}
+
+/// The user's theme.toml: not there, usable, or why not.
+pub enum OwnTheme { Missing, Is(Scheme), Wrong(str) }
+/// What the file with the rules for bssh's own files gave ([[Text]]).
+pub fn own_theme(file: Text) -> OwnTheme {
+    match file {
+        .Bytes(text) => match try read_theme(text) { .Ok(s) => .Is(s), .Err(f) => .Wrong("$THEME_FILE is not used: ${f.text()}") },
+        .Missing => .Missing,
+        .Insecure => .Wrong("$THEME_FILE is not used: it must be a plain file of yours, in a directory of yours, that nobody else can write to"),
+        .Unreadable => .Wrong("$THEME_FILE is not used: it cannot be read, or is too large"),
+    }
+}
+/// The user's theme, beside hosts.toml; and the file with the word of the theme that was chosen last, beside the one for the panel.
+pub const THEME_FILE: str = "theme.toml"
+pub const THEME_KEPT: str = "theme"
+
+/// Who said which theme it is.
+@derive(Copy, Eq, Show)
+pub enum ThemeBy {
+    /// Nobody: the look that bssh came with.
+    Nobody,
+    /// `BSSH_THEME`.
+    Variable,
+    /// A line in hosts.toml.
+    File,
+    /// The page of themes, or `bssh theme NAME`.
+    Kept,
+}
+
+/// The theme that counts.
+pub struct ChosenTheme {
+    pub scheme: Scheme
+    /// The side, where somebody said it. `.None`: as the terminal's ground is.
+    pub light: Option<bool> = .None
+    pub by: ThemeBy = .Nobody
+    /// What was asked for and cannot be had, in bssh's words. Then the next one that says something counts.
+    pub wrong: str = ""
+}
+
+/// The themes that can be chosen: bssh's, and the user's own if there is one that can be used.
+pub fn themes_with(own: OwnTheme) -> Vec<Scheme> {
+    let all = themes()
+    if own is .Is(s) { all.push(s.clone()) }
+    all
+}
+
+/// Which theme counts: what `BSSH_THEME` names, else the line in hosts.toml, else what was chosen last, else the look that bssh came
+/// with. `light` and `dark` in `BSSH_THEME` say the side alone, as before there were themes, and leave the rest to the others.
+pub fn choose_theme(variable: str, file: str, kept: str, own: OwnTheme) -> ChosenTheme {
+    let all = themes_with(own)
+    let out = ChosenTheme { scheme: all[0].clone() }
+    let said = false
+    for (word, by, place) in [(variable.clone(), ThemeBy.Variable, "BSSH_THEME"), (file.clone(), ThemeBy.File, "hosts.toml"), (kept.clone(), ThemeBy.Kept, "")] {
+        if std.text.trim(word).len() == 0 { continue }
+        let .Some(wish) = theme_wish(word) else {
+            // What was kept is bssh's own word, and a word of a later bssh says nothing here.
+            if place.len() > 0 && out.wrong.len() == 0 { out.wrong = "$place names no theme that this bssh has" }
+            continue
+        }
+        // The first that says the side decides it, as the first that names a theme decides that.
+        if out.light is .None && (wish.name.len() == 0 || !said) { out.light = wish.light }
+        if wish.name.len() == 0 || said { continue }
+        match all.find({ t => t.name == wish.name }) {
+            .Some(t) => { out.scheme = t.clone(); out.by = by; said = true }
+            .None => { if out.wrong.len() == 0 { out.wrong = match own { .Wrong(why) => why.clone(), _ => "there is no $THEME_FILE for the theme \"$THEME_OWN\"" } } }
+        }
+    }
+    out
+}
