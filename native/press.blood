@@ -1,5 +1,5 @@
 /// Packs what a terminal or a command says (section 6.6). What repeats is replaced by a reference to where it
-/// stood before, but only what is no text: control sequences, runs of blanks, the lines of boxes. A byte of
+/// stood before, but only what is no text: whole control sequences, runs of blanks, the lines of boxes. A byte of
 /// text always takes the bits that a fixed table gives it. So the length of a packed piece never depends on
 /// whether one text on the screen is the same as another, which is what an attacker who can put text of their
 /// own beside a secret would ask for.
@@ -11,6 +11,8 @@ priv const WINDOW: u64 = 4096
 pub const PACK_MIN: u64 = 32
 priv const MIN_MATCH: u64 = 3
 priv const MAX_MATCH: u64 = 514
+/// A longer control sequence counts as text: no program needs one, and somebody's `ESC [` in front of a long number would make one.
+priv const MAX_SEQUENCE: u64 = 48
 /// How many earlier places are looked at for each byte.
 priv const TRIES: u64 = 4
 priv const HASHES: u64 = 2048
@@ -91,12 +93,34 @@ priv fn Bits.put(mut b: Bits, mut out: Vec<u8>, x: u64, n: u64) {
 @inline
 priv fn Bits.code(mut b: Bits, mut out: Vec<u8>, c: u16) { b.put(mut out, (c >> 4).to_u64(), (c & 15).to_u64()) }
 
+priv const FREE: u8 = 1
+/// The byte belongs to a control sequence that began before it. No reference begins or ends in front of it: the beginning of a number
+/// in a sequence must not be found alone.
+priv const INSIDE: u8 = 2
+
+/// How long the control sequence at `i` is, where an ESC stands. 0: it is none that a terminal gets from a program, or not whole.
+priv fn sequence(b: [u8], i: u64) -> u64 {
+    if i + 1 >= b.len() { return 0 }
+    match b[i + 1] {
+        '7' | '8' | '=' | '>' | 'M' | '\\' => return 2,
+        // A character set.
+        '(' | ')' | '*' | '+' => return if i + 2 < b.len() && (b[i + 2] == 'B' || b[i + 2] == '0') { 3 } else { 0 },
+        '[' => {}
+        _ => return 0,
+    }
+    let end = std.num.min(b.len(), i + MAX_SEQUENCE)
+    let j = i + 2
+    while j < end && b[j] >= 0x30 && b[j] < 0x40 { j += 1 }
+    while j < end && b[j] >= 0x20 && b[j] < 0x30 { j += 1 }
+    if j < end && b[j] >= 0x40 && b[j] < 0x7F { j + 1 - i } else { 0 }
+}
+
 /// The packing side of one channel, 88 KiB.
 pub linear struct Packer {
     priv channel: u32,
     /// The last WINDOW bytes of the channel, then the piece at hand.
     priv b: Vec<u8>,
-    /// For each of them its place, times 2, plus 1 if a reference may cover it.
+    /// For each of them its place, times 4, plus FREE if a reference may cover it, plus INSIDE.
     priv marks: Vec<u8>,
     /// The last place of each hash, counted from the start of the channel, and for each place in the window how
     /// far back the one before it is.
@@ -145,30 +169,38 @@ priv fn Packer.slide(mut p: Packer, n: u64) {
 priv fn Packer.mark(mut p: Packer, n: u64) {
     let b = p.b.view_of()[WINDOW..WINDOW + n]
     let now = IN_TEXT
-    let box: u64 = 0
+    // How many more bytes belong to what began: a control sequence, or a character of a box.
+    let (inside, box) = (0u64, 0u64)
     for i in 0..n {
         let x = b[i]
-        let free = if now != IN_TEXT || x < 0x20 || x == 0x7F { true }
-            else if x == ' ' { (i > 0 && b[i - 1] == ' ') || (i + 1 < n && b[i + 1] == ' ') }
+        let what = if inside > 0 { inside -= 1; FREE + INSIDE }
+            else if box > 0 { box -= 1; FREE }
+            else if x == 0x1B { inside = sequence(b, i).saturating_sub(1); bit(inside > 0) }
+            else if x < 0x20 || x == 0x7F { FREE }
+            else if x == ' ' { bit((i > 0 && b[i - 1] == ' ') || (i + 1 < n && b[i + 1] == ' ')) }
             // U+2500 to U+25BF: lines, boxes and blocks.
-            else if x == 0xE2 && i + 2 < n && b[i + 1] >= 0x94 && b[i + 1] <= 0x96 { box = 3; true }
-            else { box > 0 }
-        box = box.saturating_sub(1)
-        p.marks[WINDOW + i] = now * 2 + bit(free)
+            else if x == 0xE2 && i + 2 < n && b[i + 1] >= 0x94 && b[i + 1] <= 0x96 && b[i + 2] & 0xC0 == 0x80 { box = 2; FREE }
+            else { 0 }
+        p.marks[WINDOW + i] = now * 4 + what
         now = place(now, x)
     }
 }
 
 @inline
-priv fn Packer.starts(p: Packer, i: u64, end: u64) -> bool { i + MIN_MATCH <= end && p.marks[i] & p.marks[i + 1] & p.marks[i + 2] & 1 == 1 }
+priv fn Packer.starts(p: Packer, i: u64, end: u64) -> bool { i + MIN_MATCH <= end && p.marks[i] & INSIDE == 0 && p.marks[i] & p.marks[i + 1] & p.marks[i + 2] & FREE == FREE }
+/// Of three bytes, or of a whole control sequence, because less of one is never found.
 @inline
-priv fn Packer.hash(p: Packer, i: u64) -> u64 {
-    let x = p.b[i].to_u32() | (p.b[i + 1].to_u32() << 8) | (p.b[i + 2].to_u32() << 16)
-    (x.wrapping_mul(0x9E37_79B1) >> 21).to_u64()
+priv fn Packer.hash(p: Packer, i: u64, end: u64) -> u64 {
+    let x = (p.b[i].to_u32() | (p.b[i + 1].to_u32() << 8) | (p.b[i + 2].to_u32() << 16)).wrapping_mul(0x9E37_79B1)
+    if p.marks[i + 1] & p.marks[i + 2] & INSIDE != 0 {
+        let j = i + 3
+        while j < end && p.marks[j] & INSIDE != 0 { x = (x ^ p.b[j].to_u32()).wrapping_mul(0x9E37_79B1); j += 1 }
+    }
+    (x >> 21).to_u64()
 }
 @inline
-priv fn Packer.keep(mut p: Packer, i: u64) {
-    let h = p.hash(i)
+priv fn Packer.keep(mut p: Packer, i: u64, end: u64) {
+    let h = p.hash(i, end)
     let here = p.at.wrapping_add((i - WINDOW).to_u32())
     let far = here.wrapping_sub(p.last[h])
     p.back[here.to_u64() % WINDOW] = std.num.min(far, 0xFFFF).to_u16()
@@ -178,7 +210,7 @@ priv fn Packer.keep(mut p: Packer, i: u64) {
 /// The longest earlier place of what stands at `i`, as length and distance. Only bytes that a reference may cover are compared.
 priv fn Packer.find(p: Packer, i: u64, end: u64) -> (u64, u64) {
     let here = p.at.wrapping_add((i - WINDOW).to_u32())
-    let far = here.wrapping_sub(p.last[p.hash(i)]).to_u64()
+    let far = here.wrapping_sub(p.last[p.hash(i, end)]).to_u64()
     let top = std.num.min(end - i, MAX_MATCH)
     let best: u64 = 0
     let dist: u64 = 0
@@ -186,13 +218,21 @@ priv fn Packer.find(p: Packer, i: u64, end: u64) -> (u64, u64) {
         if far == 0 || far > WINDOW { break }
         let from = i - far
         let n: u64 = 0
-        while n < top && p.b[from + n] == p.b[i + n] && p.marks[from + n] & p.marks[i + n] & 1 == 1 { n += 1 }
+        while n < top && p.b[from + n] == p.b[i + n] && p.marks[from + n] & p.marks[i + n] & FREE == FREE { n += 1 }
+        while n > 0 && i + n < end && p.marks[i + n] & INSIDE != 0 { n -= 1 }
         if n > best { best = n; dist = far }
         let more = p.back[(here.to_u64() + 0x1_0000_0000 - far) % WINDOW].to_u64()
         if more == 0 { break }
         far += more
     }
-    if best < MIN_MATCH { (0, 0) } else { (best, dist) }
+    if best < MIN_MATCH || (best < 6 && !p.pays(i, best, dist)) { (0, 0) } else { (best, dist) }
+}
+/// Whether a short reference is shorter than the bytes themselves.
+priv fn Packer.pays(p: Packer, i: u64, n: u64, d: u64) -> bool {
+    let bytes: u64 = 0
+    for j in i..i + n { bytes += (p.code(j, p.b[j].to_u64()) & 15).to_u64() }
+    let (c, more) = if d < 5 { (d - 1, 0u64) } else { class(d - 1) }
+    ((p.code(i, 256 + n - 3) & 15) + (DISTANCE_CODES[c] & 15)).to_u64() + more < bytes
 }
 
 /// The piece up to `end`. False as soon as `out` would be longer than `most`.
@@ -202,21 +242,21 @@ priv fn Packer.encode(mut p: Packer, end: u64, most: u64, mut out: Vec<u8>) -> b
     while i < end {
         if out.len() + 8 > most { return false }
         let (n, d) = if p.starts(i, end) { p.find(i, end) } else { (0u64, 0u64) }
-        if p.starts(i, end) { p.keep(i) }
+        if p.starts(i, end) { p.keep(i, end) }
         if n > 0 && p.starts(i + 1, end) {
             let (n2, d2) = p.find(i + 1, end)
-            if n2 > n + 1 { p.literal(i, mut bits, mut out); i += 1; p.keep(i); n = n2; d = d2 }
+            if n2 > n + 1 { p.literal(i, mut bits, mut out); i += 1; p.keep(i, end); n = n2; d = d2 }
         }
         if n == 0 { p.literal(i, mut bits, mut out); i += 1; continue }
         let (sym, more, extra) = if n < 11 { (n - 3, 0u64, 0u64) } else { let (c, k) = class(n - 3); (c + 2, k, (n - 3) & ((1u64 << k) - 1)) }
-        bits.code(mut out, if p.marks[i] < 2 { TEXT_CODES[256 + sym] } else { CONTROL_CODES[256 + sym] })
+        bits.code(mut out, p.code(i, 256 + sym))
         bits.put(mut out, extra, more)
         if d < 5 { bits.code(mut out, DISTANCE_CODES[d - 1]) } else {
             let (c, k) = class(d - 1)
             bits.code(mut out, DISTANCE_CODES[c])
             bits.put(mut out, (d - 1) & ((1u64 << k) - 1), k)
         }
-        for j in i + 1..i + n { if p.starts(j, end) { p.keep(j) } }
+        for j in i + 1..i + n { if p.starts(j, end) { p.keep(j, end) } }
         i += n
     }
     while bits.n > 0 {
@@ -228,10 +268,9 @@ priv fn Packer.encode(mut p: Packer, end: u64, most: u64, mut out: Vec<u8>) -> b
     out.len() <= most
 }
 @inline
-priv fn Packer.literal(p: Packer, i: u64, mut bits: Bits, mut out: Vec<u8>) {
-    let x = p.b[i].to_u64()
-    bits.code(mut out, if p.marks[i] < 2 { TEXT_CODES[x] } else { CONTROL_CODES[x] })
-}
+priv fn Packer.code(p: Packer, i: u64, sym: u64) -> u16 { if p.marks[i] < 4 { TEXT_CODES[sym] } else { CONTROL_CODES[sym] } }
+@inline
+priv fn Packer.literal(p: Packer, i: u64, mut bits: Bits, mut out: Vec<u8>) { bits.code(mut out, p.code(i, p.b[i].to_u64())) }
 
 /// `msg`, `channel` and `stream` of a CH_DATA message.
 priv const BEFORE_DATA: u64 = 6
@@ -246,13 +285,17 @@ pub linear struct Unpacker {
     /// The length of the piece at hand. [[Unpacker.message]] puts what comes before the data over the end of
     /// the window; here is what stood there.
     priv n: u64,
-    priv under: [u8; 6],
+    priv under: Vec<u8>,
 }
 
-pub fn Unpacker.new(channel: u32) -> Unpacker { Unpacker { channel, b: Vec.filled<u8>(WINDOW + MAX_DATA, 0), have: 0, n: 0, under: [0u8; 6] } }
+pub fn Unpacker.new(channel: u32) -> Unpacker { Unpacker { channel, b: Vec.filled<u8>(WINDOW + MAX_DATA, 0), have: 0, n: 0, under: Vec.filled<u8>(BEFORE_DATA, 0) } }
 pub fn Unpacker.close(move u: Unpacker) {
-    let Unpacker { b, .. } = move u
-    b.zeroize()
+    u.wipe()
+    let Unpacker { .. } = move u
+}
+fn Unpacker.wipe(mut u: Unpacker) {
+    u.b.zeroize()
+    u.under.zeroize()
 }
 
 /// The piece at hand moves into the window.

@@ -25,15 +25,26 @@ text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../native/
 LENGTHS = {k: [int(c, 16) for c in re.search(rf'const {k}: str = "([0-9a-f]+)"', text)[1]] for k in ("TEXT", "CONTROL", "DISTANCE")}
 
 
+# What is no text: whole control sequences, other control characters, runs of blanks, and lines and boxes.
+SEQUENCE = rb"\x1b(?:[78=>M\\]|[()*+][B0]|\[[0-?]*[ -/]*[@-~])"
+FREE = re.compile(rb"(%s)|[\x00-\x1a\x1c-\x1f\x7f]|  +|\xe2[\x94-\x96][\x80-\xbf]" % SEQUENCE)
+
+
 def marks(b):
-    """For each byte: is it in a control sequence, and may a reference cover it?"""
-    inside, free, s = [], [], 0
-    for i, x in enumerate(b):
+    """For each byte: does CONTROL count for it, may a reference cover it, and does it go on with a sequence that began before it?"""
+    inside, free, goes_on, s = [], [False] * len(b), [False] * len(b), 0
+    at = 0
+    while m := FREE.search(b, at):
+        at = m.end()
+        if m[1] and len(m[1]) > 48:
+            at = m.start() + 1
+            continue
+        for i in range(*m.span()):
+            free[i], goes_on[i] = True, bool(m[1]) and i > m.start()
+    for x in b:
         inside.append(s != 0)
-        free.append(s != 0 or x < 32 or x == 127 or x == 32 and b" " in (b[i - 1:i], b[i + 1:i + 2]) or any(
-            b[j] == 0xE2 and j + 2 < len(b) and 0x94 <= b[j + 1] <= 0x96 for j in range(max(0, i - 2), i + 1)))
         s = 1 if x == 27 else {1: 2 if x == 91 else 3 if x in b"()*+" else 0, 2: 2 if 32 <= x < 64 else 0}.get(s, 0)
-    return inside, free
+    return inside, free, goes_on
 
 
 def value(x, small):
@@ -49,17 +60,19 @@ def press(pieces, everything=False):
     old = b"".join(pieces[:-1])[-WINDOW:]
     b = old + pieces[-1]
     a, z = marks(old), marks(pieces[-1])
-    inside, free = a[0] + z[0], a[1] + z[1]
+    inside, free, goes_on = (x + y for x, y in zip(a, z))
     if everything:
-        free = [True] * len(b)
+        free, goes_on = [True] * len(b), [False] * len(b)
     places, bits, i = {}, 0, 0
     while i < len(b):
         best = far = 0
         if i >= len(old):
-            for p in reversed(places.get(b[i:i + 3], [])[-16:]):
+            for p in () if goes_on[i] else reversed(places.get(b[i:i + 3], [])[-16:]):
                 n = 0
                 while i + n < len(b) and n < 514 and free[i + n] and free[p + n] and b[p + n] == b[i + n]:
                     n += 1
+                while n and i + n < len(b) and goes_on[i + n]:
+                    n -= 1
                 if n >= 3 and n > best and i - p <= WINDOW:
                     best, far = n, i - p
             table = LENGTHS["CONTROL" if inside[i] else "TEXT"]
@@ -69,7 +82,8 @@ def press(pieces, everything=False):
             else:
                 bits += table[b[i]]
         for k in range(i, i + max(best, 1)):
-            places.setdefault(b[k:k + 3], []).append(k)
+            if not goes_on[k]:
+                places.setdefault(b[k:k + 3], []).append(k)
         i += max(best, 1)
     return min(2 + (bits + 7) // 8, len(pieces[-1]))
 

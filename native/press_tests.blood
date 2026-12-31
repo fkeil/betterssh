@@ -2,6 +2,8 @@
 namespace native
 
 priv const SMALL: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+priv const NUMBER: str = "013457"
+priv const SIGNS: str = " !#%+,-./*"
 
 /// Something like the output of a program that draws. The first seed says where what stands, the second which letters.
 pub fn drawing(layout_seed: u64, words_seed: u64, size: u64) -> Vec<u8> {
@@ -9,7 +11,7 @@ pub fn drawing(layout_seed: u64, words_seed: u64, size: u64) -> Vec<u8> {
     let words = std.rand.seeded(words_seed)
     let out = Vec.new<u8>()
     while out.len() < size {
-        match layout.below(9) {
+        match layout.below(11) {
             0 => out.push_str("\x1b[${layout.below(40)};${layout.below(120)}H"),
             1 => out.push_str("\x1b[0m\x1b[3${layout.below(8)}m"),
             2 => { for _ in 0..layout.below(60) { out.push(' ') } }
@@ -17,6 +19,9 @@ pub fn drawing(layout_seed: u64, words_seed: u64, size: u64) -> Vec<u8> {
             4 => out.push_str("\r\n"),
             5 => { for _ in 0..layout.below(12) { out.push(words.below(26).to_u8() + 'A') } }
             6 => out.push_str("\x1b(B\x1b]0;"),
+            // Digits and signs behind somebody's ESC [ that are no sequence: a sign before a digit, or too many. (These digits cost the same.)
+            8 => { out.push_str("\x1b["); for _ in 0..1 + layout.below(4) { out.push(SIGNS.byte(words.below(10))); for _ in 0..1 + layout.below(6) { out.push(NUMBER.byte(words.below(6))) } }; out.push('m') }
+            9 => { out.push_str("\x1b["); for _ in 0..47 + layout.below(9) { out.push(NUMBER.byte(words.below(6))) }; out.push('m') }
             7 => { let x = words.below(36); for _ in 0..layout.below(30) { out.push(SMALL.byte(x)) } }
             _ => { for _ in 0..layout.below(30) { out.push(SMALL.byte(words.below(36))) } }
         }
@@ -88,6 +93,89 @@ test "the length tells nothing about whether one text is the same as another" (s
         }
         assert sizes[0] > 0
         for n in sizes { assert n == sizes[0] }
+    }
+}
+
+/// The length of a piece in the packed form, or as it is.
+priv fn length_of(piece: [u8]) -> u64 needs { crypto.Sys } {
+    let p = Packer.new(1)
+    defer p.close()
+    let m = packed(mut p, piece)
+    if m.len() == 0 { piece.len() } else { m.len() - 6 }
+}
+/// `~` stands for ESC, `^` for E2 94, the beginning of the character of a box.
+priv fn typed(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for x in std.bytes.of_str(s) { if x == '~' { out.push(0x1B) } else if x == '^' { out.push(0xE2); out.push(0x94) } else { out.push(x) } }
+    out
+}
+
+test "what stands behind somebody's ESC is compared as a whole sequence of the terminal or not at all" {
+    provide { crypto.Sys } {
+        // (Letters and digits that are tried in one place cost the same there.) In front of `|` what is on the screen, behind it guesses that must all have one length.
+        for line in [
+            // Numbers that are no sequence, with the blanks and signs of a date.
+            "first ~[ 2014-10-31 4711 0815 and then ~[ @ x|2014-10-31 4711 0815|1453-01-10 3174 7805|2014-10-31 4711 0851",
+            // A sequence: the beginning or the end of the number is no help, only all of it.
+            "first ~[31;47110315m and then ~[31;@m x|47110310|31754051|01754315|47110513",
+            // One that is longer than any a terminal gets.
+            "first ~[0134570134570134570134570134570134570134570134570134m and ~[@m|0134570134570134570134570134570134570134570134570134|7134570134570134570134570134570134570134570134570130",
+            // One that the end of the piece cuts, and one that another control character ends.
+            "first ~[34;4711 and then ~[34;@|4711|1174|4710",
+            "first ~[34;4711~[m and then ~[34;@~[m|4711|1174|4710",
+            // Titles, other strings, escapes of two and three signs that no program uses, and a lone ESC.
+            "first ~]0;secret~\\ and then ~]0;@~\\ rest|secret|terces|secrex",
+            "first ~Psecret~\\ and then ~P@~\\ and ~_secret~\\ rest|secret|terces|secrex",
+            "first ~a and then ~@ and that is all of this line|a|b|c",
+            "first ~(a and then ~(@ and that is all of this line|a|b|c",
+            "first ~~a and then ~~@ and that is all of this line|a|b|c",
+            // Half a box is none.
+            "line one of the picture: ^q and the second line: ^@ end of it all|q|r|s",
+        ] {
+            let parts: Vec<str> = []
+            for x in line.split("|") { parts.push(x.clone()) }
+            let first: u64 = 0
+            for i in 1..parts.len() {
+                let n = length_of(typed(parts[0].replace("@", parts[i])))
+                if i == 1 { first = n }
+                std.test.assert_eq(line, first, n)
+            }
+        }
+        // What programs use is still compared: colours, places, character sets.
+        for line in ["~[1;38;2;120;130;140;48;2;10;20;30m", "~[12;40H", "~(B", "~[?25l"] {
+            let one = length_of(typed("0123456789012345678901234567890123456789$line"))
+            let two = length_of(typed("0123456789012345678901234567890123456789$line$line"))
+            assert two <= one + 3
+        }
+    }
+}
+
+test "a reference is made only where it is shorter than what it stands for" {
+    provide { crypto.Sys } {
+        let p = Packer.new(1)
+        defer p.close()
+        let q = Packer.new(1)
+        defer q.close()
+        // Three blanks, far back in one history and in the other not at all.
+        let far = Vec.filled<u8>(3000, 'a')
+        far.copy_from_slice(0, "   ", 0, 3)
+        assert packed(mut p, far).len() > 0 && packed(mut q, Vec.filled<u8>(3000, 'a')).len() > 0
+        let line = "one   two and nothing else in it that could be found"
+        std.test.assert_eq("bytes", packed(mut p, line).len(), packed(mut q, line).len())
+    }
+}
+
+test "nothing of the output is left in an unpacker that was wiped" {
+    provide { crypto.Sys } {
+        let p = Packer.new(1)
+        defer p.close()
+        let u = Unpacker.new(1)
+        u.pass(Vec.filled<u8>(WINDOW, 's'))
+        assert u.unpack(packed(mut p, Vec.filled<u8>(300, ' '))) && u.under[0] == 's'
+        u.wipe()
+        for x in u.under { assert x == 0 }
+        for x in u.b { assert x == 0 }
+        u.close()
     }
 }
 
