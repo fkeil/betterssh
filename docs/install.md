@@ -111,7 +111,7 @@ grep " $(sha256sum <bssh-linux-x86_64.tar.gz | cut -d ' ' -f 1) bssh-linux-x86_6
 ```
 
 It is good if you see **both** `Signature Verified Successfully` and a line that begins with `download`. This needs OpenSSL 3. The public key is in `client/update/keys.blood`. The check is worth as much as the place where you have the key from: whoever has the account of the project on GitHub could also show another key there.
-So take it from somebody who has bssh already, or compare it with a copy from an earlier time.
+So compare it with one that does not come from there now, such as the same line in a copy of the sources from an earlier time.
 
 *On Windows* the signature cannot be checked with what Windows brings along: neither it nor PowerShell knows Ed25519. If you have Git for Windows, its "Git Bash" has these programs, and the commands are the same with `bssh-windows-x86_64.zip` or `bssh-windows-arm64.zip`. Without it, PowerShell can only compare the archive with the list:
 

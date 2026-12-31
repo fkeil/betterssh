@@ -512,7 +512,7 @@ def another_copy_is_only_told():
     # Also one that only looks like it.
     fake = home / "elsewhere" / "versions" / "0.1.0"
     fake.mkdir(parents=True)
-    shutil.copy(p, fake / "bssh")
+    sh("cp", p, fake / "bssh")  # By another program, as in `package`.
     has(run(home, "update", program=fake / "bssh")[1], "it does not replace itself")
 
 
