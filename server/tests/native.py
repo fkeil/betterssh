@@ -548,9 +548,14 @@ def kills():
                 eventually(lambda: s.role("=net"))
                 # So far that the bytes are through.
                 time.sleep(0.3)
-                hit = s.role("=net")
-                for p in hit:
-                    os.kill(p, signal.SIGKILL)
+                # One that has just ended by itself is not one that was killed.
+                hit = []
+                for p in s.role("=net"):
+                    try:
+                        os.kill(p, signal.SIGKILL)
+                        hit.append(p)
+                    except ProcessLookupError:
+                        pass
                 way.cut()
                 d.do("wake")
                 d.type(1, "<%d>" % i)

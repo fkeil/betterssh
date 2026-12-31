@@ -151,7 +151,12 @@ def an_account(w):
     new, more = enrol(d)
     check("codes: a new app", new, d.said)
     check("codes: the process for that is gone", eventually(lambda: not s.role("=mfa") and not s.role("=net")), s.processes())
-    seen = {(r, p): [w.finds(p, y) for y in (codes[2].encode(), more[0].encode(), new, new.hex().encode(), seed)] for p, r in s.processes().items()}
+    seen = {}
+    for p, r in s.processes().items():
+        try:
+            seen[r, p] = [w.finds(p, y) for y in (codes[2].encode(), more[0].encode(), new, new.hex().encode(), seed)]
+        except (FileNotFoundError, ProcessLookupError):
+            pass    # it has ended since the list was made, and its memory with it
     check("codes: no process has them in its memory", len(seen) >= 6 and not any(any(y) for y in seen.values()), seen)
     d.quit()
     log = s.log()
