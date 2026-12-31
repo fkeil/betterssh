@@ -1,9 +1,12 @@
-/// The colours of the list (docs/design/tui-options.html, option A). Text and ground stay the terminal's own; these are the few colours on
-/// top. A colour never says something alone: a word or a mark says it as well, so the list reads without any.
+/// The colours of the list (docs/design/tui-options.html, option A), as the theme has them that counts (client/plan/theme.blood). In the
+/// look that bssh came with, text and ground stay the terminal's own, and these are the few colours on top; another theme has its own
+/// ground and text. A colour never says something alone: a word or a mark says it as well, so the list reads without any.
 namespace bssh.cockpit
 
-@derive(Copy)
 pub struct Look {
+    /// The ground of the whole picture and the text on it. The default: the terminal's own.
+    pub ground: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub text: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     /// The mark of bssh, of the chosen line and of the dialog that is open.
     pub accent: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     pub good: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
@@ -18,6 +21,10 @@ pub struct Look {
     pub strong: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     pub chosen_ground: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     pub chosen_text: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    /// The mark of the chosen line and the dim text at its end: `accent` and `dim`, or the text of that line where those would be too
+    /// close to its ground.
+    pub chosen_mark: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    pub chosen_dim: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     /// The ground of the first and the last line.
     pub bar: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     pub button_ground: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
@@ -33,27 +40,26 @@ pub struct Look {
 priv fn hex(c: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(c) }
 priv fn ansi(c: u8) -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(c) }
 
-/// The colours for a terminal with so many of them, on a light or a dark ground. Given as 24 bits; the encoder takes the nearest of 256 where
-/// the terminal has no more.
-pub fn look_for(depth: std.sys.ColorDepth, light: bool, signs: u8) -> Look {
+/// The colours for a terminal with so many of them, on a light or a dark ground, in the look that bssh came with.
+pub fn look_for(depth: std.sys.ColorDepth, light: bool, signs: u8) -> Look { look_of(depth, light, signs, bssh.plan.themes()[0]) }
+
+/// The colours of a theme for a terminal with so many of them, whose ground is light or dark. Given as 24 bits; the encoder takes the
+/// nearest of 256 where the terminal has no more. With 16 colours the terminal's own scheme is the theme, and without colours nothing is.
+pub fn look_of(depth: std.sys.ColorDepth, light: bool, signs: u8, theme: bssh.plan.Scheme) -> Look {
+    if theme.plain { return Look { signs } }
     match depth {
         .Mono => Look { signs },
-        .C16 => if light { Look { accent: ansi(5), good: ansi(2), amber: ansi(3), bad: ansi(1), signs } }
-            else { Look { accent: ansi(13), good: ansi(10), amber: ansi(11), bad: ansi(9), signs } },
-        _ => if light {
-            // Each at least 4.5 to 1 against white.
+        .C16 => if light { Look { accent: ansi(5), good: ansi(2), amber: ansi(3), bad: ansi(1), chosen_mark: ansi(5), signs } }
+            else { Look { accent: ansi(13), good: ansi(10), amber: ansi(11), bad: ansi(9), chosen_mark: ansi(13), signs } },
+        _ => {
+            let s = theme.side(light)
             Look {
-                accent: hex(0xb8233a), good: hex(0x2a7218), amber: hex(0x8a5a00), bad: hex(0xb00020), dim: hex(0x5f6673), edge: hex(0xa3a9b5), strong: hex(0x000000),
-                chosen_ground: hex(0xf9d7dc), chosen_text: hex(0x000000), bar: hex(0xe6e8ee), button_ground: hex(0xb8233a), button_text: hex(0xffffff),
-                faint: false, invert: false, signs,
+                ground: match s.ground { .Some(c) => hex(c), .None => ui.tokens.PackedColor.default() }, text: match s.text { .Some(c) => hex(c), .None => ui.tokens.PackedColor.default() },
+                accent: hex(s.accent), good: hex(s.good), amber: hex(s.amber), bad: hex(s.bad), dim: hex(s.dim), edge: hex(s.edge), strong: hex(s.strong),
+                chosen_ground: hex(s.chosen_ground), chosen_text: hex(s.chosen_text), chosen_mark: hex(s.on_chosen(s.accent)), chosen_dim: hex(s.on_chosen(s.dim)),
+                bar: hex(s.bar), button_ground: hex(s.button_ground), button_text: hex(s.button_text), faint: false, invert: false, signs,
             }
-        } else {
-            Look {
-                accent: hex(0xff7b86), good: hex(0x9ed47a), amber: hex(0xefbd63), bad: hex(0xff5f5f), dim: hex(0x8b93a3), edge: hex(0x4a5160), strong: hex(0xffffff),
-                chosen_ground: hex(0x3a1d24), chosen_text: hex(0xffffff), bar: hex(0x1c202a), button_ground: hex(0xff7b86), button_text: hex(0x16080a),
-                faint: false, invert: false, signs,
-            }
-        },
+        }
     }
 }
 
