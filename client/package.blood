@@ -2,7 +2,7 @@
 /// glibc 2.36, not 2.34. What is decided is in `bssh.plan`; what needs the operating system is in `bssh.os` and in Blood's std; this package brings the two together.
 Package {
     name: "bssh"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "bssh.main"
     caps: [.Fs, .Net, .Env, .Stdio, .Clock, .Process, .Scheduler]
     ffi: Ffi {}
