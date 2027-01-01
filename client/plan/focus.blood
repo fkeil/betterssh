@@ -129,6 +129,8 @@ pub struct About {
     pub x11: Option<(bool, u64)> = .None
     /// The user asked for that, and it is not so: why, in a sentence of bssh's own or with words of the server in it.
     pub no_x11: str = ""
+    /// The remote desktop of the host (section 18).
+    pub desktop: Remote = .No
     /// The vault that gave the key of this login, if one did.
     pub key: str = ""
     /// How long the last answers of the server took whose time was taken, in ms, the newest last, and how many seconds ago that one came.
@@ -231,6 +233,8 @@ priv fn link(a: About, k: Ink, calm: bool) -> Frame {
     // Who asked for graphical programs has to see that there are none before one of them says "Can't open display": first of all, so that
     // the smallest panel has it too. The page about the session says why.
     if a.x11 is .None && a.no_x11.len() > 0 { facts.push(Fact { label: "X11", text: "off", tone: .Amber }) }
+    // Something that the user can do here, with its key; then where it is, for a viewer that bssh did not start.
+    match a.desktop { .There => facts.push(Fact { label: "Desktop", text: "Ctrl+] r", tone: .Strong }), .Open(port) => facts.push(Fact { label: "Desktop", text: "port $port", tone: .Good }), .No => {} }
     let (took, differs) = latency(a)
     if took.len() > 0 { facts.push(fact("Latency", took)) }
     if differs.len() > 0 { facts.push(fact("Jitter", differs)) }
@@ -281,6 +285,7 @@ pub fn side_panel(a: About, rows: u64, k: Ink) -> Vec<str> {
     if a.keeps > 0 { f.facts.push(fact("", "d     leave it running")) }
     f.facts.push(fact("", "p     hide this panel"))
     f.facts.push(fact("", "s ?   more, and all keys"))
+    if a.desktop != .No { f.facts.push(Fact { label: "", text: "r     remote desktop", extra: true }) }
     f.facts.push(Fact { label: "", text: "t     colour themes", extra: true })
     f.facts.push(Fact { label: "", text: "PgUp  scroll back", extra: true })
     f.facts.push(Fact { label: "", text: "Drag selects and copies", tone: .Dim, extra: true })
@@ -311,9 +316,15 @@ pub fn about_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
     if a.factor is .Some(f) { facts.push(fact("Second factor", f.words())) }
     if a.sessions is .Some(n) { facts.push(fact("Sessions there", if n <= 1 { "this one" } else { "this one and ${n - 1} more" })) }
     if a.x11 is .None && a.no_x11.len() > 0 { facts.push(fact("X11", "off: ${harmless_line(a.no_x11, 400)}")) }
+    match a.desktop {
+        .There => facts.push(fact("Remote desktop", "one answers there: Ctrl+] r opens it in a viewer here")),
+        .Open(port) => facts.push(fact("Remote desktop", "at 127.0.0.1:$port on this computer; Ctrl+] r for the viewer")),
+        .No => {}
+    }
     facts.push(Fact { label: "Beside the shell", text: "Ctrl+] p shows the link there, and hides it", extra: true })
     let keys: Vec<(str, str, str)> = if a.keeps > 0 { [("d", "Leave it running", "Leave")] } else { [] }
     keys.push(("?", "Keys", "Keys"))
+    if a.desktop != .No { keys.push(("r", "Desktop", "Desktop")) }
     keys.push(("t", "Themes", "Themes"))
     keys.push(("Esc", "Back", "Back"))
     page(a, Frame { title: "Session", labels: 16, facts }, keys, cols, lines, k)
@@ -373,6 +384,7 @@ pub fn keys_page(a: About, cols: u64, lines: u64, k: Ink) -> str {
     facts.push(fact("  ?", "these keys"))
     facts.push(fact("  p", "the link in a panel beside the shell, or away"))
     facts.push(fact("  t", "the colour themes of bssh's own pages"))
+    facts.push(fact("  r", if a.desktop == .No { "the remote desktop of the host, if it has one" } else { "the remote desktop of the host, in a viewer here" }))
     if a.panel { facts.push(fact("  PgUp", "scroll back: PgUp PgDn, arrows; Esc returns")) }
     facts.push(fact("  Ctrl+]", "Ctrl+] itself, for the program there"))
     if a.escape is .Some(e) {

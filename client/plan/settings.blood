@@ -77,6 +77,8 @@ pub struct Settings {
     /// Whether to pack output, if anything says so.
     pub compression: Option<Asked>
     pub x11: X11
+    /// What the command line says about the remote desktop.
+    pub desktop: DeskWish = DeskWish {}
 }
 /// `typed`: on the command line, which counts more than hosts.toml.
 @derive(Copy, Eq, Show)

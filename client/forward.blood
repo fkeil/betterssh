@@ -2,7 +2,8 @@
 /// display of this computer (x11.blood).
 namespace bssh
 
-struct Listener { fd: i32, to: bssh.plan.Forward }
+/// `desk`: it is the way to the remote desktop (desktop.blood), which comes and goes with its viewer.
+struct Listener { fd: i32, to: bssh.plan.Forward, desk: bool = false }
 /// One connection. Its descriptor is -1 once it is closed here; it is over when the channel is gone as well.
 struct Pipe {
     fd: i32
@@ -24,6 +25,8 @@ struct Pipe {
     gate: Option<bssh.plan.Gate> = .None
     dialing: Option<u64> = .None
     hello: Vec<u8> = []
+    /// It is a viewer's, on the way to the remote desktop: it ends with the session, and nobody waits for it.
+    desk: bool = false
 }
 
 /// So many at a time, or fewer if the server says so; the rest waits in the system's queue. The engine has 64 channels.
@@ -66,6 +69,8 @@ struct Forwards {
     turn: u64 = 0
     said_wrong: bool = false
     said_late: bool = false
+    /// The remote desktop of the host (desktop.blood).
+    desktop: Desktop = Desktop {}
 }
 
 fn Forwards.close(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
@@ -90,7 +95,7 @@ priv fn take(mut f: Forwards, mut w: Way, l: u64) needs { bssh.os.Os, crypto.Sys
     let ch = w.hops[w.last()].engine.open_tcp(to.host, to.port, "127.0.0.1", to.from_port) catch {
         bssh.plan.Wrong { text, .. } => { info("a forwarded connection was not possible: $text"); bssh.os.Os.cut(fd); return }
     }
-    f.pipes.push(Pipe { fd, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false })
+    f.pipes.push(Pipe { fd, ch, open: false, gone: false, since: 0, out: new_queue(), their_end: false, our_end: false, told: false, desk: f.listeners[l].desk })
 }
 fn Forwards.find(f: Forwards, ch: u32) -> Option<u64> { f.pipes.find_index({ p => p.ch == ch && !p.gone }) }
 fn Forwards.end_display(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
@@ -103,6 +108,7 @@ fn Forwards.plain(f: Forwards) -> u64 { f.pipes.count({ p => !p.graphical }) }
 fn Forwards.lose_all(mut f: Forwards) needs { bssh.os.Os, crypto.Sys } {
     if f.display is .Some(d) && d.on { f.no_display = "a lost connection made a new login necessary, and the way of graphical programs to the display here ended with the old one." }
     f.end_display()
+    f.desktop.lost()
     for p in f.pipes { bssh.os.Os.cut(p.fd) }
     f.pipes.clear()
 }
@@ -111,6 +117,7 @@ fn Forwards.sweep(mut f: Forwards) { f.pipes.retain { p => p.fd >= 0 || !p.gone 
 
 /// An event of a channel that is not the session's.
 fn Forwards.handle(mut f: Forwards, mut w: Way, e: Event) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    if f.desktop_event(mut w, e)? { return }
     match e {
         .Opened(ch) => { if f.find(ch) is .Some(i) { f.pipes[i].open = true } }
         .Refused { ch, why } => { if f.find(ch) is .Some(i) { info("a forwarded connection was refused: $why"); f.end(mut w, i)? } }
@@ -142,7 +149,7 @@ fn Forwards.patience(f: Forwards) -> Option<u64> needs { bssh.os.Os } {
     let least: Option<u64> = .None
     let time = now()
     for p in f.pipes { if p.gone || p.gate is .Some(_) { let end = p.since + if p.gone { PATIENCE } else { GATE_TIME }; let left = end - std.num.min(end, time); least = .Some(std.num.min(least ?? left, left)) } }
-    least
+    sooner(least, f.desktop.patience())
 }
 /// Moves what came from the server on.
 fn Forwards.serve(mut f: Forwards, mut w: Way, i: u64) needs { bssh.os.Os, crypto.Sys } fails { bssh.plan.Wrong } {

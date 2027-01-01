@@ -25,6 +25,17 @@ pub fn wish_for(file: [u8], key: str, name: str, host: str, port: u16) -> Option
     }
     .None
 }
+/// A number of the file, found as for [[wish_for]]: `desktop_port` (docs/cli.md section 18). Fails if what stands there is no number.
+pub fn number_for(file: [u8], key: str, name: str, host: str, port: u16) -> Option<u64> fails { Error } {
+    let tables = read_toml(HOSTS_FILE, file)?
+    let places: Vec<u64> = []
+    if entry_called(tables, name, host, port) is .Some(i) { places.push(i) }
+    if tables[0].name.len() == 0 { places.push(0) }
+    for i in places {
+        match tables[i].get(key) { .Some(.Number(n)) => { return .Some(n) }, .Some(_) => fail trouble(.ConfigInvalid, "$HOSTS_FILE: $key can only be a number"), .None => {} }
+    }
+    .None
+}
 /// The word of the line `x11 = ...` (docs/cli.md section 17), found as for [[wish_for]]: `true`, `false`, or what stands there in quotes. Empty: the
 /// file does not say.
 pub fn x11_for(file: [u8], name: str, host: str, port: u16) -> str fails { Error } {

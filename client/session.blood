@@ -44,6 +44,8 @@ struct Session {
     /// What bssh shows of its own at a terminal (focus.blood), and the panel beside the shell (side.blood).
     focus: Focus = Focus {}
     side: Side = Side {}
+    /// The user pressed the key for the remote desktop (desktop.blood).
+    desk: bool = false
 }
 
 /// How far the user's wish to leave the session running has come.
@@ -70,6 +72,8 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
 {
     let f = Forwards { listeners: [], pipes: [] }
     defer f.close()
+    // Not for `bssh -N` and the like: whoever wants the desktop without a shell says `bssh desktop`.
+    if s.desktop.only && (s.forwards.len() > 0 || program.is_some()) { fail wrong("bssh desktop opens the remote desktop and nothing else.") }
     for x in s.forwards {
         if !listen(x, s.family, mut f.listeners) {
             if s.forwards_must_work { fail wrong("Port forwarding failed.") }
@@ -93,6 +97,9 @@ priv fn run_session(mut w: Way, s: bssh.plan.Settings, program: Option<bssh.plan
         x.side.wanted = panel_wanted(panel, s, trip.home)
         x.out.keep = true
     }
+    // The key for it is one after Ctrl+], and the panel and the pages are where bssh says that there is one.
+    f.desktop = desktop_for(s, x.me.escapes.menu && program.is_some())
+    if s.desktop.only { f.want_desktop() }
     if program.is_some() && wants_compression(s) {
         let e = w.hops[w.last()].engine
         debug(if e.packed() is .Some(_) { "what programs write comes compressed" } else if e.is_native() { "the server does not compress" } else { "the server speaks ordinary SSH, where bssh does not compress" })
@@ -174,6 +181,7 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         // The answer to a detach is worth waiting for, even if the program has ended meanwhile.
         if x.closed && x.detach != .Said && (!f.is_busy() || x.detach == .Done) { return }
         let word = x.note_windows(f)
+        if x.note_desktop(mut w, mut f)? { return }
         x.pass_on(mut w)?
         if w.broken() is .Some(from) {
             // Whoever is asked for a password now has a page for that.
@@ -195,7 +203,8 @@ fn Session.loop_until_over(mut x: Session, mut w: Way, mut f: Forwards, s: bssh.
         let through = x.me.typed.len() == 0 && w.silent_since() is .None
         let next = sooner(sooner(sooner(sooner(f.patience(), word), x.me.find_again(through)), x.tell_silence(mut w)?), x.attend(mut w))
         w.wait(fds, mut events, if more { .Some(0) } else { next })?
-        if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = 255; return }
+        // Ctrl+C is how `bssh desktop` ends when no viewer does.
+        if bssh.os.Os.ended() != 0 { debug("ended by a signal"); x.closed = true; x.code = if f.desktop.only && f.desktop.here != 0 { 0 } else { 255 }; return }
         if x.me.terminal && x.talks() && bssh.os.Os.resized() != 0 { x.window_changed(mut w)? }
         if events[0] != 0 { if !x.read_in(mut w, bssh.plan.Ending { forwards: f.plain(), windows: f.windows() })? { return } }
         f.react(mut w, events, 3)?
@@ -291,6 +300,24 @@ fn Session.note_windows(mut x: Session, f: Forwards) -> Option<u64> needs { bssh
     .None
 }
 priv const A_MOMENT_MORE: u64 = 1000
+/// The remote desktop: what the user asked for, what there is to say, and what the page and the panel show. True: `bssh desktop` is over.
+fn Session.note_desktop(mut x: Session, mut w: Way, mut f: Forwards) -> bool needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    if x.desk { x.desk = false; f.want_desktop() }
+    f.attend_desktop(mut w, if x.program is .Some(_) { x.talks() } else { f.desktop.only })?
+    let failed = f.desktop.over == .Some(255)
+    for line in std.mem.replace(mut f.desktop.news, []) {
+        // An answer to a key, whatever the log level is. `bssh desktop` speaks as every command does.
+        if !f.desktop.only { x.me.say("[$line]") } else if failed { error(line) } else { info(line) }
+    }
+    if std.mem.replace(mut f.desktop.stale, false) {
+        let shown = f.desktop_shown()
+        if shown != x.focus.desktop { x.focus.desktop = shown; x.focus.stale = true }
+    }
+    let .Some(code) = f.desktop.over else { return false }
+    x.closed = true
+    x.code = code
+    true
+}
 /// Whether something can be said in the session.
 fn Session.talks(x: Session) -> bool { x.running && !x.closing && !x.closed }
 /// The session is over. Forwarded connections may still be open, and Ctrl-C ends them.
@@ -506,6 +533,7 @@ fn Session.read_in(mut x: Session, mut w: Way, ending: bssh.plan.Ending) -> bool
             .Some(.Keys) => { x.open_page(mut w, .Keys); break }
             .Some(.Panel) => x.toggle_panel(mut w)?,
             .Some(.Themes) => { x.open_themes(mut w); break }
+            .Some(.Desktop) => { x.desk = true }
             .Some(.Back) => x.scroll_back(w),
             .Some(k) => x.me.serve(k),
             .None => {}

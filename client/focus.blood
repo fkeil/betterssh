@@ -49,6 +49,8 @@ struct Focus {
     x11: Option<(bool, u64)> = .None
     /// They were asked for and do not: why, in a sentence.
     no_x11: str = ""
+    /// The remote desktop of the host, as far as bssh knows of one.
+    desktop: bssh.plan.Remote = .No
     /// The server answers again after so many seconds, which is still to be said; until when it stands there.
     back: Option<u64> = .None
     back_until: u64 = 0
@@ -157,7 +159,7 @@ fn Session.about(x: Session, w: Way) -> bssh.plan.About needs { bssh.os.Os } {
     bssh.plan.About {
         host: x.focus.name.clone(), account: x.focus.account.clone(), through: x.focus.through.clone(), native: w.hops[i].engine.is_native(), keeps,
         silent: match sooner(w.silent_since(), w.unanswered_since()) { .Some(t) if time >= t + NOTICED => .Some((time - t) / 1000), _ => .None },
-        here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, packed: w.hops[i].engine.packed(), x11: x.focus.x11, no_x11: x.focus.no_x11.clone(), factor: x.focus.factor, sessions: x.focus.sessions,
+        here: (time - x.focus.began) / 1000, shown: x.focus.shown, typed: x.focus.typed, packed: w.hops[i].engine.packed(), x11: x.focus.x11, no_x11: x.focus.no_x11.clone(), desktop: x.focus.desktop, factor: x.focus.factor, sessions: x.focus.sessions,
         key: w.hops[i].vault.clone(), trips: x.focus.trips.clone(), trip_age: (time - std.num.min(x.focus.trip_at, time)) / 1000,
         name: if keeps > 0 { bssh.plan.session_name(w.hops[i].engine.handle()) } else { "" },
         back: x.me.back.clone(), list: x.focus.list.clone(), escape: x.me.escape,
@@ -255,6 +257,7 @@ fn Session.read_page(mut x: Session, mut w: Way, typed: [u8]) -> bool needs { bs
             // In the panel, where it stands; so the page goes first.
             't' => { x.close_page(mut w)?; x.open_themes(mut w); break }
             'd' => { x.close_page(mut w)?; return true }
+            'r' => { x.close_page(mut w)?; x.desk = true; break }
             _ => {}
         }
     }

@@ -1628,4 +1628,5 @@ def setup():
         os.makedirs(pictures, exist_ok=True)
 
 
-main(setup)
+if __name__ == "__main__":
+    main(setup)

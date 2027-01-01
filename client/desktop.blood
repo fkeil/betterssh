@@ -1,0 +1,229 @@
+/// The remote desktop of the host (docs/cli.md section 18): bssh asks over the connection that it has whether one answers there, and opens a
+/// way to it from this computer when the user says so. The server only ever forwards a connection, as for `-L`: it is told nothing else,
+/// and nothing that it says starts a program here.
+namespace bssh
+
+/// So long the host may take to answer. Nobody waits for that.
+priv const ASK_TIME: u64 = 5000
+/// How often bssh looks whether the viewer still runs.
+priv const LOOK_EVERY: u64 = 1000
+/// A viewer that ends so soon has shown nothing.
+priv const AT_ONCE: u64 = 5000
+
+/// What bssh knows about it.
+enum Found {
+    /// Nobody has asked.
+    Unknown,
+    /// The host is asked over this channel, since then. `open`: the channel is there, and the question is in it.
+    Asking { ch: u32, since: u64, open: bool },
+    There,
+    /// Why not: the server's words, or bssh's own.
+    Absent(str),
+}
+
+struct Desktop {
+    /// Where it listens on the host.
+    port: u16 = 3389
+    found: Found = .Unknown
+    /// bssh asks by itself, once there is a session.
+    asks: bool = false
+    /// `bssh desktop`: there is nothing else to do, and the viewer gets the terminal.
+    only: bool = false
+    /// What came back so far.
+    answer: Vec<u8> = []
+    /// A channel that was given up before the server had opened it. It is closed when that comes.
+    late: Option<u32> = .None
+    /// The user asked for the desktop: it opens as soon as bssh knows that there is one.
+    wanted: bool = false
+    /// The port of this computer that leads there. 0: none.
+    here: u16 = 0
+    /// The viewer that bssh started, while it runs; when that was, and when bssh last looked.
+    viewer: i64 = 0
+    began: u64 = 0
+    looked: u64 = 0
+    /// What there is to say to the user, and that the pictures of bssh show something old.
+    news: Vec<str> = []
+    stale: bool = false
+    /// `bssh desktop` is over, with this exit status.
+    over: Option<u8> = .None
+    /// The host as the user named it and as bssh connects to it, the account there, and whether the clipboards are one.
+    name: str = ""
+    host: str = ""
+    ssh_port: u16 = 22
+    user: str = ""
+    clipboard: bool = false
+}
+
+/// A number of hosts.toml, found as the wishes are.
+priv fn number_in_file(s: bssh.plan.Settings, key: str) -> Option<u64> needs { bssh.os.Os, Say } {
+    let .Bytes(file) = read_own_file(s.own, vault.base.HOSTS_FILE) else { return .None }
+    vault.base.number_for(file, key, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); .None } }
+}
+/// `asks`: a person sits at a session of bssh's own, who can be told that there is a desktop.
+priv fn desktop_for(s: bssh.plan.Settings, asks: bool) -> Desktop needs { bssh.os.Os, Say } {
+    if !asks && !s.desktop.only { return Desktop {} }
+    let d = Desktop { only: s.desktop.only, name: s.typed.clone(), host: s.host.clone(), ssh_port: s.port, user: s.user.clone() }
+    // `desktop = false` is for a host whose log should not show a question at every login. What cannot be read may have said that.
+    d.asks = asks && s.host != HERE && (careful_wish(s, "desktop", false) ?? true)
+    if number_in_file(s, "desktop_port") is .Some(n) {
+        if n >= 1 && n <= 65535 { d.port = n.to_u16() } else { debug("${vault.base.HOSTS_FILE}: desktop_port is no port, so it is ${d.port}") }
+    }
+    let in_file = careful_wish(s, "desktop_clipboard", false)
+    d.clipboard = s.desktop.clipboard ?? (in_file ?? false)
+    // Said once where somebody asked on the command line; a line in a file is for all the places that it is used from.
+    if std.os.windows() { if s.desktop.clipboard is .Some(_) { info(bssh.plan.clipboard_is_the_viewers(true)) } else if in_file is .Some(_) { debug(bssh.plan.clipboard_is_the_viewers(false)) } }
+    d
+}
+
+/// Until when the way lasts, for what is said about it.
+priv fn Desktop.lasts(d: Desktop) -> str {
+    if !d.only { return if d.viewer != 0 { "until the viewer or this session ends" } else { "until this session ends" } }
+    if d.viewer != 0 { "until the viewer ends, or Ctrl+C" } else { "until Ctrl+C" }
+}
+priv fn Desktop.is_asking(d: Desktop) -> bool { d.found is .Asking { .. } }
+/// The answer is there.
+priv fn Desktop.settle(mut d: Desktop, move found: Found) needs { crypto.Sys } {
+    d.stale = true
+    d.answer.clear()
+    if d.wanted { if found is .Absent(why) {
+        d.wanted = false
+        d.news.push(bssh.plan.no_desktop(d.name, d.port, why))
+        if d.only { d.over = .Some(255) }
+    } }
+    d.found = found
+}
+/// The server has forgotten the question with everything else.
+fn Desktop.lost(mut d: Desktop) {
+    d.late = .None
+    if d.is_asking() { d.found = .Unknown; d.answer.clear() }
+}
+/// How long until there is something to look at.
+fn Desktop.patience(d: Desktop) -> Option<u64> needs { bssh.os.Os } {
+    let time = now()
+    let asked: Option<u64> = match d.found { .Asking { since, .. } => .Some((since + ASK_TIME).saturating_sub(time)), _ => .None }
+    sooner(asked, if d.viewer != 0 { .Some((d.looked + LOOK_EVERY).saturating_sub(time)) } else { .None })
+}
+
+/// Asks the host whether a desktop answers there.
+priv fn Forwards.ask_desktop(mut f: Forwards, mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } {
+    if f.desktop.is_asking() { return }
+    let e = w.last()
+    if !w.hops[e].engine.may_open() { return f.desktop.settle(.Absent("the server allows only ${w.hops[e].engine.channels()} connections at a time")) }
+    let ch = w.hops[e].engine.open_tcp("127.0.0.1", f.desktop.port, "127.0.0.1", 65535) catch { bssh.plan.Wrong { text, .. } => { return f.desktop.settle(.Absent(text)) } }
+    debug("asking whether a remote desktop answers at port ${f.desktop.port} there")
+    f.desktop.found = .Asking { ch, since: now(), open: false }
+}
+/// An event of the channel that the question is in. False: it is somebody else's.
+fn Forwards.desktop_event(mut f: Forwards, mut w: Way, e: Event) -> bool needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    let i = w.last()
+    if f.desktop.late is .Some(old) {
+        match e {
+            .Opened(ch) if ch == old => { f.desktop.late = .None; w.hops[i].engine.close_channel(ch)?; return true }
+            .Refused { ch, .. } if ch == old => { f.desktop.late = .None; return true }
+            _ => {}
+        }
+    }
+    let .Asking { ch: mine, since, .. } = f.desktop.found else { return false }
+    match e {
+        .Opened(ch) if ch == mine => {
+            f.desktop.found = .Asking { ch, since, open: true }
+            let _ = w.hops[i].engine.send(ch, bssh.plan.DESKTOP_HELLO)?
+        }
+        .Refused { ch, why } if ch == mine => { debug("no remote desktop: $why"); f.desktop.settle(.Absent(why.clone())) }
+        .Data { ch, .. } if ch == mine => {
+            let got = w.hops[i].engine.data().to_vec()
+            // Nobody needs more than the start of it.
+            if f.desktop.answer.len() < 64 { for b in got { f.desktop.answer.push(b) } }
+            match bssh.plan.is_desktop(f.desktop.answer) {
+                .Some(yes) => {
+                    debug(if yes { "a remote desktop answers there" } else { "what answers at port ${f.desktop.port} there is no remote desktop" })
+                    f.desktop.settle(if yes { .There } else { .Absent("what answers there is something else") })
+                    w.hops[i].engine.close_channel(ch)?
+                }
+                .None => w.hops[i].engine.consumed(ch, got.len())?,
+            }
+        }
+        .Eof(ch) if ch == mine => { f.desktop.settle(.Absent("what listens there ended the connection without a word")); w.hops[i].engine.close_channel(ch)? }
+        .Closed(ch) if ch == mine => f.desktop.settle(.Absent("what listens there ended the connection without a word")),
+        _ => { return false }
+    }
+    true
+}
+/// Closes the way from this computer. Connections that are in it end by themselves, with the viewer.
+priv fn Forwards.close_desktop(mut f: Forwards) needs { bssh.os.Os } {
+    for l in f.listeners { if l.desk { bssh.os.Os.close(l.fd) } }
+    f.listeners.retain { l => !l.desk }
+    f.desktop.here = 0
+    f.desktop.stale = true
+}
+/// Opens the way, and starts a viewer if there is one and none runs.
+priv fn Forwards.open_desktop(mut f: Forwards) needs { bssh.os.Os, Say } {
+    if f.desktop.here == 0 {
+        for port in bssh.plan.desktop_ports(f.desktop.host, f.desktop.ssh_port) {
+            // Only from this computer.
+            let fd = bssh.os.Os.listen("127.0.0.1", 0, port)
+            if fd < 0 { continue }
+            f.listeners.push(Listener { fd, to: bssh.plan.Forward { from: .Some("127.0.0.1"), from_port: port, host: "127.0.0.1", port: f.desktop.port }, desk: true })
+            f.desktop.here = port
+            break
+        }
+        if f.desktop.here == 0 {
+            f.desktop.news.push(bssh.plan.no_desktop_port(f.desktop.name))
+            if f.desktop.only { f.desktop.over = .Some(255) }
+            return
+        }
+        f.desktop.stale = true
+    }
+    let desk = bssh.plan.Desk { port: f.desktop.here, user: f.desktop.user.clone(), name: f.desktop.name.clone(), clipboard: f.desktop.clipboard }
+    if f.desktop.viewer != 0 && bssh.os.Os.viewing(f.desktop.viewer) != 0 { f.desktop.news.push(bssh.plan.desktop_twice(f.desktop.name, desk)); return }
+    f.desktop.viewer = 0
+    let started = ""
+    for words in bssh.plan.viewers(desk) {
+        let id = bssh.os.Os.view(bssh.plan.packed_words(words), if f.desktop.only { 1 } else { 0 })
+        if id > 0 {
+            debug("started: ${std.text.join(words, " ")}")
+            f.desktop.viewer = id
+            f.desktop.began = now()
+            f.desktop.looked = f.desktop.began
+            started = words[0].clone()
+            break
+        }
+        if id != bssh.os.MISSING { debug("${words[0]} could not be started") }
+    }
+    f.desktop.news.push(bssh.plan.desktop_open(f.desktop.name, desk, started, f.desktop.lasts()))
+}
+/// What there is to do about the desktop now. `ready`: the server can be asked for a connection. Before [[Forwards.watch]], which counts the
+/// listeners.
+fn Forwards.attend_desktop(mut f: Forwards, mut w: Way, ready: bool) needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
+    let time = now()
+    if f.desktop.found is .Asking { ch, since, open } { if time >= since + ASK_TIME {
+        debug("no answer from port ${f.desktop.port} there")
+        if open { w.hops[w.last()].engine.close_channel(ch)? } else { f.desktop.late = .Some(ch) }
+        f.desktop.settle(.Absent("nothing answered there in ${ASK_TIME / 1000} seconds"))
+    } }
+    if f.desktop.viewer != 0 && time >= f.desktop.looked + LOOK_EVERY {
+        f.desktop.looked = time
+        if bssh.os.Os.viewing(f.desktop.viewer) == 0 {
+            f.desktop.viewer = 0
+            f.close_desktop()
+            if f.desktop.only { f.desktop.over = .Some(0) } else { f.desktop.news.push(bssh.plan.desktop_closed(f.desktop.name, time < f.desktop.began + AT_ONCE)) }
+        }
+    }
+    if !ready { return }
+    if f.desktop.found is .Unknown && (f.desktop.wanted || f.desktop.asks) {
+        // Once is enough without the user's word.
+        f.desktop.asks = false
+        f.ask_desktop(mut w)
+    }
+    if f.desktop.wanted && f.desktop.found is .There { f.desktop.wanted = false; f.open_desktop() }
+}
+/// The user asked for the desktop. Where none answered before, the host is asked again: it may have one by now.
+fn Forwards.want_desktop(mut f: Forwards) {
+    f.desktop.wanted = true
+    if f.desktop.found is .Absent(_) { f.desktop.found = .Unknown }
+}
+/// What the pictures of bssh show of it.
+fn Forwards.desktop_shown(f: Forwards) -> bssh.plan.Remote {
+    if f.desktop.here != 0 { return .Open(f.desktop.here) }
+    if f.desktop.found is .There { .There } else { .No }
+}

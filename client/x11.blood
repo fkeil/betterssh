@@ -220,7 +220,7 @@ fn Display.end(mut d: Display) needs { bssh.os.Os, crypto.Sys } {
 /// How many programs show windows here, or are about to. Somebody who has not shown yet who they are is none.
 fn Forwards.windows(f: Forwards) -> u64 { f.pipes.count({ p => p.graphical && p.fd >= 0 }) }
 /// Whether anything goes on that is worth waiting for once the session itself is over.
-fn Forwards.is_busy(f: Forwards) -> bool { f.plain() + f.windows() > 0 }
+fn Forwards.is_busy(f: Forwards) -> bool { f.pipes.count({ p => !p.graphical && !p.desk }) + f.windows() > 0 }
 
 /// The server's answer.
 fn Forwards.x11_is(mut f: Forwards, mut w: Way, why: Option<str>) needs { bssh.os.Os, crypto.Sys, Say } {

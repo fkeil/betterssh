@@ -1,0 +1,122 @@
+/// The remote desktop of the host that a session is on (docs/cli.md section 18): how bssh finds out that there is one, where it listens on
+/// this computer for the viewer, and how the viewer is called. Nothing here comes from the server.
+namespace bssh.plan
+
+/// Where a remote desktop listens, if hosts.toml does not say otherwise (`desktop_port`).
+pub const DESKTOP_PORT: u16 = 3389
+
+/// The first message of a viewer: a connection request of X.224 in a TPKT (MS-RDPBCGR 2.2.1.1) that asks for TLS or CredSSP, as every
+/// viewer of today does. Nothing in it says who asks, and a server answers it before anybody has logged in.
+pub const DESKTOP_HELLO: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0]
+
+/// Whether what came back is the answer of a remote desktop: a connection confirm, whatever it says about TLS. `.None`: too little to tell.
+pub fn is_desktop(answer: [u8]) -> Option<bool> {
+    if answer.len() > 0 && answer[0] != 3 { return .Some(false) }
+    if answer.len() < 6 { return .None }
+    // The length of the whole, then that of the X.224 part, and its kind in the upper half of the next byte.
+    let length = answer[2].to_u64() * 256 + answer[3].to_u64()
+    .Some(answer[1] == 0 && length >= 11 && length <= 64 && answer[5] & 0xf0 == 0xd0)
+}
+
+/// The first of them and how many there are: away from what services use and from the ports that systems give out by themselves.
+priv const FIRST_HERE: u64 = 20000
+priv const PORTS_HERE: u64 = 10000
+/// So many are tried before bssh gives up.
+priv const TRIES: u64 = 20
+/// The ports of this computer to listen at for the desktop of `host`, the best one first. It is the same one every time, so that what a
+/// viewer keeps about an address (a certificate that was accepted, the name of the account) is about one host and not about the last one.
+pub fn desktop_ports(host: str, port: u16) -> Vec<u16> {
+    // FNV-1a.
+    let h: u64 = 2166136261
+    for b in std.bytes.of_str("${std.text.ascii_lower_str(host)}:$port") { h = (h ^ b.to_u64()) * 16777619 % 4294967296 }
+    [(FIRST_HERE + (h + i) % PORTS_HERE).to_u16() for i in 0..TRIES]
+}
+
+/// What the command line says. `only`: the call is `bssh desktop`, which opens the desktop and nothing else. `clipboard`:
+/// `--desktop-clipboard` or `--no-desktop-clipboard`.
+@derive(Copy)
+pub struct DeskWish { pub only: bool = false, pub clipboard: Option<bool> = .None }
+
+/// What the pictures of bssh show: nothing, that a desktop answers on the host, or the port of this computer that leads to it.
+@derive(Copy, Eq, Show)
+pub enum Remote { No, There, Open(u16) }
+
+/// What a viewer is told. `user`: the account to log in as, or nothing. `name`: the host as the user called it. `clipboard`: whether the
+/// clipboards of the two computers are one.
+pub struct Desk { pub port: u16, pub user: str, pub name: str, pub clipboard: bool }
+
+/// Only these go into a command line: what a name has, and nothing that a viewer or a shell could read as more than a name.
+priv fn is_viewer_word(text: str, more: str) -> bool {
+    let b: [u8] = text
+    if b.len() == 0 || b.len() > 64 || b[0] == '-' || b[0] == '/' || b[0] == '+' { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || has(more, c)) { return false } }
+    true
+}
+/// The name of the account as a viewer gets it, also `user@domain` and `DOMAIN\user`. Empty: it is not told, and the user types it there.
+pub fn viewer_user(user: str) -> str { if is_viewer_word(user, "@\\") && !user.ends_with("\\") { user.clone() } else { "" } }
+
+/// The address of this computer that leads to the desktop.
+pub fn Desk.address(d: Desk) -> str { "127.0.0.1:${d.port}" }
+
+/// FreeRDP's viewers by their names, with and without the 3 that some systems add. The one that asks in windows of its own comes first:
+/// the other asks in the terminal, which it only has with `bssh desktop`.
+priv const FREERDP: [str; 4] = ["sdl-freerdp3", "sdl-freerdp", "xfreerdp3", "xfreerdp"]
+/// The viewers to try, the first that is there wins: each with the words to start it. On Windows it is the one of the system, which takes
+/// an address and nothing else without a file (section 18 says why there is no file). Elsewhere FreeRDP's, which are told everything:
+/// no drives, printers or other devices unless somebody asks, so only the clipboard is said. `/cert:tofu`: the way to the host is
+/// bssh's own, so the certificate is taken the first time, and must be the same one from then on.
+pub fn viewers(d: Desk) -> Vec<Vec<str>> {
+    if std.os.windows() { return [["mstsc", "/v:${d.address()}"]] }
+    let out: Vec<Vec<str>> = []
+    for program in FREERDP {
+        let words: Vec<str> = [program.clone(), "/v:${d.address()}"]
+        let user = viewer_user(d.user)
+        if user.len() > 0 { words.push("/u:$user") }
+        if is_viewer_word(d.name, ":") { words.push("/t:${d.name} - bssh") }
+        words.push("/cert:tofu")
+        words.push(if d.clipboard { "+clipboard" } else { "-clipboard" })
+        out.push(words)
+    }
+    out
+}
+/// The words as one text for [[bssh.os.Os.view]].
+pub fn packed_words(words: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in words { out.push_str(w); out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What bssh says when the way to the desktop is there. `viewer`: the program that was started, or nothing. `lasts`: until when.
+pub fn desktop_open(host: str, d: Desk, viewer: str, lasts: str) -> str {
+    let who = if d.user.len() > 0 { " Log in there as ${harmless_line(d.user, 64)}." } else { "" }
+    // The viewer of Windows is told the address and nothing else (section 18), so what it shares is what the user has set in it.
+    let shares = if std.os.windows() { " What it shares with the desktop, the clipboard and printers among it, is what its own options say." } else { "" }
+    let how = if viewer.len() > 0 { "$viewer is started.$who$shares" } else if std.os.windows() {
+        "The viewer of Windows could not be started: give that address to one.$who"
+    } else {
+        "bssh found no viewer to start (${std.text.join(FREERDP.to_vec(), ", ")}): give that address to one.$who"
+    }
+    "The desktop of ${harmless_line(host, 64)} is at ${d.address()} on this computer $lasts. $how"
+}
+/// Said where the user's word about the clipboard cannot be kept. `typed`: it was an option, and not a line of hosts.toml.
+pub fn clipboard_is_the_viewers(typed: bool) -> str {
+    "${if typed { "--desktop-clipboard and --no-desktop-clipboard have" } else { "desktop_clipboard has" }} no effect on Windows: its viewer takes what its own options say (Show Options, Local Resources), and bssh could only tell it otherwise with a file that Windows warns about at every start."
+}
+/// The viewer is open, and the key was pressed again.
+pub fn desktop_twice(host: str, d: Desk) -> str { "The desktop of ${harmless_line(host, 64)} is open in the viewer already, at ${d.address()} on this computer." }
+/// The viewer has ended, and the way with it. `at_once`: before it can have shown much, so something is wrong that it has said to nobody.
+pub fn desktop_closed(host: str, at_once: bool) -> str {
+    let more = if at_once { " That was soon: \"bssh desktop ${harmless_line(host, 64)}\" in a terminal shows what the viewer says." } else { "" }
+    "The viewer has ended, and with it the way to the desktop of ${harmless_line(host, 64)}.$more"
+}
+/// There is none. `why`: what the server said when it refused the connection, which may be anything, or what bssh found.
+pub fn no_desktop(host: str, port: u16, why: str) -> str {
+    let name = harmless_line(host, 64)
+    let said = std.text.ascii_lower_str(harmless_line(why, 100))
+    // The usual words of a server that does not forward at all, and of one that found nobody there.
+    if said.contains("prohibited") || said.contains("not allowed") || said.contains("forwarding") { return "$name does not forward connections, so bssh cannot get to a desktop there ($said)." }
+    if said.len() == 0 || said.contains("connect failed") || said.contains("refused") { return "No remote desktop answers on $name: nothing listens at port $port there." }
+    "No remote desktop answers on $name at port $port there: $said."
+}
+/// No port of this computer was free.
+pub fn no_desktop_port(host: str) -> str { "bssh found no free port on this computer for the desktop of ${harmless_line(host, 64)}." }

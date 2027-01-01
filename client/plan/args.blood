@@ -39,6 +39,8 @@ pub struct Command {
     pub panel: Option<bool> = .None
     /// `--x11-clipboard` and `--no-x11-clipboard`: the clipboard of Windows for graphical programs of the server, or not (docs/cli.md section 17).
     pub x11_clipboard: Option<bool> = .None
+    /// `--desktop-clipboard` and `--no-desktop-clipboard`: one clipboard for this computer and the remote desktop, or not (section 18).
+    pub desktop_clipboard: Option<bool> = .None
 }
 
 /// What to do on the server.
@@ -53,6 +55,8 @@ pub enum Task {
     AddKey
     /// Something about the account's second factor there.
     SecondFactor(FactorWish)
+    /// Open the remote desktop of the host, and nothing else.
+    Desktop
 }
 
 priv const OWN_WORDS: [str; 7] = ["vault", "scp", "sftp", "theme", "install", "uninstall", "update"]
@@ -67,12 +71,14 @@ priv const FOR_THE_WAY: str = "46FJbilop"
 
 pub const USAGE: str = """
     usage: bssh [--panel | --no-panel] [--x11-clipboard | --no-x11-clipboard]
+                [--desktop-clipboard | --no-desktop-clipboard]
                 [-46aCGkNnqsTtVvXxY] [-b bind_address] [-E log_file] [-e escape_char]
                 [-F configfile] [-i identity_file] [-J destination] [-L address]
                 [-l login_name] [-o option] [-p port] [-W host:port]
                 destination [command [argument ...]]
            bssh sessions [[option ...] destination]
            bssh attach [[option ...] destination] [session]
+           bssh desktop [option ...] destination
            bssh key add [option ...] destination
            bssh mfa status|setup|codes|remove [option ...] destination
            bssh vault add | list | test | remove | favourite | save | keygen
@@ -88,6 +94,7 @@ pub fn read_arguments(name: str, given: Vec<Vec<u8>>, local: Local) -> Call need
     // bssh's own words come before everything that `ssh` knows.
     let panel: Option<bool> = .None
     let clipboard: Option<bool> = .None
+    let desk_clipboard: Option<bool> = .None
     let own: u64 = 0
     while !as_ssh && own < given.len() {
         match std.text.from_utf8_lossy(given[own]) {
@@ -95,6 +102,8 @@ pub fn read_arguments(name: str, given: Vec<Vec<u8>>, local: Local) -> Call need
             "--no-panel" => { panel = .Some(false) }
             "--x11-clipboard" => { clipboard = .Some(true) }
             "--no-x11-clipboard" => { clipboard = .Some(false) }
+            "--desktop-clipboard" => { desk_clipboard = .Some(true) }
+            "--no-desktop-clipboard" => { desk_clipboard = .Some(false) }
             _ => { break }
         }
         own += 1
@@ -109,6 +118,7 @@ pub fn read_arguments(name: str, given: Vec<Vec<u8>>, local: Local) -> Call need
         for w in OWN_WORDS { if first == w { return .Own(w.clone()) } }
         if first == "sessions" { task = .Sessions; i = 1 }
         if first == "attach" { task = .Attach(""); i = 1 }
+        if first == "desktop" { task = .Desktop; i = 1 }
         if first == "key" {
             // One day there may be more to do with them.
             if args.len() < 2 || !std.bytes.eq(args[1], "add") { return .Usage("") }
@@ -127,6 +137,7 @@ pub fn read_arguments(name: str, given: Vec<Vec<u8>>, local: Local) -> Call need
     c.as_ssh = as_ssh
     c.panel = panel
     c.x11_clipboard = clipboard
+    c.desktop_clipboard = desk_clipboard
     let ended = false
     while i < args.len() {
         let arg = args[i].clone()

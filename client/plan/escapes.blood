@@ -10,6 +10,8 @@ pub enum Press {
     Panel, Back,
     /// After Ctrl+]: the colour themes of bssh's own pages and panel.
     Themes,
+    /// After Ctrl+]: the remote desktop of the host (section 18).
+    Desktop,
 }
 
 @derive(Copy)
@@ -83,6 +85,7 @@ pub fn Escapes.read(mut e: Escapes, typed: [u8], mut at: u64, mut out: std.bytes
                         '?' => { at += 1; return .Some(.Keys) }
                         'p' => { at += 1; return .Some(.Panel) }
                         't' => { at += 1; return .Some(.Themes) }
+                        'r' => { at += 1; return .Some(.Desktop) }
                         _ => {}
                     }
                     // Page Up, or the arrow up.

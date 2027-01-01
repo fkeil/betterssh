@@ -60,7 +60,7 @@ priv fn asked_for(words: str) -> str {
     files.insert("/home/me/.ssh/config", "Host abcdef")
     match move (try { provide { Files(files) } { call("bssh", words)? } }) {
         .Ok(.Connect(c)) if c.host.len() == 0 => "${match c.task { .Sessions => "sessions", .Attach(n) => "attach $n", _ => "other" }}${if c.way.len() == 0 { " here" } else { " nowhere" }}",
-        .Ok(.Connect(c)) => "${match c.task { .Run => "run", .Sessions => "sessions", .Attach(n) => "attach $n", .AddKey => "key add", .SecondFactor(_) => "mfa" }}: ${again("attach", c.way)}",
+        .Ok(.Connect(c)) => "${match c.task { .Run => "run", .Sessions => "sessions", .Attach(n) => "attach $n", .AddKey => "key add", .SecondFactor(_) => "mfa", .Desktop => "desktop" }}: ${again("attach", c.way)}",
         .Ok(.Usage(_)) => "usage",
         .Ok(_) => "other",
         .Err(e) => e.text,

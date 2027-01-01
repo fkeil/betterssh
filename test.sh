@@ -86,6 +86,7 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/focus.py '^(?!with)(?!.*theme).*the_panel' & all+=($!)
     client/focus.py '^with_the_panel' & all+=($!)
     client/focus.py 'theme' & all+=($!)
+    client/desktop.py & all+=($!) # the remote desktop, with a port that answers like one and a script for the viewer
     client/here.py & all+=($!)
     client/factor.py & all+=($!)
     client/register.py & all+=($!) # client/passwords.py does this with real accounts, in 60 s

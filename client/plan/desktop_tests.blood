@@ -1,0 +1,126 @@
+namespace bssh.plan
+
+test "only the answer of a remote desktop counts as one" {
+    // A viewer of Windows asks for the same, with one more protocol in its list.
+    assert DESKTOP_HELLO.len() == 19 && DESKTOP_HELLO[3] == 19 && DESKTOP_HELLO[5] == 0xe0
+    let confirm: Vec<u8> = [3, 0, 0, 19, 14, 0xd0, 0, 0, 0x12, 0x34, 0, 2, 0x1f, 8, 0, 2, 0, 0, 0]
+    assert is_desktop(confirm) == .Some(true)
+    // One that takes no TLS says so in the same kind of message, and an old one says nothing more than yes.
+    assert is_desktop([3, 0, 0, 19, 14, 0xd0, 0, 0, 0x12, 0x34, 0, 3, 0, 8, 0, 5, 0, 0, 0]) == .Some(true)
+    assert is_desktop([3, 0, 0, 11, 6, 0xd0, 0, 0, 0x12, 0x34, 0]) == .Some(true)
+    // Too little to tell, as long as it begins like one.
+    for n in 0u64..6 { assert is_desktop(confirm[0..n]) is .None }
+    assert is_desktop(confirm[0..6]) == .Some(true)
+    // Everything else that listens at a port: other servers, another message of the same protocol, lengths that are none.
+    for other in ["SSH-2.0-OpenSSH_9.9\r\n", "HTTP/1.1 400 Bad Request\r\n", "S", "\x00\x00\x00\x00\x00\x00", "220 mail ESMTP\r\n"] { assert is_desktop(other) == .Some(false) }
+    assert is_desktop([3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0]) == .Some(false) && is_desktop([3, 0, 0, 19, 14, 0xf0, 0, 0, 0, 0, 0]) == .Some(false)
+    assert is_desktop([3, 1, 0, 19, 14, 0xd0]) == .Some(false) && is_desktop([3, 0, 0, 10, 14, 0xd0]) == .Some(false) && is_desktop([3, 0, 0, 65, 14, 0xd0]) == .Some(false) && is_desktop([3, 0, 255, 19, 14, 0xd0]) == .Some(false)
+}
+
+test "the port of this computer is the same one for a host every time" {
+    let ports = desktop_ports("web1.example", 22)
+    assert ports.len() == 20 && ports == desktop_ports("WEB1.example", 22)
+    for p in ports { assert p >= 20000 && p < 30000 }
+    // The next ones follow, and the last of the range is followed by the first.
+    for i in 1..ports.len() { assert ports[i] == (if ports[i - 1] == 29999 { 20000u16 } else { ports[i - 1] + 1 }) }
+    // Another host or another port of its SSH server is another place.
+    assert ports[0] != desktop_ports("web2.example", 22)[0] && ports[0] != desktop_ports("web1.example", 2222)[0]
+    let seen = Map.new<u16, bool>()
+    for i in 0u64..200 { seen.insert(desktop_ports("host$i", 22)[0], true) }
+    assert seen.len() > 190
+}
+
+priv fn desk(user: str, name: str) -> Desk { Desk { port: 23456, user: user.clone(), name: name.clone(), clipboard: false } }
+
+test "the viewer is told the address, the account and a title, and nothing that could be more than that" {
+    let d = desk("anna", "web1")
+    assert d.address() == "127.0.0.1:23456"
+    if std.os.windows() {
+        // One program, by its name only: the system's own directory is where it is taken from.
+        assert viewers(d) == [["mstsc", "/v:127.0.0.1:23456"]]
+        return
+    }
+    let all = viewers(d)
+    assert [w[0].clone() for w in all] == ["sdl-freerdp3", "sdl-freerdp", "xfreerdp3", "xfreerdp"]
+    for w in all { assert w[1..w.len()].to_vec() == ["/v:127.0.0.1:23456", "/u:anna", "/t:web1 - bssh", "/cert:tofu", "-clipboard"] }
+    d.clipboard = true
+    assert viewers(d)[0][5] == "+clipboard"
+    // No drives, printers, cards or sound, whatever the settings are: nothing of that is ever among the words.
+    for w in viewers(d) { for word in w { assert !(word.contains("drive") || word.contains("printer") || word.contains("smartcard") || word.contains("sound") || word.contains("/p:")) } }
+    // Accounts of Windows.
+    assert viewers(desk("anna@example.org", "web1"))[0][2] == "/u:anna@example.org" && viewers(desk("EXAMPLE\\anna", "web1"))[0][2] == "/u:EXAMPLE\\anna"
+    // What is no plain name is left out, and the viewer asks for it: it could be read as an option, or as two words.
+    for user in ["", "/v:elsewhere", "-x", "+drives", "an na", "anna;id", "anna\"", "anna'", "a$$b", "anna\n", "anna,x", "anna\\", "ann\u{e4}", std.text.repeat("a", 65)] {
+        assert viewer_user(user) == ""
+        assert viewers(desk(user, "web1"))[0] == ["sdl-freerdp3", "/v:127.0.0.1:23456", "/t:web1 - bssh", "/cert:tofu", "-clipboard"]
+    }
+    for name in ["", "/v:elsewhere", "-x", "+drives", "web 1", "web1;id", "web1\n/drive:x", "a,b", "we\"b"] { assert viewers(desk("anna", name))[0] == ["sdl-freerdp3", "/v:127.0.0.1:23456", "/u:anna", "/cert:tofu", "-clipboard"] }
+    assert viewers(desk("anna", "[::1]:22"))[0].len() == 5 && viewers(desk("anna", "fe80::1"))[0][3] == "/t:fe80::1 - bssh"
+    // For the system: each word with its end.
+    assert packed_words(["mstsc", "/v:127.0.0.1:23456"]) == std.bytes.of_str("mstsc\x00/v:127.0.0.1:23456\x00")
+}
+
+test "what bssh says about the desktop" {
+    let d = desk("anna", "web1")
+    assert desktop_open("web1", d, "xfreerdp3", "until this session ends") == "The desktop of web1 is at 127.0.0.1:23456 on this computer until this session ends. xfreerdp3 is started. Log in there as anna."
+    let none = desktop_open("web1", d, "", "until Ctrl+C")
+    assert none.starts_with("The desktop of web1 is at 127.0.0.1:23456 on this computer until Ctrl+C. ") && none.ends_with("give that address to one. Log in there as anna.")
+    assert desktop_twice("web1", d) == "The desktop of web1 is open in the viewer already, at 127.0.0.1:23456 on this computer."
+    assert desktop_closed("web1", false) == "The viewer has ended, and with it the way to the desktop of web1."
+    assert desktop_closed("web1", true).ends_with(" That was soon: \"bssh desktop web1\" in a terminal shows what the viewer says.")
+    // Why there is none: the words of OpenSSH and of bssh's own server, and bssh's own.
+    assert no_desktop("web1", 3389, "connect failed: Connection refused") == "No remote desktop answers on web1: nothing listens at port 3389 there."
+    assert no_desktop("web1", 3389, "") == "No remote desktop answers on web1: nothing listens at port 3389 there."
+    assert no_desktop("web1", 3389, "open failed: administratively prohibited") == "web1 does not forward connections, so bssh cannot get to a desktop there (open failed: administratively prohibited)."
+    assert no_desktop("web1", 3390, "what answers there is something else") == "No remote desktop answers on web1 at port 3390 there: what answers there is something else."
+    // What a server says is text from outside.
+    let odd = no_desktop("web1", 3389, "no\x1b]0;mine\x07\r\nway")
+    assert !odd.contains("\x1b") && !odd.contains("\x07") && !odd.contains("\n")
+    assert !desktop_open("we\x1bb", desk("an\x07na", "x"), "", "now").contains("\x1b") && !desktop_open("web", desk("an\x07na", "x"), "", "now").contains("\x07")
+}
+
+test "bssh desktop, and the clipboard for it" {
+    provide { Files(Map.new<str, str>()) } {
+        let c = connect("desktop -p 2222 anna@web1")?
+        assert c.task == .Desktop && c.host == "web1" && c.command is .None && c.desktop_clipboard is .None && again("desktop", c.way) == "bssh desktop -p 2222 anna@web1"
+        assert connect("--desktop-clipboard desktop web1")?.desktop_clipboard == .Some(true) && connect("--no-desktop-clipboard --panel web1")?.desktop_clipboard == .Some(false)
+        assert connect("--panel --desktop-clipboard --x11-clipboard web1")?.desktop_clipboard == .Some(true)
+        // It takes a host and nothing to run there, and no option about a session.
+        assert call("bssh", "desktop")? is .Usage(_) && call("bssh", "desktop web1 ls")? is .Usage(_)
+        for words in ["desktop -N web1", "desktop -t web1", "desktop -X web1", "desktop -L 1:x:2 web1", "desktop -e none web1"] { assert (try call("bssh", words)) is .Err(_) }
+        // As `ssh` it is a host of that name, and so it is after `--`.
+        assert (match move call("ssh", "desktop")? { .Connect(c) => c.task == .Run && c.host == "desktop", _ => false })
+        assert (match move call("bssh", "-- desktop")? { .Connect(c) => c.task == .Run && c.host == "desktop", _ => false })
+        assert call("bssh", "web1 --desktop-clipboard")? is .Usage(_) && call("ssh", "--desktop-clipboard web1")? is .Usage(_)
+        assert USAGE.contains("[--desktop-clipboard | --no-desktop-clipboard]") && USAGE.contains("bssh desktop [option ...] destination")
+    }
+}
+
+test "the key for the desktop, and where the panel and the pages have it" {
+    assert passed(["ls\x1dr", "x"], menu()) == "ls<Press.Desktop>x"
+    let a = about()
+    a.panel = true
+    // None that bssh knows of: only the list of keys says that there is such a key.
+    assert !std.text.join(beside(a, 40), "\n").contains("esktop") && !session_words(a, 120).contains("esktop")
+    assert words(std.text.join(rows_of(keys_page(a, 120, 36, ROUND)), "\n")).contains("r the remote desktop of the host, if it has one")
+    a.desktop = .There
+    assert inside(a, 30).contains("Desktop    Ctrl+] r") && inside(a, 30).contains("r     remote desktop")
+    assert session_words(a, 80).contains("Remote desktop one answers there: Ctrl+] r opens it in a viewer here") && session_words(a, 80).contains("r Desktop")
+    assert words(std.text.join(rows_of(keys_page(a, 120, 36, ROUND)), "\n")).contains("r the remote desktop of the host, in a viewer here")
+    // The smallest panel keeps it, and every size is whole.
+    for rows in 3u64..40 {
+        let p = beside(a, rows)
+        assert p.len() >= 3 && p.len() <= rows
+        for line in p { assert cells(line) == 29 }
+        if rows >= 8 { assert std.text.join(p, "\n").contains("Desktop    Ctrl+] r") }
+    }
+    a.desktop = .Open(23456)
+    assert inside(a, 30).contains("Desktop    port 23456") && session_words(a, 80).contains("Remote desktop at 127.0.0.1:23456 on this computer; Ctrl+] r for the viewer")
+    for cols in [24u64, 30, 40, 60, 80, 89, 90, 120] {
+        for lines in [7u64, 8, 12, 20, 36] {
+            let page = rows_of(about_page(a, cols, lines, ROUND))
+            assert page.len() < lines && page.len() >= 4 && page[1].starts_with("╭") && page[page.len() - 2].starts_with("╰") && page[page.len() - 2].ends_with("╯")
+            for i in 1..page.len() - 1 { assert cells(page[i]) == cells(page[1]) && cells(page[i]) <= cols }
+        }
+    }
+}

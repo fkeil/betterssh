@@ -203,6 +203,12 @@ pub extern service Os {
     fn pointed(path: [u8], mut out: [u8]) -> i64 = "bssh_os_pointed"
     /// Removes a file, a link, or an empty directory: 0, [[EXISTS]] if there is something in it, or as above.
     fn remove(path: [u8]) -> i64 = "bssh_os_remove"
+    /// Starts a program that shows a remote desktop: `words` is its name and what it is told, each with a 0 behind it. On Windows only a program of
+    /// Windows itself, by its name without `.exe`; elsewhere the PATH is searched. With `terminal` 0 it gets none, and Ctrl+C is not for it. A
+    /// number to ask [[Os.viewing]] with, [[MISSING]] if there is no such program, or [[FAILED]].
+    fn view(words: [u8], terminal: i32) -> i64 = "bssh_os_view"
+    /// 1 as long as it runs.
+    fn viewing(id: i64) -> i32 = "bssh_os_viewing"
     /// Starts `program word flag`, without a terminal and with less right to the processor. It goes on when bssh ends. Nobody waits for it.
     fn start_behind(program: [u8], word: [u8], flag: [u8]) -> i64 = "bssh_os_start_behind"
     /// The `Path` of this user in `key` of the registry. `what` 0: whether `dir` is in it, 1: adds it at the end, 2: takes it out. 1 for yes or changed, 0 for no or

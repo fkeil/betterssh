@@ -71,7 +71,7 @@ priv fn run(mut list: bool) -> u8 needs { bssh.os.Os, bssh.plan.Place, crypto.Sy
             255
         }
         .Connect(c) => {
-            match c.task { .Run => {}, .Sessions => tell_namesake("sessions", me)?, .Attach(_) => tell_namesake("attach", me)?, .AddKey => tell_namesake("key", me)?, .SecondFactor(_) => tell_namesake("mfa", me)? }
+            match c.task { .Run => {}, .Sessions => tell_namesake("sessions", me)?, .Attach(_) => tell_namesake("attach", me)?, .AddKey => tell_namesake("key", me)?, .SecondFactor(_) => tell_namesake("mfa", me)?, .Desktop => tell_namesake("desktop", me)? }
             let here = c.host.len() == 0
             let o = c.options.clone()
             if !here { o.read_files(c.file, c.host, me)? }
@@ -148,6 +148,7 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
     needs { bssh.os.Os, crypto.Sys, keys.Files, bssh.plan.Place, Source, std.sys.Dns, std.sys.Fs, std.sys.Env, Say, std.sys.Threads, std.sys.Clock, std.sys.Process } fails { bssh.plan.Wrong }
 {
     s.x11.clipboard = c.x11_clipboard
+    s.desktop = bssh.plan.DeskWish { only: c.task is .Desktop, clipboard: c.desktop_clipboard }
     let program: Option<bssh.plan.Program> = .None
     let terminal = c.task is .Attach(_)
     if terminal {
@@ -186,6 +187,7 @@ priv fn connect_to(c: bssh.plan.Command, move s: bssh.plan.Settings, me: bssh.pl
             if saves && entry.typed { if !offer_key(mut w, s, me, c)? { offer_password(mut w, s, me, entry.refused)? } }
             w.forget_password()
         }
+        .Desktop => w.forget_password(),
         .AddKey => { return if add_key(mut w, s, me, c, entry.typed)? { 0 } else { 1 } }
         .SecondFactor(wish) => { return if second_factor(mut w, s, me.home, wish, entry)? { 0 } else { 1 } }
         .Sessions => { show_sessions(mut w, s.host)?; return 0 }
