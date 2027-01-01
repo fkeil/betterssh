@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security hole
+    url: https://github.com/fkeil/betterssh/security
+    about: Please report it privately there ("Report a vulnerability"), not in a public issue.
+  - name: How do I ...?
+    url: https://github.com/fkeil/betterssh/blob/main/docs/guide/README.md
+    about: The guide, with a chapter for when something does not work.
