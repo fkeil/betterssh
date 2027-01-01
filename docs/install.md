@@ -40,7 +40,7 @@ The installed files do not have the mark, because `bssh install` writes them its
 
 ### 1.1 The packages for Debian and Ubuntu
 
-`sudo apt install ./bssh_amd64.deb` for the client, and `./bssh-server_amd64.deb` for the server. They have the programs of `bssh-linux-x86_64.tar.gz`, byte for byte, and run on Debian 12, Ubuntu 22.04 and newer.
+`sudo apt install ./bssh_amd64.deb` for the client, and `./bssh-server_amd64.deb` for the server. They have the programs of `bssh-linux-x86_64.tar.gz`, byte for byte, and run on Debian 12, Ubuntu 22.04 and newer. Tried on Debian 12 and 13, and on Ubuntu 22.04 and 24.04.
 
 | | `bssh` | `bssh-server` |
 | --- | --- | --- |
@@ -60,7 +60,11 @@ The installed files do not have the mark, because `bssh install` writes them its
 Nothing of bssh is in winget's list yet. The files for it are ready (section 5), and winget would do what a double click on `install.cmd` does: it unpacks the zip and starts `bssh.exe install` in it. So there is one way to install on Windows. An update that bssh
 makes by itself is no surprise for winget, because the version in the list of installed apps follows it, and `winget upgrade` and `winget uninstall` work with such a bssh, too.
 
-The other way that winget has, `portable`, does not fit: it makes a link to `bssh.exe` in another directory, where Windows looks for `vcruntime140.dll` and bssh looks for `bssh-ksm.exe` in vain. With the whole folder on the PATH instead, `install` and `check` would be commands of bssh in every terminal.
+winget has another way for programs without an installer, `portable`: it copies the folder to a place of its own and makes a link to `bssh.exe`. bssh runs like that and finds its files. But it would be a second kind of installed bssh, which does not update itself. And where a user may not make such
+links, which is usual in Windows, winget puts the whole folder on the PATH: then `install` and `check` in any terminal would start the two scripts in it.
+
+Tried with winget 1.30 on Windows 11 for Intel and AMD, with files for the published 0.3.0 and 0.4.0: `winget validate`, install, `bssh update`, upgrade, list and uninstall. From a file on the disk winget starts a program only after Windows has asked whether it may run, which it does not do for one
+out of its own list.
 
 ## 2. Remove
 
