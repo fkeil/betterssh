@@ -13,7 +13,7 @@ cases.clear()  # Those of focus.py have their own run.
 HELLO = bytes([3, 0, 0, 19, 14, 0xE0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0])
 CONFIRM = bytes.fromhex("030000130ed00000123400021f080002000000")
 VIEWER = """#!/usr/bin/env python3
-import os, socket, sys, time
+import os, select, socket, sys
 here = os.path.dirname(os.path.abspath(__file__))
 n = len([f for f in os.listdir(here) if f.startswith("started")])
 host, port = [a for a in sys.argv if a.startswith("/v:")][0][3:].split(":")
@@ -23,8 +23,10 @@ with socket.create_connection((host, int(port))) as c:
     c.sendall(b"a word from the viewer")
     word = c.recv(100)
     open(os.path.join(here, f"started{n}"), "w").write(repr((sys.argv[1:], answer.hex(), word, os.isatty(0))))
-    while not os.path.exists(os.path.join(here, "stop")):
-        time.sleep(0.05)
+    # Until the test says so; or until the way is gone, or the test itself, so that none of these is ever left behind.
+    while not os.path.exists(os.path.join(here, "stop")) and os.path.exists(here):
+        if select.select([c], [], [], 0.05)[0] and not c.recv(100):
+            break
 """ % HELLO.hex()
 
 
