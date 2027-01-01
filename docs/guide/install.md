@@ -8,11 +8,13 @@ a session outlives its connection.
 
 | Your computer | Download |
 | --- | --- |
-| Linux on Intel or AMD (with the server in the same package) | [bssh-linux-x86_64.tar.gz](https://github.com/fkeil/betterssh/releases/latest/download/bssh-linux-x86_64.tar.gz) |
+| Debian and Ubuntu on Intel or AMD: packages for `apt`, from the next release on | `bssh_amd64.deb`, and `bssh-server_amd64.deb` for the server |
+| Any Linux on Intel or AMD (with the server in the same archive) | [bssh-linux-x86_64.tar.gz](https://github.com/fkeil/betterssh/releases/latest/download/bssh-linux-x86_64.tar.gz) |
 | Windows on Intel or AMD | [bssh-windows-x86_64.zip](https://github.com/fkeil/betterssh/releases/latest/download/bssh-windows-x86_64.zip) |
 | Windows on Arm | [bssh-windows-arm64.zip](https://github.com/fkeil/betterssh/releases/latest/download/bssh-windows-arm64.zip) |
 
-Nobody needs administrator rights for the client. It goes into your own home, and only you have it then.
+Nobody needs administrator rights for the client. It goes into your own home, and only you have it then. Only the packages for `apt` are for
+everybody on the computer, and need `sudo`.
 
 ## The client on Linux
 
@@ -37,6 +39,20 @@ Then `bssh` works in every terminal. `bssh -V` says the version.
   the command that repairs it.
 - `install.sh` in the same folder is something else: it installs the **server**, as root (below).
 - The unpacked folder is not needed afterwards.
+
+### With apt, on Debian and Ubuntu
+
+```
+sudo apt install ./bssh_amd64.deb
+```
+
+Then `bssh` is there for everybody on the computer, as `/usr/bin/bssh`.
+
+- **It does not update itself**, because its files belong to the package, and there is no apt repository of bssh. `bssh update` says whether
+  there is a newer one and how to get it ([chapter 12](updating.md#a-bssh-from-a-package)). If you want one that keeps itself new, take the archive above.
+- Take one of the two, not both. If you have used `./bssh install` before, enter `bssh uninstall` first: your shell would go on finding that one.
+- The package `avahi-ui-utils` has a command `bssh` too, which looks for SSH servers in the local network. They cannot be there at the same
+  time, so apt asks before it removes that one.
 
 ## The client on Windows
 
@@ -66,7 +82,7 @@ is different on Windows is in [cli.md, section 9](../cli.md#9-windows).
 bssh uninstall
 ```
 
-On Windows also "Uninstall" in the list of installed apps. Your settings, what bssh has noted, everything in `.ssh` and the logins of
+On Windows also "Uninstall" in the list of installed apps. One from the package goes with `sudo apt remove bssh`. Your settings, what bssh has noted, everything in `.ssh` and the logins of
 vaults in the keychain stay. [More](../install.md#2-remove)
 
 ## The server
@@ -108,6 +124,20 @@ sudo journalctl -u bssh         the log of the server
 **Two things are different from `sshd` from the first login on.** A password is good only until the account has a key in its
 `authorized_keys`, and never for root. [server.md](../server.md) has every setting and the whole list of differences; the
 [next chapter](first-connection.md#bssh-server-in-place-of-sshd) says how to put `bssh-server` on port 22.
+
+### With apt, on Debian and Ubuntu
+
+```
+sudo apt install ./bssh-server_amd64.deb
+sudo bssh-server -t
+sudo systemctl enable --now bssh
+```
+
+The first line puts the server on the computer and **starts nothing**: it does not run, and does not start with the computer, before you enter the
+third. `sshd` stays as it is. The settings in `/etc/bssh/server.conf` begin with port 2222. PAM's rules in `/etc/pam.d/bssh` are those that Debian has
+for `sshd`. `sudo apt remove bssh-server` stops and removes the server, and `purge` takes the settings away as well.
+
+The package and `install.sh` are two ways to the same. Where one is, the other refuses and says what to do first.
 
 To try the server without root, as your own account and on a port of your own: [server.md, section 1](../server.md#1-try-it-as-an-ordinary-user).
 

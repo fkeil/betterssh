@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+# The one of install.sh would go on running, with a unit in /etc that comes before ours, and no new package would ever replace it.
+if [ "$1" = install ] && [ -e /usr/local/sbin/bssh-server ]; then
+    cat >&2 <<'END'
+There is a bssh-server in /usr/local/sbin, which install.sh or somebody by hand has put there. It would go on running instead of the one of this package.
+Please keep a copy of /etc/bssh/server.conf, and take it away first, in the folder of the archive that it came with:
+    sudo sh install.sh remove
+END
+    exit 1
+fi

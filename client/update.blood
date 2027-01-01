@@ -158,8 +158,12 @@ priv fn update_command(me: bssh.plan.Local, only_look: bool) -> u8 needs { bssh.
     }
     let (r, newer) = newest(me)?
     let here = newest_here(me)
+    let package: Option<Packaged> = if installed { .None } else { packaged_here() }
+    // This one is meant then, whatever else there is in the user's home.
+    if package is .Some(_) { here = own_number(); newer = r.version.is_newer(here) }
     if !newer { info("bssh: bssh ${here.text()} is the newest there is. The last release is ${r.version.text()} of ${r.date}."); return 0 }
     info("bssh: there is bssh ${r.version.text()} of ${r.date}, and this is ${here.text()}.")
+    if package is .Some(p) { info("bssh: this bssh came with a package of your system, so only that replaces it. ${p.update}"); return 1 }
     if !installed { info("bssh: this copy was not put here by `bssh install`, so it does not replace itself. The new one is at $PROJECT/releases"); return 1 }
     if only_look { info("bssh: to install it: bssh update"); return 1 }
     if !take_release(me, r, "quiet")? { info("bssh: another bssh has installed bssh ${newest_here(me).text()} in the meantime."); return 0 }

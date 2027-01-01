@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+[ "$1" = remove ] || exit 0
+if [ -d /run/systemd/system ]; then systemctl stop bssh.service || true; fi
+if command -v systemctl >/dev/null; then systemctl --quiet disable bssh.service || true; fi

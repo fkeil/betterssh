@@ -37,14 +37,29 @@ The environment variable `BSSH_UPDATE` with one of these words counts before the
 
 ## What is not updated this way
 
-- **A bssh that you built yourself, copied somewhere, or got from a package of a distribution** stays as it is. It never looks by
-  itself, and `bssh update` only tells of the new version. Run `./bssh install` from the unpacked package once, and it is an installed
-  one.
+- **A bssh that you built yourself or copied somewhere** stays as it is. It never looks by itself, and `bssh update` only tells of the new
+  version. Run `./bssh install` from the unpacked archive once, and it is an installed one.
+- **A bssh from a package** of Debian or Ubuntu (below).
 - **`bssh-server`** is never updated this way. That is for the administrator of the server.
+
+## A bssh from a package
+
+What `sudo apt install ./bssh_amd64.deb` has installed belongs to that package. So it never looks by itself and never replaces itself, and
+`bssh update` says what you can do:
+
+```
+bssh: there is bssh 0.6.0 of 2027-02-01, and this is 0.5.0.
+bssh: this bssh came with a package of your system, so only that replaces it. Get bssh_amd64.deb from https://github.com/fkeil/betterssh/releases and enter:   sudo apt install ./bssh_amd64.deb
+```
+
+`apt upgrade` does not find new versions, because there is no apt repository of bssh.
 
 ## Updating the server
 
-Get the new package for Linux, and on the server, as root, put the new program in the place of the old one and restart the service:
+**From the package:** `sudo apt install ./bssh-server_amd64.deb` with the new one. Your settings stay, and the server that runs goes on with the
+old version until you enter `sudo systemctl restart bssh`. What that does to sessions is below.
+
+**From the archive:** get the new one for Linux, and on the server, as root, put the new program in the place of the old one and restart the service:
 
 ```
 tar xf bssh-linux-x86_64.tar.gz

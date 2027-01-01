@@ -75,7 +75,8 @@ repeats it, and [bench/results.txt](bench/results.txt) has every run.
 | --- | --- |
 | Windows on Arm | [bssh-windows-arm64.zip](https://github.com/fkeil/betterssh/releases/latest/download/bssh-windows-arm64.zip) |
 | Windows on Intel or AMD | [bssh-windows-x86_64.zip](https://github.com/fkeil/betterssh/releases/latest/download/bssh-windows-x86_64.zip) |
-| Linux on Intel or AMD, with the server | [bssh-linux-x86_64.tar.gz](https://github.com/fkeil/betterssh/releases/latest/download/bssh-linux-x86_64.tar.gz) |
+| Debian and Ubuntu on Intel or AMD, from the next release on | `bssh_amd64.deb`, and `bssh-server_amd64.deb` for the server |
+| Any Linux on Intel or AMD, with the server | [bssh-linux-x86_64.tar.gz](https://github.com/fkeil/betterssh/releases/latest/download/bssh-linux-x86_64.tar.gz) |
 
 **Windows.** Unpack the whole zip, double-click `install.cmd`, open a new terminal, and type `bssh`. bssh has no certificate of Windows yet,
 so Windows may warn first: "More info", then "Run anyway". `check.cmd` tests whether everything
@@ -84,7 +85,11 @@ works on your computer; it needs no server and changes nothing.
 **Linux.** Unpack `bssh-linux-x86_64.tar.gz`, and enter `./bssh install` in its folder. Needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12)
 and OpenSSL 3.
 
-You need no administrator rights for either. `bssh uninstall` removes bssh and leaves your settings and keys.
+**Debian and Ubuntu** can have packages instead, for everybody on the computer: `sudo apt install ./bssh_amd64.deb`. Such a bssh does not
+update itself: `bssh update` tells you of a new version and how to get it. `bssh-server_amd64.deb` puts the server beside `sshd` and does
+not start it.
+
+You need no administrator rights for the zip and the `tar.gz`. `bssh uninstall` removes bssh and leaves your settings and keys.
 
 An installed bssh looks for a new version once a day, checks its signature, and uses it from the next start on. The line `update = "off"`
 in `settings.toml` stops that. [docs/install.md](docs/install.md) says more: what Windows may ask, whom you trust, and what GitHub learns.
@@ -96,7 +101,7 @@ blood build bssh.main --release -o out/bssh
 blood build server.main --release -o out/bssh-server
 ```
 
-`./release.sh` makes the Linux package, `windows/release.sh` both Windows packages, and `./test.sh` runs the tests.
+`./release.sh` makes the Linux packages, `windows/release.sh` both Windows packages, and `./test.sh` runs the tests.
 [CONTRIBUTING.md](CONTRIBUTING.md) says what each of them needs.
 
 ## Usage

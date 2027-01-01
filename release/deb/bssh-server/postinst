@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+# It owns nothing. The processes that talk to strangers run as it.
+getent passwd bssh >/dev/null || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin bssh
+running=no
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if systemctl --quiet is-active bssh.service; then running=yes; fi
+fi
+if [ $running = yes ]; then
+    echo "bssh-server: the version from before goes on running. To change to this one, which ends sessions that have no connection:   sudo systemctl restart bssh"
+elif [ -z "$2" ]; then
+    echo "bssh-server: it is not started. To start it beside sshd, on port 2222:   sudo systemctl enable --now bssh"
+    echo "bssh-server: its settings are in /etc/bssh/server.conf, and more about it is in https://github.com/fkeil/betterssh/blob/main/docs/guide/install.md"
+fi

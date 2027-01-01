@@ -1,0 +1,22 @@
+bssh-server on Debian and Ubuntu
+================================
+
+The package puts the server on the computer and starts nothing. sshd is not touched, and stays your way back in.
+
+    sudo bssh-server -t                 says whether the settings can be used
+    sudo systemctl enable --now bssh    starts it, now and with the computer
+    sudo journalctl -u bssh             its log
+
+Then, from another computer:   bssh -p 2222 user@this-computer
+
+Settings       /etc/bssh/server.conf, which begins with port 2222
+PAM's rules    /etc/pam.d/bssh, the same as Debian's for sshd
+Host keys      those in /etc/ssh, which the package openssh-server makes. Without it:   sudo ssh-keygen -A
+sftp and scp   need the package openssh-sftp-server
+
+A new version of the package does not restart the server by itself: sessions without a connection, such as those of a laptop that sleeps, would end
+with their programs. Choose a quiet moment:   sudo systemctl restart bssh
+
+Removing the package stops the server. "apt purge" takes the settings away too, and leaves the second factors of accounts in /var/lib/bssh.
+
+Everything else: https://github.com/fkeil/betterssh/blob/main/docs/server.md

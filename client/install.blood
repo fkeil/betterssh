@@ -72,6 +72,19 @@ priv fn installed_here(me: bssh.plan.Local) -> Option<str> needs { bssh.os.Os } 
     let .Some(all) = real_directory("${root_of(me.home)}/versions") else { return .None }
     if real_directory(dir) == .Some("$all/$own") { .Some(own) } else { .None }
 }
+/// What the package of a system says beside the bssh that it has brought (release/deb/bssh/packaged). Its files belong to that package, so bssh changes none of
+/// them, and only says how the user can.
+priv struct Packaged { update: str = "", remove: str = "" }
+priv fn packaged_here() -> Option<Packaged> needs { bssh.os.Os, std.sys.Fs } {
+    let (dir, _) = own_place()
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded("$dir/packaged", 4096) else { return .None }
+    let out = Packaged {}
+    for l in std.text.split(std.text.from_utf8_lossy(b.view_of()), "\n") {
+        if l.starts_with("update ") { out.update = vault.base.harmless(l[7..l.len()], 300) }
+        if l.starts_with("remove ") { out.remove = vault.base.harmless(l[7..l.len()], 300) }
+    }
+    .Some(out)
+}
 /// The directory in `versions` that counts, or nothing. Something else in the place of the link is nothing, too.
 priv fn current(me: bssh.plan.Local) -> Option<str> needs { bssh.os.Os } {
     let buf: [u8; 4096] = [0u8; 4096]
@@ -248,6 +261,7 @@ priv fn quoted(path: str) -> str {
 
 /// `bssh install`.
 priv fn install_command(me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys.Fs, std.sys.Env, std.sys.Process, Source, Say } fails { bssh.update.Refused } {
+    if packaged_here() is .Some(_) { fail no("this bssh came with a package of your system, and is installed already. For one in your home that updates itself, get bssh for your computer from $PROJECT/releases, and enter ./bssh install in its folder") }
     let link = link_of(me.home)
     let mine = own_number()
     let here = installed_here(me)
@@ -294,7 +308,12 @@ priv fn tell_path(link: str) -> bool needs { std.sys.Env, std.sys.Fs, Say } {
     let dir = std.text.join(std.text.split(link, "/")[0..std.text.split(link, "/").len() - 1].to_vec(), "/")
     for p in path_places() {
         if p == dir { return true }
-        if std.sys.Fs.exists("$p/bssh") ?? false { tell_other(p); return true }
+        if std.sys.Fs.exists("$p/bssh") ?? false {
+            // Nobody should take this off the PATH, or delete something in it by hand.
+            if p is "/usr/bin" | "/bin" { info("bssh: there is another bssh in $p, which belongs to a package of your system, and your PATH comes to that one first. Remove that package, or put $dir in front of $p on your PATH.") }
+            else { tell_other(p) }
+            return true
+        }
     }
     info("bssh: $dir is not on your PATH, so your shell does not find it yet. Some systems put it there at the next login. If yours does not, add this to the file that your shell reads at the start:   export PATH=\"$dir:${"$"}PATH\"")
     true
@@ -338,7 +357,10 @@ priv fn note_app(me: bssh.plan.Local, version: bssh.update.Version) needs { bssh
 /// `bssh uninstall`: only what `bssh install` and the updates have put there.
 priv fn uninstall_command(me: bssh.plan.Local) -> u8 needs { bssh.os.Os, std.sys.Fs, std.sys.Env, Source, Say } fails { bssh.update.Refused } {
     let (root, link) = (root_of(me.home), link_of(me.home))
-    if real_directory("$root/versions") is .None && current(me) is .None { fail no("`bssh install` has put no bssh here for you, so there is nothing to remove") }
+    if real_directory("$root/versions") is .None && current(me) is .None {
+        if packaged_here() is .Some(p) { fail no("this bssh came with a package of your system, and goes with it:   ${p.remove}") }
+        fail no("`bssh install` has put no bssh here for you, so there is nothing to remove")
+    }
     // Nothing new may come in the middle of this, so the lock stays until there is nothing left where it could come to.
     let l = lock_place(me, A_MOMENT)?
     let r = try take_away(me, root, link)

@@ -1,0 +1,23 @@
+Package: bssh
+Version: @VERSION@
+Architecture: amd64
+Maintainer: BetterSSH <fkeil@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libssl3t64 (>= 3.0.0) | libssl3 (>= 3.0.0)
+Recommends: ca-certificates
+Suggests: bssh-server, libsecret-1-0, xauth
+Conflicts: avahi-ui-utils
+Section: net
+Priority: optional
+Homepage: https://github.com/fkeil/betterssh
+Description: SSH client whose sessions survive a change of network
+ bssh is used like ssh, with the same options, ~/.ssh/config, keys and
+ known_hosts, and talks to every SSH server. With bssh-server at the other
+ end a session goes on where it was after the connection was lost or the
+ network has changed.
+ .
+ It has a list of hosts, jump hosts, a panel with the state of the link, and
+ takes keys and passwords from Vaultwarden, Infisical, Keeper and KeePass.
+ .
+ This package is for everybody on the computer, and never updates itself.
+ The package avahi-ui-utils has another program with the name bssh.

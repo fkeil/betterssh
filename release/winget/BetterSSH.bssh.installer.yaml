@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+# winget unpacks the zip and runs "bssh.exe install" in it, as install.cmd does (docs/install.md section 1). So there is one bssh with its files beside it,
+# one entry in the list of installed apps, which the updates of bssh keep right, and no second way to install that they would know nothing of.
+PackageIdentifier: BetterSSH.bssh
+PackageVersion: @VERSION@
+InstallerType: zip
+NestedInstallerType: exe
+Scope: user
+InstallModes:
+- silent
+- silentWithProgress
+InstallerSwitches:
+  Silent: install
+  SilentWithProgress: install
+UpgradeBehavior: install
+Commands:
+- bssh
+# The name of the entry in the registry. With it winget knows a bssh that is installed, also after that has updated itself.
+ProductCode: bssh
+ReleaseDate: @DATE@
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/fkeil/betterssh/releases/download/v@VERSION@/bssh-windows-x86_64.zip
+  InstallerSha256: @X86_64@
+  NestedInstallerFiles:
+  - RelativeFilePath: bssh-windows-x86_64\bssh.exe
+- Architecture: arm64
+  InstallerUrl: https://github.com/fkeil/betterssh/releases/download/v@VERSION@/bssh-windows-arm64.zip
+  InstallerSha256: @ARM64@
+  NestedInstallerFiles:
+  - RelativeFilePath: bssh-windows-arm64\bssh.exe
+ManifestType: installer
+ManifestVersion: 1.10.0

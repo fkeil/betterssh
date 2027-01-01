@@ -38,7 +38,8 @@ blood build server.main --dev -o out/bssh-server      # the server
 
 `--release` instead of `--dev` takes longer and makes the programs that are given to others. Two variables matter for those:
 `BLOOD_NO_RELR=1`, or the program needs glibc 2.36 and not 2.34, and `BLOOD_CPU=generic`, or it needs the processor of the computer
-that built it. `./release.sh` sets both and makes the whole package for Linux, `out/bssh-linux-x86_64.tar.gz`.
+that built it. `./release.sh` sets both and makes the whole package for Linux, `out/bssh-linux-x86_64.tar.gz`, and with `dpkg-deb` the two for Debian and Ubuntu, `out/bssh_amd64.deb` and
+`out/bssh-server_amd64.deb`.
 
 Try your client without touching your own files: with `BSSH_TEST_HOME` set to a directory of yours that nobody else can write to, bssh
 takes that for the home directory, with its own `.ssh`, settings and cache.
@@ -66,7 +67,8 @@ against each other, against OpenSSH, and against servers of its own that stand f
 
 - `blood`, `clang`, `gcc`, `objdump`, `python3`, `openssl`, `git`, `rsync`, `setsid`;
 - OpenSSH with its `sshd` and `ssh-keygen` (it is started as you, on a port of its own; no root);
-- optional: Rust and Python's `cryptography` for the tests of Keeper, and `Xvfb` for those of X11. Without them it says what it left out.
+- optional: Rust and Python's `cryptography` for the tests of Keeper, `Xvfb` for those of X11, and `dpkg` with `bwrap` for the packages for
+  Debian and Ubuntu. Without them it says what it left out.
 
 The logs are in `out/`, one for each part. It takes some minutes and uses every processor, so a test that waits for a time and not for
 an event will fail on a busy computer one day: **wait for events**.
@@ -84,7 +86,7 @@ and [docs/server.md, section 7](docs/server.md#7-tests) list the scripts and wha
 
 Not part of `./test.sh`, because they need more: `server/tests/machine.py out/bssh-server` and `client/passwords.py` run the server
 as root with real accounts, in small virtual machines without a network. They need `qemu-system-x86_64`, `busybox` and a kernel that
-you can read (`BSSH_TEST_KERNEL` names one).
+you can read (`BSSH_TEST_KERNEL` names one). `release/deb_machine.py IMAGE...` installs the packages on whole Debian and Ubuntu systems.
 
 **A change needs a test that fails without it.** For what is decided without the system (what a command line means, what a key does,
 which text is safe to print) that is a unit test beside the code, in a file `*_tests.blood`. For what a person sees, it is a case in
