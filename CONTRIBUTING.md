@@ -189,7 +189,8 @@ A change usually belongs into one of the first, with a thin piece in one of the 
    ```
 
    Then an empty line, and below it why, and what somebody should know who reads this in a year.
-5. Open a pull request against `main`. Say what it changes for a user, how you tested it, and what is not tested.
+5. If a user will notice the change, add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
+6. Open a pull request against `main`; nothing goes there without one. Say what it changes for a user, how you tested it, and what is not tested.
 
 A review looks at whether the change does what it says, whether it is tested, whether a person can understand what bssh says then, and
 whether it opens a way in for somebody who should have none. Expect questions; they are not distrust.

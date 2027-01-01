@@ -313,9 +313,11 @@ BetterSSH is young, and its code has not been checked by an independent auditor.
 | [docs/auth.md](docs/auth.md) | passwords, keys and the second factor |
 | [docs/protocol.md](docs/protocol.md) | the protocol between bssh and bssh-server |
 | [docs/platforms.md](docs/platforms.md) | what was tested where |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | supported versions, and what is planned |
+| [CHANGELOG.md](CHANGELOG.md) | what changed in each release |
 
 Found a hole? Please [report it privately](SECURITY.md). Want to help? [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and
-send a change.
+send a change. Everybody who takes part keeps to the [code of conduct](CODE_OF_CONDUCT.md).
 
 The pictures here are real screens, with people and servers that do not exist: `docs/images/make.py` makes them.
 
