@@ -22,11 +22,13 @@ cd bssh-linux-x86_64
 ./bssh install
 ```
 
-It says where it put itself. Then `bssh` works in every terminal:
+It says where it put itself, and that it looks for a new version once a day ([chapter 12](updating.md)):
 
 ```
-bssh -V
+bssh: bssh 0.4.0 is installed: /home/anna/.local/bin/bssh
 ```
+
+Then `bssh` works in every terminal. `bssh -V` says the version.
 
 - Needs a 64-bit Intel or AMD processor, glibc 2.34 or newer (Ubuntu 22.04, Debian 12 and later) and OpenSSL 3.
 - The files are in `~/.local/share/bssh`, and `~/.local/bin/bssh` leads to them. bssh changes no file of your shell. If `~/.local/bin`
@@ -92,8 +94,8 @@ What the script does, so that nothing is a surprise:
 - copies `bssh-server` to `/usr/local/sbin`, and makes an account `bssh` that owns nothing, for the processes that talk to strangers;
 - copies PAM's rules for `sshd` to `/etc/pam.d/bssh`, so passwords and accounts are checked as before;
 - writes `/etc/bssh/server.conf` with one line, `Port 2222`, and a systemd service `bssh`, and starts it;
-- uses the host keys in `/etc/ssh`, so it is the same machine to every client. `ssh` keeps a line for each port in `known_hosts`, though,
-  and asks once for the new port.
+- uses the host keys in `/etc/ssh`, so it is the same machine to every client: a bssh that knows the machine from port 22 asks
+  nothing for the new port.
 
 It needs systemd and the PAM file of `sshd` (`openssh-server` installed). For `sftp` and `scp`, OpenSSH's `sftp-server` has to be there,
 which comes with `openssh-server` too.

@@ -42,9 +42,10 @@ bssh -C anna@web1                     less traffic, on a slow line
 bssh -v anna@web1                     says what it does
 ```
 
-`bssh help` prints all of it. Options that bssh does not have (`-A`, `-R`, `-D` and some rarer ones) are refused by name: **if bssh cannot
-do what you ask, it says so and stops. It never quietly does something else.** The table of all options is in
-[cli.md, section 3](../cli.md#3-options), and what counts of `~/.ssh/config` in [section 4](../cli.md#4-ssh_config).
+`bssh help` prints all of it. Options that bssh does not have (`-A`, `-R`, `-D` and some rarer ones) are refused by name, as in
+`bssh: bssh does not support -A`: **if bssh cannot do what you ask, it says so and stops. It never quietly does something else.** The
+table of all options is in [cli.md, section 3](../cli.md#3-options), and what counts of `~/.ssh/config` in
+[section 4](../cli.md#4-ssh_config).
 
 ## Which kind of server it is
 
@@ -115,11 +116,12 @@ port 22:
    ```
 
    On a system that starts `sshd` through a socket (newer Ubuntu), `ssh.socket` has to be stopped the same way.
-4. From another terminal: `bssh anna@web1.example.com`, without `-p`. If that does not work, you are still logged in:
-   `sudo systemctl enable --now ssh` brings `sshd` back, after `Port 22` is out of the file and the server restarted.
+4. From another terminal: `bssh anna@web1.example.com`, without `-p`. Nothing asks about the host key, because it is the one that
+   `sshd` had. If that does not work, you are still logged in: take `Port 22` out of the file, restart the server, and
+   `sudo systemctl enable --now ssh` brings `sshd` back.
 5. Later, take `Port 2222` out again if you do not want it.
 
-The host keys are the same, so no client sees a change on port 22. What you should know before:
+The host keys are the same, so no client sees a change on port 22, and plain `ssh` logs in as before. What you should know before:
 
 - **Passwords.** One is good only until the account has a key, and never for root, unless the settings say otherwise (`PasswordLogin`,
   `PasswordLoginPrivileged`).

@@ -25,16 +25,21 @@ nothing at all.
 `Ctrl+]` `r` opens it, and bssh says what it did:
 
 ```
-[The desktop of web1 is at 127.0.0.1:23456 on this computer until the viewer or this session ends. xfreerdp3 is started. Log in there as anna.]
+[The desktop of web1 is at 127.0.0.1:26610 on this computer until the viewer or this session ends. sdl-freerdp3 is started. Log in there as deploy.]
 ```
 
-The desktop itself is in the window of the viewer, which the picture above does not have: the machine that makes these pictures has no
-screen. You type the password **in the viewer**. bssh never has it, never passes one on, and stores nothing about the desktop.
+While it is open, the panel has the port in that line:
+
+![While the desktop is open: the message of bssh, and the port in the panel](../images/desktop.png)
+
+The desktop itself is in the window of the viewer, which these pictures do not have: the machine that makes them has no screen, and a
+small program with the name of a viewer stands for the viewer there. You type the password **in the viewer**. bssh never has it, never
+passes one on, and stores nothing about the desktop.
 
 - Pressing the key again while the viewer is open says so, and starts no second one.
 - When the viewer ends, the way to the desktop is closed. When the session ends, it is closed as well, and the viewer loses its
   connection.
-- `bssh desktop HOST` ends when the viewer does, or with Ctrl+C.
+- `bssh desktop HOST` ends when the viewer does, or with Ctrl+C. Without a desktop on the host it says why, and ends with status 255.
 
 ## The viewer
 
