@@ -97,7 +97,7 @@ entry stops the question for all hosts.
 
 ## A Debian host with a desktop: xrdp and Xfce
 
-A server usually has no desktop. This gives one to a Debian host (12 or 13), reachable **only through SSH**: `xrdp` listens at
+A server usually has no desktop. This gives one to a Debian host (tried on Debian 13), reachable **only through SSH**: `xrdp` listens at
 `127.0.0.1` and nowhere else, so no new port is open to the network.
 
 On the host, as root:
@@ -105,21 +105,20 @@ On the host, as root:
 1. Install the desktop and the server for it:
 
    ```
-   sudo apt install xrdp xorgxrdp xfce4
+   sudo apt install xrdp xorgxrdp xfce4 xfce4-terminal dbus-x11
+   sudo adduser xrdp ssl-cert
    ```
 
 2. Make `xrdp` listen at `127.0.0.1` only. In `/etc/xrdp/xrdp.ini`, in the part `[Globals]`, change the line `port=3389` to:
 
    ```
-   port=tcp://.:3389
+   port=tcp://127.0.0.1:3389
    ```
-
-   The `.` stands for `127.0.0.1` there.
 
 3. Restart it, and look where it listens:
 
    ```
-   sudo systemctl restart xrdp
+   sudo systemctl restart xrdp-sesman xrdp
    ss -ltn 'sport = :3389'
    ```
 
@@ -140,10 +139,10 @@ bssh desktop anna@web1.example.com
 and log in, in the viewer, with the account and password of the host. The SSH server there has to allow forwarding, which it does
 unless somebody switched it off (`AllowTcpForwarding`).
 
-**What we have checked of this, and what not.** bssh's part is tested: the question, the way through the connection, and starting
-the viewer. The four steps above follow the documentation of `xrdp` (the forms of `port=`) and of Debian (its package names, and
-`~/.xsession`); we have not run them on a real host yet. If the window of the viewer stays black, the account is often logged in at
-the screen of the host at the same time: log out there. `sudo journalctl -u xrdp -u xrdp-sesman` says what `xrdp` thinks.
+These steps were run on a Debian 13 container: a login to its `xrdp` showed the Xfce desktop, `bssh` found it and reached it through
+the connection, and port 3389 was closed to the network. A whole login through `bssh` with `mstsc` or FreeRDP has not been tried yet.
+If the window of the viewer stays black, the account is often logged in at the screen of the host at the same time: log out there.
+`sudo journalctl -u xrdp -u xrdp-sesman` says what `xrdp` thinks.
 
 ## A Windows host
 
@@ -164,7 +163,7 @@ A desktop that listens only at another address of the host than `127.0.0.1` is n
 ## Limits
 
 Tried on Linux and on Windows with something that answers like a desktop, and on Windows with the real `mstsc`, which got through
-bssh's way to it. **Not tried yet: a real desktop behind it, a real FreeRDP, and macOS.** Sound, video and a second monitor are the
+bssh's way to it. **Not tried yet: a whole login to a real desktop through bssh, a real FreeRDP, and macOS.** Sound, video and a second monitor are the
 viewer's business; bssh carries bytes. Over a bssh server the desktop survives a short loss of the connection only as far as the viewer
 connects again by itself.
 
