@@ -143,6 +143,7 @@ The shell has the whole window, and copying, pasting, scrolling and the mouse wo
 | `Ctrl+]` `d` | leaves the session running on the server |
 | `Ctrl+]` `s` | a page about the session: how to come back, the way there, latency |
 | `Ctrl+]` `t` | the colour themes |
+| `Ctrl+]` `r` | the remote desktop of the host, if it has one |
 | `Ctrl+]` `?` | all keys |
 
 ![A shell with the panel beside it: state of the link, latency, jitter, and how to come back](docs/images/session.png)
@@ -164,6 +165,19 @@ loss of the connection does not close them. With `-X` these programs are kept aw
 desktops, bssh says so and leaves it off. `-Y` gives them everything: they can read your keys and your screen. `-X` does the same where your ssh_config has
 `ForwardX11Trusted yes`, as with `ssh`; bssh says so in one line then.
 [More](docs/cli.md#17-graphical-programs-x11)
+
+### Remote desktop
+
+If the host has a remote desktop (RDP: Windows, or `xrdp` on Linux), bssh finds that out by itself and the panel says `Desktop  Ctrl+] r`.
+The key opens it in a viewer on your computer, through the connection that is there already: Remote Desktop Connection on Windows,
+FreeRDP on Linux. No port to remember and no second command:
+
+```
+bssh desktop anna@server
+```
+
+does the same without a shell. Only your computer can use the way to it, the viewer asks for the password and bssh never sees it, and
+the way is closed when the viewer or the session ends. [More](docs/cli.md#18-the-remote-desktop-of-a-host)
 
 ## Jump hosts (bastions)
 

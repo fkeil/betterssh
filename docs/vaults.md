@@ -1406,6 +1406,7 @@ panel beside its shell ([cli.md](cli.md) section 15.1); `theme = "name"` in the 
 ([cli.md](cli.md) section 16), and `compression = true` or `false` there says whether output comes compressed ([cli.md](cli.md) section 3.1).
 `x11 = true`, `false` or `"trusted"` in the same two places says whether graphical programs show their windows here ([cli.md](cli.md) section 17), and
 `x11_clipboard = true` or `false` whether they get to the clipboard of Windows (the same section). A value of `compression`, `x11` or `x11_clipboard` that is none of these counts as `false`, and bssh says so.
+`desktop = false`, `desktop_port = 3390` and `desktop_clipboard = true`, in the same two places, are about the remote desktop of a host ([cli.md](cli.md) section 18).
 The form of the list sets `x11` and, on Windows, `x11_clipboard` for a host; it keeps all the other lines. The file is `$XDG_CONFIG_HOME/bssh/hosts.toml` (`~/.config/bssh`), on macOS `~/Library/Application Support/bssh`, on Windows
 `%APPDATA%\bssh`. A file that cannot be understood is not used and never written over: the list names the line.
 

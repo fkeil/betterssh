@@ -11,6 +11,7 @@ bssh                                  no arguments, in a terminal: the host list
 bssh sessions user@server             what goes on there without you
 bssh attach user@server               back into it
 bssh mfa setup user@server            a second factor for the account there
+bssh desktop user@server              its remote desktop in a viewer here (section 18)
 bssh install                          puts bssh where every terminal finds it (install.md)
 bssh update                           gets the new version, which an installed bssh does by itself as well
 ```
@@ -43,7 +44,7 @@ Nothing to import, register or convert. For `bssh user@server`, bssh uses what `
 
 ## 2. Host or subcommand
 
-bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `scp`, `sftp`, `theme`, `install`, `uninstall`, `update`, `help`, `version`.
+bssh has commands of its own: `attach`, `sessions`, `key`, `vault`, `mfa`, `desktop`, `scp`, `sftp`, `theme`, `install`, `uninstall`, `update`, `help`, `version`.
 
 - They count only as the **very first** argument. After any option, or with `user@`, a word is a host:
   `bssh me@vault` and `bssh -- vault` connect to a host named `vault`.
@@ -60,8 +61,8 @@ shell or for the list says one line, `bssh is now 0.2.0`, before the server has 
 ## 3. Options
 
 Short options have OpenSSH's meaning or none. bssh's own options are always long (`--password`, `--as-ssh`).
-`--panel` and `--no-panel`, for the panel beside the shell of a session (section 15.1), and `--x11-clipboard` and `--no-x11-clipboard`, for the clipboard of
-Windows (section 17), are the first words after `bssh`, in any order.
+`--panel` and `--no-panel`, for the panel beside the shell of a session (section 15.1), `--x11-clipboard` and `--no-x11-clipboard`, for the clipboard of
+Windows (section 17), and `--desktop-clipboard` and `--no-desktop-clipboard`, for that of a remote desktop (section 18), are the first words after `bssh`, in any order.
 Options can be joined and can carry their value as in OpenSSH (`-tt`, `-p2222`, `-oPort=2222`), and are also
 read after the host name, up to the command.
 
@@ -250,6 +251,8 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
   for codes and secrets in the client's memory. What passwords have to do with it is in `client/passwords.py`.
 - Graphical programs (section 17): `client/x11.py`, against bssh-server and `sshd`, and `ssh` against bssh-server, with a display of its own (Xvfb where it is
   installed, else a small one in Python) and servers that break the rules. `bench/x11.py` measures how long a key takes while a window draws.
+- The remote desktop (section 18): `client/desktop.py`, against bssh-server and `sshd`, with a port that answers like a desktop, or like something
+  else, or not at all, and a script with the name of a viewer that notes what it was told; on Windows with the real `mstsc`.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
 
@@ -580,6 +583,7 @@ the panes.
 | Enter, double click | connect |
 | Ctrl+O | connect to a typed `host`, `user@host` or `ssh://user@host:port` |
 | Ctrl+G | ask the chosen server for the sessions it keeps (section 10), and go into one |
+| Ctrl+K | the remote desktop of the chosen host in a viewer here: `bssh desktop` for it (section 18). The list comes back when the viewer ends, or with Ctrl+C |
 | Ctrl+A, Ctrl+E, Ctrl+R | add, change, remove a host in hosts.toml. In the form Tab goes from field to field; `X11` has a few words to choose from, with Left and Right or a click (section 17), and on Windows there is `Clipboard` below it. Everything else that is in the entry stays |
 | Tab | the vaults, and back to the hosts |
 | Ctrl+Y | the colour themes: Up and Down show each on the list at once, Enter keeps one, Esc goes back (section 16) |
@@ -814,6 +818,7 @@ that it answers again. After `Ctrl+]` `d` bssh says that the session goes on, an
 | `Ctrl+]` `p` | the link in a panel beside the shell, and away again (15.1). It stays as you left it, in later sessions too |
 | `Ctrl+]` `PgUp` or `Up` | with the panel open: a page back in what scrolled away (15.1). Without the panel both keys go to the program |
 | `Ctrl+]` `t` | the colour themes, in the panel where it stands and on a page otherwise (section 16) |
+| `Ctrl+]` `r` | the remote desktop of the host in a viewer on this computer, if it has one (section 18) |
 | `Ctrl+]` `?` | the page with the keys. `Ctrl+]` alone shows it after 0.7 seconds |
 | `Ctrl+]` `Ctrl+]` | one `Ctrl+]` for the program on the server |
 | `Ctrl+]` and any other key | both go to the program, which they were meant for then |
@@ -823,7 +828,7 @@ The `~` keys work as before. Where no session outlives its connection (an ordina
 
 **The two pages** take the terminal's other screen, so nothing of the shell is lost: after Esc it is there as it was, with its scrollback.
 While a page is open, the output of the server waits; nothing is dropped. A program that has the other screen itself (an editor, `less`)
-gives its place and paints again afterwards. On a page `d`, `s`, `t` and `?` work without `Ctrl+]`; Esc, `q`, Enter and Space close it; other
+gives its place and paints again afterwards. On a page `d`, `s`, `t`, `r` and `?` work without `Ctrl+]`; Esc, `q`, Enter and Space close it; other
 keys and the mouse do nothing, and nothing typed there reaches the server.
 
 ```
@@ -1326,3 +1331,87 @@ Anything but `true` or `false` counts as `false`. Until then, and with a display
 the server's settings, the line of your key in `authorized_keys` (`restrict`, `no-X11-forwarding`), no `xauth` there or here, no `DISPLAY` here (only said
 with `-X` or `-Y`), no untrusted access, a display that is somebody else's. An ordinary server gives no reason, so bssh names the usual ones. With the panel
 (section 15.1) the sentence is among the first lines beside it, the panel says `X11 off` for as long as the session lasts, and `Ctrl+]` `s` says why. At most 32 connections of programs are open at a time.
+
+## 18. The remote desktop of a host
+
+A host that has a remote desktop (RDP: every Windows that allows it, `xrdp` on Linux) can show it on this computer through the
+connection that bssh has. It is what `bssh -L 3390:127.0.0.1:3389 host` and a viewer started by hand do, without the two steps.
+
+```
+bssh desktop anna@server              the desktop of that host in a viewer here, and nothing else
+Ctrl+] r                              the same from a session
+Ctrl+K                                the same from the list of hosts, for the chosen host
+```
+
+**Whether there is one.** In a session that a person has at a terminal, bssh asks the host once, after the shell has begun: it opens a
+connection to `127.0.0.1` port 3389 there, as `-L` would, sends the first message of a viewer, and reads the answer. Only the answer of a
+remote desktop counts; an SSH or web server at that port is none. This needs nothing from the server but forwarding, so it works with a
+bssh server, with `sshd` and with the SSH server of Windows. Nobody waits for it: the shell is there before, and after five seconds
+without an answer bssh gives up. If there is none, or the server forwards nothing, bssh says **nothing at all**. If one answers, the panel
+has a line `Desktop  Ctrl+] r`, and the page about the session (`Ctrl+]` `s`) says it too. bssh does not ask when it is called as
+`ssh`, for a command, in a pipe, with `-e none` or where it cannot show the panel's key.
+
+**Opening it** is only ever your doing: the key, the command, or the list. Nothing that a server sends opens anything here. bssh then
+
+1. listens at a port of `127.0.0.1` on this computer, and only there: nobody else in the network gets to it. As with `-L`, other
+   accounts of this computer could connect there; they get to the login of the desktop and no further. The port is between 20000
+   and 29999 and is the same one for a host every time, so that what a viewer remembers about an address is about one host;
+2. passes every connection to it on to `127.0.0.1` port 3389 of the host;
+3. starts a viewer with that address, and says what it did:
+
+```
+[The desktop of server is at 127.0.0.1:23456 on this computer until the viewer or this session ends. mstsc is started. Log in there as anna.]
+```
+
+You type the password in the viewer. bssh never has it, never passes one on, and stores nothing about the desktop. Pressing the key again
+while the viewer is open says so and starts no second one. When the viewer ends, the port is closed; when the session ends, it is closed
+as well, and the viewer loses its connection. `bssh desktop` ends when the viewer does, or with Ctrl+C, with status 0; without a desktop
+on the host it says why and ends with 255.
+
+**The viewer.**
+
+| System | What bssh starts |
+| --- | --- |
+| Windows | `mstsc /v:127.0.0.1:PORT`, the Remote Desktop Connection of Windows, from the directory of Windows itself |
+| Linux and others | the first of `sdl-freerdp3`, `sdl-freerdp`, `xfreerdp3`, `xfreerdp` that is in the `PATH`, with `/v:127.0.0.1:PORT /u:ACCOUNT /t:"HOST - bssh" /cert:tofu -clipboard` |
+| no viewer found, and macOS without FreeRDP | none: bssh says the address, for any viewer that you start yourself. The port stays until the session ends |
+
+What the viewer is told comes from bssh and from your own command line and files, never from the server. The account and the name of the
+host are passed on only if they are plain names: letters, digits, `.`, `_`, `-`, and `@` or `\` in an account. Anything else is left out,
+and the viewer asks. No shell is between bssh and the viewer.
+
+With FreeRDP: no drives, printers, cards or sound are shared, and **no clipboard** unless you say so (below). `/cert:tofu` takes the
+certificate of the desktop the first time and refuses another one later, as bssh does with the key of a host; the way there is bssh's
+own connection, whose host key was checked. From a session the viewer has no terminal, so `sdl-freerdp`, which asks in a window, comes
+first; `xfreerdp` asks for the password in the terminal and gets one only with `bssh desktop`, where the terminal is the viewer's. If a
+viewer ends within five seconds, bssh says that `bssh desktop HOST` shows what it says.
+
+**On Windows**, why no file. A `.rdp` file could name the account and switch the clipboard off. But since the updates of April 2026
+Windows shows a warning at every start of a file that is not signed by a publisher it trusts ("Caution: Unknown remote connection"),
+with no way to switch it off for one file. Tried with Windows 11 (build 26300): `mstsc /v:` connects at once, without a question, and a
+file brings the warning before anything else. So bssh gives the address and nothing else. Two things follow:
+
+- The name of the account is not filled in. bssh says which one it logged in as.
+- What the viewer shares with the desktop is what **its own options** say (`Show Options`, `Local Resources`), and as Windows comes
+  that is the clipboard, the printers and smart cards, not the drives. `desktop_clipboard` and `--desktop-clipboard` have no effect there, and bssh
+  says so. To share nothing, switch it off in the viewer once and save that as the default.
+
+**Settings**, in hosts.toml, in the entry of a host or in front of the first entry for all hosts (vaults.md section 9):
+
+| Line | Meaning |
+| --- | --- |
+| `desktop = false` | bssh does not ask by itself whether there is a desktop. The key and `bssh desktop` still work |
+| `desktop_port = 3390` | the port of the desktop on the host, if it is not 3389 |
+| `desktop_clipboard = true` | one clipboard for this computer and the desktop (FreeRDP). For one call: `bssh --desktop-clipboard ...`, and `--no-desktop-clipboard` for the opposite, as the first words after `bssh`. What cannot be read there counts as `false` |
+
+**What the server notes.** The question is a forwarded connection like any other. Where no desktop listens, an OpenSSH server writes a
+line to its log at every such login (`connect_to 127.0.0.1 port 3389: failed.`); a bssh server writes nothing. `desktop = false` in
+front of the first entry of hosts.toml stops the question for all hosts.
+
+**What stops it.** A server that forwards nothing (`AllowTcpForwarding no`, `restrict` or `no-port-forwarding` at the key), a desktop
+that listens only at another address of the host, or none at all. The key then says which it was, in the server's words.
+
+**Limits.** Tried on Linux and on Windows with something that answers like a desktop and, on Windows, with the real `mstsc`, which got
+through bssh's way to it. Not tried yet: a real desktop behind it, a real FreeRDP, and macOS. Sound, video and a second monitor are the
+viewer's business; bssh carries bytes. Over a bssh server the desktop survives a short loss of the connection only as far as the viewer
+connects again by itself: the port stays, the connections in it do not.
