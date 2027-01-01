@@ -157,6 +157,14 @@ pub fn run(me: bssh.plan.Local, hello: str) -> u8
                         }
                     }
                 }
+                .Desktop { arguments, name } => {
+                    std.sys.Stdio.eprintln("bssh: the remote desktop of ${bssh.plan.harmless_line(name, 255)}. The list comes back when the viewer ends, or with Ctrl+C.")
+                    let status = start(arguments)
+                    // Why there is none has to be read before the list covers it.
+                    if status == 255 && !wait_for_enter("the host list") { return 255 }
+                    s.load()
+                    s.note = if status == 255 { Note { text: "$name: bssh could not open its remote desktop. The message is above the list: quit to read it again.", tone: .Bad } } else { Note { text: "$name: the way to its remote desktop is closed.", tone: .Good } }
+                }
                 .Vault { arguments, act, name } => {
                     // The command is said, so that it is known the next time.
                     std.sys.Stdio.eprintln("bssh: bssh ${std.text.join(arguments, " ")}")

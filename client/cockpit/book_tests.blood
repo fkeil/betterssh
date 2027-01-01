@@ -132,6 +132,11 @@ test "hosts.toml: one kept line is changed, and every other stays" {
     }
     // What is not on or off there is not taken.
     assert flaw("version = 1\nx11_clipboard = \"no\"\n").line == 2
+    // The remote desktop: for all hosts and for one, kept as written.
+    let desk = read_book("version = 1\ndesktop = false\ndesktop_port = 3390\ndesktop_clipboard = true\n\n[host.a]\ndesktop = true\ndesktop_port = 13389\ndesktop_clipboard = false\n")?
+    assert desk.header == ["desktop = false", "desktop_port = 3390", "desktop_clipboard = true"] && desk.hosts[0].rest == ["desktop = true", "desktop_port = 13389", "desktop_clipboard = false"]
+    assert read_book(desk.text())?.hosts[0].rest == desk.hosts[0].rest
+    assert flaw("version = 1\ndesktop = \"no\"\n").line == 2 && flaw("version = 1\ndesktop_port = \"3389\"\n").line == 2 && flaw("version = 1\ndesktop_clipboard = 1\n").line == 2
 }
 
 test "hosts.toml: the theme, for all hosts and for one, stays where the user wrote it" {

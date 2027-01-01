@@ -285,6 +285,9 @@ test "a session that was left is remembered until it cannot be there, or the ser
         s.leave = .Stay
         assert key(mut s, 'g', terminal.MOD_CTRL) == .Quit
         match move std.mem.replace(mut s.leave, .Stay) { .Sessions { arguments, name } => { assert arguments == ["sessions", "-oHostName=web1.example.lan", "-p2222", "-l", "deploy", "--", "web1"] && name == "web1" }, _ => { assert false } }
+        // Ctrl+K leaves it for the remote desktop of the host, the same way.
+        assert key(mut s, 'k', terminal.MOD_CTRL) == .Quit
+        match move std.mem.replace(mut s.leave, .Stay) { .Desktop { arguments, name } => { assert arguments == ["desktop", "-oHostName=web1.example.lan", "-p2222", "-l", "deploy", "--", "web1"] && name == "web1" }, _ => { assert false } }
         // The answer: the free one is chosen, Enter goes in.
         s.show_sessions("web1", [Waiting { name: "9c41d7", started: "12 min ago", last: "in use now", size: "120x40", used: true }, Waiting { name: "03be5a", started: "3 h ago", last: "48 min ago", size: "80x24", used: false }])
         assert s.mode == .Sessions && s.waiting_at == 1

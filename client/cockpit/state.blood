@@ -18,6 +18,8 @@ pub enum Msg {
     Save,
     /// Ask the chosen server which sessions it keeps.
     Sessions,
+    /// Open the remote desktop of the chosen host.
+    Desktop,
     /// A click on this row of the sessions.
     PickSession(u64),
     /// Away with what is open on top of the list.
@@ -62,6 +64,8 @@ pub enum Leave {
     Connect { arguments: Vec<str>, name: str, session: str },
     /// `bssh sessions` for this host.
     Sessions { arguments: Vec<str>, name: str },
+    /// `bssh desktop` for this host.
+    Desktop { arguments: Vec<str>, name: str },
     /// `bssh vault ...`, and the vault that it is about, if it is about one.
     Vault { arguments: Vec<str>, act: VaultAct, name: str },
 }
@@ -392,6 +396,15 @@ priv fn State.ask_sessions(mut s: State) -> tui.Action {
     s.leave = .Sessions { arguments, name: h.name.clone() }
     .Quit
 }
+/// Leaves the list to open the remote desktop of the chosen host, as `bssh desktop HOST` does.
+priv fn State.ask_desktop(mut s: State) -> tui.Action {
+    let .Some(h) = s.chosen() else { say(mut s, "No host is chosen.", .Bad); return .Redraw }
+    if s.detail.problem.len() > 0 { say(mut s, "No way to its desktop: ${s.detail.problem}", .Bad); return .Redraw }
+    let arguments: Vec<str> = ["desktop"]
+    arguments.append_cloned(h.arguments())
+    s.leave = .Desktop { arguments, name: h.name.clone() }
+    .Quit
+}
 /// What the server answered (`run.blood`).
 pub fn State.show_sessions(mut s: State, name: str, all: Vec<Waiting>) {
     if all.len() == 0 { say(mut s, "$name keeps no session of yours now. Enter starts a new one.", .Plain); return }
@@ -559,6 +572,7 @@ pub fn on_msg(mut s: State, msg: Msg) -> tui.Action needs { bssh.plan.Place, She
         }
         .Connect => { return if s.mode == .Type { s.connect_typed(s.typed.clone()) } else if s.mode == .Sessions { s.go_in() } else { s.connect() } }
         .Sessions => { return s.ask_sessions() }
+        .Desktop => { return s.ask_desktop() }
         // The first click chooses, the second one on the same row goes in.
         .PickSession(i) => { if i == s.waiting_at { return s.go_in() } else if i < s.waiting.len() { s.waiting_at = i } }
         .Add => s.open_form(false),
@@ -731,6 +745,8 @@ priv fn State.key_in_list(mut s: State, code: u32, mods: u8) -> tui.Action needs
         else if is_ctrl(code, mods, 'o') { return on_msg(mut s, .Type) }
         // Ctrl+S was the key for it once. Nothing names it: in a shell it stops the output.
         else if is_ctrl(code, mods, 'g') || is_ctrl(code, mods, 's') { return on_msg(mut s, .Sessions) }
+        // In a shell it cuts the rest of the line, which is nothing as a rule.
+        else if is_ctrl(code, mods, 'k') { return on_msg(mut s, .Desktop) }
         else if is_ctrl(code, mods, 'l') { s.load(); say(mut s, "Read the files again.", .Plain) }
         // In a shell it puts back what was cut from the line, which is nothing as a rule.
         else if is_ctrl(code, mods, 'y') { s.open_themes() }
