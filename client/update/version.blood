@@ -3,7 +3,7 @@ namespace bssh.update
 
 /// The number of this bssh, as `bssh -V` says it. This is the one place for it: `release/version.sh` changes it here and in the files that need a
 /// copy, and compares them for `test.sh`.
-pub const NUMBER: str = "0.3.1"
+pub const NUMBER: str = "0.4.0"
 
 /// Three numbers and nothing else, so that there is only one way to write a version and one way to compare two.
 @derive(Copy, Eq, Show)
