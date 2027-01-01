@@ -3,6 +3,8 @@
 **The rule: whoever knows `ssh` already knows `bssh`.** Replace `ssh` with `bssh` and the command means the same.
 If bssh cannot do what an option asks, it says so and stops. It never quietly does something else.
 
+This is the reference. The [guide](guide/README.md) has what one needs first, chapter by chapter and with pictures.
+
 ```
 bssh user@server                      a shell, as with ssh
 bssh server                           user, port and key from ~/.ssh/config

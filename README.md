@@ -18,8 +18,12 @@ bssh user@server
 
 ![The list of hosts: groups, a server behind a bastion, a session that was left running](docs/images/hosts.png)
 
+**[Read the guide](docs/guide/README.md)**: installing, the first connection, the list of hosts, sessions that you leave and come back
+to, jump hosts, the remote desktop, vaults, and what to do when something does not work.
+
 [Why](#why-we-built-it) · [Install](#install) · [Usage](#usage) · [Jump hosts](#jump-hosts-bastions) · [Sessions](#leave-a-session-and-come-back) ·
-[Vaults](#keys-and-passwords-from-a-vault) · [Second factor](#a-second-factor) · [Server](#the-server) · [Status](#status) · [Licence](#licence)
+[Vaults](#keys-and-passwords-from-a-vault) · [Second factor](#a-second-factor) · [Server](#the-server) · [Status](#status) ·
+[Contributing](CONTRIBUTING.md) · [Licence](#licence)
 
 ## Why we built it
 
@@ -93,6 +97,7 @@ blood build server.main --release -o out/bssh-server
 ```
 
 `./release.sh` makes the Linux package, `windows/release.sh` both Windows packages, and `./test.sh` runs the tests.
+[CONTRIBUTING.md](CONTRIBUTING.md) says what each of them needs.
 
 ## Usage
 
@@ -301,6 +306,7 @@ BetterSSH is young, and its code has not been checked by an independent auditor.
 
 | | |
 | --- | --- |
+| **[docs/guide](docs/guide/README.md)** | **the guide: how to use bssh and bssh-server, chapter by chapter, with pictures** |
 | [docs/cli.md](docs/cli.md) | every command, option and screen |
 | [docs/server.md](docs/server.md) | the server: installing, settings, what is not there yet |
 | [docs/vaults.md](docs/vaults.md) | how bssh talks to each vault, and what each of them can see |
@@ -308,7 +314,8 @@ BetterSSH is young, and its code has not been checked by an independent auditor.
 | [docs/protocol.md](docs/protocol.md) | the protocol between bssh and bssh-server |
 | [docs/platforms.md](docs/platforms.md) | what was tested where |
 
-Found a hole? Please [report it privately](SECURITY.md).
+Found a hole? Please [report it privately](SECURITY.md). Want to help? [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and
+send a change.
 
 The pictures here are real screens, with people and servers that do not exist: `docs/images/make.py` makes them.
 
