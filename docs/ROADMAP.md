@@ -16,7 +16,7 @@ servers are updated by hand. BetterSSH is below 1.0: settings and the protocol b
 
 No dates are promised, and the order can change.
 
-- Easier installing: a Debian package and `winget`, later Homebrew.
+- Easier installing: Debian packages with the next release, then `bssh` in the `winget` catalogue, later Homebrew.
 - Automatic tests for pull requests.
 - A macOS client, and a server for Windows.
 - Keeper tried against the real service.

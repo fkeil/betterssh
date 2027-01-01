@@ -8,6 +8,8 @@ three numbers; only the latest release gets repairs.
 ### Added
 
 - A user guide with pictures ([docs/guide](docs/guide/README.md)), how to contribute, a code of conduct, and a roadmap.
+- From the next release: packages for Debian and Ubuntu (`bssh`, and `bssh-server`, which is installed but not started).
+- Files for `winget`, made at each release. They are not in Microsoft's catalogue yet.
 
 ## [0.4.0] - 2027-01-01
 
