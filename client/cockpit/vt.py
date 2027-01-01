@@ -430,8 +430,9 @@ class Screen:
         out.append("</pre>")
         return "".join(out)
 
-    def png(self, path):
-        """The screen as a picture. Needs Pillow and a font with one width; frames are drawn as lines, so that they meet."""
+    def png(self, path, cursor=False):
+        """The screen as a picture. Needs Pillow and a font with one width; frames are drawn as lines, so that they meet. `cursor`: with a
+        block where the cursor is."""
         from PIL import Image, ImageDraw, ImageFont
 
         def font(names, size=15):
@@ -484,4 +485,9 @@ class Screen:
                     draw.text((x, y + (0 if cells == 2 else 1)), cell.ch, font=f, fill=fg)
                 if "underline" in cell.attrs:
                     draw.line([(x, y + h - 2), (x + cells * w - 1, y + h - 2)], fill=fg)
+        if cursor and self.r < self.rows and self.c < self.cols:
+            x, y, ch = edge + self.c * w, edge + self.r * h, self.grid[self.r][self.c].ch
+            draw.rectangle([x, y, x + w - 1, y + h - 1], fill=self.ink)
+            if ch.strip():
+                draw.text((x, y + 1), ch, font=plain, fill=ground)
         image.save(path)
