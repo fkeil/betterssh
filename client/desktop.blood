@@ -80,7 +80,7 @@ priv fn Desktop.lasts(d: Desktop) -> str {
     if !d.only { return if d.viewer != 0 { "until the viewer or this session ends" } else { "until this session ends" } }
     if d.viewer != 0 { "until the viewer ends, or Ctrl+C" } else { "until Ctrl+C" }
 }
-priv fn Desktop.is_asking(d: Desktop) -> bool { d.found is .Asking { .. } }
+fn Desktop.is_asking(d: Desktop) -> bool { d.found is .Asking { .. } }
 /// The answer is there.
 priv fn Desktop.settle(mut d: Desktop, move found: Found) needs { crypto.Sys } {
     d.stale = true
@@ -97,6 +97,8 @@ fn Desktop.lost(mut d: Desktop) {
     d.late = .None
     if d.is_asking() { d.found = .Unknown; d.answer.clear() }
 }
+/// Nothing goes on and nothing is to be said: so it is in nearly every turn of a session, which then has nothing to do here.
+fn Desktop.rests(d: Desktop) -> bool { !d.wanted && !d.asks && d.viewer == 0 && !d.is_asking() && d.news.len() == 0 && !d.stale && d.over is .None }
 /// How long until there is something to look at.
 fn Desktop.patience(d: Desktop) -> Option<u64> needs { bssh.os.Os } {
     let time = now()
@@ -133,7 +135,7 @@ fn Forwards.desktop_event(mut f: Forwards, mut w: Way, e: Event) -> bool needs {
         .Data { ch, .. } if ch == mine => {
             let got = w.hops[i].engine.data().to_vec()
             // Nobody needs more than the start of it.
-            if f.desktop.answer.len() < 64 { for b in got { f.desktop.answer.push(b) } }
+            for b in got { if f.desktop.answer.len() < 64 { f.desktop.answer.push(b) } }
             match bssh.plan.is_desktop(f.desktop.answer) {
                 .Some(yes) => {
                     debug(if yes { "a remote desktop answers there" } else { "what answers at port ${f.desktop.port} there is no remote desktop" })

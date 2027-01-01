@@ -303,6 +303,7 @@ priv const A_MOMENT_MORE: u64 = 1000
 /// The remote desktop: what the user asked for, what there is to say, and what the page and the panel show. True: `bssh desktop` is over.
 fn Session.note_desktop(mut x: Session, mut w: Way, mut f: Forwards) -> bool needs { bssh.os.Os, crypto.Sys, Say } fails { bssh.plan.Wrong } {
     if x.desk { x.desk = false; f.want_desktop() }
+    if f.desktop.rests() { return false }
     f.attend_desktop(mut w, if x.program is .Some(_) { x.talks() } else { f.desktop.only })?
     let failed = f.desktop.over == .Some(255)
     for line in std.mem.replace(mut f.desktop.news, []) {

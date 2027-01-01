@@ -54,6 +54,8 @@ def home_with(port, at, more="", viewer="xfreerdp3"):
     # Nothing else is there, so that no viewer of this computer is ever started: only what the rig itself needs to start a terminal.
     programs = home / "programs"
     programs.mkdir()
+    if WINDOWS:  # There the viewer is the one of the system, whatever the PATH is.
+        return home, {}
     for name in ("setsid", "sh"):
         (programs / name).symlink_to(shutil.which(name))
     if viewer:
@@ -73,7 +75,8 @@ def noted(home, n=0):
 
 def said(w, text, what=None):
     """An answer of bssh in the shell, whatever the width breaks it into."""
-    return w.until(lambda: text in left(w).replace("\n", "") or text in w.screen.text().replace("\n", ""), what or text)
+    bare = lambda t: re.sub(r"\s+", "", t)  # A row ends where the window does, and a blank there is not on the screen.
+    return w.until(lambda: bare(text) in bare(left(w)) or bare(text) in bare(w.screen.text()), what or text)
 
 
 def way_of(w):
@@ -124,7 +127,7 @@ def a_host_that_forwards_nothing():
         w.key("\rexit\r").end(0)
 
 
-@case
+@case_if(not WINDOWS)
 def a_desktop_answers_and_the_key_opens_it():
     for port in (real_server()[0], plain):
         at, asked = desktop()
@@ -165,7 +168,7 @@ def a_desktop_answers_and_the_key_opens_it():
         (home / "programs" / "stop").write_text("")
 
 
-@case
+@case_if(not WINDOWS)
 def without_a_viewer_bssh_says_the_address():
     port, _ = real_server()
     at, asked = desktop()
@@ -213,7 +216,7 @@ def what_answers_there_must_be_a_desktop():
         w.key("exit\r").end(0)
 
 
-@case
+@case_if(not WINDOWS)
 def only_for_a_person_at_a_session_of_bssh():
     port, _ = real_server()
     at, asked = desktop()
@@ -236,7 +239,7 @@ def only_for_a_person_at_a_session_of_bssh():
     w.key("\rexit\r").end(0)
 
 
-@case
+@case_if(not WINDOWS)
 def the_clipboard_only_if_the_user_says_so():
     port, _ = real_server()
     at, asked = desktop()
@@ -261,7 +264,7 @@ def command(home, env, *args, stop=True, seconds=10):
     return out.decode(), err.decode(), p.returncode
 
 
-@case
+@case_if(not WINDOWS)
 def the_command_opens_it_without_a_shell():
     for port in (real_server()[0], plain):
         at, asked = desktop()
@@ -297,7 +300,7 @@ def the_command_opens_it_without_a_shell():
         has(err, text)
 
 
-@case
+@case_if(not WINDOWS)
 def names_that_are_no_names_stay_out_of_the_command_line():
     port, _ = real_server()
     at, asked = desktop()
@@ -308,6 +311,60 @@ def names_that_are_no_names_stay_out_of_the_command_line():
     out, err, code = command(home, env, "desktop", "/v:elsewhere")
     here = int(re.search(r"127\.0\.0\.1:(\d+)", err)[1])
     equal((noted(home)[0], code), ([f"/v:127.0.0.1:{here}", f"/u:{me}", "/cert:tofu", "-clipboard"], 0), "a host with the name of an option")
+
+
+def viewers_there(port, stop=False):
+    """The viewers of Windows in the VM that were given this port, by the numbers of their processes; `stop` ends them."""
+    found = f"Get-CimInstance Win32_Process -Filter \"Name='mstsc.exe'\" | Where-Object {{ $_.CommandLine -like '*mstsc.exe* /v:127.0.0.1:{port}' }}"
+    return vm(found + (" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; 'stopped' }" if stop else " | ForEach-Object { $_.ProcessId }")).split()
+
+
+@case_if(WINDOWS)
+def on_windows_the_viewer_of_the_system_gets_the_address():
+    """With the real mstsc, which nobody sees there: it is started once, from the directory of Windows, with the address and nothing
+    else, and comes through bssh's way to what stands for the desktop. What it leaves in the account there goes away again."""
+    port, _ = real_server()
+    at, asked = desktop()
+    own = ("'HKCU:/Software/Microsoft/Terminal Server Client'", "(Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Default.rdp')")
+    before = vm("; ".join(f"Test-Path {x}" for x in own)).split()
+    home, env = home_with(port, at)
+    here = 0
+    try:
+        w = beside(Window(home, "--panel", "box", size=(30, 123), env=env), "Desktop    Ctrl+] r")
+        equal((asked, "desktop" in left(w).lower()), ([HELLO], False), "the question")
+        w.key(MENU + "r")
+        here = way_of(w)
+        said(w, f"[The desktop of box is at 127.0.0.1:{here} on this computer until the viewer or this session ends. mstsc is started. Log in there as {me}. What it shares with the desktop, "
+                "the clipboard and printers among it, is what its own options say.]")
+        # The viewer asks as bssh did, for one protocol more, and says nothing about who it is.
+        wait_for(lambda: len(asked) > 1, "the viewer at the desktop")
+        equal((asked[1][:3], asked[1][4:7], asked[1][11:], b"mstshash" in asked[1]), (b"\x03\x00\x00", b"\x0e\xe0\x00", b"\x01\x00\x08\x00\x0b\x00\x00\x00", False), "the first message of mstsc")
+        stands(w, f"Desktop    port {here}")
+        equal(len(viewers_there(here)), 1, "one viewer")
+        equal(vm(f"(Get-CimInstance Win32_Process -Filter \"Name='mstsc.exe'\" | Where-Object {{ $_.CommandLine -like '* /v:127.0.0.1:{here}' }}).ExecutablePath").strip().lower(), r"c:\windows\system32\mstsc.exe")
+        # Again: no second one.
+        said(w.key("\r" + MENU + "r"), f"[The desktop of box is open in the viewer already, at 127.0.0.1:{here} on this computer.]")
+        equal((len(viewers_there(here)), len(asked)), (1, 2), "one viewer after the second key")
+        # It ends, and the way with it.
+        equal(viewers_there(here, stop=True), ["stopped"])
+        said(w, "[The viewer has ended, and with it the way to the desktop of box.")
+        stands(w, "Desktop    Ctrl+] r")
+        w.key("\rexit\r").end(0)
+        # The command: until the viewer ends.
+        home, env = home_with(port, at)
+        p = subprocess.Popen([bssh, "desktop", "box"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home_env(home, **env), cwd=home, start_new_session=True)
+        started.append(p)
+        wait_for(lambda: len(asked) > 3, "the viewer of the command at the desktop")
+        equal(viewers_there(here, stop=True), ["stopped"])
+        out, err = p.communicate(timeout=20)
+        equal((out, err.decode().replace("\r\n", "\n"), p.returncode), (b"", f"The desktop of box is at 127.0.0.1:{here} on this computer until the viewer ends, or Ctrl+C. mstsc is started. Log in there as {me}. What it shares with the desktop, "
+                                             "the clipboard and printers among it, is what its own options say.\n", 0))
+    finally:
+        if here:
+            viewers_there(here, stop=True)
+        for was, x in zip(before, own):
+            if was == "False":
+                vm(f"Remove-Item -Recurse -Force -ErrorAction Ignore {x}")
 
 
 def setup():
