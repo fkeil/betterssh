@@ -544,7 +544,8 @@ def the_panel_only_for_who_wants_it_and_where_there_is_room():
     # Closed with the key: closed in the next session.
     w = beside(Window(home, "box", size=(30, 123)))
     alone(w.key(MENU + "p"))
-    equal(text_of(kept), "closed\n", "what is kept after closing")
+    # It is written after the panel has gone from the screen.
+    wait_for(lambda: text_of(kept) == "closed\n", "what is kept after closing")
     w.key("exit\r").end(0)
     equal(starts_with_panel(), False, "no panel after it was closed")
     settings("panel = true\n")
