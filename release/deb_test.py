@@ -95,10 +95,11 @@ def main():
 
         def make(n, source, umask=0o022):
             (t / n).mkdir()
-            sh(root / "release" / "deb.sh", source, t / n, umask=umask)
+            # Packing the programs well takes a processor some twenty seconds, and nobody gets these packages. A dpkg before 1.21.10 does it all the same.
+            sh(root / "release" / "deb.sh", source, t / n, umask=umask, env=os.environ | {"DPKG_DEB_COMPRESSOR_LEVEL": "0"})
             return [p.read_bytes() for p in sorted((t / n).iterdir())]
         make("0", given)
-        # Small ones, because packing the real ones takes some seconds of a processor.
+        # Small ones are enough for this.
         same = []
         for n, umask in enumerate((0o022, 0o077)):
             small = t / f"small{n}"
