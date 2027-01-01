@@ -3,23 +3,23 @@
 
 Makes them as release.sh does, looks at what is in them, and installs, updates and removes them with the dpkg of this computer, in a sandbox (bwrap) whose
 /etc, /var and /usr are its own. `systemctl` there is a script that writes down what it is asked for. release/deb_machine.py does it on real systems."""
-import concurrent.futures, os, pathlib, re, shutil, subprocess, sys, tempfile
+import os, pathlib, re, shutil, subprocess, sys, tempfile
 
 root = pathlib.Path(__file__).resolve().parent.parent
 CLIENT = {"usr/bin/bssh": "lrwxrwxrwx", "usr/lib/bssh/bssh": "-rwxr-xr-x", "usr/lib/bssh/bssh-ksm": "-rwxr-xr-x", "usr/lib/bssh/packaged": "-rw-r--r--", "usr/share/doc/bssh/bssh-ksm-licences.txt": "-rw-r--r--"}
 SERVER = {"etc/bssh/server.conf": "-rw-r--r--", "etc/pam.d/bssh": "-rw-r--r--", "usr/lib/systemd/system/bssh.service": "-rw-r--r--", "usr/sbin/bssh-server": "-rwxr-xr-x",
           "usr/share/doc/bssh-server/README.Debian": "-rw-r--r--"}
 # Which package of Debian has a library, and that the oldest system which we support has it under this name too.
-LIBRARIES = {"libc.so.6": "libc6", "libm.so.6": "libc6", "libgcc_s.so.1": "libgcc-s1", "libcrypto.so.3": "libssl3"}
+LIBRARIES = {"libc.so.6": "libc6", "ld-linux-x86-64.so.2": "libc6", "libm.so.6": "libc6", "libgcc_s.so.1": "libgcc-s1", "libcrypto.so.3": "libssl3"}
 SANDBOX = r"""
 set -e
 # Everything of this computer, and room beside it: the directories that the packages write to are new ones, with links to what is in the real ones.
-farm() { for f in "/host$1"/* "/host$1"/.[!.]*; do n=$(basename "$f"); [ -e "$f" ] && [ ! -e "$1/$n" ] && ln -s "$f" "$1/$n"; done; true; }
 export PATH=/stand-in:/host/usr/bin:/host/usr/sbin LC_ALL=C DEBIAN_FRONTEND=noninteractive
 mkdir -p /usr/bin /usr/sbin /usr/local/sbin /usr/lib/systemd/system /usr/share/doc /etc/pam.d /var/lib/dpkg/info /var/lib/dpkg/updates /var/log /run/systemd/system
-for d in /usr/share /usr/sbin; do farm $d; done
-# Not bssh: this computer may have one.
-ln -s /host/usr/bin/* /usr/bin/; rm -f /usr/bin/bssh
+# What is a new directory already stays one.
+for d in bin sbin share; do ln -s /host/usr/$d/* /usr/$d/ 2>/dev/null || true; done
+# This computer may have them.
+rm -f /usr/bin/bssh /usr/sbin/bssh-server
 cp /host/etc/login.defs /host/etc/nsswitch.conf /etc/
 echo root:x:0:0:root:/root:/bin/sh >/etc/passwd; echo root:x:0: >/etc/group; : >/etc/shadow; : >/etc/gshadow; : >/var/lib/dpkg/status
 echo "# of sshd" >/etc/pam.d/sshd
@@ -92,16 +92,22 @@ def main():
             sh("strip", "-o", given / f, programs / f)
         if keeper:
             shutil.copy(root / "ksm" / "LICENCES.txt", given / "bssh-ksm-licences.txt")
-        shutil.copytree(given, t / "later")
-        os.utime(t / "later" / "bssh", (1, 1))
 
-        def make(n, source, umask):
+        def make(n, source, umask=0o022):
             (t / n).mkdir()
             sh(root / "release" / "deb.sh", source, t / n, umask=umask)
             return [p.read_bytes() for p in sorted((t / n).iterdir())]
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            made = [pool.submit(make, "0", given, 0o022), pool.submit(make, "1", t / "later", 0o077)]
-        check("the same programs give the same packages", made[0].result() == made[1].result())
+        make("0", given)
+        # Small ones, because packing the real ones takes some seconds of a processor.
+        same = []
+        for n, umask in enumerate((0o022, 0o077)):
+            small = t / f"small{n}"
+            small.mkdir()
+            for f in given.iterdir():
+                (small / f.name).write_bytes(f.read_bytes()[:100000])
+                os.utime(small / f.name, (n, n))
+            same.append(make(f"same{n}", small, umask))
+        check("the same programs give the same packages", same[0] == same[1])
         client, server = t / "0" / "bssh_amd64.deb", t / "0" / "bssh-server_amd64.deb"
 
         version = sh(root / "release" / "version.sh").strip()
