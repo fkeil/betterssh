@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: BetterSSH.bssh
+PackageVersion: @VERSION@
+PackageLocale: en-US
+# This and the name of the package are those in Windows' list of installed apps (note_app in client/install.blood).
+Publisher: Better SSH
+PublisherUrl: https://github.com/fkeil/betterssh
+PublisherSupportUrl: https://github.com/fkeil/betterssh/issues
+PackageName: bssh (Better SSH)
+PackageUrl: https://github.com/fkeil/betterssh
+License: Apache-2.0
+LicenseUrl: https://github.com/fkeil/betterssh/blob/v@VERSION@/LICENSE
+ShortDescription: SSH client whose sessions survive a change of network
+Description: |-
+  bssh is used like ssh, with the same options, .ssh\config, keys and known_hosts, and talks to every SSH server. With bssh-server at the other end a session goes on where it was after the connection was lost or the network has changed.
+  It has a list of hosts, jump hosts, a panel with the state of the link, and takes keys and passwords from Vaultwarden, Infisical, Keeper and KeePass.
+Moniker: bssh
+Tags:
+- cli
+- remote-access
+- secure-shell
+- ssh
+- ssh-client
+- terminal
+ReleaseNotesUrl: https://github.com/fkeil/betterssh/releases/tag/v@VERSION@
+Documentations:
+- DocumentLabel: Guide
+  DocumentUrl: https://github.com/fkeil/betterssh/blob/main/docs/guide/README.md
+InstallationNotes: |-
+  Open a new terminal, and type: bssh
+  It looks for a new version once a day and installs it. How to change that: https://github.com/fkeil/betterssh/blob/main/docs/guide/updating.md
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

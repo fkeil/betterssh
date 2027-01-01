@@ -3,6 +3,8 @@
 set -eu
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "Run this as root: sudo sh install.sh"; exit 1; }
+# What is in /etc belongs to that package then, and its server would be stopped by "remove".
+[ ! -e /usr/sbin/bssh-server ] || { echo "This computer has the package bssh-server, which is another way to install the same. To remove that: apt remove bssh-server"; exit 1; }
 if [ "${1:-}" = remove ]; then
     systemctl disable --now bssh.service || true
     rm -f /etc/systemd/system/bssh.service /usr/local/sbin/bssh-server /etc/pam.d/bssh /etc/bssh/server.conf

@@ -873,9 +873,49 @@ def real_keys():
 
 
 @case
+def one_of_a_package_changes_nothing():
+    """As release/deb.sh puts it into /usr: whoever starts it hears what to do, and its files stay as they are."""
+    hub = Hub().publish("0.1.0")
+    home = world(hub)
+    place, command = home / "usr" / "lib" / "bssh", home / "usr" / "bin" / "bssh"
+    package(home, "0.1.0").parent.rename(home / "unpacked")
+    place.parent.mkdir(parents=True)
+    (home / "unpacked").rename(place)
+    shutil.copy(root / "release" / "deb" / "bssh" / "packaged", place / "packaged")
+    command.parent.mkdir()
+    command.symlink_to("../lib/bssh/bssh")
+    was = {p.name: (p.stat().st_mtime_ns, p.stat().st_ino) for p in place.iterdir()}
+
+    def say(*args, code):
+        out, err, got = run(home, *args, program=command)
+        equal((out, got), ("", code), err)
+        return err
+    has(say("update", code=0), "bssh 0.1.0 is the newest there is")
+    hub.publish("0.2.0")
+    for args in (("update",), ("update", "--check")):
+        err = say(*args, code=1)
+        has(err, "there is bssh 0.2.0", "sudo apt install ./bssh_amd64.deb", "https://github.com/fkeil/betterssh/releases")
+        equal("bssh install" in err, False, err)
+    has(say("install", code=255), "is installed already", "./bssh install")
+    has(say("uninstall", code=255), "sudo apt remove bssh")
+    # With an installed one beside it each speaks for itself, and that of the package is removed by nobody else.
+    install(home, "0.2.0")
+    has(say("update", code=1), "there is bssh 0.2.0", "this is 0.1.0", "sudo apt install")
+    equal(counts(home), "0.2.0")
+    has(say("uninstall", code=0), "bssh is removed")
+    equal(link(home).is_symlink(), False)
+    # Neither does it look by itself.
+    asked = len(hub.front.asked)
+    say("update", "--behind", code=0)
+    equal(len(hub.front.asked), asked)
+    equal({p.name: (p.stat().st_mtime_ns, p.stat().st_ino) for p in place.iterdir()}, was)
+
+
+@case
 def what_make_sh_makes_is_what_a_bssh_takes():
     repo = dir / "a repository"
-    for name in ("release/make.sh", "release/version.sh", "client/update/keys.blood", "client/update/version.blood", "client/package.blood", "ksm/Cargo.toml", "ksm/Cargo.lock", ".gitignore"):
+    for name in ("release/make.sh", "release/version.sh", "release/deb.sh", "release/winget.sh", *(str(p.relative_to(root)) for d in ("deb", "winget") for p in (root / "release" / d).rglob("*") if p.is_file()),
+                 "server/install/bssh.service", "LICENSE", "NOTICE", "THIRD-PARTY.txt", "client/update/keys.blood", "client/update/version.blood", "client/package.blood", "ksm/Cargo.toml", "ksm/Cargo.lock", ".gitignore"):
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(root / name, repo / name)
     git = lambda *a: sh("git", "-C", repo, "-c", "user.name=x", "-c", "user.email=x@localhost", "-c", "commit.gpgsign=false", *a, env={"PATH": os.environ["PATH"], "HOME": str(dir), "GIT_CONFIG_NOSYSTEM": "1"})
@@ -891,7 +931,7 @@ def what_make_sh_makes_is_what_a_bssh_takes():
         git("commit", "-q", "-m", "x", "--allow-empty")
         return git("log", "-1", "--format=%h of %cs").strip()
 
-    def build(of, knows=public["one"], version="0.2.0", more="", without=None):
+    def build(of, knows=public["one"], version="0.2.0", more="", without=None, debs=False):
         """Packages with the names and the texts of real ones, and scripts for programs."""
         here = f"# {knows} {more}"
         windows = f"MZ {here}".encode() + "ProductVersion\0\0".encode("utf-16-le") + f"{version}\0".encode("utf-16-le")
@@ -905,6 +945,8 @@ def what_make_sh_makes_is_what_a_bssh_takes():
                     (to / f).write_bytes(program if f in ("bssh", "bssh.exe") else f"bssh package {of}\n".encode() if f.endswith("version.txt") else f"{name} {f}".encode())
                     (to / f).chmod(0o755)
             shutil.make_archive(str(to), "gztar" if "linux" in name else "zip", repo / "out", name)
+        if debs:
+            sh(repo / "release" / "deb.sh", repo / "out" / "bssh-linux-x86_64", repo / "out")
 
     def make(why=None, key="one", *args):
         p = subprocess.run([repo / "release" / "make.sh", *args, dir / f"{key}.pem" if isinstance(key, str) else key], capture_output=True, text=True, timeout=30, cwd="/")
@@ -930,7 +972,17 @@ def what_make_sh_makes_is_what_a_bssh_takes():
     build(now)
     (repo / "out" / "bssh-windows-arm64.zip").unlink()
     make("windows-arm64.zip is not there")
-    build(now)
+    for f in DEBS:
+        build(now, debs=True)
+        (repo / "out" / f).unlink()
+        make(f"{f} is not there")
+    # Of other programs than those in the archive.
+    build(now, more="older", debs=True)
+    kept = (repo / "out" / DEBS[0]).read_bytes()
+    build(now, debs=True)
+    (repo / "out" / DEBS[0]).write_bytes(kept)
+    make("bssh_amd64.deb is not made of")
+    build(now, debs=True)
     make("is not in client/update/keys.blood", "two")
     sh("openssl", "genpkey", "-algorithm", "rsa", "-out", dir / "rsa.pem")
     make("is no Ed25519 key", "rsa")
@@ -943,7 +995,14 @@ def what_make_sh_makes_is_what_a_bssh_takes():
     make("lies in the repository", repo / "out" / "one.pem")
     has(make(), "ok: out/release-0.2.0 is bssh 0.2.0", f"with the tag v0.2.0 on the commit {now.split()[0]}")
     made = repo / "out" / "release-0.2.0"
-    equal(sorted(p.name for p in made.iterdir()), ["bssh-linux-x86_64.pack", "bssh-linux-x86_64.tar.gz", LIST, "bssh-windows-arm64.pack", "bssh-windows-arm64.zip", "bssh-windows-x86_64.pack", "bssh-windows-x86_64.zip"])
+    equal(sorted(p.name for p in made.iterdir()), sorted(["bssh-linux-x86_64.pack", "bssh-linux-x86_64.tar.gz", *DEBS, LIST, "bssh-windows-arm64.pack", "bssh-windows-arm64.zip", "bssh-windows-x86_64.pack", "bssh-windows-x86_64.zip"]))
+    # What winget gets is beside the release.
+    texts = {p.name: p.read_text() for p in (repo / "out" / "winget-0.2.0").iterdir()}
+    equal(sorted(texts), ["BetterSSH.bssh.installer.yaml", "BetterSSH.bssh.locale.en-US.yaml", "BetterSSH.bssh.yaml"])
+    for text in texts.values():
+        has(text, "PackageIdentifier: BetterSSH.bssh\nPackageVersion: 0.2.0\n")
+    for a in ("x86_64", "arm64"):
+        has(texts["BetterSSH.bssh.installer.yaml"], f"/releases/download/v0.2.0/bssh-windows-{a}.zip\n  InstallerSha256: {hashlib.sha256((made / f'bssh-windows-{a}.zip').read_bytes()).hexdigest().upper()}\n")
     hub = Hub()
     hub.latest, hub.files = "0.2.0", {f"/download/v0.2.0/{p.name}": p.read_bytes() for p in made.iterdir()}
     home = bare(world(hub), "0.1.0")
@@ -963,10 +1022,11 @@ def what_make_sh_makes_is_what_a_bssh_takes():
         p = subprocess.run(["bash", "-c", commands.replace(real_keys()[0], public[key])], cwd=there, capture_output=True, text=True)
         return "Signature Verified Successfully" in p.stdout, p.stdout.splitlines()[-1].startswith("download ") if p.stdout else False
     equal((check(), check("two"), check(change=LIST), check(change="bssh-linux-x86_64.tar.gz")), ((True, True), (False, True), (False, True), (True, False)))
-    equal(sorted(l.split()[3] for l in (made / LIST).read_text().splitlines() if l.startswith("download ")), ["bssh-linux-x86_64.tar.gz", "bssh-windows-arm64.zip", "bssh-windows-x86_64.zip"])
+    equal(sorted(l.split()[3] for l in (made / LIST).read_text().splitlines() if l.startswith("download ")), sorted(["bssh-linux-x86_64.tar.gz", *DEBS, "bssh-windows-arm64.zip", "bssh-windows-x86_64.zip"]))
     equal(sorted((p.name, p.read_bytes()[:20]) for p in (share(home) / "versions" / "0.2.0").iterdir() if p.name != "bssh"), sorted((n, f"bssh-linux-x86_64 {n}".encode()[:20]) for n in ("bssh-ksm", *LICENCES)))
 
 
+DEBS = ("bssh_amd64.deb", "bssh-server_amd64.deb")
 public = {}
 
 

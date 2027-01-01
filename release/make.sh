@@ -66,16 +66,29 @@ END
     { echo "bssh-pack 1"; for f in "$@"; do n=-; [ "$f" = "${f#x}" ] || n=x; echo "$n $(stat -c %s "$dir/${f#x}") ${f#x}"; done; echo; for f in "$@"; do cat "$dir/${f#x}"; done; } >"$to/$name"
     [ "$(stat -c %s "$to/$name")" -le 134217728 ] || no "$name is longer than a bssh takes"
     echo "package $computer $(stat -c %s "$to/$name") $(sha256sum <"$to/$name" | cut -d ' ' -f 1) $name" >>"$body"
-    cp "$archive" "$to/"
-    # For people who check the first download themselves (docs/install.md section 4). No bssh reads this line.
-    echo "download $(stat -c %s "$archive") $(sha256sum <"$archive" | cut -d ' ' -f 1) $(basename "$archive")" >>"$body"
+    offer "$archive"
+}
+offer() { # ARCHIVE: for people who check the first download themselves (docs/install.md section 4). No bssh reads this line.
+    cp "$1" "$to/"
+    echo "download $(stat -c %s "$1") $(sha256sum <"$1" | cut -d ' ' -f 1) $(basename "$1")" >>"$body"
 }
 package linux-x86_64 out/bssh-linux-x86_64.tar.gz bssh xbssh xbssh-ksm LICENSE NOTICE THIRD-PARTY.txt bssh-ksm-licences.txt
 for a in x86_64 arm64; do package windows-$a out/bssh-windows-$a.zip bssh.exe xbssh.exe xbssh-ksm.exe vcruntime140.dll README.txt LICENSE NOTICE THIRD-PARTY.txt bssh-ksm-licences.txt; done
+# Those for Debian and Ubuntu have to be made of the programs that were looked at above: then the same bytes come out once more.
+mkdir "$work/deb"
+release/deb.sh "$work/linux-x86_64/bssh-linux-x86_64" "$work/deb" >/dev/null || no "The packages for Debian and Ubuntu cannot be made"
+for f in bssh_amd64.deb bssh-server_amd64.deb; do
+    [ -f "out/$f" ] || no "out/$f is not there. To build it: release.sh"
+    cmp -s "out/$f" "$work/deb/$f" || no "out/$f is not made of out/bssh-linux-x86_64.tar.gz and this commit. Please run release.sh again"
+    offer "out/$f"
+done
 
 openssl pkeyutl -sign -rawin -inkey "$key" -in "$body" -out "$work/signature"
 openssl pkeyutl -verify -rawin -pubin -inkey "$work/public.pem" -in "$body" -sigfile "$work/signature" >/dev/null || no "The signature is wrong. Nothing is ready"
 { echo "signature $(base64 -w 0 "$work/signature")"; echo; cat "$body"; } >"$to/bssh-release.txt"
+# For winget. Beside the release, because nobody uploads it there.
+rm -rf "out/winget-$version"
+release/winget.sh "$to" "out/winget-$version" >/dev/null || no "The files for winget cannot be made"
 cat "$body"
 cat <<END
 
@@ -83,5 +96,6 @@ ok: $to is bssh $version. All of its files belong into one release on GitHub:
   1. Make a release as a draft, with the tag v$version on the commit $commit.
   2. Upload every file of $to into it, with these names.
   3. Look at it, and publish it as the latest release, not as a pre-release. From then on every bssh that looks for it installs it.
+For winget, once the release is public: out/winget-$version (docs/install.md section 5).
 A release that turns out to be bad is not taken back: every bssh that has seen its number refuses an older one. Make a new one with a higher number.
 END

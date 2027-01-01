@@ -1,0 +1,21 @@
+# PAM's rules for the logins of bssh-server: what Debian and Ubuntu have for those of sshd.
+@include common-auth
+
+# While /etc/nologin exists, only root gets in.
+account    required     pam_nologin.so
+@include common-account
+
+# SELinux, where it is used, has to be first and last.
+session    [success=ok ignore=ignore module_unknown=ignore default=bad]    pam_selinux.so close
+session    required     pam_loginuid.so
+session    optional     pam_keyinit.so force revoke
+@include common-session
+session    optional     pam_motd.so motd=/run/motd.dynamic
+session    optional     pam_motd.so noupdate
+session    optional     pam_mail.so standard noenv
+session    required     pam_limits.so
+session    required     pam_env.so
+session    required     pam_env.so envfile=/etc/default/locale
+session    [success=ok ignore=ignore module_unknown=ignore default=bad]    pam_selinux.so open
+
+@include common-password

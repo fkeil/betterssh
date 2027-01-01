@@ -1,0 +1,19 @@
+Package: bssh-server
+Version: @VERSION@
+Architecture: amd64
+Maintainer: BetterSSH <fkeil@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6 (>= 2.34), libssl3t64 (>= 3.0.0) | libssl3 (>= 3.0.0), libpam0g, libpam-modules, libpam-runtime, passwd
+Recommends: openssh-sftp-server
+Suggests: bssh, openssh-server, xauth
+Section: net
+Priority: optional
+Homepage: https://github.com/fkeil/betterssh
+Description: SSH server whose sessions survive a change of network
+ bssh-server speaks ordinary SSH, so ssh, scp, sftp, git and rsync use it like
+ sshd. On the same port it speaks a protocol of its own with bssh: a session
+ then outlives its connection, and can be left and come back to. It can ask
+ for a second factor.
+ .
+ The package neither starts the server nor makes it start with the computer,
+ and does not touch sshd. Its settings begin with port 2222, beside sshd.

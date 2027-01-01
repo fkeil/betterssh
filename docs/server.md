@@ -20,7 +20,8 @@ bssh-server -f ~/.config/bssh-server.conf
 
 The server uses a port of its own, so `sshd` stays as it is and remains the way back in. `./release.sh` makes
 `out/bssh-linux-x86_64.tar.gz`; `sudo sh install.sh` in it does all of the following with port 2222, and `sudo sh install.sh remove`
-takes it away again. By hand, as root:
+takes it away again. On Debian and Ubuntu `bssh-server_amd64.deb` does the same and does not start the server: then the program is
+`/usr/sbin/bssh-server`, the unit is in `/usr/lib/systemd/system`, and `/etc/pam.d/bssh` has the rules that Debian has for `sshd`. By hand, as root:
 
 1. The program and an account that owns nothing. The processes that talk to strangers and that hold the host keys run as it.
 
@@ -67,7 +68,7 @@ like fail2ban's need little change. A session of bssh's own protocol appears the
 are not enough to attach to it: when it begins, when its client comes back, when somebody detaches from it or attaches to it (and
 which client that put out), and when somebody was refused, and why. Changed settings count after a restart; there is no reload yet.
 
-To update the program, `install` it again and restart the service. A restart leaves every session alone that has a connection at
+To update the program, `install` it again (or install the new package, which does not restart anything) and restart the service. A restart leaves every session alone that has a connection at
 that moment, with SSH-2 and with bssh's own protocol. **Sessions without a connection end, with their programs**: those of a
 laptop that sleeps, and those that somebody has detached from. The log says how many. The sessions that go on belong to the old
 program until their end: if one of them loses its connection later, it ends too, because the new server does not know it.

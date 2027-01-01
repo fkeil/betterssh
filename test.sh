@@ -95,7 +95,11 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
     client/update.py & all+=($!) # install, update and uninstall, with a place for releases of its own
     client/compare_config.py out/bssh & all+=($!)
     wait "$ksm"
-    case $? in
+    local keeper=$?
+    # The packages for Debian and Ubuntu, out of programs that are there by now.
+    rm -rf out/for-deb && mkdir out/for-deb && ln -s ../bssh ../bssh-ksm out/for-deb/ && ln -s ../server-for-client out/for-deb/bssh-server
+    release/deb_test.py out/for-deb & all+=($!)
+    case $keeper in
         0) client/keeper.py & all+=($!) ;; # against a server of its own that stands for Keeper
         3) without=", WITHOUT Keeper: $(tail -n 1 out/ksm.log)" ;;
         *) tail -n 30 out/ksm.log; bad=1 ;;

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+case "$1" in
+    remove)
+        # Of a server that was killed.
+        rm -f /run/bssh/attach.sock
+        rmdir /run/bssh 2>/dev/null || true
+        if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi ;;
+    purge)
+        # Only the account that postinst makes.
+        if [ "$(getent passwd bssh | cut -d: -f6)" = /nonexistent ] && command -v userdel >/dev/null; then userdel bssh || true; fi
+        if [ -d /var/lib/bssh ]; then echo "bssh-server: /var/lib/bssh stays, because there are second factors of accounts in it."; fi ;;
+esac

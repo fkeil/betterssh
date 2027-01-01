@@ -1,0 +1,3 @@
+This bssh belongs to the package bssh. It reads here what to tell a user who wants to update or remove it, and never changes itself.
+update Get bssh_amd64.deb from https://github.com/fkeil/betterssh/releases and enter:   sudo apt install ./bssh_amd64.deb
+remove sudo apt remove bssh

@@ -1,0 +1,12 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: BetterSSH
+Source: https://github.com/fkeil/betterssh
+Comment: The programs contain work of others. THIRD-PARTY.txt beside this file lists it with its licences, and for bssh-ksm
+ bssh-ksm-licences.txt does, in the package bssh.
+
+Files: *
+Copyright: 2026 Fernando Keil
+License: Apache-2.0
+ The text is in LICENSE beside this file, and on Debian and Ubuntu in /usr/share/common-licenses/Apache-2.0.
+ .
+ Whoever passes this on has to keep NOTICE beside this file.
