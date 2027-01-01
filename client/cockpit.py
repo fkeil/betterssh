@@ -289,8 +289,8 @@ def keys_help_and_the_mouse():
     w.resize(20, 60).see("native").key("?").see("╭─ Keys ─", "more below").whole().shot("help").key(" ").gone("╭─ Keys ─")
     # Where the help is longer than the terminal, it scrolls, by key and by wheel.
     w.resize(12, 40).see("native").key("?").see("╭─ Keys ─", "letters", "more below").whole().shot("help")
-    w.key(DOWN).gone("letters").key(PAGE_DOWN * 9).see("Back here in the list:", "the end").wheel("the end", down=False).see("more below")
-    w.key(PAGE_UP * 9).see("letters").key("x").gone("╭─ Keys ─").whole()
+    w.key(DOWN).gone("letters").key(PAGE_DOWN * 10).see("Back here in the list:", "the end").wheel("the end", down=False).see("more below")
+    w.key(PAGE_UP * 10).see("letters").key("x").gone("╭─ Keys ─").whole()
     w.quit()
 
 

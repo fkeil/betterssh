@@ -252,7 +252,9 @@ outer session can remain on the jump host until its time limit (protocol.md Q33)
 - Graphical programs (section 17): `client/x11.py`, against bssh-server and `sshd`, and `ssh` against bssh-server, with a display of its own (Xvfb where it is
   installed, else a small one in Python) and servers that break the rules. `bench/x11.py` measures how long a key takes while a window draws.
 - The remote desktop (section 18): `client/desktop.py`, against bssh-server and `sshd`, with a port that answers like a desktop, or like something
-  else, or not at all, and a script with the name of a viewer that notes what it was told; on Windows with the real `mstsc`.
+  else, or not at all, and a script with the name of a viewer that notes what it was told; on Windows with the real `mstsc`. With
+  `BSSH_TEST_HOME` bssh goes to no desktop but one whose `desktop_port` the test's hosts.toml names: what listens at port 3389 of the
+  computer that the tests run on is not theirs to ask.
 - Jump hosts: all four rows of the table with the network cut; a jump host that connects the client to a wrong
   target (must fail the host key check); a jump host that refuses the channel; two jumps.
 

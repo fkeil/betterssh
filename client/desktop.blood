@@ -52,6 +52,8 @@ struct Desktop {
     ssh_port: u16 = 22
     user: str = ""
     clipboard: bool = false
+    /// A test that names no desktop: there is none for it. What listens at the usual port of the computer that a test runs on is its user's own.
+    none: bool = false
 }
 
 /// A number of hosts.toml, found as the wishes are.
@@ -60,13 +62,15 @@ priv fn number_in_file(s: bssh.plan.Settings, key: str) -> Option<u64> needs { b
     vault.base.number_for(file, key, s.typed, s.host, s.port) catch { e => { debug("${vault.base.HOSTS_FILE}: ${e.text}"); .None } }
 }
 /// `asks`: a person sits at a session of bssh's own, who can be told that there is a desktop.
-priv fn desktop_for(s: bssh.plan.Settings, asks: bool) -> Desktop needs { bssh.os.Os, Say } {
+priv fn desktop_for(s: bssh.plan.Settings, asks: bool) -> Desktop needs { bssh.os.Os, std.sys.Env, Say } {
     if !asks && !s.desktop.only { return Desktop {} }
     let d = Desktop { only: s.desktop.only, name: s.typed.clone(), host: s.host.clone(), ssh_port: s.port, user: s.user.clone() }
     // `desktop = false` is for a host whose log should not show a question at every login. What cannot be read may have said that.
     d.asks = asks && s.host != HERE && (careful_wish(s, "desktop", false) ?? true)
-    if number_in_file(s, "desktop_port") is .Some(n) {
-        if n >= 1 && n <= 65535 { d.port = n.to_u16() } else { debug("${vault.base.HOSTS_FILE}: desktop_port is no port, so it is ${d.port}") }
+    match number_in_file(s, "desktop_port") {
+        .Some(n) => { if n >= 1 && n <= 65535 { d.port = n.to_u16() } else { debug("${vault.base.HOSTS_FILE}: desktop_port is no port, so it is ${d.port}") } }
+        // As with the keychain of the system: a test gets only what it brings along.
+        .None => { if has_test_home() { d.none = true; d.asks = false } }
     }
     let in_file = careful_wish(s, "desktop_clipboard", false)
     d.clipboard = s.desktop.clipboard ?? (in_file ?? false)
@@ -109,6 +113,7 @@ fn Desktop.patience(d: Desktop) -> Option<u64> needs { bssh.os.Os } {
 /// Asks the host whether a desktop answers there.
 priv fn Forwards.ask_desktop(mut f: Forwards, mut w: Way) needs { bssh.os.Os, crypto.Sys, Say } {
     if f.desktop.is_asking() { return }
+    if f.desktop.none { return f.desktop.settle(.Absent("BSSH_TEST_HOME is set, and hosts.toml names no desktop_port")) }
     let e = w.last()
     if !w.hops[e].engine.may_open() { return f.desktop.settle(.Absent("the server allows only ${w.hops[e].engine.channels()} connections at a time")) }
     let ch = w.hops[e].engine.open_tcp("127.0.0.1", f.desktop.port, "127.0.0.1", 65535) catch { bssh.plan.Wrong { text, .. } => { return f.desktop.settle(.Absent(text)) } }

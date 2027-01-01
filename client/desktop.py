@@ -2,7 +2,9 @@
 """The remote desktop of the host (docs/cli.md section 18): client/desktop.py [PATTERN]
 
 What stands for the desktop is a port that answers the first message of a viewer as a remote desktop does, and for the viewer a script
-with FreeRDP's name that notes its arguments and says a word through the way that bssh opened. See rig.py, focus.py and cockpit/window.py."""
+with FreeRDP's name that notes its arguments and says a word through the way that bssh opened. Every home here names the port of its
+desktop in hosts.toml: without that a test has none, so that no rig ever asks what really listens at port 3389 of this computer. See rig.py,
+focus.py and cockpit/window.py."""
 from focus import *
 
 cases.clear()  # Those of focus.py have their own run.
@@ -228,6 +230,10 @@ def only_for_a_person_at_a_session_of_bssh():
     equal(run(home, "box", "echo plain", env=env), ("plain\n", "", 0))
     equal(run(home, "-tt", "box", "echo plain", env=env)[2], 0)
     equal(asked, [], "questions that nobody asked for")
+    # A test that names no port has no desktop at all: the usual port of this computer is not the test's to ask.
+    w = Window(home_for(port), "box", env=env).prompt()
+    said(w.key(MENU + "r"), "[No remote desktop answers on box at port 3389 there: bssh_test_home is set, and hosts.toml names no desktop_port.]")
+    w.key("\rexit\r").end(0)
     # `desktop = false`: not by itself, but the key still works.
     home, env = home_with(port, at, "desktop = false\n")
     w = beside(Window(home, "--panel", "box", size=(30, 123), env=env))
