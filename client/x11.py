@@ -443,7 +443,7 @@ def a_moment_after_the_end():
     """The end of a program that has a window comes a little before that of its connection. That is not worth a word."""
     for kind, port in servers():
         d, said = Display(), dir / f"moment-{port}"
-        out, err, code = run(new_home([port]), "-Y", "-p", port, AT, f"{program('stay')} >{said} 2>&1 & until grep -q here {said}; do sleep 0.05; done; (sleep 0.4; kill $!) >/dev/null 2>&1 & echo over", env=d.env())
+        out, err, code = run(new_home([port]), "-Y", "-p", port, AT, f"{program('stay')} >{said} 2>&1 & until grep -qs here {said}; do sleep 0.05; done; (sleep 0.4; kill $!) >/dev/null 2>&1 & echo over", env=d.env())
         equal((out, code, [l for l in err.split("\n") if l and "does not exist" not in l], len(d.hellos)), ("over\n", 0, [], 1), kind)
 
 

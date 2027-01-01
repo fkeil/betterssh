@@ -110,8 +110,10 @@ client() { # against sshd, against a small server with bssh's own protocol, and 
 
 run fixtures fixtures
 run lint blood lint
-run test-dev blood test
-run test-release blood test --release
+# Hundreds of `ssh-keygen` one after another: 10 s alone, and more than the usual 30 s beside everything else here.
+slow='keys.key files, public keys and signatures agree with ssh-keygen=120'
+run test-dev blood test --timeout="$slow"
+run test-release blood test --release --timeout="$slow"
 run memory-dev memory dev --dev
 run memory-release memory release --release
 run smoke smoke
